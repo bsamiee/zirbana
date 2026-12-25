@@ -1,5 +1,6 @@
 use core::fmt::{self, Debug};
 use core::ops::Range;
+use std::error::Report;
 
 use async_trait::async_trait;
 use itertools::Itertools;
@@ -58,7 +59,7 @@ impl fmt::Display for Statement {
         })?;
         writeln!(out)?;
         self.balances.iter().try_for_each(|balance| {
-            write!(out, "    balance · {} {}", balance.name, balance.amount)?;
+            write!(out, "    balance · {} {} {}", balance.name, balance.amount, balance.billing_currency)?;
             balance.reported.iter().try_for_each(|at| write!(out, " · reported {at}"))?;
             writeln!(out)
         })?;
@@ -76,7 +77,7 @@ impl fmt::Display for Statement {
             writeln!(out)
         })?;
         self.charges.iter().try_for_each(|charge| {
-            write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
+            write!(out, "    {} · {} {} · {}", charge.period_start, charge.billed_cost, charge.billing_currency, charge.category)?;
             [
                 charge.region_id.as_deref(),
                 charge.service_name.as_deref(),
@@ -99,8 +100,10 @@ impl fmt::Display for Statement {
 
 impl Statement {
     pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, ProviderError>>) -> Self {
-        let (charges, failures): (Vec<_>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
-        Self { provider, billing_account_id, billing_period, charges, warnings: failures.iter().map(ToString::to_string).collect(), .. }
+        let (charges, failures): (Vec<Charge>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
+        let charges = charges.into_iter().sorted_by_key(|charge| charge.period_start).collect();
+        let warnings = failures.into_iter().map(|failure| Report::new(failure).to_string()).collect();
+        Self { provider, billing_account_id, billing_period, charges, warnings, .. }
     }
 }
 
@@ -133,7 +136,7 @@ pub struct Charge {
     pub estimated: bool = false,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 pub enum ChargeCategory {
     Usage,
     Purchase,
@@ -143,9 +146,11 @@ pub enum ChargeCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Balance {
     pub name: &'static str,
     pub amount: Decimal,
+    pub billing_currency: String,
     pub reported: Option<Timestamp>,
 }
 
