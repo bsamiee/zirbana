@@ -448,7 +448,7 @@ impl<'plan> Relations<'plan> {
             | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Forwarding], [Segment::Machine(_)])
-            | ([Segment::Machine(_), Segment::Artifacts], [Segment::Machine(_), Segment::Runtime])
+            | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
             | ([Segment::App(_) | Segment::Container(_), Segment::Ingress], [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]) => needs(is_same),
@@ -481,7 +481,6 @@ impl<'plan> Relations<'plan> {
             ([asset, Segment::Attachment], [Segment::App(_) | Segment::Container(_), Segment::Ingress]) | ([Segment::Route(_)], [asset, Segment::Attachment]) => needs(enters_at(asset)),
 
             ([Segment::Machine(_), Segment::Ingress], [Segment::Machine(host), Segment::Runtime]) => needs(is_same).or_else(|| after(leaving.contains(host))),
-            ([Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime]) => needs(is_same),
             ([Segment::App(_), Segment::Release], [Segment::App(_), _]) => needs(is_same && is_leaving).or_else(|| after(is_same)),
             ([Segment::App(app), Segment::Release], [Segment::Machine(host), Segment::Runtime]) => {
                 let is_running = running.get(app).is_some_and(|hosts| hosts.contains(host));
