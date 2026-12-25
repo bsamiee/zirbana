@@ -63,12 +63,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn claimed<T>(
-        &self,
-        run: &Run, scope: zirbana_state::Scope,
-        command: impl Display,
-        work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
+    pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await
     }
 

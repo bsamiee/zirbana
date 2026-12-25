@@ -284,7 +284,7 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
 }
 
 fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<String> {
-    let origin = |work: &Value| Origin::deserialize(work.get("origin")?).ok();
+    let origin = |stated: &Value| Origin::deserialize(stated.get("origin")?).ok();
     let is_adopted = address.kind() == Kind::Database && matches!((held.and_then(origin), origin(work)), (None | Some(Origin::Existing(_)), Some(Origin::Adopt(_))));
     let login = work.get("name").filter(|_| is_adopted)?.as_str()?;
     Some(format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))

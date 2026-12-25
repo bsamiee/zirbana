@@ -186,7 +186,7 @@ pub(crate) async fn share(
     });
     drawing.await?;
     let state = claim.state();
-    let record =   state.services.instances.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
+    let record = state.services.instances.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
         ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest::new(share, (extensions, settings), *limits)),
         _ => None,
@@ -295,7 +295,7 @@ pub(crate) async fn major<Machine>(
         (major, _) => major,
     };
     let is_moved = |held: &Configuration| (&held.provider.region, &held.provider.credential) != (&provider.region, &provider.credential);
-    let retained =  state.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
+    let retained = state.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
     let moved = prior.as_ref().filter(|prior| is_moved(prior)).map(|_| "moving a managed database requires a data transfer".to_owned());
     let upgraded = prior.as_ref().filter(|prior| stated.is_some_and(|major| major != prior.major)).map(|_| "changing a managed PostgreSQL major requires an upgrade".to_owned());
     retained.or(moved).or(upgraded).map_or(Ok(()), |reason| Err(unsupported_by(name, reason)))?;

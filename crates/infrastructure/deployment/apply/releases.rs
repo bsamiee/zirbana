@@ -59,7 +59,14 @@ pub(super) struct AppRelease<'run> {
 }
 
 impl<'run> AppRelease<'run> {
-    pub(super) fn new(name: &Name, app: Option<&'run App>, contents: Option<&Contents>, assignment: &'run Assignment<'run>, protected: &BTreeSet<Address>, state: &Snapshot) -> Result<Self, DeploymentError> {
+    pub(super) fn new(
+        name: &Name,
+        app: Option<&'run App>,
+        contents: Option<&Contents>,
+        assignment: &'run Assignment<'run>,
+        protected: &BTreeSet<Address>,
+        state: &Snapshot,
+    ) -> Result<Self, DeploymentError> {
         let id = Address::from(Segment::App(name.clone()));
         let address = id.child(Segment::Release);
         let record = state.record(&address);
@@ -214,7 +221,10 @@ impl<'run> Deploying<'run> {
     async fn launch(&self, held: &AppRelease<'run>, reference: &ProcessReference, on: &Id<{ Kind::Machine }>, copies: NonZero<usize>) -> Result<(), DeploymentError> {
         let (host, app) = (self.host(on.name())?, held.declared()?);
         let (runtime, image, configuration) = (host.ready()?, held.runnable(on.name())?, self.configured(held, host).await?);
-        let is_routed = routed(&self.deployment.assignment.placement).into_values().flatten().any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
+        let is_routed = routed(&self.deployment.assignment.placement)
+            .into_values()
+            .flatten()
+            .any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
         let running = Runtime { is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
         let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();

@@ -294,7 +294,8 @@ impl Deploying<'_> {
     async fn conclude(&self, finished: Option<&BTreeSet<Address>>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
         let listed = join_all(self.hosts.values().filter_map(|host| host.runtime.get()).map(async |runtime| runtime.docker.project_containers(&self.operator.project).await));
         let listed = listed.await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let running = listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
+        let running =
+            listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
         let held = workloads.iter().filter(|(address, _)| self.claim.writes(address));
         let held = held.map(|(address, units)| Ok((address, serde_json::to_value(units.iter().filter_map(|unit| running.get_key_value(unit)).collect::<BTreeMap<_, _>>())?)));
         let held = held.collect::<Result<Vec<_>, serde_json::Error>>()?;
