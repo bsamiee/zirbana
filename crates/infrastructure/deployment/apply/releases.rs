@@ -82,8 +82,9 @@ impl<'run> AppRelease<'run> {
             (Some(_), Some(_)) => Action::Update,
         };
         let standing = standing.unwrap_or_default();
-        let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
-        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone()));
+        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
+        let stored = standing.volumes.iter().filter(|(point, _)| on.contains(&point.replica.machine)).map(|(point, volume)| (point.clone(), volume.clone())).collect();
+        let running = Mutex::new(running.unwrap_or_else(|| Running { volumes: stored, ..standing.clone() }));
         Ok(Self {
             app,
             address,
@@ -98,7 +99,7 @@ impl<'run> AppRelease<'run> {
             standing,
             running,
             runnable: OnceCell::new(),
-            configurations: on.map(|host| (host, OnceCell::new())).collect(),
+            configurations: on.into_iter().map(|host| (host, OnceCell::new())).collect(),
         })
     }
 
@@ -252,7 +253,7 @@ impl<'run> Deploying<'run> {
             volume_name(&self.operator.project, &point, &recorded).map(|volume| (point, volume))
         });
         let mounted = mounted.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id).chain(mounted.clone());
+        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id && point.replica.machine == *on.name()).chain(mounted.clone());
         held.advance(self.claim, |next| next.volumes.extend(own)).await?;
         let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
         let mode = Mode::Release(&running);
