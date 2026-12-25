@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +10,7 @@ use zirbana::app::process::Start;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
+use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -28,7 +27,7 @@ use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
-use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, duplicate_self_hosted_services, instances};
+use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, instances};
 use crate::supervision::{container, daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -109,18 +108,17 @@ impl Candidates {
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
     let within = Subject::from(&environment.id);
     let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
-    let on = |workload: Workload, most| Validated::from(candidates_for(environment, &workload, most));
-    let containers = environment.containers.iter().map(|stated| container(stated).map2(on((&stated.id).into(), 1), |held, on| Container { on, ..held }));
+    let on = |workload: Workload| Validated::from(candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload)));
+    let containers = environment.containers.iter().map(|stated| Validated::from(container(stated)).map2(on((&stated.id).into()), |held, on| Container { on, ..held }));
     let daemons = environment.daemons.iter().map(|stated| {
         let held = daemon(stated, Os::Linux, Scope::System);
-        held.map2(on((&stated.id).into(), 1), |held, on| Daemon { on, ..held })
+        held.map2(on((&stated.id).into()), |held, on| Daemon { on, ..held })
     });
     let resolving = here.iter().flat_map(|app| {
         app.processes().map(move |(name, process)| {
-            let most = if process.run.is_task() { 1 } else { usize::MAX };
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-            let (process, on) = (environment.sized(&reference, process), on((&reference).into(), most));
-            Run::of(app, reference, &process, Start::Boot).map2(on, |run, on| Run { on, ..run })
+            let (process, on) = (environment.sized(&reference, process), on((&reference).into()));
+            Validated::from(Run::of(app, reference, &process, Start::Boot)).map2(on, |run, on| Run { on, ..run })
         })
     });
     let runs = resolving.collect::<Validated<Vec<_>, _>>();
@@ -143,23 +141,11 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })
 }
 
-fn candidates_for(environment: &Environment, workload: &Workload, most: usize) -> Result<Candidates, Refusal> {
-    let list = Site::from(&environment.id).key("place");
-    let row = environment.place.iter().enumerate().find(|(_, row)| row.workload == *workload).map(|(index, row)| (list.index(index), row));
-    candidates(environment, workload, row.as_ref().map(|(at, row)| (at, *row)), most)
-}
-
-pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<(&Site, &Place)>, most: usize) -> Result<Candidates, Refusal> {
-    let machines = match row.and_then(|(_, row)| row.on.as_ref()) {
+pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<&Place>) -> Result<Candidates, Refusal> {
+    let machines = match row.and_then(|row| row.on.as_ref()) {
         Some(on) => on.nonempty_iter().cloned().collect(),
         None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
             .ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?,
     };
-    let replicas = row.map_or_else(Replicas::default, |(_, row)| row.replicas);
-    let candidates = Candidates { machines, replicas };
-    let copies = candidates.count();
-    match row {
-        Some((at, ..)) if copies > most => Err(at.key("replicas").refuse(format!("{copies} copies of {workload}, which runs as one"))),
-        _ => Ok(candidates),
-    }
+    Ok(Candidates { machines, replicas: row.map_or_else(Replicas::default, |row| row.replicas) })
 }

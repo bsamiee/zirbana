@@ -4,7 +4,7 @@
 
 ## [01]-[DEPLOY_ONE_APP]
 
-State what changes and what you observed. `placed` reads the definition alone, so its result can tell you which machines to observe.
+State what changes and what you observed. `placed` reads the definition alone, so its result can tell you which machines to observe. Pass the document of a `Project`, whose rules `Document::compile` has checked.
 
 ```rust
 use microlp::SolveOptions;

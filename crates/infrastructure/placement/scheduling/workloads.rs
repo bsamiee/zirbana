@@ -14,7 +14,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use super::evidence::{Compute, Evidence, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
 use crate::dependencies::Relation;
-use crate::placement::{Candidates, Placement, target};
+use crate::placement::{Candidates, Placement};
 use crate::services::{Hosting, Instance};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -152,7 +152,7 @@ impl Placement<Candidates, Candidates> {
                 _ => Either::Right(iter::once(Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false })),
             }
         });
-        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: target(routed)?, target: self.ingress.as_ref()?.into(), private: true }));
+        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: routed.route.target.declared()?.clone(), target: self.ingress.as_ref()?.into(), private: true }));
         let provided = self.resources.instances.iter().filter(|instance| instance.placed.machine().is_none()).map(Instance::address).collect::<BTreeSet<_>>();
         edges.chain(entries).filter(|edge| edge.workload != edge.target && !provided.contains(&edge.target)).collect()
     }

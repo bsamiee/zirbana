@@ -18,7 +18,7 @@ use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
 use crate::services::{Instance, NativeNames, collisions, local_instances, reverse_proxy};
-use crate::supervision::{container, daemon, kept};
+use crate::supervision::{addressed, container, daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,15 +66,15 @@ impl<Assignment> Run<Assignment> {
 }
 
 impl Run<()> {
-    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Self::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process, Start::Manual).ok().map_err(PlanError::Refused) }
+    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Self::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process, Start::Manual).map_err(|refused| PlanError::Refused(NEVec::new(refused))) }
 
-    pub(crate) fn of(app: &App, reference: ProcessReference, process: &Process, start: Start) -> Validated<Self, Refusal> {
+    pub(crate) fn of(app: &App, reference: ProcessReference, process: &Process, start: Start) -> Result<Self, Refusal> {
         let (at, port) = (Site::from(&reference), app.serving_port(process));
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
         let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), within: Ready::within() });
         let ready = process.keep.ready.clone().or_else(listening);
-        let keep = kept(&at, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port, None);
-        keep.map(|keep| Self {
+        let keep = addressed(&at, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port)?;
+        Ok(Self {
             process: reference,
             entry: process.entry.clone(),
             port,

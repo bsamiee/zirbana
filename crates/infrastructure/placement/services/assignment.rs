@@ -1,14 +1,14 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::{Either, Itertools};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
-use zirbana::hosting::{self, Replicas, ResourceKind, SelfHostedService, ServiceKind, Workload};
+use zirbana::errors::{Refusal, Site, Subject, grouped};
+use zirbana::hosting::{self, ResourceKind, SelfHostedService, ServiceKind, Workload};
 use zirbana::project::Document;
-use zirbana::reference::{Address, Kind};
+use zirbana::reference::Address;
 
 use super::names::derived;
 use super::requests::{RequestedShare, connection_copies, owned, requested};
@@ -75,7 +75,7 @@ fn assigned<'definition, P>(
         let claims = rows.iter().filter_map(|(at, instance)| Some((Claim::of(&request, instance)?, at, &instance.id)));
         match claims.min_set_by_key(|(claim, ..)| *claim).as_slice() {
             [] => Ok((None, request)),
-            [(.., id)] | [(Claim::Category(_), _, id), ..] => Ok((Some(*id), request)),
+            [(.., id)] => Ok((Some(*id), request)),
             several => {
                 let related = several.iter().map(|&(_, at, _)| at.clone()).collect();
                 Err(Refusal { related, ..Site::from(request.share.owner).refuse("more than one instance serves it") })
@@ -128,29 +128,24 @@ pub(crate) fn instances<'scope>(
     let origins = overridden.flat_map(|(row, app)| row.resources.iter().filter_map(|(key, origin)| Some((owned(app, key, app.resources.get(key)?), origin.clone())))).collect();
     let (requests, unshared) = requested(apps, native, &origins, weight);
 
-    let (places, members) = (root.key("place"), root.key("selfHosted"));
-    let rows = environment.place.iter().enumerate().map(|(index, row)| (places.index(index), row)).collect_vec();
     let supplied = |category: ServiceKind, declared: Option<&'scope hosting::Instance>| {
-        let claims = rows.iter().filter_map(|held @ (_, row)| {
+        let claims = environment.place.iter().filter_map(|row| {
             let claim = match &row.workload {
                 Workload::Service(stated) => distance(category, *stated).map(Claim::Category),
                 Workload::Declared(address) => declared.filter(|instance| Address::from(&instance.id) == *address).map(|_| Claim::Named),
             };
-            Some((claim?, held))
+            Some((claim?, row))
         });
-        let row = claims.min_by_key(|(claim, _)| *claim).map(|(_, held)| held);
-        let shared = || hosted_service(document, environment, category.server()).filter(|_| row.is_none_or(|(_, row)| row.on.is_none()));
+        let row = claims.min_by_key(|(claim, _)| *claim).map(|(_, row)| row);
+        let shared = || hosted_service(document, environment, category.server()).filter(|_| row.is_none_or(|row| row.on.is_none()));
         (row, declared.and_then(|instance| instance.hosted.as_ref()).or_else(shared))
     };
     let (instances, unplaced) = assigned(requests, &environment.instances, &root, native, |group, at| {
         let (row, offering) = supplied(group.category, group.declared);
         let hosting = match offering {
-            Some(offering) => {
-                let copied = row.filter(|(_, row)| row.replicas != Replicas::default()).map(|(stated, _)| stated.key("replicas").refuse("a hosted service keeps its own copies"));
-                Validated::from(copied.map_or_else(|| Ok(Hosting::Provider(offering.clone())), Err))
-            }
+            Some(offering) => Validated::Good(Hosting::Provider(offering.clone())),
             None => {
-                let on = candidates(environment, &at.subject, row.map(|(stated, row)| (stated, *row)), 1);
+                let on = candidates(environment, &at.subject, row);
                 group.engine(&environment.self_hosted, at).map2(Validated::from(on), |engine, on| Hosting::Machine { engine, on })
             }
         };
@@ -162,7 +157,7 @@ pub(crate) fn instances<'scope>(
             iter::chain([None], stated.map(Some)).map(move |declared| supplied(category, declared).1)
         });
         let offerings = offerings.collect::<Option<Vec<_>>>()?;
-        Some(members.index(index).refuse(format!("{} serves in its place", offerings.first()?)))
+        Some(root.key("selfHosted").index(index).refuse(format!("{} serves in its place", offerings.first()?)))
     });
     (instances, unshared.into_iter().chain(unplaced).chain(replaced).collect())
 }
