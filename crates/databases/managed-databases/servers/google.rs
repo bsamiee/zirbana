@@ -53,7 +53,8 @@ impl Supplier<Server> for Project {
         check_engine(&request, Provider::Google)?;
         let operation = match request.origin {
             Origin::Empty { version: None, .. } => Err(Provider::Google.refuse(request.name, "Cloud SQL creates MySQL unless the request states a PostgreSQL version")),
-            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != "postgres" => Err(Provider::Google.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
+            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != "postgres" =>
+                Err(Provider::Google.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
             Origin::Empty { version: Some(version), administrator } => {
                 let access = IpConfiguration::new().set_ipv4_enabled(true).set_ssl_mode(SslMode::EncryptedOnly);
                 let backups = BackupConfiguration::new().set_enabled(true).set_point_in_time_recovery_enabled(true);

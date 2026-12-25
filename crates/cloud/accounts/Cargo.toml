@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "google", "object-store"]
+required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "doppler", "google", "object-store"]
 
 [features]
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
@@ -28,6 +28,7 @@ aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-c
 azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
+doppler = ["dep:secrecy"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http"]
 google-compute = ["dep:google-cloud-compute-v1", "google", "uuid/std"]
 google-dns = ["dep:google-cloud-dns-v1", "google"]
@@ -70,6 +71,7 @@ jiff = { workspace = true, features = ["serde", "std"] }
 object_store = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["gzip", "http2", "json", "query", "rustls"] }
+secrecy = { workspace = true, features = ["serde"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -80,6 +82,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 [dev-dependencies]
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+zirbana-accounts-tests.workspace = true
 
 [lints]
 workspace = true

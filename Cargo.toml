@@ -52,7 +52,6 @@ zirbana-provisioning      = { path = "crates/infrastructure/provisioning", versi
 zirbana-registry          = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
 zirbana-resources         = { path = "crates/definition/resources", version = "=0.0.0" }
 zirbana-reverse-proxy     = { path = "crates/networking/reverse-proxy", version = "=0.0.0" }
-zirbana-secret-stores     = { path = "crates/security/secret-stores", version = "=0.0.0" }
 zirbana-service-manager   = { path = "crates/hosts/service-manager", version = "=0.0.0", default-features = false }
 zirbana-ssh               = { path = "crates/hosts/ssh", version = "=0.0.0" }
 zirbana-ssh-tests         = { path = "tests/crates/hosts/ssh" }

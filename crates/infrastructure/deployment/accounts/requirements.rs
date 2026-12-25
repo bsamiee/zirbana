@@ -14,9 +14,9 @@ use zirbana::machine::{Identity, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
+use zirbana_accounts::doppler;
 use zirbana_placement::services::{Instance, ServicePlacement, hosted_service};
 use zirbana_registry::AuthConfig;
-use zirbana_secret_stores::doppler;
 
 use super::AccountError;
 use super::credentials::{CLOUDFLARE, DOPPLER, ROOT_KEY, Secret, app_variable, machine_variable};
@@ -46,7 +46,7 @@ impl Secrets {
 
     pub(crate) async fn read(token: &SecretString, project: &Name, config: &Name) -> Result<Self, AccountError> {
         let absent = || AccountError::Unavailable { target: format!("Doppler config `{config}` of project `{project}`"), missing: "secrets the token reads" };
-        let mut held = Self::stated(doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?);
+        let mut held = Self::stated(doppler::Client::connect(token.expose_secret())?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?);
         Ok(Self { docker_auth_config: held.names.remove(AuthConfig::VARIABLE), ..held })
     }
 }

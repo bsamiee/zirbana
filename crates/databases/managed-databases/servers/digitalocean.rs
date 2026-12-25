@@ -176,7 +176,8 @@ impl Access for Team {
         let cluster = found?.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::Absent))?.item;
         let selected = if connection.endpoint.private == Some(true) { cluster.private_connection } else { cluster.connection };
         let Credentials { user, password, database, .. } = selected.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::State("the selected connection is not available")))?;
-        let certificate = issuer.transpose()?.map(|answer| STANDARD.decode(answer.item.certificate)).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
+        let certificate =
+            issuer.transpose()?.map(|answer| STANDARD.decode(answer.item.certificate)).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
         let authority = certificate.map(String::from_utf8).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
         Ok(Connection { login: user.zip(password).map(|(user, password)| Login { user, password }), database, authority, ..connection })
     }

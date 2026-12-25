@@ -9675,12 +9675,14 @@ dependencies = [
  "reqwest",
  "rstest",
  "rust_decimal",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]
@@ -10136,7 +10138,6 @@ dependencies = [
  "zirbana-provisioning",
  "zirbana-registry",
  "zirbana-reverse-proxy",
- "zirbana-secret-stores",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-state",
@@ -10812,18 +10813,6 @@ dependencies = [
  "url",
  "zirbana-docker-tests",
  "zirbana-faults",
-]
-
-[[package]]
-name = "zirbana-secret-stores"
-version = "0.0.0"
-dependencies = [
- "reqwest",
- "rstest",
- "secrecy",
- "serde_json",
- "zirbana-accounts",
- "zirbana-accounts-tests",
 ]
 
 [[package]]

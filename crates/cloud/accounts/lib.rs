@@ -22,6 +22,8 @@ pub mod cloudflare;
 pub mod compute_engine;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
+#[cfg(feature = "doppler")]
+pub mod doppler;
 #[cfg(feature = "aws-compute")]
 pub mod ec2;
 mod errors;

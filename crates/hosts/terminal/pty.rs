@@ -37,9 +37,7 @@ impl Pty {
         opening().map_err(during("open a pseudoterminal"))
     }
 
-    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> {
-        retry_on_intr(|| tcsetwinsize(self, window)).map_err(during("resize the pseudoterminal"))
-    }
+    pub fn resize(&self, window: Winsize) -> Result<(), TerminalError> { retry_on_intr(|| tcsetwinsize(self, window)).map_err(during("resize the pseudoterminal")) }
 
     pub async fn relay(&self, destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         const QUEUED_AT_MOST: u64 = 1 << 16;

@@ -51,6 +51,7 @@ Each provider is a feature, and no feature is on by default.
 |  [05]   | `incus`        | `incus::Client`, `incus::Project`      | Unix socket, or client certificate with its key in PEM                |
 |  [06]   | `hostinger`    | `hostinger::Client`                    | API token, which has every right of its user                          |
 |  [07]   | `cloudflare`   | `cloudflare::Client`, `Account`        | API token                                                             |
+|  [08]   | `doppler`      | `doppler::Client`                      | Service token of one config, or a personal token                      |
 
 Each package lists the rights its kinds need. Connecting asks the provider nothing, so a wrong token shows at the first request.
 
@@ -60,6 +61,14 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
 - `ManagedIdentity` of Azure takes the client ID of a user-assigned identity
 - For the system-assigned identity of an Azure machine, set `AZURE_TOKEN_CREDENTIALS=prod`, or `Environment` passes it over
+
+### [02.1]-[SECRETS_OF_AN_ENVIRONMENT]
+
+`doppler::Client::download` reads every secret of one Doppler config. It returns `None` when Doppler knows no such project or config.
+
+- Service tokens belong to one config, which Doppler returns whatever you ask for. `download` refuses the values of another one
+- Doppler adds `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT`. Leave them out when you pass the values on
+- Each call reads the present values, and nothing tells you of a later change
 
 ## [03]-[OPERATIONS]
 

@@ -337,10 +337,9 @@ fn units(name: &str) -> [String; 2] { ["service", "timer"].map(|kind| format!("{
 fn failed(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |error| ServiceError::Bus { operation: operation.into(), error: Box::new(error) } }
 
 fn unless_absent(outcome: Result<(), ServiceError>) -> Result<(), ServiceError> {
+    let is_absent = |name: &str| matches!(name, "org.freedesktop.systemd1.NoSuchUnit" | "org.freedesktop.systemd1.NothingToClean");
     match outcome {
-        Err(ServiceError::Bus { error, .. })
-            if matches!(error.as_ref(), zbus::Error::MethodError(name, ..) if matches!(name.as_str(), "org.freedesktop.systemd1.NoSuchUnit" | "org.freedesktop.systemd1.NothingToClean")) =>
-            Ok(()),
+        Err(ServiceError::Bus { error, .. }) if matches!(error.as_ref(), zbus::Error::MethodError(name, ..) if is_absent(name.as_str())) => Ok(()),
         outcome => outcome,
     }
 }

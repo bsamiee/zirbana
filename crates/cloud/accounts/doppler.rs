@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_accounts::http::{self, Response};
-use zirbana_accounts::{Provider, ProviderError, present};
+
+use crate::errors::{ProviderError, present};
+use crate::http::{self, Response};
+use crate::provider::Provider;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -15,7 +17,7 @@ const PROVIDER: Provider = Provider::Doppler;
 pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(token: &SecretString) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.doppler.com/v3/")?.authorized("Bearer", token.expose_secret()).map(Self) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.doppler.com/v3/")?.authorized("Bearer", token).map(Self) }
 
     pub async fn download(&self, project: &str, config: &str) -> Result<Option<BTreeMap<String, SecretString>>, ProviderError> {
         let request = self.0.request(Method::GET, ["configs", "config", "secrets", "download"])?.query(&[("project", project), ("config", config), ("format", "json")]);

@@ -62,7 +62,7 @@ Done when an unmodified third-party image runs against a declared database under
 
 Teams without Doppler export every secret in the shell of each developer and runner.
 
-Works: `secret()` reads the environment of the engine's process, or the Doppler project named after the backend (`security/secret-stores`). Local sessions never ask Doppler. Selecting Doppler turns off the cloud logins of the computer for all but the state store (`deployment/accounts/requirements.rs`).
+Works: `secret()` reads the environment of the engine's process, or the Doppler project named after the backend (`accounts::doppler`). Local sessions never ask Doppler. Selecting Doppler turns off the cloud logins of the computer for all but the state store (`deployment/accounts/requirements.rs`).
 
 Within reach: `cloud/accounts` signs in to AWS, Google Cloud and Azure with logins that their secret stores accept. `Readers::seal` and `StateKey::open` in `infrastructure/state` seal a file to named people.
 

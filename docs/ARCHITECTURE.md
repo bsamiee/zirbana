@@ -133,7 +133,6 @@ Pass a secret as `SecretString` or in `Outputs::secrets`, as everything in the `
 |  [34]   | [`messaging/jobs`](../crates/messaging/jobs/README.md)                           | Queues, workflows and streams in PostgreSQL         |
 |  [35]   | [`observability/telemetry`](../crates/observability/telemetry/README.md)         | OpenTelemetry receipt, storage, queries and export  |
 |  [36]   | [`observability/monitoring`](../crates/observability/monitoring/README.md)       | Probes, objectives and alerts                       |
-|  [37]   | [`security/secret-stores`](../crates/security/secret-stores/README.md)           | Secrets of a Doppler config                         |
 
 Some libraries do more than a deployment uses, such as ordering hosted Valkey servers or enrolling mesh peers. The [design](design/) of each subject says what a deployment does.
 
