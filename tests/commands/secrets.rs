@@ -1,19 +1,27 @@
 use core::error::Error;
+use core::iter;
 use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures::future::join_all;
+use http::StatusCode;
+use http::header::AUTHORIZATION;
 use itertools::Itertools;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
+use tokio::process::Command;
 use walkdir::WalkDir;
 use zirbana::reference::LOCAL;
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, connected, reply};
 use zirbana_deployment::state::Snapshot;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
@@ -60,6 +68,23 @@ const REQUESTS: [(&str, &[&str]); 30] = [
     ("telemetry retention", &[]),
     ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
 ];
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Echoing;
+
+#[async_trait]
+impl Cloud for Echoing {
+    async fn answer(&self, mut request: Request<Bytes>) -> Reply {
+        request.headers_mut().remove(AUTHORIZATION);
+        reply(StatusCode::FORBIDDEN, format!("{request:?}"))
+    }
+
+    async fn reset(&self) -> Outcome { Ok(()) }
+
+    fn is_near(&self) -> bool { false }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -111,17 +136,15 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
 }
 
 fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
-    let address = format!("http://{peer}");
-    let plain = [("AWS_ACCESS_KEY_ID", "trial"), ("S3_ACCESS_KEY_ID", "trial"), ("HTTPS_PROXY", "http://127.0.0.1:1"), ("ZIRBANA_LOG", "trace")].map(|(name, value)| (name, value.to_owned()));
-    let addresses = ["AWS_ENDPOINT_URL", "GITHUB_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT"].map(|name| (name, address.clone()));
+    let plain = [("AWS_ACCESS_KEY_ID", "trial"), ("S3_ACCESS_KEY_ID", "trial"), ("ZIRBANA_LOG", "trace")].map(|(name, value)| (name, value.to_owned()));
     let secrets = [
         ("AWS_SECRET_ACCESS_KEY", "aws"),
-        ("DIGITALOCEAN_TOKEN", "digitalocean\n"),
+        ("DIGITALOCEAN_TOKEN", "digitalocean"),
         ("GITHUB_TOKEN", "github"),
         ("HOSTINGER_API_TOKEN", "hostinger\n"),
         ("PGPASSWORD", "store"),
         ("S3_SECRET_ACCESS_KEY", "archives"),
-        ("TAILSCALE_API_KEY", "tailscale\n"),
+        ("TAILSCALE_API_KEY", "tailscale"),
         ("ZIRBANA_APP_WEB__STRIPE_KEY", "stripe"),
         ("ZIRBANA_MACHINE_WEB_KEY", "machine"),
     ];
@@ -129,7 +152,7 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
     let account = json!({ "type": "service_account", "project_id": "trial", "client_email": "trial@example.com", "private_key_id": "trial", "private_key": format!("{MARK}google") });
     let documents = [("DOCKER_AUTH_CONFIG", json!({ "auths": { peer.to_string(): { "auth": login() } } })), ("GOOGLE_SERVICE_ACCOUNT_JSON", account)];
     let documents = documents.map(|(name, document)| (name, document.to_string()));
-    plain.into_iter().chain(addresses).chain(secrets).chain(documents).chain([("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())])
+    plain.into_iter().chain(secrets).chain(documents).chain([("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{peer}")), ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())])
 }
 
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
@@ -151,7 +174,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     let peer = answering("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
     let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
-    let started = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
+    let asked = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
@@ -159,24 +182,29 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
             project.record(LOCAL, recorded)?;
         }
         let written = NamedTempFile::new()?;
-        let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
-        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "4s");
         let output = written.reopen()?;
-        let engine = command.stdout(output.try_clone()?).stderr(output).spawn()?;
-        Ok::<_, Box<dyn Error>>((name, project, written, engine))
+        let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).stdout(output.try_clone()?).stderr(output);
+        Ok::<_, Box<dyn Error>>(((name, project, written), Command::from(command)))
     });
-    let started = started.collect::<Vec<_>>();
+    let (asked, commands): (Vec<_>, Vec<_>) = asked.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    let mut statuses = Vec::new();
+    connected(Echoing, |internet, runtime| {
+        let trusted = env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?;
+        let answers = commands.into_iter().map(async |mut command| command.env("HTTPS_PROXY", &internet.address).env("SSL_CERT_FILE", &trusted).kill_on_drop(true).status().await);
+        statuses = runtime.block_on(join_all(answers)).into_iter().collect::<io::Result<_>>()?;
+        Ok(())
+    })?;
     let stated = marked(document.to_string().as_bytes());
     let mut leaks = BTreeMap::new();
-    for running in started {
-        let (name, project, written, mut engine) = running?;
-        assert_ne!(engine.wait()?.code(), Some(64), "`{name}` was asked as nobody can ask it: {}", fs_err::read_to_string(written.path())?);
-        let asked = match name {
+    for ((name, project, written), ended) in iter::zip(asked, statuses) {
+        assert_ne!(ended.code(), Some(64), "`{name}` was asked as nobody can ask it: {}", fs_err::read_to_string(written.path())?);
+        let shown = match name {
             "config" => stated.clone(),
             "exec" => BTreeSet::from(["stripe".to_owned()]),
             _ => BTreeSet::new(),
         };
-        let printed = marked(&fs_err::read(written.path())?).symmetric_difference(&asked).cloned().collect::<BTreeSet<_>>();
+        let printed = marked(&fs_err::read(written.path())?).symmetric_difference(&shown).cloned().collect::<BTreeSet<_>>();
         let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let path = entry?.into_path();
             let is_private = fs_err::metadata(&path)?.permissions().mode() % 0o100 == 0;
