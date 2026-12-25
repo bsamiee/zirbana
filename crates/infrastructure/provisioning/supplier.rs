@@ -349,8 +349,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     fn is_reviewed(&self, found: Option<&Observation<impl Serialize>>) -> Result<bool, ChangeError<Address>> {
-        let Some(reviewed) = &self.change.observed else { return Ok(true) };
-        let live = serde_json::to_value(found.map(|found| &found.observed)).map_err(|source| self.refused(Fault::unusable("observation", source)))?;
+        let Some((reviewed, found)) = self.change.observed.as_ref().zip(found) else { return Ok(true) };
+        let live = serde_json::to_value(&found.observed).map_err(|source| self.refused(Fault::unusable("observation", source)))?;
         Ok(is_within(reviewed, &live))
     }
 
