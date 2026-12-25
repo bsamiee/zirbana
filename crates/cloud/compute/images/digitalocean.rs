@@ -4,7 +4,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Replay, Submission};
 
-use super::Image;
+use super::{Image, check_stopped};
 use crate::disks::bytes;
 use crate::disks::digitalocean::Taken;
 use crate::machines::Machine;
@@ -25,6 +25,7 @@ impl Kind<Team> for Image {
     }
 
     async fn create(team: &Team, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
+        check_stopped(machine, PROVIDER)?;
         let started = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
         Ok(Submission { id: None, operation: Some(started) })
     }
