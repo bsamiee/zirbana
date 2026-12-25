@@ -293,6 +293,7 @@ impl Machine {
             trap : HUP INT TERM
             (set -e; each stage "$@"; flush; trap '' HUP INT TERM; each commit "$@"; flush)
             status=$?
+            trap '' HUP INT TERM
             each discard "$@" 2>/dev/null
             exit "$status""#;
         let batch = format!(".{:016x}", RandomState::new().hash_one(()));
