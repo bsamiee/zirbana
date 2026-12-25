@@ -3,7 +3,8 @@ use core::pin::pin;
 use core::{assert_matches, mem};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::{env, io};
 
 use axum::body::{Body, Bytes};
@@ -114,7 +115,7 @@ impl Incus {
                 self.volume.answer()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
-            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=2") => match &self.volume {
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => match &self.volume {
                 Reply::Found(volume) => incus::found(&json!([volume])),
                 held => held.answer(),
             },
@@ -172,11 +173,11 @@ impl Studio {
         let incus = Arc::<Mutex<Incus>>::default();
         let endpoint = Arc::clone(&incus);
         let project = Self::project(home.path(), "20GiB")?;
-        let peer = incus::serve(&home.path().join("incus.socket"), move |method, uri, body| endpoint.lock().unwrap_or_else(PoisonError::into_inner).answer(method, uri, body))?;
+        let peer = incus::serve(&home.path().join("incus.socket"), move |method, uri, body| endpoint.lock().answer(method, uri, body))?;
         Ok(Self { incus, project, host, environment: literal!(Name, "production"), disk: Segment::Disk(literal!(Name, "data")).into(), _peer: peer, _home: home })
     }
 
-    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
 
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> { self.apply_until(project, CancellationToken::new()).await }
 

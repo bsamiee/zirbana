@@ -1,8 +1,10 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -18,7 +20,9 @@ use zirbana_mesh_networks::{netbird, tailscale};
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn answer(request: &Request<Bytes>) -> Option<Value> {
-    let peer = json!({ "id": "chacbco6lnnbn6cg5s90", "name": "stage-host-1", "ip": "10.64.0.1", "ipv6": "", "connected": true });
+    let peer = json!({ "id": "chacbco6lnnbn6cg5s90", "name": "stage-host-1", "ip": "10.64.0.1", "connected": true, "approval_required": false, "disapproval_reason": "", "groups": null });
+    let name = format!("web-{}", Uuid::nil().simple());
+    let key = |id: &str| json!({ "id": id, "name": name, "description": name, "keyType": "auth", "expires": "2027-01-01T00:00:00Z", "valid": true });
     let routes = json!(["10.0.0.0/16"]);
     let device = json!({ "id": "92960230385", "nodeId": "n292kg92CNTRL", "hostname": "pangolin", "addresses": ["100.87.74.78"], "connectedToControl": true, "enabledRoutes": routes, "advertisedRoutes": routes });
     match request.uri().path() {
@@ -28,8 +32,8 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
         "/api/v2/tailnet/shop/devices" => Some(json!({ "devices": [device] })),
         "/api/v2/device/n292kg92CNTRL" => Some(device),
         "/api/v2/device/n292kg92CNTRL/routes" => Some(json!({})),
-        "/api/setup-keys" if request.method() == "GET" => Some(json!([])),
-        "/api/v2/tailnet/shop/keys" if request.method() == "GET" => Some(json!({ "keys": [] })),
+        "/api/setup-keys" if request.method() == "GET" => Some(json!([key("k1"), key("k2")])),
+        "/api/v2/tailnet/shop/keys" if request.method() == "GET" => Some(json!({ "keys": [key("k1"), key("k2"), { "id": "k3", "keyType": "client" }] })),
         "/api/setup-keys" | "/api/v2/tailnet/shop/keys" => Some(json!({ "id": "k123456CNTRL", "expires": "2027-01-01T00:00:00Z", "key": "tskey-auth" })),
         _ => None,
     }
@@ -50,10 +54,16 @@ async fn keeps_its_peers(internet: &Internet, peers: &dyn Peers, id: &str) -> Ou
         .await?;
         swept(fault, async |line| {
             internet.written();
-            let work = async { [supplier.remove(&held, Uuid::new_v4()).await.map(drop), peers.create_enrollment_key(&key).await.map(drop)] };
+            let work = async {
+                [
+                    (supplier.remove(&held, Uuid::new_v4()).await.map(drop), internet.written()),
+                    (peers.create_enrollment_key(&key).await.map(drop), internet.written()),
+                    (peers.delete_enrollment_keys(Uuid::nil()).await.map(drop), internet.written()),
+                ]
+            };
             let answers = internet.losing_writes(line, loss, work).await;
-            let told = answers.iter().filter(|answer| !answer.as_ref().is_err_and(ProviderError::rejected)).count();
-            assert!(told >= internet.written(), "{line} {loss}: a write that reached the control plane counts as refused: {answers:?}");
+            let is_hidden = answers.iter().any(|(answer, written)| *written > 0 && answer.as_ref().is_err_and(ProviderError::rejected));
+            assert!(!is_hidden, "{line} {loss}: a write that reached the control plane counts as refused: {answers:?}");
             Ok(())
         })
         .await?;
@@ -113,8 +123,8 @@ impl Cloud for ControlPlane {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let stated = http::parse::<BTreeMap<String, Value>>(request.body()).unwrap_or_default();
         let stated = |field: &str| stated.get(field).cloned().unwrap_or_default();
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut grants = self.grants.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.keys.lock();
+        let mut grants = self.grants.lock();
         let is_ended = *grants < 2 && request.headers().get("authorization").is_some_and(|held| held == "Bearer grant-1");
         let answered = match (request.method().as_str(), request.uri().path().trim_start_matches("/api/v2/")) {
             ("POST", "oauth/token") => {
@@ -133,11 +143,11 @@ impl Cloud for ControlPlane {
                 json!({})
             }
             ("POST", "device/n1/routes") => {
-                *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = stated("routes");
+                *self.routes.lock() = stated("routes");
                 json!({})
             }
             ("GET", "device/n1") => {
-                let enabled = self.routes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let enabled = self.routes.lock().clone();
                 json!({ "nodeId": "n1", "hostname": "web", "addresses": [], "connectedToControl": true, "authorized": false, "enabledRoutes": enabled, "advertisedRoutes": enabled })
             }
             _ => return reply(StatusCode::NOT_FOUND, "{}"),
@@ -146,8 +156,8 @@ impl Cloud for ControlPlane {
     }
 
     async fn reset(&self) -> Outcome {
-        (*self.keys.lock().unwrap_or_else(PoisonError::into_inner), *self.grants.lock().unwrap_or_else(PoisonError::into_inner)) = (Vec::new(), 0);
-        *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = json!(["0.0.0.0/0"]);
+        (*self.keys.lock(), *self.grants.lock()) = (Vec::new(), 0);
+        *self.routes.lock() = json!(["0.0.0.0/0"]);
         Ok(())
     }
 }
