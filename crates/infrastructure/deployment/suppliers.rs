@@ -1,6 +1,7 @@
 use core::future::pending;
 use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use serde_json::Value;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -19,7 +20,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::state::{Claim, OBJECT, Snapshot};
+use crate::state::{Claim, OBJECT, Snapshot, earlier};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, continuity, hosted};
 
@@ -80,14 +81,21 @@ pub(crate) async fn obtain<T: Native>(
     let request = Some(step.request.id);
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let recorded = async |found: Observation<T>, owner| Ok::<_, DeploymentError>((supplier.record(found.identity.clone(), owner).await?, found));
-    let left = step.abandoned(supplier).await?.filter(|(_, left)| T::removal(left) != Standing::Settled).map(|(earlier, left)| {
+    let left = step.abandoned(supplier).await?.filter(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
         let is_stated = origin.id().is_none_or(|id| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match left.failure.clone().or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
-            None => Ok((left, Some(earlier))),
+            None => Ok((left, Some(former))),
             Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", left.identity.id))),
         }
     });
-    match (origin, held, left.transpose()?) {
+    let left = left.transpose()?;
+    let taken = OptionFuture::from(left.as_ref().map(|(left, former)| supplier.record(left.identity.clone(), *former))).await.transpose()?;
+    let managed = earlier::<Recorded, _>(step, OBJECT)?.or(taken).filter(|managed| managed.owner.is_some());
+    match (origin, held, left) {
+        (Origin::Existing(id), ..) if let Some(managed) = managed => {
+            step.release(supplier, &managed).await?;
+            recorded(stated(id).await?, None).await
+        }
         (Origin::Existing(id), ..) if step.request.receipt.is_some() => {
             let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
             Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))
@@ -97,7 +105,7 @@ pub(crate) async fn obtain<T: Native>(
             let found = supplier.require(&held).await?;
             Ok((Recorded { identity: found.identity.clone(), ..held }, found))
         }
-        (_, None, Some((left, earlier))) => recorded(left, earlier).await,
+        (_, None, Some((left, former))) => recorded(left, former).await,
         (Origin::Adopt(id), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity).await?, request).await,
         (Origin::Create, None, None) => recorded(create(step).await?, request).await,
     }

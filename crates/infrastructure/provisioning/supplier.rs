@@ -25,7 +25,13 @@ pub struct Receipt {
 #[derive(Debug, Default)]
 pub(crate) struct Calls {
     made: usize,
-    has_acquired: bool,
+    taken: Option<Taken>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Taken {
+    Adopted,
+    Created,
 }
 
 pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as Resource>::Request<'input>: Clone;
@@ -33,6 +39,7 @@ pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as R
 enum Wanted<'input, T: Resource> {
     Created(T::Request<'input>),
     Adopted(&'input Identity),
+    Released(&'input Recorded),
     Changed { held: &'input Recorded, change: T::Change<'input>, forced: Option<T::Change<'input>> },
     Removed(&'input Recorded),
 }
@@ -58,6 +65,11 @@ impl<T: Native> Wanted<'_, T> {
                 let is_owned = found.as_ref().is_some_and(|found| found.is(supplier.provider(), identity) && supplier.owns(found, Some(request)));
                 (found, if is_owned { Standing::Settled } else { Standing::Differs })
             }
+            Self::Released(held) => {
+                let found = supplier.read(Lookup::Id(&held.identity.id)).await?;
+                let is_marked = found.as_ref().is_some_and(|found| supplier.is_marked(found, held));
+                (found, if is_marked { Standing::Differs } else { Standing::Settled })
+            }
             Self::Changed { held, change, .. } => {
                 let found = supplier.require(held).await?;
                 let standing = T::compare(&found, change, supplier.provider());
@@ -75,8 +87,17 @@ impl<T: Native> Wanted<'_, T> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
             Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
+            Self::Released(held) => supplier.release(held).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
+        }
+    }
+
+    fn taken(&self, supplier: &dyn Supplier<T>) -> Option<Taken> {
+        match self {
+            Self::Created(_) => Some(Taken::Created),
+            Self::Adopted(_) => supplier.marks().then_some(Taken::Adopted),
+            Self::Released(_) | Self::Changed { .. } | Self::Removed(_) => None,
         }
     }
 
@@ -179,6 +200,10 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.found(supplier, Wanted::Adopted(identity)).await
     }
 
+    pub async fn release<T: Native>(&mut self, supplier: &dyn Supplier<T>, held: &Recorded) -> Result<(), Failure<Address, ProviderError>> {
+        self.converge(supplier, Wanted::Released(held)).await.map(drop)
+    }
+
     pub async fn change<'input, T: Native>(
         &mut self,
         supplier: &dyn Supplier<T>,
@@ -246,7 +271,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             };
             match order.next(standing, replay, now, Timestamp::now()) {
                 Next::Done => {
-                    self.calls.has_acquired |= matches!(wanted, Wanted::Created(_) | Wanted::Adopted(_));
+                    self.calls.taken = wanted.taken(supplier).or(self.calls.taken);
                     return Ok(order.seen);
                 }
                 Next::Wait =>
@@ -330,10 +355,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let stands = is_left || self.calls.has_acquired;
-        if stands && self.standing().is_some() {
+        let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
+        if matches!(taken, Some(Taken::Created)) && self.standing().is_some() {
             return Ok(());
         }
+        let stands = taken.is_some();
         self.settle(Err(reason), stands).await?;
         if stands {
             self.standing = Some(self.request.clone());

@@ -174,7 +174,7 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
-        Ok(state::object(&held, origin)?.with("observed", &found.observed)?)
+        Ok(state::object(step, &held, origin)?.with("observed", &found.observed)?)
     }
 
     async fn obtained<T: Native + Stocked>(
@@ -239,11 +239,8 @@ impl<'definition> AssetWork<'definition> {
     }
 
     pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (held, is_adopted) = (self.object()?, self.asset.origin().id().is_some());
-        supplied!(self, supplier => {
-            (!is_adopted || supplier.marks()).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
-            step.remove(supplier, held).await?;
-        });
+        let held = self.object()?;
+        supplied!(self, supplier => step.remove(supplier, held).await?);
         Ok(Outputs::default())
     }
 

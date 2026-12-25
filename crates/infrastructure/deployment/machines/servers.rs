@@ -173,7 +173,7 @@ pub(crate) async fn converge(
         Some(Provision::Start) => drop(step.change(machines, &held, Change::Power(Power::On), None).await?),
         Some(Provision::Allocate | Provision::Initialize | Provision::Adopt) | None => (),
     }
-    Ok(object(&held, &machine.origin)?.with(SCOPE, &machine.capacity.provider_scope())?)
+    Ok(object(step, &held, &machine.origin)?.with(SCOPE, &machine.capacity.provider_scope())?)
 }
 
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {

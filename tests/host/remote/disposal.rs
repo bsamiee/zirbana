@@ -144,6 +144,34 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     Ok(())
 }
 
+#[tokio::test]
+async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts_on_the_next_one() -> Result<(), Box<dyn Error>> {
+    const DATA: [&str; 1] = ["app:web/database:db"];
+    let machine = Machine::start("lost").await?;
+    let declare = |id: &str, protect: bool| machine.define(&json!([holding("web", &json!({ "db": { "postgres": { "protect": protect } } }))]), &json!({ "machines": [machine.named(id)] }));
+    declare("machine:web", true)?;
+    machine.converge().await?;
+    for unit in machine.running().await?.keys() {
+        machine.docker.remove(unit).await?;
+    }
+    for volume in &machine.volumes().await? {
+        native(&["volume", "rm", volume], "")?;
+    }
+
+    declare("machine:edge", true)?;
+    let refused = removal(&machine, &DATA).output().await?;
+    assert_eq!((refused.status.success(), machine.state().await?.volumes.len()), (false, 1), "{}", printed(&refused));
+    declare("machine:edge", false)?;
+    let given_up = removal(&machine, &DATA).output().await?;
+    assert!(given_up.status.success() && printed(&given_up).contains("forgot app:web/database:db"), "{}", printed(&given_up));
+    machine.converge().await?;
+    let state = machine.state().await?;
+    let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.values().collect()].map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!((on, machine.volumes().await?.len()), ([vec!["edge".to_owned()], vec!["edge".to_owned()]], 1), "the app has an empty database on the next machine, and the lost one is forgotten");
+    succeeded(removal(&machine, &[]).output().await?)?;
+    Ok(())
+}
+
 // --- [CONTENT]
 
 #[rstest]

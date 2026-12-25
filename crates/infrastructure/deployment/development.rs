@@ -35,7 +35,7 @@ use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
-use crate::changes::protected;
+use crate::changes::Protections;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::disclosure::Kept;
 use crate::errors::both;
@@ -196,7 +196,7 @@ impl<'run> LocalEnvironment<'run> {
             let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
-                state.guard(&protected(self.document, None), |_| true);
+                state.guard(&Protections::stated(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });

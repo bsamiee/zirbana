@@ -13,7 +13,7 @@ use zirbana::environment::Environment;
 use zirbana::names::Domain;
 use zirbana::provider::{self, DnsZone};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Recorded, Refusal};
+use zirbana_accounts::{Identity, Recorded, Refusal};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_dns::publications::Publication;
@@ -230,19 +230,28 @@ fn host_of(address: &Address) -> Result<&Domain, DeploymentError> {
 
 // --- [ZONES]
 
-pub(crate) fn adopted(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> {
-    let declared = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
-    declared.filter_map(|zone| Some((zone.id().into(), zone, zone.managed()?.0))).filter(|(_, _, origin)| matches!(origin, Origin::Adopt(_)))
+pub(crate) fn declared(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> {
+    let zones = environment.zone.iter().chain(environment.routes.iter().filter_map(|route| route.zone.as_ref()));
+    zones.filter_map(|zone| Some((zone.id().into(), zone, zone.managed()?.0)))
 }
+
+pub(crate) fn adopted(environment: &Environment) -> impl Iterator<Item = (Address, &DnsZone, &Origin)> { declared(environment).filter(|(_, _, origin)| matches!(origin, Origin::Adopt(_))) }
+
+pub(crate) fn followed<'named>(environment: &'named Environment, state: &Snapshot) -> impl Iterator<Item = (Address, &'named DnsZone, &'named Origin)> {
+    declared(environment).filter(|(address, _, origin)| matches!(origin, Origin::Adopt(_)) || state.record(address).is_some_and(|record| !record.is_vacant()))
+}
+
+pub(crate) fn selected(origin: &Origin, serving: &Identity) -> Origin { if *origin == Origin::Create { Origin::Existing(serving.id.clone()) } else { origin.clone() } }
 
 pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let declared = serde_path_to_error::deserialize::<_, DnsZone>(&step.request.work)?;
     let (origin, _) = declared.managed().ok_or_else(|| refused(address, "is served outside the selected providers"))?;
     let bound = accounts.zone_client(&declared).await?;
+    let origin = &selected(origin, &bound.zone().identity);
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
     let (held, _) = obtain::<Zone>(bound.managed()?, address, origin, state.acquired(address, origin)?, step, created).await?;
-    Ok(object(&Recorded { account: bound.account().await?, ..held }, origin)?)
+    object(step, &Recorded { account: bound.account().await?, ..held }, origin)
 }
 
 pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {

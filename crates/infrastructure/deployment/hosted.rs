@@ -164,7 +164,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
         OptionFuture::from(sources.as_ref().map(|wanted| step.change(servers, &held, servers::Change::Admit(wanted), None))).await.transpose()?;
     }
-    Ok(object(&held, origin)?)
+    object(step, &held, origin)
 }
 
 pub(crate) struct Shared {

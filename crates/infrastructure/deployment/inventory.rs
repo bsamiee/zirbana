@@ -19,7 +19,7 @@ use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_accounts::{Observation, Resource, Scope, Standing};
+use zirbana_accounts::{Observation, Recorded, Resource, Scope, Standing};
 use zirbana_compute::machines;
 use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
@@ -104,7 +104,7 @@ pub enum Stays {
     Data,
     #[display(", as {_0} is protected")]
     Protected(Address),
-    #[display(" at its provider, and the next complete `apply` forgets it")]
+    #[display(" as it is, and the next complete `apply` forgets it")]
     Read,
 }
 
@@ -464,13 +464,15 @@ impl Inventory {
                 None => (),
             }
         }
-        for (address, _, origin) in dns::adopted(named) {
-            let acquired = inventory.settle(address.clone(), held.acquired(&address, origin)).flatten();
-            let is_held = acquired.is_some_and(|acquired| {
-                let is_same = |found: &Observation<Zone>| found.observed.provider.is_some_and(|provider| found.is(provider, &acquired.identity));
-                inventory.zones.iter().any(|found| is_same(found) && found.owning_request().is_none_or(|owner| Some(owner) == acquired.owner))
+        for (address, zone, origin) in dns::followed(named, held) {
+            let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain().as_ref())).cloned();
+            let stated = serving.as_ref().map_or_else(|| origin.clone(), |found| dns::selected(origin, &found.identity));
+            let acquired = inventory.settle(address.clone(), held.acquired(&address, &stated)).flatten();
+            let is_standing = serving.zip(acquired).is_some_and(|(found, Recorded { identity, owner, .. })| {
+                let is_marked = owner.zip(found.owning_request()).is_none_or(|(owner, marked)| owner == marked);
+                is_marked && found.observed.provider.is_some_and(|provider| found.is(provider, &identity))
             });
-            inventory.standing.extend(is_held.then_some(address));
+            inventory.standing.extend(is_standing.then_some(address));
         }
         inventory.standing.extend(topology.standing(&inventory.connectivity, held)?);
         inventory.holdings = holdings;

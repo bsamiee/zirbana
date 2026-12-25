@@ -53,6 +53,7 @@ pub enum Effect {
     Machine(ProviderImpact),
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
+    Abandoned(Address),
 }
 
 impl Effect {
@@ -100,7 +101,7 @@ pub enum Reason {
     Vanished,
     #[display("the definition dropped it, so nothing on it was read. Declare it again to remove what still runs there")]
     Undeclared,
-    #[display("the definition dropped it while it holds {}. Declare it again to move or delete them", _0.iter().format(", "))]
+    #[display("the definition dropped it while it holds {}. Declare it again to move or delete them, or forget its data with `destroy --delete`", _0.iter().format(", "))]
     Holding(BTreeSet<Address>),
     #[display("the definition dropped it and its server {_0} stays. List it in `retireMachines` for `destroy` to retire it")]
     Unretired(String),
@@ -117,6 +118,7 @@ pub enum Reason {
 pub enum Settlement {
     Removed,
     Absent,
+    Forgotten,
     Kept(Reason),
     Unavailable(String),
 }
@@ -154,6 +156,7 @@ impl fmt::Display for Outcome {
         match settlement {
             Settlement::Removed => write!(out, "removed {target}"),
             Settlement::Absent => write!(out, "{target} was already absent"),
+            Settlement::Forgotten => write!(out, "forgot {target}, and deleted nothing"),
             Settlement::Kept(reason) => write!(out, "kept {target}: {reason}"),
             Settlement::Unavailable(error) => write!(out, "{target}: {error}"),
         }
@@ -182,6 +185,7 @@ impl fmt::Display for Effect {
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
+            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. Its volume stays there if the machine still exists"),
             Self::Object(None) => out.write_str("forget it, as its provider holds none"),
         }
     }
