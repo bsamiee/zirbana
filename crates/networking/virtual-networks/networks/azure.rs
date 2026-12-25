@@ -3,11 +3,9 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
-use backon::{ExponentialBuilder, Retryable};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
-use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -143,7 +141,7 @@ impl Kind<Subscription> for Network {
             *ranges = json!(kept.chain(&spec.prefixes).collect::<BTreeSet<_>>());
             Ok(())
         };
-        edit(account, NETWORKS, &found.identity.id, attempt, change).await
+        account.edit(NETWORKS, &found.identity.id, attempt, change).await
     }
 }
 
@@ -230,23 +228,6 @@ fn owner_of(id: &str) -> Option<Owner> { id.rsplit('/').next().and_then(named_ow
 
 // --- [REQUESTS]
 
-async fn edit(
-    account: &Subscription,
-    kind: ResourceType,
-    id: &str,
-    attempt: Uuid,
-    change: impl Fn(&mut Native<Value>) -> Result<(), ProviderError> + Send + Sync,
-) -> Result<Option<Operation>, ProviderError> {
-    let url = account.url(kind, id)?;
-    let send = async || {
-        let mut native = account.client.resource::<Value>(&url).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        let etag = native.etag.clone().ok_or_else(|| native.incomplete())?;
-        change(&mut native)?;
-        account.client.change(Method::Put, &url, Some(Revision::Match(&etag)), attempt, Some(&stated(json!(native)))).await
-    };
-    send.retry(ExponentialBuilder::default().with_jitter()).when(|error| error.status() == Some(StatusCode::PRECONDITION_FAILED)).await
-}
-
 fn rewrite(native: &mut Native<Value>, field: &str, rows: impl FnOnce(Vec<Native<Value>>) -> Result<Vec<Value>, ProviderError>) -> Result<(), ProviderError> {
     let held = &mut native.properties.get_or_insert_default()[field];
     *held = rows(PROVIDER.decode::<Option<Vec<_>>>(held.take())?.unwrap_or_default())?.into();
@@ -261,7 +242,7 @@ async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet:
         *held = json!(is_attached.then(|| json!({ "id": holder })));
         is_free.ok_or_else(|| PROVIDER.refuse(format_args!("the {field} of {subnet}"), Refusal::Foreign))
     };
-    edit(account, SUBNETS, subnet, attempt, change).await
+    account.edit(SUBNETS, subnet, attempt, change).await
 }
 
 // --- [OBSERVATIONS]
