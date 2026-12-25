@@ -94,7 +94,7 @@ Files cannot write rows, or change grants or settings. Extensions and settings b
 |  [02]   | `Adopt`       | Yours with all objects. Logins get new passwords, former owners lose their rights |
 |  [03]   | `Read`        | Your logins get rights on the tables of that moment, nothing else changes         |
 
-List databases you managed before in `ServerSpec::recorded`. Those missing from `databases` keep their data and lose their logins. `Server::drop_database` deletes one.
+State everything you manage in each call. Your logins lose access to databases that `databases`, `logins` and `recorded` do not name for them, and rights that somebody gave them by hand. List databases you managed before in `ServerSpec::recorded`. Those missing from `databases` keep their data and lose their logins. `Server::drop_database` deletes one with its roles, and refuses it without your mark.
 
 For a server of a provider, state its host, port and administrator in `Endpoints`, with `superuser: false` and without `pooler` and `container`. The default is no TLS, so pass the certificate authority as `Tls::Verified`. Archives and declared schemas are refused there.
 

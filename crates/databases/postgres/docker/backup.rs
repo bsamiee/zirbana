@@ -119,7 +119,7 @@ impl Server<'_> {
             accept(target, refusals)?;
             discard(&mut *connection, &provisional).await?;
             let restoring = async |helper: Helper<'_>| {
-                let manifest = helper.receive(archive).await?;
+                let manifest = helper.receive(&container.project.namespace, archive).await?;
                 let held = manifest.admit(&mut *connection, target, container).await?;
                 execute(&mut *connection, manifest.replica.create_roles(&held)).await?;
                 let filled = self.fill(&mut *connection, helper, &manifest, target, &provisional).await;
@@ -211,7 +211,7 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
     let password = draw();
     let server = Disposable { image: image.to_owned(), network: "none".to_owned(), password: &password, settings: &snapshot.settings, in_memory: false };
     with_disposable(docker, namespace, server, async |helper| {
-        let manifest = helper.receive(archive).await?;
+        let manifest = helper.receive(namespace, archive).await?;
         let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
         let restored = manifest.restore(manifest.replica.create(administrator, &snapshot.database, &BTreeSet::new()).await?, JOBS).await?;
         let (database, jobs) = (identifier(&snapshot.database), format!("--jobs={JOBS}"));
@@ -222,9 +222,9 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
 }
 
 impl Helper<'_> {
-    async fn receive(self, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<Manifest, PostgresError> {
+    async fn receive(self, namespace: &Namespace, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<Manifest, PostgresError> {
         self.docker.upload_archive(self.id, WORKING_DIRECTORY, archive).await?;
-        let manifest = self.docker.read_file(self.id, MANIFEST, Limits { bytes: usize::MAX, .. }).await?.ok_or_else(|| PostgresError::refused("archive", "holds no manifest"))?;
+        let manifest = self.docker.read_file(namespace, self.id, MANIFEST, Limits { bytes: usize::MAX, .. }).await?.ok_or_else(|| PostgresError::refused("archive", "holds no manifest"))?;
         PostgresError::decode("archive manifest", &manifest)
     }
 }
