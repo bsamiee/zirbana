@@ -127,7 +127,7 @@ pub async fn keeps(environment: &Environment) -> Result<(), Parted> {
 
 pub async fn follows(environment: &Environment, steps: impl IntoIterator<Item = Step, IntoIter: Send> + Send) -> Result<(), Parted> {
     let (mut model, mut open) = (Model::default(), BTreeMap::<usize, (usize, Claim<String, u8>)>::new());
-    let crashed = environment.store.is_held(&environment.root).await?.map_or(Standing::Crashed, |_| Standing::Lapsed);
+    let crashed = environment.store.is_held(&environment.root.clone().join("nobody")).await?.map_or(Standing::Crashed, |_| Standing::Lapsed);
     for step in steps {
         match &step {
             Step::Claim { by, .. } if open.contains_key(by) => (),
