@@ -1,21 +1,19 @@
-use core::error;
 use std::error::Report;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
-use google_cloud_compute_v1::model::operation::Status;
 use google_cloud_compute_v1::{client, model};
-use google_cloud_gax::options::RequestOptionsBuilder;
+use google_cloud_gax::error::Error;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal, present};
-use crate::google::{self, Client, Project, Service, items, optional, write_error};
-use crate::kind::{Kind, Natives};
-use crate::provider::{Operation, Progress, Provider, Submission, uncontended};
+use crate::google::{Client, Mutation, Project, Service, items, mutations, optional, write_error};
+use crate::provider::{Operation, Provider, Submission};
 use crate::resource::{self, Lookup, Observation, Owner};
+use crate::supplier::{Kind, Natives};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,9 +45,8 @@ pub struct Path<'path> {
     pub name: &'path str,
 }
 
-#[async_trait]
-pub trait Mutation: Sized + Send {
-    async fn submit(self, project: &Project) -> Result<Operation, ProviderError>;
+impl Path<'_> {
+    fn misplaced<T>(self) -> Result<T, ProviderError> { Err(PROVIDER.refuse(self.name, "its kind has no such place")) }
 }
 
 #[async_trait]
@@ -80,17 +77,6 @@ pub trait Native: Sized + Send + 'static {
     async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
 
     async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError>;
-
-    async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
-}
-
-#[async_trait]
-trait Collection<N: Send + 'static> {
-    async fn read(project: &Project, path: Path<'_>) -> Result<Option<N>, ProviderError>;
-
-    async fn insert(native: N, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
-
-    async fn mark(_: N, _: &Project, path: Path<'_>, _: Uuid) -> Result<Operation, ProviderError> { Err(PROVIDER.unmarkable(path.name)) }
 
     async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
 }
@@ -131,21 +117,14 @@ impl Project {
 // --- [CALLS]
 
 macro_rules! mutation {
-    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident) => {
-        #[async_trait]
-        impl Mutation for model::$module::$request {
-            async fn submit(self, project: &Project) -> Result<Operation, ProviderError> {
-                let location = Location::$place$((self.$field.clone()))?;
-                let (client, request) = (project.client.open(client::$client::builder()).await?, self.set_project(&project.id));
-                let send = async || {
-                    let sent = client.$call().with_request(request.clone()).with_idempotency(false).send().await;
-                    sent.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))
-                };
-                let started = uncontended(is_unready, send).await?;
-                google::submitted(&project.id, &Service::Compute(location), started.name)
-            }
-        }
+    ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
+        mutations!(self, client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), is_unready, $($call model::$module::$request),+);
     };
+}
+
+macro_rules! placed {
+    ($request:expr, (Global)) => { $request };
+    ($request:expr, ($place:ident $field:ident)) => { $request.${concat(set_, $field)}($field) };
 }
 
 macro_rules! listing {
@@ -153,60 +132,15 @@ macro_rules! listing {
         items($client.list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".list")))
     };
     ($client:ident, $project:ident, $filter:ident, $module:ident, $field:ident) => {{
-        let unlisted = |reason: Box<dyn error::Error + Send + Sync>| ProviderError::sdk(PROVIDER, concat!("call compute.", stringify!($module), ".aggregated_list"))(reason);
-        let pages = items($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_item());
-        let rows = pages.map(move |page| match page {
-            Ok((place, held)) => {
-                let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
-                Ok(stream::iter(held.$module.into_iter().map(Ok).chain(warning.map(|reason| Err(ProviderError::unread(place)(unlisted(reason.into())))))))
-            }
-            Err(error) => Err(unlisted(error.into())),
+        const CALL: &str = concat!("call compute.", stringify!($module), ".aggregated_list");
+        let pages = items($client.aggregated_list().set_project(&$project.id).set_or_clear_filter($filter).by_item()).map_err(ProviderError::sdk(PROVIDER, CALL));
+        let rows = pages.map_ok(|(place, held)| {
+            let warning = held.warning.filter(|warning| warning.code.as_ref().and_then(|code| code.name()) != Some("NO_RESULTS_ON_PAGE")).and_then(|warning| warning.message);
+            let unread = warning.map(|reason| Err(ProviderError::unread(place)(ProviderError::sdk(PROVIDER, CALL)(reason))));
+            stream::iter(held.$module.into_iter().map(Ok).chain(unread))
         });
         rows.try_flatten()
     }};
-}
-
-macro_rules! placed {
-    ($request:expr, $path:ident, (Global)) => { $request };
-    ($request:expr, $path:ident, ($place:ident $field:ident)) => { $request.${concat(set_, $field)}($path.place.name()) };
-}
-
-macro_rules! collections {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident),* })+) => {$(
-        $(mutation!($client $module $place $call $request);)*
-        mutation!($client $module $place insert InsertRequest);
-        mutation!($client $module $place delete DeleteRequest);
-
-        #[async_trait]
-        impl Collection<model::$native> for client::$client {
-            async fn read(project: &Project, path: Path<'_>) -> Result<Option<model::$native>, ProviderError> {
-                let call = project.client.open(client::$client::builder()).await?.get().set_project(&project.id).${concat(set_, $name)}(path.name);
-                optional(placed!(call, path, $place).send().await, concat!("call compute.", stringify!($module), ".get"))
-            }
-
-            async fn insert(native: model::$native, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
-                placed!(model::$module::InsertRequest::new().set_body(native.set_name(path.name)), path, $place).submit(project).await
-            }
-
-            $(async fn mark(native: model::$native, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
-                let body = model::$labels::new().set_or_clear_label_fingerprint(native.label_fingerprint).set_labels(native.labels.into_iter().chain(marks(owner)));
-                placed!(model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body), path, $place).submit(project).await
-            })?
-
-            async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
-                placed!(model::$module::DeleteRequest::new().${concat(set_, $name)}(path.name), path, $place).submit(project).await
-            }
-        }
-    )+};
-}
-
-macro_rules! served {
-    ($path:ident, $own:ident $(or $place:pat => $other:ident)?, $call:ident $arguments:tt) => {
-        match $path.place {
-            $($place => <client::$other as Collection<Self>>::$call $arguments.await,)?
-            _ => <client::$own as Collection<Self>>::$call $arguments.await,
-        }
-    };
 }
 
 macro_rules! identity {
@@ -220,10 +154,14 @@ macro_rules! identity {
 }
 
 macro_rules! resources {
-    ($($native:ident $mark:ident $module:ident ($($place:ident $field:ident)?) $own:ident $(or $elsewhere:pat => $other:ident)?;)+) => {$(
+    ($($native:ident $mark:ident $name:ident of $own:ident $collection:ident ($($place:ident $field:ident)?) {
+        $($at:pat => $client:ident $module:ident $scope:tt ($($labels:ident on $labeled:ident)?) [$($call:ident $request:ident),*];)+
+    })+) => {$(
+        $(mutation!($client $module $scope insert InsertRequest, delete DeleteRequest $(, $call $request)*);)+
+
         #[async_trait]
         impl Native for model::$native {
-            const COLLECTION: &'static str = stringify!($module);
+            const COLLECTION: &'static str = stringify!($collection);
 
             $(fn place<'place>(project: &'place Project, location: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> {
                 ${concat($field, _of)}(project, location).map(Location::$place)
@@ -238,54 +176,71 @@ macro_rules! resources {
             fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>> {
                 let listed = async move {
                     let client = project.client.open(client::$own::builder()).await?;
-                    Ok(listing!(client, project, filter, $module $(, $field)?))
+                    Ok(listing!(client, project, filter, $collection $(, $field)?))
                 };
                 listed.try_flatten_stream().boxed()
             }
 
-            async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError> { served!(path, $own $(or $elsewhere => $other)?, read(project, path)) }
-
-            async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> { served!(path, $own $(or $elsewhere => $other)?, insert(self, project, path)) }
-
-            async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
-                served!(path, $own $(or $elsewhere => $other)?, mark(self, project, path, owner))
+            async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError> {
+                match path.place {
+                    $($at => {
+                        let call = project.client.open(client::$client::builder()).await?.get().set_project(&project.id).${concat(set_, $name)}(path.name);
+                        optional(placed!(call, $scope).send().await, concat!("call compute.", stringify!($module), ".get"))
+                    })+
+                    _ => path.misplaced(),
+                }
             }
 
-            async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> { served!(path, $own $(or $elsewhere => $other)?, delete(project, path)) }
+            async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
+                match path.place {
+                    $($at => placed!(model::$module::InsertRequest::new().set_body(self.set_name(path.name)), $scope).submit(project).await,)+
+                    _ => path.misplaced(),
+                }
+            }
+
+            async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError> {
+                match (path.place, project, marks(owner)) {
+                    $($(($at, project, own) => {
+                        let body = model::$labels::new().set_or_clear_label_fingerprint(self.label_fingerprint).set_labels(self.labels.into_iter().chain(own));
+                        placed!(model::$module::SetLabelsRequest::new().${concat(set_, $labeled)}(path.name).set_body(body), $scope).submit(project).await
+                    })?)+
+                    _ => Err(PROVIDER.unmarkable(path.name)),
+                }
+            }
+
+            async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError> {
+                match path.place {
+                    $($at => placed!(model::$module::DeleteRequest::new().${concat(set_, $name)}(path.name), $scope).submit(project).await,)+
+                    _ => path.misplaced(),
+                }
+            }
         }
     )+};
 }
 
-collections! {
-    Addresses addresses Address address (Region region) (RegionSetLabelsRequest on resource) { set_labels SetLabelsRequest }
-    Disks disks Disk disk (Zone zone) (ZoneSetLabelsRequest on resource) { resize ResizeRequest, set_labels SetLabelsRequest }
-    Firewalls firewalls Firewall firewall (Global) () { update UpdateRequest }
-    GlobalAddresses global_addresses Address address (Global) (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
-    Images images Image image (Global) (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
-    Instances instances Instance instance (Zone zone) (InstancesSetLabelsRequest on instance) {
-        add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
-        set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
-        update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
-    }
-    Networks networks Network network (Global) () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
-    RegionDisks region_disks Disk disk (Region region) (RegionSetLabelsRequest on resource) { resize ResizeRequest, set_labels SetLabelsRequest }
-    Routers routers Router router (Region region) () { patch PatchRequest }
-    Routes routes Route route (Global) () {}
-    Snapshots snapshots Snapshot snapshot (Global) (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
-    Subnetworks subnetworks Subnetwork subnetwork (Region region) () {}
-}
-
 resources! {
-    Address labels addresses (Region region) Addresses or Location::Global => GlobalAddresses;
-    Disk labels disks (Zone zone) Disks or Location::Region(_) => RegionDisks;
-    Firewall description firewalls () Firewalls;
-    Image labels images () Images;
-    Instance labels instances (Zone zone) Instances;
-    Network description networks () Networks;
-    Route description routes () Routes;
-    Router description routers (Region region) Routers;
-    Snapshot labels snapshots () Snapshots;
-    Subnetwork description subnetworks (Region region) Subnetworks;
+    Address labels address of Addresses addresses (Region region) {
+        Location::Global => GlobalAddresses global_addresses (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+        Location::Region(region) => Addresses addresses (Region region) (RegionSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+    }
+    Disk labels disk of Disks disks (Zone zone) {
+        Location::Region(region) => RegionDisks region_disks (Region region) (RegionSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
+        Location::Zone(zone) => Disks disks (Zone zone) (ZoneSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
+    }
+    Firewall description firewall of Firewalls firewalls () { Location::Global => Firewalls firewalls (Global) () [update UpdateRequest]; }
+    Image labels image of Images images () { Location::Global => Images images (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
+    Instance labels instance of Instances instances (Zone zone) {
+        Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
+            add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
+            set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
+            update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
+        ];
+    }
+    Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, remove_peering RemovePeeringRequest]; }
+    Route description route of Routes routes () { Location::Global => Routes routes (Global) () []; }
+    Router description router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
+    Snapshot labels snapshot of Snapshots snapshots () { Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
+    Subnetwork description subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () []; }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -295,22 +250,12 @@ fn is_unready(error: &ProviderError) -> bool {
     error.status() == Some(StatusCode::BAD_REQUEST) && ["There is a peering operation in progress", "is not ready"].into_iter().any(is_told)
 }
 
-pub(crate) async fn progress(client: &Client, project: &str, location: Location, name: &str) -> Result<Progress, ProviderError> {
-    macro_rules! read {
-        ($client:ident $(, $set:ident $place:ident)?) => { client.open(client::$client::builder()).await?.get()$(.$set($place))?.set_project(project).set_operation(name).send().await };
-    }
-    let found = match location {
-        Location::Zone(zone) => read!(ZoneOperations, set_zone zone),
-        Location::Region(region) => read!(RegionOperations, set_region region),
-        Location::Global => read!(GlobalOperations),
-    };
-    match optional(found, "read the Compute Engine operation")?.map(model::Operation::to_result) {
-        None => Ok(Progress::Expired),
-        Some(Err(failure)) => Ok(Progress::Failed { reason: failure.to_string() }),
-        Some(Ok(model::Operation { status: Some(Status::Done), .. })) => Ok(Progress::Finished),
-        Some(Ok(model::Operation { status: Some(Status::Pending | Status::Running), .. })) => Ok(Progress::Pending { after: None }),
-        Some(Ok(answer)) => Err(ProviderError::sdk(PROVIDER, "read the Compute Engine operation")(format!("the status of {name} is {:?}", answer.status))),
-    }
+pub(crate) async fn operation(client: &Client, project: String, location: Location, name: &str) -> Result<Result<model::Operation, Error>, ProviderError> {
+    Ok(match location {
+        Location::Global => client.open(client::GlobalOperations::builder()).await?.get().set_project(project).set_operation(name).send().await,
+        Location::Region(region) => client.open(client::RegionOperations::builder()).await?.get().set_project(project).set_region(region).set_operation(name).send().await,
+        Location::Zone(zone) => client.open(client::ZoneOperations::builder()).await?.get().set_project(project).set_zone(zone).set_operation(name).send().await,
+    })
 }
 
 #[must_use]

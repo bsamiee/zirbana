@@ -20,7 +20,7 @@ mod laws;
 fn rds_keeps_the_contract() -> Outcome {
     const REGION: &str = "us-west-2";
     const SIZE: &str = "db.m7g.large";
-    online(Moto::rds(cloud()?), async |internet| {
+    online(Moto::enveloped(cloud()?), async |internet| {
         let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
         let (client, account) = (aws_sdk_rds::Client::new(&config), &Account::new(&config, Location { region: Some(REGION.to_owned()), zone: None }));
         let stage = async || {

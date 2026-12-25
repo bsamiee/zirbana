@@ -43,7 +43,6 @@ mod accounts;
 mod edits;
 mod environments;
 mod guest;
-mod incus;
 mod ownership;
 mod peering;
 mod provisioning;

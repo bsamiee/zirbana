@@ -16,10 +16,9 @@ use uuid::Uuid;
 
 use crate::errors::ProviderError;
 use crate::http::{self, stated};
-use crate::kind::{Kind, Natives};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::supplier::Scope;
+use crate::supplier::{Kind, Natives, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,12 +54,7 @@ impl Client {
             url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
             url
         });
-        stream::iter([first])
-            .map_ok(|first| self.follow(first, |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
-            .try_flatten()
-            .map_ok(|page| stream::iter(page.item.into_iter().flatten().map(Ok)))
-            .try_flatten()
-            .boxed()
+        stream::iter([first]).map_ok(|first| self.follow(first, |page: Answer<Option<Vec<Item>>>| (page.item.unwrap_or_default(), page.links.pages.and_then(|pages| pages.next)))).try_flatten().boxed()
     }
 
     pub async fn list<'path, 'query, Item>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Vec<Item>, ProviderError>

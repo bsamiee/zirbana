@@ -54,8 +54,8 @@ async fn surveyed(compute: &dyn Compute) -> [Kind; 5] {
     let wanted = Declared {
         machines: ["4", "5"].map(|id| Declaration { id, changes: vec![Change::Resize(&size)] }).into(),
         disks: vec![(Placed { id: "data", attachment: Some(&web) }, None), (Placed { id: "gone", .. }, None)],
-        snapshots: vec!["nightly"],
-        images: vec!["golden"],
+        snapshots: vec![Declaration { id: "nightly", changes: Vec::new() }],
+        images: vec![Declaration { id: "golden", changes: Vec::new() }],
         addresses: vec![Placed { id: "192.0.2.1", attachment: Some(&web) }],
     };
     let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects: objects.into(), requests: [Uuid::from_u128(2)].into() }, &wanted).await;

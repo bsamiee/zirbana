@@ -63,7 +63,7 @@ impl Kind<Account> for Machine {
             _ => PowerState::Unknown,
         };
         let size = instance.instance_type().ok_or_else(missing)?.as_str().to_owned();
-        let ephemeral = (instance.root_device_type() == Some(&DeviceType::InstanceStore)).then(MachineDisk::ephemeral);
+        let ephemeral = (instance.root_device_type() == Some(&DeviceType::InstanceStore)).then_some(MachineDisk { retention: DiskRetention::Delete, boot: true, .. });
         let disks = instance.block_device_mappings().iter().filter_map(|mapping| {
             let volume = mapping.ebs()?;
             Some(MachineDisk {
@@ -191,11 +191,8 @@ impl Kind<Account> for Machine {
 async fn cancel_spot_request(account: &Account, found: &Observation<Machine>) -> Result<(), ProviderError> {
     let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send();
     let requests = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
-    let is_renewing = |held: &SpotInstanceRequest| {
-        let is_open = matches!(held.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
-        is_open && held.r#type() == Some(&SpotInstanceType::Persistent)
-    };
-    let renewing = requests.into_iter().filter(is_renewing).filter_map(|held| held.spot_instance_request_id).collect::<Vec<_>>();
+    let is_open = |held: &SpotInstanceRequest| matches!(held.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
+    let renewing = requests.into_iter().filter(|held| is_open(held) && held.r#type() == Some(&SpotInstanceType::Persistent)).filter_map(|held| held.spot_instance_request_id).collect::<Vec<_>>();
     let cancelled = (!renewing.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(renewing)).send());
     OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which launches another instance for a terminated one"))
 }

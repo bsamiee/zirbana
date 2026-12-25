@@ -1,11 +1,9 @@
 use core::num::NonZero;
 use std::collections::BTreeSet;
-use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::MIB;
 use futures::future;
-use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -13,9 +11,9 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::hostinger::{Client, cents};
 use zirbana_accounts::{ProviderError, Scope};
-use zirbana_costs::prices::{Charge, Period, Price};
+use zirbana_costs::prices::{Charge, Listing, Period, Price, Product};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
 use crate::hardware::Hardware;
 use crate::machines::Size;
 use crate::machines::hostinger::{Account, PROVIDER};
@@ -85,35 +83,33 @@ impl Catalog for Account {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
         let (plans, centers) = future::join(plans(&self.client), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
-        let notes = centers.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().collect::<Vec<_>>();
+        let notes = notes([centers.as_ref().err()]);
         let selected = self.location().region.as_ref();
-        let listed = centers.as_deref().unwrap_or_default().iter().filter(|center| selected.is_none_or(|id| center.id.to_string() == *id));
-        let listed = listed.map(|center| (center.id.to_string(), center.location.clone(), Availability::Unknown)).collect::<Vec<_>>();
-        let unlisted = selected.filter(|_| listed.is_empty()).map(|id| (id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
-        let locations = listed.into_iter().chain(unlisted).map(|(id, country, availability)| Location { kind: LocationKind::DataCenter { country }, id, availability }).collect::<BTreeSet<_>>();
-        let sold = plans?.into_iter().filter(|plan| plan.id.is_some() && name.is_none_or(|name| plan.id.as_deref() == Some(name)));
-        Ok(sold.map(|plan| Offer { locations: locations.clone(), notes: notes.clone(), ..plan.offer() }).collect())
-    }
-}
-
-impl Plan {
-    fn offer(self) -> Offer {
-        let name = self.id.unwrap_or_default();
-        let quoted = self.prices.into_iter().flatten().map(|price| price.price().ok_or_else(|| format!("The billing catalog holds an incomplete price for {name}")));
-        let (prices, incomplete): (Vec<_>, Vec<_>) = quoted.partition_result();
-        let unpriced = (prices.is_empty() && incomplete.is_empty()).then(|| format!("The billing catalog names no price for {name}"));
-        let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
-        let count = |field: &str| self.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
-        Offer {
-            provider: PROVIDER,
-            name,
-            hardware: Hardware::sized(count("cpus"), count("memory")),
-            storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
-            locations: BTreeSet::new(),
-            prices,
-            price_warnings: incomplete.into_iter().chain(unpriced).chain(untaxed).collect(),
-            ..
-        }
+        let place = |id: String, country: Option<String>, availability| Location { kind: LocationKind::DataCenter { country }, id, availability };
+        let listed = centers.as_deref().unwrap_or_default().iter().map(|center| place(center.id.to_string(), center.location.clone(), Availability::Unknown));
+        let listed = listed.filter(|center| selected.is_none_or(|id| center.id == *id)).collect::<BTreeSet<_>>();
+        let unlisted = selected.filter(|_| listed.is_empty()).map(|id| place(id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
+        let locations = listed.into_iter().chain(unlisted).collect::<BTreeSet<_>>();
+        let offers = plans?.into_iter().filter_map(|plan| {
+            let id = plan.id.filter(|id| name.is_none_or(|name| id == name))?;
+            let incomplete = || ProviderError::sdk(PROVIDER, "read a price")(format!("the billing catalog holds an incomplete one for {id}"));
+            let rates = plan.prices.into_iter().flatten().map(|price| price.price().ok_or_else(incomplete)).collect();
+            let (prices, warnings) = Listing { products: vec![Product { rates, ..Product::default() }], failure: None }.quote(&id, |_| true);
+            let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
+            let count = |field: &str| plan.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
+            Some(Offer {
+                provider: PROVIDER,
+                name: id,
+                hardware: Hardware::sized(count("cpus"), count("memory")),
+                storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
+                locations: locations.clone(),
+                prices,
+                notes: notes.clone(),
+                price_warnings: warnings.into_iter().chain(untaxed).collect(),
+                ..
+            })
+        });
+        Ok(offers.collect())
     }
 }
 

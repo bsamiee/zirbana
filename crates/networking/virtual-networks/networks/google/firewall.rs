@@ -6,8 +6,7 @@ use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
 use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::Mutation;
-use zirbana_accounts::google::Project;
+use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Supplier, Writes};
 
 use super::{PROVIDER, by_network, insert, mark, remove, within};

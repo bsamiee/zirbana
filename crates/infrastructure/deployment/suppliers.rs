@@ -74,32 +74,31 @@ pub(crate) async fn obtain<T: Native>(
     let request = Some(step.request.id);
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let recorded = async |found: Observation<T>, owner| Ok::<_, DeploymentError>((supplier.record(found.identity.clone(), owner).await?, found));
-    let left = step.abandoned(supplier).await?.into_iter().find(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
+    let left = step.abandoned(supplier).await?.into_iter().find(|(_, left)| T::removal(left) != Standing::Settled);
+    let refusal = left.as_ref().and_then(|(_, left)| {
         let is_named = |id: &str| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id));
-        let refusal = origin.id().map_or_else(|| left.failure.clone(), |id| (!is_named(id)).then(|| "the declaration names another object".to_owned()));
-        match refusal {
-            None => Ok((left, Some(former))),
-            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier, or take it as it is with `adopt` and that ID", left.identity.id))),
-        }
+        let reason = origin.id().map_or_else(|| left.failure.clone(), |id| (!is_named(id)).then(|| "the declaration names another object".to_owned()))?;
+        Some(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier, or take it as it is with `adopt` and that ID", left.identity.id)))
     });
-    let left = left.transpose()?;
-    let taken = OptionFuture::from(left.as_ref().map(|(left, former)| supplier.record(left.identity.clone(), *former))).await.transpose()?;
-    let managed = earlier::<Recorded, _>(step, OBJECT)?.or(taken).filter(|managed| managed.owner.is_some());
+    refusal.map_or(Ok(()), Err)?;
     match (origin, held, left) {
-        (Origin::Existing(id), ..) if let Some(managed) = managed => {
-            step.release(supplier, &managed).await?;
+        (Origin::Existing(id), _, left) => {
+            let taken = OptionFuture::from(left.map(|(former, left)| supplier.record(left.identity, Some(former)))).await.transpose()?;
+            match earlier::<Recorded, _>(step, OBJECT)?.or(taken).filter(|managed| managed.owner.is_some()) {
+                Some(managed) => step.release(supplier, &managed).await?,
+                None if step.request.receipt.is_some() => {
+                    let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
+                    return Err(ChangeError { address: address.clone(), request, fault }.into());
+                }
+                None => (),
+            }
             recorded(stated(id).await?, None).await
         }
-        (Origin::Existing(id), ..) if step.request.receipt.is_some() => {
-            let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
-            Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))
-        }
-        (Origin::Existing(id), ..) => recorded(stated(id).await?, None).await,
         (_, Some(held), _) => {
             let found = supplier.require(&held).await?;
             Ok((Recorded { identity: found.identity.clone(), ..held }, found))
         }
-        (_, None, Some((left, former))) => recorded(left, former).await,
+        (_, None, Some((former, left))) => recorded(left, Some(former)).await,
         (Origin::Adopt(Adoption { id, mark }), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity, *mark).await?, request).await,
         (Origin::Create, None, None) => recorded(create(step).await?, request).await,
     }

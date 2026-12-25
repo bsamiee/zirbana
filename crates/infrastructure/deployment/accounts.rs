@@ -29,7 +29,7 @@ pub use compute::{AssetDetails, Offering};
 pub use costs::{BilledAccount, BillingScope};
 pub use requirements::Secrets;
 
-use self::credentials::{CredentialSets, Secret, credential_variable};
+use self::credentials::{AWS, AZURE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, GOOGLE, HOSTINGER, INCUS, Secret, credential_variable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -93,105 +93,99 @@ impl Accounts {
         Self { prefix: prefix.cloned(), clients, ..self.clone() }
     }
 
-    pub(crate) const fn prefix(&self) -> Option<&VariableName> { self.prefix.as_ref() }
-
     // --- [CREDENTIALS]
 
-    pub(crate) fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> { self.held(sets).ok_or_else(|| self.missing(sets, target)) }
+    fn login<'held, T>(&'held self, sets: CredentialSets, target: impl fmt::Display, read: impl FnOnce(&[(&'static str, &'held str)]) -> Option<T>) -> Result<T, AccountError> {
+        let row = sets.first_complete(|name| self.value(name), self.is_native());
+        row.and_then(|row| read(&row)).ok_or_else(|| AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix.as_ref(), sets) })
+    }
 
-    pub(crate) fn token(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<&str, AccountError> { self.keys(sets, target).map(|[token]| token) }
+    fn keys<const N: usize>(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<[&str; N], AccountError> { self.login(sets, target, values) }
 
-    fn held<const N: usize>(&self, sets: CredentialSets) -> Option<[&str; N]> { sets.iter().filter_map(<[_]>::as_array).find_map(|names| self.values(*names)) }
+    fn access_key(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<AccessKey<'_>, AccountError> {
+        self.keys(sets, target).map(|[id, secret]| AccessKey { id, secret, session_token: self.beside(sets) })
+    }
 
-    fn values<const N: usize>(&self, names: [&str; N]) -> Option<[&str; N]> { names.try_map(|name| self.value(name)) }
+    fn beside(&self, sets: CredentialSets) -> Option<&str> { self.value(sets.beside?) }
 
-    fn value(&self, name: &str) -> Option<&str> { self.names.get(credential_variable(self.prefix(), name).as_ref()).map(SecretString::expose_secret).filter(|value| !value.is_empty()) }
-
-    fn ambient<Login>(&self, sets: CredentialSets, login: Login) -> Option<Login> { (self.is_native() && !sets.iter().flatten().any(|name| self.value(name).is_some())).then_some(login) }
+    fn value(&self, name: &str) -> Option<&str> { self.names.get(credential_variable(self.prefix.as_ref(), name).as_ref()).map(SecretString::expose_secret).filter(|value| !value.is_empty()) }
 
     const fn is_native(&self) -> bool { self.native && self.prefix.is_none() }
 
-    fn missing(&self, sets: CredentialSets, target: impl fmt::Display) -> AccountError {
-        AccountError::MissingCredential { target: target.to_string(), credential: Secret::credential(self.prefix(), sets) }
-    }
-
     // --- [CLIENTS]
 
-    fn client<Credential, Client: Clone>(
+    fn client<Client: Clone>(
         &self,
         slot: &OnceLock<Client>,
         sets: CredentialSets,
         target: impl fmt::Display,
-        credential: Option<Credential>,
-        connect: impl FnOnce(Credential) -> Result<Client, ProviderError>,
+        connect: impl FnOnce(&[(&'static str, &str)]) -> Option<Result<Client, ProviderError>>,
     ) -> Result<Client, AccountError> {
-        let opened = slot.get_or_try_init(|| {
-            let credential = credential.ok_or_else(|| self.missing(sets, &target))?;
-            connect(credential).map_err(|source| AccountError::Unusable { target: format!("{target}, which reads {},", Secret::credential(self.prefix(), sets)), source: source.into() })
-        });
-        opened.cloned()
+        let unusable = |source: ProviderError| AccountError::Unusable { target: format!("{target}, which reads {},", Secret::credential(self.prefix.as_ref(), sets)), source: source.into() };
+        slot.get_or_try_init(|| self.login(sets, &target, connect)?.map_err(unusable)).cloned()
     }
 
-    pub(crate) async fn aws(&self, region: &str, target: impl fmt::Display) -> Result<SdkConfig, AccountError> { self.aws_in(Some(region), target).await }
-
-    async fn aws_in(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
+    async fn aws(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
         let slot = Arc::clone(self.clients.aws.lock().entry(region.map(str::to_owned)).or_default());
         slot.get_or_try_init(async || {
-            let key = self.values([credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY]);
-            let role = self.values([credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE]);
-            let credential = key
-                .map(|[id, secret]| aws::Credential::Key(AccessKey { id, secret, session_token: self.value(credentials::AWS_SESSION_TOKEN) }))
-                .or_else(|| role.map(|[role, token_file]| aws::Credential::WebIdentity { role, token_file: Path::new(token_file) }))
-                .or_else(|| self.ambient(credentials::AWS, aws::Credential::Environment))
-                .ok_or_else(|| self.missing(credentials::AWS, target))?;
+            let credential = self.login(AWS, target, |row| match *row {
+                [] => Some(aws::Credential::Environment),
+                [(_, id), ("AWS_SECRET_ACCESS_KEY", secret)] => Some(aws::Credential::Key(AccessKey { id, secret, session_token: self.beside(AWS) })),
+                [(_, role), (_, token_file)] => Some(aws::Credential::WebIdentity { role, token_file: Path::new(token_file) }),
+                _ => None,
+            })?;
             Ok(Box::pin(aws::connect(credential, region)).await)
         })
         .await
         .cloned()
     }
 
-    pub(crate) fn azure(&self, target: impl fmt::Display) -> Result<azure::Client, AccountError> {
-        let secret = self.values([credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_CLIENT_SECRET]);
-        let workload = self.values([credentials::AZURE_TENANT_ID, credentials::AZURE_CLIENT_ID, credentials::AZURE_FEDERATED_TOKEN_FILE]);
-        let credential = self
-            .value(credentials::AZURE_ACCESS_TOKEN)
-            .map(azure::Credential::AccessToken)
-            .or_else(|| secret.map(|[tenant, client, secret]| azure::Credential::ClientSecret { tenant, client, secret }))
-            .or_else(|| workload.map(|[tenant, client, token_file]| azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }))
-            .or_else(|| self.value(credentials::AZURE_CLIENT_ID).map(|client| azure::Credential::ManagedIdentity { client }))
-            .or_else(|| self.ambient(credentials::AZURE, azure::Credential::Environment));
-        let authority = self.value(credentials::AZURE_AUTHORITY_HOST).or_else(|| (!self.is_native()).then_some(""));
-        self.client(&self.clients.azure, credentials::AZURE, target, credential, |credential| azure::Client::connect(credential, authority))
+    fn azure(&self, target: impl fmt::Display) -> Result<azure::Client, AccountError> {
+        let authority = self.beside(AZURE).or_else(|| (!self.is_native()).then_some(""));
+        self.client(&self.clients.azure, AZURE, target, |row| {
+            let credential = match *row {
+                [] => azure::Credential::Environment,
+                [("AZURE_ACCESS_TOKEN", token)] => azure::Credential::AccessToken(token),
+                [(_, client)] => azure::Credential::ManagedIdentity { client: Some(client) },
+                [(_, tenant), (_, client), ("AZURE_CLIENT_SECRET", secret)] => azure::Credential::ClientSecret { tenant, client, secret },
+                [(_, tenant), (_, client), (_, token_file)] => azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) },
+                _ => return None,
+            };
+            Some(azure::Client::connect(credential, authority))
+        })
     }
 
     pub(crate) fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> {
-        self.client(&self.clients.cloudflare, credentials::CLOUDFLARE, target, self.held(credentials::CLOUDFLARE), |[token]| cloudflare::Client::connect(token))
+        self.client(&self.clients.cloudflare, CLOUDFLARE, target, |row| values(row).map(|[token]| cloudflare::Client::connect(token)))
     }
 
-    pub(crate) fn digitalocean(&self, target: impl fmt::Display) -> Result<digitalocean::Client, AccountError> {
-        self.client(&self.clients.digitalocean, credentials::DIGITALOCEAN, target, self.held(credentials::DIGITALOCEAN), |[token]| digitalocean::Client::connect(token))
+    fn digitalocean(&self, target: impl fmt::Display) -> Result<digitalocean::Client, AccountError> {
+        self.client(&self.clients.digitalocean, DIGITALOCEAN, target, |row| values(row).map(|[token]| digitalocean::Client::connect(token)))
     }
 
-    pub(crate) fn google(&self, target: impl fmt::Display) -> Result<google::Client, AccountError> {
-        let credential = self
-            .value(credentials::GOOGLE_SERVICE_ACCOUNT)
-            .map(google::Credential::ServiceAccount)
-            .or_else(|| self.value(credentials::GOOGLE_EXTERNAL_ACCOUNT).map(google::Credential::ExternalAccount))
-            .or_else(|| self.ambient(credentials::GOOGLE, google::Credential::ApplicationDefault));
-        self.client(&self.clients.google, credentials::GOOGLE, target, credential, google::Client::connect)
+    fn google(&self, target: impl fmt::Display) -> Result<google::Client, AccountError> {
+        self.client(&self.clients.google, GOOGLE, target, |row| match *row {
+            [] => Some(google::Client::connect(google::Credential::ApplicationDefault)),
+            [("GOOGLE_SERVICE_ACCOUNT_JSON", key)] => Some(google::Client::connect(google::Credential::ServiceAccount(key))),
+            [(_, source)] => Some(google::Client::connect(google::Credential::ExternalAccount(source))),
+            _ => None,
+        })
     }
 
-    pub(crate) fn hostinger(&self, target: impl fmt::Display) -> Result<hostinger::Client, AccountError> {
-        self.client(&self.clients.hostinger, credentials::HOSTINGER, target, self.held(credentials::HOSTINGER), |[token]| hostinger::Client::connect(token))
+    fn hostinger(&self, target: impl fmt::Display) -> Result<hostinger::Client, AccountError> {
+        self.client(&self.clients.hostinger, HOSTINGER, target, |row| values(row).map(|[token]| hostinger::Client::connect(token)))
     }
 
-    pub(crate) fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
+    fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
         let slot = Arc::clone(self.clients.incus.lock().entry((spec.endpoint.clone(), spec.project.to_string())).or_default());
         match &spec.endpoint {
-            Endpoint::Unix(socket) => Ok(slot.get_or_try_init(|| incus::Client::unix(socket, spec.project.as_ref()))?.clone()),
-            Endpoint::Https(url) => self.client(&slot, credentials::INCUS, url, self.held(credentials::INCUS), |[identity]| {
-                incus::Client::https(url.as_ref().clone(), identity.as_bytes(), self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes), spec.project.as_ref())
-            }),
+            Endpoint::Unix(socket) => Ok(slot.get_or_try_init(|| incus::Client::unix(socket, &spec.project))?.clone()),
+            Endpoint::Https(url) => self
+                .client(&slot, INCUS, url, |row| values(row).map(|[identity]| incus::Client::https(url.as_ref().clone(), identity.as_bytes(), self.beside(INCUS).map(str::as_bytes), &spec.project))),
         }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn values<'held, const N: usize>(row: &[(&'static str, &'held str)]) -> Option<[&'held str; N]> { row.as_array().map(|row| row.map(|(_, value)| value)) }

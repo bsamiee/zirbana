@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_config::meta::region::RegionProviderChain;
 use aws_config::provider_config::ProviderConfig;
-use aws_config::sts::AssumeRoleProvider;
+use aws_config::sts::{AssumeRoleProvider, AssumeRoleProviderBuilder};
 use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_sdk_sts::config::{Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
@@ -19,14 +19,16 @@ use futures::{Stream, TryStreamExt};
 use reqwest::Url;
 
 use crate::aws_sdk::{self, AccessKey};
-use crate::cache::Cache;
 use crate::errors::{ProviderError, causes, is_unconnected};
+use crate::http::{look, reached, unreached};
 use crate::provider::Provider;
-#[cfg(feature = "aws-dns")]
-use crate::provider::{Operation, Progress};
-use crate::reach::{look, reached, unreached};
 use crate::resource::Location;
-use crate::supplier::Scope;
+use crate::supplier::{Cache, Scope};
+#[cfg(feature = "aws-dns")]
+use crate::{
+    errors::present,
+    provider::{Operation, Progress},
+};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -54,31 +56,30 @@ pub enum Credential<'credential> {
 pub struct Account {
     config: SdkConfig,
     location: Location,
-    cache: Cache,
+    pub cache: Cache,
 }
 
 impl Account {
     #[must_use]
     pub fn new(config: &SdkConfig, location: Location) -> Self {
         let transport = config.http_client().unwrap_or_else(transport);
-        Self { config: within(config, &location).into_builder().http_client(transport).build(), location, cache: Cache::default() }
+        let opened = Self { config: config.clone().into_builder().http_client(transport).build(), location, cache: Cache::default() };
+        Self { config: opened.at(&opened.location), ..opened }
     }
 
     #[must_use]
     pub const fn config(&self) -> &SdkConfig { &self.config }
 
     #[must_use]
-    pub fn at(&self, location: &Location) -> SdkConfig { within(&self.config, location) }
+    pub fn at(&self, location: &Location) -> SdkConfig {
+        let region = location.region.clone().map(Region::new).or_else(|| self.config.region().cloned());
+        self.config.clone().into_builder().region(region).build()
+    }
 
     #[must_use]
     pub fn zone(&self, names: [Option<&str>; 2]) -> Option<String> {
         let selected = |name: &&str| self.location.zone.as_deref() == Some(*name);
         names.into_iter().flatten().find(selected).or(names[0]).or(names[1]).map(str::to_owned)
-    }
-
-    pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
-    where T: Clone + Send + Sync + 'static {
-        self.cache.get(key, load).await
     }
 }
 
@@ -90,10 +91,20 @@ impl Scope for Account {
 
     fn region(&self) -> Result<&str, ProviderError> { self.config.region().map(AsRef::as_ref).ok_or_else(|| Provider::Aws.refuse("the request", "it needs a region")) }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.cached("account", async || account_id(&self.config).await).await.map(Some) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.cache.get("account", async || account_id(&self.config).await).await.map(Some) }
 
     #[cfg(feature = "aws-dns")]
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { crate::route53::progress(&self.config, &operation.receipt::<String>(Provider::Aws)?).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        const READ: &str = "read the Route 53 change";
+        let change = operation.receipt::<String>(Provider::Aws)?;
+        let answer = present(aws_sdk_route53::Client::new(&self.config).get_change().id(&change).send().await.map_err(read_error(READ)))?;
+        match answer.map(|answer| answer.change_info.map(|info| info.status)) {
+            None => Ok(Progress::Expired),
+            Some(Some(aws_sdk_route53::types::ChangeStatus::Insync)) => Ok(Progress::Finished),
+            Some(Some(aws_sdk_route53::types::ChangeStatus::Pending)) => Ok(Progress::Pending { after: None }),
+            Some(status) => Err(ProviderError::sdk(Provider::Aws, READ)(format!("{change} reported {status:?}"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -135,10 +146,7 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
         }
         Credential::AssumeRole { role, external_id } => {
             let provider = AssumeRoleProvider::builder(role).session_name(SESSION).configure(&config);
-            let provider = match external_id {
-                Some(id) => provider.external_id(id),
-                None => provider,
-            };
+            let provider = external_id.into_iter().fold(provider, AssumeRoleProviderBuilder::external_id);
             SharedCredentialsProvider::new(provider.build().await)
         }
     };
@@ -148,11 +156,6 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
 fn transport() -> SharedHttpClient {
     let shared = aws_sdk::http_client();
     http_client_fn(move |settings, components| SharedHttpConnector::new(Looking(shared.http_connector(settings, components))))
-}
-
-fn within(config: &SdkConfig, location: &Location) -> SdkConfig {
-    let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned());
-    config.clone().into_builder().region(region).build()
 }
 
 fn is_last_attempt(request: &str) -> bool {
@@ -171,6 +174,10 @@ pub async fn account_id(config: &SdkConfig) -> Result<String, ProviderError> {
 }
 
 // --- [ANSWERS]
+
+#[cfg(feature = "aws-dns")]
+#[must_use]
+pub fn submitted(change: &aws_sdk_route53::types::ChangeInfo) -> Operation { Operation::new(Provider::Aws, change.id().into()) }
 
 pub fn items<T, E>(pages: PaginationStream<Result<T, SdkError<E>>>, operation: &'static str) -> impl Stream<Item = Result<T, ProviderError>>
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {

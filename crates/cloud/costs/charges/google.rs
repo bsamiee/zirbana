@@ -2,7 +2,7 @@ use core::ops::Range;
 
 use async_trait::async_trait;
 use futures::future::join;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use google_cloud_bigquery_v2::client::JobService;
 use google_cloud_bigquery_v2::model::QueryRequest;
 use google_cloud_billing_v1::client::CloudBilling;
@@ -14,10 +14,6 @@ use zirbana_accounts::http::{gather, pages, parse};
 use zirbana_accounts::{Owner, Provider, ProviderError};
 
 use super::{Billing, Charge, ProjectBilling, Statement};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,40 +31,36 @@ impl Billing for Export {
         let Self { project, table } = self;
         let billing = async {
             let billing = project.client.open(CloudBilling::builder()).await?;
-            billing.get_project_billing_info().set_name(format!("projects/{}", project.id)).send().await.map_err(ProviderError::sdk(PROVIDER, "read the project's billing account"))
+            billing.get_project_billing_info().set_name(format!("projects/{}", project.id)).send().await.map_err(ProviderError::sdk(Provider::Google, "read the project's billing account"))
         };
         let exported = async {
-            let table = table.as_deref().ok_or_else(|| PROVIDER.refuse("the billing export", "name its BigQuery table to read charges"))?;
-            charges(project, &query(&project.id, table, &period)).await
+            let table = table.as_deref().ok_or_else(|| Provider::Google.refuse("the billing export", "name its BigQuery table to read charges"))?;
+            let jobs = project.client.open(JobService::builder()).await?;
+            let failed = ProviderError::sdk(Provider::Google, "query the billing export");
+            let request = QueryRequest::new().set_query(query(&project.id, table, &period)).set_use_legacy_sql(false);
+            let begun = jobs.query().set_project_id(&project.id).set_query_request(request).send().await.map_err(&failed)?;
+            let job = begun.job_reference.ok_or_else(|| ProviderError::incomplete(Provider::Google, "the query of the billing export"))?;
+            let results = jobs.get_query_results().set_project_id(&project.id).set_job_id(job.job_id).set_location(job.location.unwrap_or_default());
+            let listed = pages(Provider::Google, (0_u32, String::new()), async |(look, token)| {
+                let answer = results.clone().set_page_token(&token).send().await.map_err(&failed)?;
+                let is_finished = answer.job_complete == Some(true);
+                let next = if is_finished { Some((look, answer.page_token)).filter(|(_, next)| !next.is_empty()) } else { Some((look + 1, token)) };
+                Ok((answer.rows, Ok(next)))
+            });
+            Ok::<_, ProviderError>(listed.map(|row| charge(&row?)).collect::<Vec<_>>().await)
         };
         let ((billed, unread), charges) = Box::pin(join(gather(stream::once(billing)), exported)).await;
         let billed = billed.into_iter().next().map(|found| (found.billing_account_name, ProjectBilling { project_id: found.project_id, billing_enabled: found.billing_enabled }));
         let (account, project_billing) = billed.unzip();
         let charges = charges.unwrap_or_else(|error| vec![Err(error)]).into_iter().chain(unread.map(Err));
-        Ok(Statement { project_billing, ..Statement::new(PROVIDER, account.filter(|account| !account.is_empty()), period, charges) })
+        Ok(Statement { project_billing, ..Statement::new(Provider::Google, account.filter(|account| !account.is_empty()), period, charges) })
     }
-}
-
-async fn charges(project: &Project, query: &str) -> Result<Vec<Result<Charge, ProviderError>>, ProviderError> {
-    let jobs = project.client.open(JobService::builder()).await?;
-    let failed = ProviderError::sdk(PROVIDER, "query the billing export");
-    let request = QueryRequest::new().set_query(query).set_use_legacy_sql(false);
-    let begun = jobs.query().set_project_id(&project.id).set_query_request(request).send().await.map_err(&failed)?;
-    let job = begun.job_reference.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the query of the billing export"))?;
-    let results = jobs.get_query_results().set_project_id(&project.id).set_job_id(job.job_id).set_location(job.location.unwrap_or_default());
-    let listed = pages(PROVIDER, (0_u32, String::new()), async |(look, token)| {
-        let answer = results.clone().set_page_token(&token).send().await.map_err(&failed)?;
-        let is_finished = answer.job_complete == Some(true);
-        let next = if is_finished { Some((look, answer.page_token)).filter(|(_, next)| !next.is_empty()) } else { Some((look + 1, token)) };
-        Ok((stream::iter(answer.rows).map(|row| charge(&row)), Ok(next)))
-    });
-    Ok(listed.try_flatten().collect().await)
 }
 
 fn charge(row: &Struct) -> Result<Charge, ProviderError> {
     let unreadable = "read a billing export row";
-    let cell = row.get("f").and_then(|cells| cells.get(0)?.get("v")?.as_str()).ok_or_else(|| ProviderError::sdk(PROVIDER, unreadable)("the row is empty"))?;
-    parse(cell.as_bytes()).map_err(ProviderError::sdk(PROVIDER, unreadable))
+    let cell = row.get("f").and_then(|cells| cells.get(0)?.get("v")?.as_str()).ok_or_else(|| ProviderError::sdk(Provider::Google, unreadable)("the row is empty"))?;
+    parse(cell.as_bytes()).map_err(ProviderError::sdk(Provider::Google, unreadable))
 }
 
 fn query(project: &str, table: &str, period: &Range<Date>) -> String {

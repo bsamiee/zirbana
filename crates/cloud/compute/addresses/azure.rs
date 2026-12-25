@@ -119,8 +119,8 @@ impl Kind<Subscription> for Address {
 
 async fn bundled(subscription: &Subscription, place: &Placement<'_>, interface: &str, selection: &str, ip: Option<IpAddr>) -> Result<Option<String>, ProviderError> {
     let machine = place.machine;
-    let read = OptionFuture::from((!machine.observed.public.is_empty()).then(|| cards(subscription, vec![interface]))).await.transpose()?;
-    let card = read.and_then(|cards| cards.into_values().next()?.properties);
+    let read = (!machine.observed.public.is_empty()).then_some(interface).into_iter().collect();
+    let card = cards(subscription, read).await?.into_values().next().and_then(|card| card.properties);
     let address = card.and_then(|mut card| public(configuration(&mut card, selection, ip?)?).transpose()).transpose()?;
     let own = address.filter(|held| machine.owner.is_some() && held.owner() == machine.owner && held.properties.as_ref().is_some_and(PublicIp::is_deleted));
     Ok(own.and_then(|held| held.id))

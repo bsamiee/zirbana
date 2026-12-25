@@ -1,10 +1,16 @@
-use core::fmt::{Debug, Display};
+use core::any::{Any, TypeId};
+use core::fmt::Debug;
 use core::future::ready;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use futures::future::OptionFuture;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
+use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -13,7 +19,13 @@ use crate::provider::{Looks, Operation, Progress, Provider, Replay, Submission};
 use crate::resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded};
 use crate::survey::Records;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const CONCURRENT_READS: usize = 16;
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [RESOURCES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
@@ -47,6 +59,21 @@ pub trait Resource: Debug + Send + Sync + Sized + 'static {
     fn removal(_: &Observation<Self>) -> Standing { Standing::Differs }
 }
 
+// --- [ACCOUNTS]
+
+type Slot = Arc<dyn Any + Send + Sync>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Cache(Arc<Mutex<BTreeMap<(TypeId, String), Slot>>>);
+
+impl Cache {
+    pub async fn get<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
+    where T: Clone + Send + Sync + 'static {
+        let slot = Arc::clone(self.0.lock().entry((TypeId::of::<T>(), key.to_owned())).or_insert_with(|| Arc::<OnceCell<T>>::default()));
+        slot.downcast::<OnceCell<T>>().unwrap_or_default().get_or_try_init(|| load()).await.cloned()
+    }
+}
+
 #[async_trait]
 pub trait Scope: Debug + Send + Sync {
     fn provider(&self) -> Provider;
@@ -61,8 +88,8 @@ pub trait Scope: Debug + Send + Sync {
 
     async fn verify_account(&self, subject: &str, account: Option<&str>) -> Result<(), ProviderError> {
         let Some(account) = account else { return Ok(()) };
-        let unknown = || Refusal::Invalid("the login in use is not known to reach that account, and what it does not find can still exist there");
-        self.reaches(account).await?.ok_or_else(|| self.provider().refuse(format_args!("{subject} of account {account}"), unknown()))
+        let unknown = "the login in use is not known to reach that account, and what it does not find can still exist there";
+        self.reaches(account).await?.ok_or_else(|| self.provider().refuse(format_args!("{subject} of account {account}"), unknown))
     }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
@@ -78,6 +105,8 @@ pub trait Scope: Debug + Send + Sync {
         }
     }
 }
+
+// --- [SUPPLIERS]
 
 #[async_trait]
 pub trait Supplier<T: Resource>: Scope {
@@ -103,17 +132,14 @@ pub trait Supplier<T: Resource>: Scope {
 impl<T: Resource> dyn Supplier<T> + '_ {
     pub fn discover(&self) -> Discovery<'_, T> { self.list().try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).map_ok(Observation::without_released_mark).boxed() }
 
-    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let owner = if let Lookup::Owner(owner) = lookup { Some(owner) } else { None };
-        self.placed(lookup, owner, self.find(lookup).await?)
-    }
+    pub async fn read(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> { self.placed(lookup, self.find(lookup).await?) }
 
-    pub async fn made(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { self.placed(owner, Some(owner), self.recover(request, owner).await?) }
+    pub async fn made(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { self.placed(Lookup::Owner(owner), self.recover(request, owner).await?) }
 
-    fn placed(&self, subject: impl Display, owner: Option<Uuid>, found: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
-        match &found {
-            Some(held) if owner.is_some_and(|owner| !held.is_owned_by(owner)) => Err(self.provider().refuse(subject, Refusal::Foreign)),
-            Some(held) if !self.location().contains(self.provider(), &held.location) => Err(self.provider().refuse(subject, "it is outside the selected region or zone")),
+    fn placed(&self, lookup: Lookup<'_>, found: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
+        match (&found, lookup) {
+            (Some(held), Lookup::Owner(owner)) if !held.is_owned_by(owner) => Err(self.provider().refuse(lookup, Refusal::Foreign)),
+            (Some(held), _) if !self.location().contains(self.provider(), &held.location) => Err(self.provider().refuse(lookup, "it is outside the selected region or zone")),
             _ => Ok(found.map(Observation::without_released_mark)),
         }
     }
@@ -123,13 +149,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     pub async fn require(&self, held: &Recorded) -> Result<Observation<T>, ProviderError> { self.recorded(held).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent)) }
 
     #[must_use]
-    pub fn owns(&self, found: &Observation<T>, owner: Option<Uuid>) -> bool {
-        match (&found.owner, owner) {
-            (_, None) => true,
-            (Some(mark), Some(owner)) => *mark == Owner::Request(owner),
-            (None, Some(_)) => !self.marks(),
-        }
-    }
+    pub fn owns(&self, found: &Observation<T>, owner: Option<Uuid>) -> bool { owner.is_none_or(|owner| found.is_owned_by(owner) || found.owner.is_none() && !self.marks()) }
 
     pub async fn adopt(&self, held: &Recorded, lost: Option<Uuid>) -> Result<Submission, ProviderError> {
         let owner = self.owner(held)?;
@@ -183,4 +203,92 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     }
 
     fn owner(&self, held: &Recorded) -> Result<Uuid, ProviderError> { held.owner.ok_or_else(|| self.provider().refuse(&held.identity.id, "changing it needs its recorded owner")) }
+}
+
+// --- [KINDS]
+
+#[async_trait]
+pub trait Natives<Native: Send>: Scope {
+    type Endpoint: Copy + Send + Sync + 'static;
+
+    fn rows(&self, endpoint: Self::Endpoint, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Native, ProviderError>>;
+
+    async fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> Result<Option<Native>, ProviderError>;
+
+    fn id(&self, _: Self::Endpoint, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    async fn tag<T: Sync>(&self, _: Self::Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unmarkable(&found.identity.id)) }
+
+    async fn erase<T: Sync>(&self, endpoint: Self::Endpoint, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError>;
+}
+
+#[async_trait]
+pub trait Kind<Account>: Resource
+where Account: Natives<Self::Native>
+{
+    type Native: Send + 'static;
+
+    const ENDPOINT: <Account as Natives<Self::Native>>::Endpoint;
+    const REPLAY: Replay = Replay::Name;
+    const MARKS: bool = true;
+
+    fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> { account.rows(Self::ENDPOINT, lookup) }
+
+    async fn fetch(account: &Account, id: &str) -> Result<Option<Self::Native>, ProviderError> { account.fetch(Self::ENDPOINT, id).await }
+
+    async fn observe(account: &Account, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
+
+    fn discover<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
+        Self::rows(account, lookup).map(async |native| Self::observe(account, native?).await).buffered(CONCURRENT_READS).boxed()
+    }
+
+    fn id(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { account.id(Self::ENDPOINT, owner) }
+
+    async fn recover(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let id = Self::id(account, request, owner)?;
+        account.find(id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id)).await
+    }
+
+    async fn create(account: &Account, _: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Err(account.provider().uncreatable(owner)) }
+
+    async fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { account.tag(Self::ENDPOINT, found, owner).await }
+
+    async fn apply(account: &Account, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(account.provider().unchangeable(&found.identity.id)) }
+
+    async fn check_removal(_: &Account, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+
+    async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> { account.erase(Self::ENDPOINT, found, request).await }
+}
+
+#[async_trait]
+impl<Account, T> Supplier<T> for Account
+where
+    Account: Natives<T::Native>,
+    T: Kind<Account>,
+{
+    fn list(&self) -> Discovery<'_, T> { T::discover(self, None) }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => OptionFuture::from(T::fetch(self, id).await?.map(|native| T::observe(self, native))).await.transpose(),
+            Lookup::Owner(_) => lookup.select(self.provider(), T::discover(self, Some(lookup))).await,
+        }
+    }
+
+    async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::recover(self, request, owner).await }
+
+    fn replay(&self) -> Replay { T::REPLAY }
+
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { T::create(self, request, owner).await }
+
+    fn marks(&self) -> bool { T::MARKS }
+
+    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { T::mark(self, found, owner).await }
+
+    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> { T::apply(self, found, change, request).await }
+
+    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        T::check_removal(self, found).await?;
+        T::delete(self, found, request).await
+    }
 }

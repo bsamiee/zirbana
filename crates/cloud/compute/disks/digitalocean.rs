@@ -10,7 +10,8 @@ use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes};
+use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_stopped};
+use crate::machines::Machine;
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,25 +28,25 @@ struct Volume {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct Taken {
+struct Taken {
     id: String,
     name: String,
     resource_id: Option<String>,
     resource_type: String,
-    pub(crate) created_at: Option<Timestamp>,
+    created_at: Option<Timestamp>,
     regions: Option<Vec<String>>,
-    pub(crate) min_disk_size: Option<u64>,
+    min_disk_size: Option<u64>,
     tags: Option<Vec<String>>,
 }
 
 impl Taken {
-    pub(crate) fn observe<T>(self, team: &Team, (source, kind): (&str, &str), describe: impl FnOnce(&Self) -> T) -> Result<Observation<T>, ProviderError> {
-        (self.resource_type == source).ok_or_else(|| PROVIDER.refuse(&self.id, Refusal::Unsupported("it is of another kind")))?;
-        let observed = describe(&self);
-        let owner = marked(self.tags.iter().flatten()).or_else(|| Owner::named(kind, &self.name));
-        let regions = self.regions.unwrap_or_default();
-        let selected = team.location.region.as_ref().filter(|region| regions.contains(region)).or(regions.first()).cloned();
-        Ok(Observation { name: Some(self.name), location: Location { region: selected, zone: None }, ..Observation::new(self.id.clone(), self.id, owner, true, observed) })
+    fn observe(team: &Team, native: Value, (source, kind): (&str, &str)) -> Result<Observation<Self>, ProviderError> {
+        let taken = PROVIDER.decode::<Self>(native)?;
+        (taken.resource_type == source).ok_or_else(|| PROVIDER.refuse(&taken.id, Refusal::Unsupported("it is of another kind")))?;
+        let owner = marked(taken.tags.iter().flatten()).or_else(|| Owner::named(kind, &taken.name));
+        let regions = || taken.regions.iter().flatten();
+        let region = regions().find(|region| team.location.region.as_ref() == Some(*region)).or_else(|| regions().next()).cloned();
+        Ok(Observation { name: Some(taken.name.clone()), location: Location { region, zone: None }, ..Observation::new(taken.id.clone(), taken.id.clone(), owner, true, taken) })
     }
 }
 
@@ -59,8 +60,8 @@ impl Kind<Team> for Disk {
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let volume = PROVIDER.decode::<Volume>(native)?;
-        let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
-        let kind = volume.performance_class.map(|name| DiskKind { name, iops: None, throughput: None });
+        let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), .. }).collect();
+        let kind = volume.performance_class.map(|name| DiskKind { name, .. });
         let owner = marked(volume.tags.iter().flatten()).or_else(|| Owner::named("volume", &volume.name));
         let observed = Self { bytes: bytes(Some(volume.size_gigabytes)), kind, attached };
         let location = Location { region: Some(volume.region.slug), zone: None };
@@ -111,11 +112,30 @@ impl Kind<Team> for Snapshot {
     const REPLAY: Replay = Replay::Mark;
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
-        let describe = |taken: &Taken| Self { bytes: bytes(taken.min_disk_size), source: taken.resource_id.clone(), created_at: taken.created_at };
-        PROVIDER.decode::<Taken>(native)?.observe(team, ("volume", "volume"), describe)
+        Ok(Taken::observe(team, native, ("volume", "volume"))?.map(|taken| Self { bytes: bytes(taken.min_disk_size), source: taken.resource_id, created_at: taken.created_at }))
     }
 
     async fn create(team: &Team, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         team.post(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
+    }
+}
+
+// --- [IMAGES]
+
+#[async_trait]
+impl Kind<Team> for Image {
+    type Native = Value;
+
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "droplet")])], tagged_as: Some("image") };
+    const REPLAY: Replay = Replay::Mark;
+
+    async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
+        Ok(Taken::observe(team, native, ("droplet", "image"))?.map(|taken| Self { architecture: None, minimum_disk_bytes: bytes(taken.min_disk_size), created_at: taken.created_at }))
+    }
+
+    async fn create(team: &Team, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
+        check_stopped(machine, PROVIDER)?;
+        let started = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
+        Ok(Submission { id: None, operation: Some(started) })
     }
 }

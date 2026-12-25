@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::net::IpAddr;
 use std::collections::BTreeMap;
 
@@ -5,25 +6,20 @@ use async_trait::async_trait;
 use bytesize::ByteSize;
 use futures::future::{OptionFuture, join};
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Project, Row};
-use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request, Size};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size};
 use crate::disks::check_exclusive;
+use crate::disks::incus::launch_source;
 use crate::hardware::{Hardware, architecture};
-use crate::images::incus::launch_source;
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod snapshots;
-
-pub use snapshots::{InstanceSnapshot, Restore, SnapshotRequest};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -115,6 +111,12 @@ struct InterfaceAddress {
 }
 
 #[derive(Deserialize)]
+struct Profile {
+    name: String,
+    devices: Option<Devices>,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct Task {
     id: String,
     class: String,
@@ -122,7 +124,54 @@ pub(crate) struct Task {
     pub(crate) resources: Option<BTreeMap<String, Vec<String>>>,
 }
 
-// --- [MACHINES]
+// --- [SNAPSHOTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstanceSnapshot {
+    pub instance: String,
+    pub instance_owner: Option<Owner>,
+    pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
+    pub stateful: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotRequest<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub stateful: bool,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Restore {
+    Disk,
+    Instance,
+    Running,
+}
+
+impl Resource for InstanceSnapshot {
+    type Request<'input> = SnapshotRequest<'input>;
+    type Change<'input> = Restore;
+
+    fn compare(found: &Observation<Self>, change: &Restore, _: Provider) -> Standing {
+        match change {
+            Restore::Running if !found.observed.stateful => Standing::Refused(Refusal::Unsupported("the snapshot lacks the requested runtime state")),
+            Restore::Disk | Restore::Instance | Restore::Running => Standing::Differs,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Taken {
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    #[serde(default)]
+    stateful: bool,
+    config: Option<Properties>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Kind<Project> for Machine {
@@ -167,7 +216,7 @@ impl Kind<Project> for Machine {
             interfaces: of_kind("nic").map(|(label, _)| NetworkInterface { id: label.clone(), primary: false }).collect(),
             public,
             private,
-            removal: Removal::Stopped,
+            ..
         };
         let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
         let owner = marked(instance.settings.config.as_ref());
@@ -182,11 +231,12 @@ impl Kind<Project> for Machine {
         let network = request.joins(PROVIDER, launch.network.as_deref(), |network| &network.network)?;
         let limits = limits(request.size)?;
         let body = async {
-            let (launched, held) = join(launch_source(project, &launch.image, launch.remote.as_ref()), profile_devices(project)).await;
+            let held = project.client.read::<Vec<Profile>>(&["profiles"], &[("recursion", "1")]);
+            let (launched, held) = join(launch_source(project, &launch.image, launch.remote.as_ref()), held).await;
             let ((source, stated), held) = (launched?, held?);
             let profiles = launch.profiles.clone().or(stated).unwrap_or_else(|| vec!["default".to_owned()]);
-            let devices = profiles.iter().map(|name| held.get(name).cloned().ok_or_else(|| PROVIDER.refuse(name, "the project has no such profile")));
-            let inherited = devices.flatten_ok().collect::<Result<Devices, _>>()?;
+            let devices = profiles.iter().map(|name| held.iter().find(|profile| profile.name == *name).ok_or_else(|| PROVIDER.refuse(name, "the project has no such profile")));
+            let inherited = devices.map_ok(|profile| profile.devices.clone().unwrap_or_default()).flatten_ok().collect::<Result<Devices, _>>()?;
             let identity = [(mark_key(), owner.to_string()), ("cloud-init.user-data".to_owned(), request.user_data(&launch.user))];
             Ok::<_, ProviderError>(json!({
                 "name": Owner::name("vm", owner),
@@ -203,11 +253,7 @@ impl Kind<Project> for Machine {
     }
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        edit(project, found, |instance| {
-            instance.settings.config.get_or_insert_default().insert(mark_key(), owner.to_string());
-            Ok(())
-        })
-        .await
+        edit(project, found, |instance| Ok(instance.settings.config.get_or_insert_default().insert(mark_key(), owner.to_string()))).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -223,12 +269,7 @@ impl Kind<Project> for Machine {
                 }?;
                 project.client.submit(Method::PUT, &["instances", id, "state"], None, Some(json!({ "action": action, "force": force }))).await
             }
-            Change::Resize(size) =>
-                edit(project, found, |instance| {
-                    instance.settings.config.get_or_insert_default().extend(limits(size)?);
-                    Ok(())
-                })
-                .await,
+            Change::Resize(size) => edit(project, found, |instance| limits(size).map(|limits| instance.settings.config.get_or_insert_default().extend(limits))).await,
             Change::Retain(disposition) => {
                 check_exclusive(project, found, Some(*disposition)).await?;
                 edit(project, found, |instance| {
@@ -270,14 +311,8 @@ async fn underway(project: &Project, id: &str) -> Result<Option<Operation>, Prov
 }
 
 pub(crate) async fn tasks(project: &Project) -> Result<impl Iterator<Item = Task> + use<>, ProviderError> {
-    #[derive(Deserialize)]
-    struct Operations {
-        #[serde(default)]
-        running: Vec<Task>,
-    }
-
-    let Operations { running } = project.client.read(&["operations"], &[("recursion", "1")]).await?;
-    Ok(running.into_iter().filter(|task| task.class == "task"))
+    let mut by_status = project.client.read::<BTreeMap<String, Vec<Task>>>(&["operations"], &[("recursion", "1")]).await?;
+    Ok(by_status.remove("running").into_iter().flatten().filter(|task| task.class == "task"))
 }
 
 pub async fn rebuild(project: &Project, machine: &Observation<Machine>, image: &str, remote: Option<&Url>) -> Result<Option<Operation>, ProviderError> {
@@ -286,12 +321,66 @@ pub async fn rebuild(project: &Project, machine: &Observation<Machine>, image: &
     project.client.submit(Method::POST, &["instances", &machine.identity.id, "rebuild"], None, Some(json!({ "source": source }))).await
 }
 
-pub(crate) async fn edit(project: &Project, machine: &Observation<Machine>, change: impl FnOnce(&mut Instance) -> Result<(), ProviderError>) -> Result<Option<Operation>, ProviderError> {
+pub(crate) async fn edit<Changed>(project: &Project, machine: &Observation<Machine>, change: impl FnOnce(&mut Instance) -> Result<Changed, ProviderError>) -> Result<Option<Operation>, ProviderError> {
     let (mut instance, etag) = project.unchanged(machine, Instance::immutable).await?;
     let held = instance.settings.clone();
     change(&mut instance)?;
     if instance.settings == held { Ok(None) } else { project.client.submit(Method::PUT, &["instances", &machine.identity.id], Some(etag), Some(json!(instance.settings))).await }
 }
+
+// --- [SNAPSHOTS]
+
+#[async_trait]
+impl Kind<Project> for InstanceSnapshot {
+    type Native = Row;
+
+    const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
+    const MARKS: bool = false;
+
+    fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Row, ProviderError>> {
+        let answered = |holder: Row| ready(holder.native.pointer("/config/volatile.uuid").is_some().ok_or_else(|| ProviderError::incomplete(PROVIDER, &holder.id)).map(|()| holder));
+        snapshots(<Machine as Kind<Project>>::rows(project, None).and_then(answered).boxed())
+    }
+
+    fn id(_: &Project, request: &SnapshotRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(place(request, owner))) }
+
+    async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
+        let taken = PROVIDER.decode::<Taken>(native)?;
+        let (instance, name) = id.split_once('/').unwrap_or_default();
+        let immutable = format!("{id}@{}", taken.created_at);
+        let expires_at = taken.expires_at.filter(|at| *at > Timestamp::UNIX_EPOCH);
+        let observed = Self { instance: instance.to_owned(), instance_owner: marked(taken.config.as_ref()), created_at: taken.created_at, expires_at, stateful: taken.stateful };
+        Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) })
+    }
+
+    async fn recover(project: &Project, request: &SnapshotRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { finished(project, &place(request, owner)).await }
+
+    async fn create(project: &Project, request: SnapshotRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let id = &request.machine.identity.id;
+        request.expires_at.is_none_or(|at| at > Timestamp::now()).ok_or_else(|| PROVIDER.refuse(id, "its snapshot would expire before it is taken"))?;
+        let body = async {
+            let (held, _) = project.unchanged(request.machine, Instance::immutable).await?;
+            let holds_state = held.power() == PowerState::Running && held.expanded_config.as_ref().is_some_and(|config| is_on(config, "migration.stateful"));
+            (!request.stateful || holds_state)
+                .ok_or_else(|| PROVIDER.refuse(id, Refusal::State("a stateful snapshot needs a running instance with `migration.stateful`, which is set while it is stopped")))?;
+            Ok::<_, ProviderError>(json!({ "name": Owner::name("snapshot", owner), "stateful": request.stateful, "expires_at": request.expires_at }))
+        };
+        order::<Self>(project, place(&request, owner), body).await
+    }
+
+    async fn apply(project: &Project, found: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (id, instance) = (&found.identity.id, &found.observed.instance);
+        let path = ["instances", instance];
+        let (held, etag) = project.client.versioned::<Instance>(&path, &[]).await?.ok_or_else(|| PROVIDER.refuse(instance, Refusal::Absent))?;
+        (held.power() == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(instance, Refusal::State("restoring a snapshot requires a stopped instance")))?;
+        (*change == Restore::Disk || marked(held.settings.config.as_ref()) == found.observed.instance_owner)
+            .ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its configuration names an earlier owner of the instance. Restore the disk alone")))?;
+        let etag = etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, instance))?;
+        project.client.submit(Method::PUT, &path, Some(etag), Some(json!({ "restore": id, "disk_only": *change == Restore::Disk, "stateful": *change == Restore::Running }))).await
+    }
+}
+
+fn place(request: &SnapshotRequest<'_>, owner: Uuid) -> String { format!("{}/{}", request.machine.identity.id, Owner::name("snapshot", owner)) }
 
 // --- [PROPERTIES]
 
@@ -316,17 +405,6 @@ fn vcpus(limit: &str) -> Option<u32> {
 }
 
 // --- [DEVICES]
-
-async fn profile_devices(project: &Project) -> Result<BTreeMap<String, Devices>, ProviderError> {
-    #[derive(Deserialize)]
-    struct Profile {
-        name: String,
-        devices: Option<Devices>,
-    }
-
-    let profiles = project.client.read::<Vec<Profile>>(&["profiles"], &[("recursion", "1")]).await?;
-    Ok(profiles.into_iter().map(|profile| (profile.name, profile.devices.unwrap_or_default())).collect())
-}
 
 fn launch_devices(inherited: &Devices, pool: Option<&str>, network: Option<&str>, request: &Request<'_>, owner: Uuid) -> Result<Devices, ProviderError> {
     let held = inherited.iter().find(|(_, device)| field(device, "type") == Some("disk") && field(device, "path") == Some("/"));

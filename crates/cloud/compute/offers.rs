@@ -1,6 +1,8 @@
 use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeSet;
+#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
@@ -79,25 +81,15 @@ impl Offer {
 
 impl fmt::Display for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}, {}", self.name, self.hardware)?;
-        if self.free_tier_eligible == Some(true) {
-            formatter.write_str(", eligible SKU for the free tier")?;
-        }
-        self.host_resources.iter().try_for_each(|host| write!(formatter, ", {host}"))?;
-        self.notes.iter().try_for_each(|note| write!(formatter, ", note: {note}"))?;
-        match self.storage {
-            Some(storage) => write!(formatter, ", {storage}"),
-            None => formatter.write_str(", storage unreported"),
-        }?;
-        if self.locations.is_empty() {
-            formatter.write_str(", no locations reported")?;
-        }
-        self.locations.iter().try_for_each(|Location { kind, id, availability }| write!(formatter, ", {kind}{id} {availability}"))?;
-        if self.prices.is_empty() {
-            formatter.write_str(", pricing unreported")?;
-        }
-        self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
-        self.price_warnings.iter().try_for_each(|reason| write!(formatter, ", pricing: {reason}"))
+        let unreported = |is_missing: bool, subject: &str| is_missing.then(|| subject.to_owned());
+        let parts = [self.name.clone(), self.hardware.to_string()].into_iter();
+        let parts = parts.chain((self.free_tier_eligible == Some(true)).then(|| "eligible SKU for the free tier".to_owned())).chain(self.host_resources.iter().map(ToString::to_string));
+        let parts = parts.chain(self.notes.iter().map(|note| format!("note: {note}")));
+        let parts = parts.chain(self.storage.iter().map(ToString::to_string)).chain(unreported(self.storage.is_none(), "storage unreported"));
+        let parts = parts.chain(self.locations.iter().map(|Location { kind, id, availability }| format!("{kind}{id} {availability}")));
+        let parts = parts.chain(unreported(self.locations.is_empty(), "no locations reported"));
+        let parts = parts.chain(self.prices.iter().map(ToString::to_string)).chain(unreported(self.prices.is_empty(), "pricing unreported"));
+        write!(formatter, "{}", parts.chain(self.price_warnings.iter().map(|reason| format!("pricing: {reason}"))).format(", "))
     }
 }
 
@@ -160,3 +152,8 @@ pub struct HostResources {
     pub used_memory_bytes: u64,
     pub observed: Timestamp,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
+fn notes<'error>(failures: impl IntoIterator<Item = Option<&'error ProviderError>>) -> Vec<String> { failures.into_iter().flatten().map(|error| Report::new(error).to_string()).collect() }

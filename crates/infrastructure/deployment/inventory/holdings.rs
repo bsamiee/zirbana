@@ -249,8 +249,8 @@ impl<'plan> Surveying<'plan> {
         let declared = Declared {
             machines: adopted(Kind::Machine).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
             disks: adopted(Kind::Disk).collect(),
-            snapshots: adopted(Kind::Snapshot).map(|(placed, _)| placed.id).collect(),
-            images: adopted(Kind::Image).map(|(placed, _)| placed.id).collect(),
+            snapshots: adopted(Kind::Snapshot).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
+            images: adopted(Kind::Image).map(|(placed, _)| Declaration { id: placed.id, changes: Vec::new() }).collect(),
             addresses: adopted(Kind::Address).map(|(placed, _)| placed).collect(),
         };
         let stock = account.stock();

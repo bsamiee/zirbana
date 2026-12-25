@@ -21,7 +21,7 @@ use zirbana_accounts::azure::{
 };
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
 
-use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Removal, Request};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Removal, Request};
 use crate::addresses::azure::PublicIp;
 use crate::disks::{Disk, DiskKind, check_exclusive, launched};
 use crate::hardware::Hardware;
@@ -48,15 +48,6 @@ pub enum Security {
     TrustedLaunch { secure_boot: bool },
 }
 
-impl Security {
-    fn profile(self) -> Value {
-        match self {
-            Self::Standard => json!({ "securityType": "Standard" }),
-            Self::TrustedLaunch { secure_boot } => json!({ "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": secure_boot, "vTpmEnabled": true } }),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Image {
     Id(String),
@@ -64,20 +55,6 @@ pub enum Image {
 }
 
 impl Image {
-    fn reference(&self) -> Value {
-        match self {
-            Self::Id(id) => {
-                let field = match id.split('/').nth(1).unwrap_or_default().to_ascii_lowercase().as_str() {
-                    "communitygalleries" => "communityGalleryImageId",
-                    "sharedgalleries" => "sharedGalleryImageId",
-                    _ => "id",
-                };
-                json!({ (field): id })
-            }
-            Self::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
-        }
-    }
-
     async fn plan(&self, subscription: &Subscription) -> Result<Option<Value>, ProviderError> {
         let client = &subscription.client;
         let source = match self {
@@ -123,16 +100,21 @@ pub(crate) struct VirtualMachine {
 }
 
 impl VirtualMachine {
-    pub(crate) fn disks(&self) -> impl Iterator<Item = MachineDisk> { iter::once(&self.storage_profile.os_disk).chain(&self.storage_profile.data_disks).map(MachineDisk::from) }
+    pub(crate) fn disks(&self) -> impl Iterator<Item = MachineDisk> {
+        iter::once(&self.storage_profile.os_disk).chain(&self.storage_profile.data_disks).map(|disk| {
+            let is_ephemeral = disk.diff_disk_settings.is_some();
+            MachineDisk {
+                id: disk.managed_disk.as_ref().filter(|_| !is_ephemeral).and_then(|managed| managed.id.clone()),
+                interface: disk.lun.map(|lun| lun.to_string()),
+                retention: if is_ephemeral || disk.delete_option == Some(DeleteOption::Delete) { DiskRetention::Delete } else { DiskRetention::Retain },
+                boot: disk.lun.is_none(),
+            }
+        })
+    }
 
     fn interfaces(&self) -> Vec<super::NetworkInterface> {
         let is_primary = |held: &Resource<InterfaceSettings>| held.properties.as_ref().is_some_and(|settings| settings.primary == Some(true));
         self.network_profile.network_interfaces.iter().filter_map(|held| Some(super::NetworkInterface { id: held.id.clone()?, primary: is_primary(held) })).collect()
-    }
-
-    fn deletes(&self, interface: &str) -> bool {
-        let mut deleted = self.network_profile.network_interfaces.iter().filter(|held| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete)));
-        deleted.any(|held| held.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(interface)))
     }
 }
 
@@ -154,13 +136,6 @@ struct StorageProfile {
     rest: Map<String, Value>,
 }
 
-impl StorageProfile {
-    fn retained(self, disposition: DiskDisposition) -> Self {
-        let kept = |disk: AttachedDisk, retention| AttachedDisk { delete_option: Some(if retention == DiskRetention::Delete { DeleteOption::Delete } else { DeleteOption::Detach }), ..disk };
-        Self { os_disk: kept(self.os_disk, disposition.boot), data_disks: self.data_disks.into_iter().map(|disk| kept(disk, disposition.data)).collect(), rest: self.rest }
-    }
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AttachedDisk {
@@ -170,18 +145,6 @@ struct AttachedDisk {
     diff_disk_settings: Option<Value>,
     #[serde(flatten)]
     rest: Map<String, Value>,
-}
-
-impl From<&AttachedDisk> for MachineDisk {
-    fn from(disk: &AttachedDisk) -> Self {
-        let is_ephemeral = disk.diff_disk_settings.is_some();
-        Self {
-            id: disk.managed_disk.as_ref().filter(|_| !is_ephemeral).and_then(|managed| managed.id.clone()),
-            interface: disk.lun.map(|lun| lun.to_string()),
-            retention: if is_ephemeral || disk.delete_option == Some(DeleteOption::Delete) { DiskRetention::Delete } else { DiskRetention::Retain },
-            boot: disk.lun.is_none(),
-        }
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -198,11 +161,6 @@ impl InstanceView {
     fn power(&self) -> &str {
         let reported = self.statuses.iter().find_map(|status| status.code.strip_prefix("PowerState/")).unwrap_or_default();
         if self.has("HibernationState/Hibernated") { "hibernated" } else { reported }
-    }
-
-    fn failure(&self) -> Option<&str> {
-        let mut failed = self.statuses.iter().filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message.as_deref());
-        failed.find(|message| !message.is_empty())
     }
 }
 
@@ -271,14 +229,27 @@ impl Kind<Subscription> for Machine {
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
         let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, removal };
         let found = native.observe(vm_id, provisioning_state.as_ref(), observed)?;
-        let failure = found.failure.map(|ended| view.failure().map_or(ended, str::to_owned));
+        let mut reasons = view.statuses.into_iter().filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message);
+        let failure = found.failure.map(|ended| reasons.find(|reason| !reason.is_empty()).unwrap_or(ended));
         Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
-        let has_rates = request.boot.kind.is_some_and(DiskKind::has_rates);
-        (!has_rates).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out")))?;
+        (!request.boot.kind.is_some_and(DiskKind::has_rates))
+            .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out")))?;
+        let image = match &launch.image {
+            Image::Id(id) => match id.split('/').nth(1).unwrap_or_default().to_ascii_lowercase().as_str() {
+                "communitygalleries" => json!({ "communityGalleryImageId": id }),
+                "sharedgalleries" => json!({ "sharedGalleryImageId": id }),
+                _ => json!({ "id": id }),
+            },
+            Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
+        };
+        let security = launch.security.map(|security| match security {
+            Security::Standard => json!({ "securityType": "Standard" }),
+            Security::TrustedLaunch { secure_boot } => json!({ "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": secure_boot, "vTpmEnabled": true } }),
+        });
         let (network, plan) = join(network(subscription, launch, &request, owner), launch.image.plan(subscription)).await;
         let body = json!({
             "tags": { (Owner::KEY): owner, "Name": request.name },
@@ -287,9 +258,9 @@ impl Kind<Subscription> for Machine {
             "properties": {
                 "hardwareProfile": { "vmSize": request.size.name(PROVIDER)? },
                 "networkProfile": network?,
-                "securityProfile": launch.security.map(Security::profile),
+                "securityProfile": security,
                 "storageProfile": {
-                    "imageReference": launch.image.reference(),
+                    "imageReference": image,
                     "osDisk": {
                         "name": Owner::name("boot", owner),
                         "createOption": "FromImage",
@@ -314,7 +285,7 @@ impl Kind<Subscription> for Machine {
 
     async fn mark(subscription: &Subscription, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (disks, connected) = join(launched(subscription, found), connected(subscription, found)).await;
-        let connected = connected?.into_iter().filter(|part| part.mark.is_some() && part.mark == found.owner).map(|part| (part.kind, part.id));
+        let connected = connected?.into_iter().filter(|part| found.owner.as_ref() == Some(&part.mark)).map(|part| (part.kind, part.id));
         let parts = disks?.into_iter().map(|disk| (<Disk as Kind<Subscription>>::ENDPOINT, disk.identity.id)).chain(connected);
         for (place, (kind, id)) in parts.chain([(<Self as Kind<Subscription>>::ENDPOINT, found.identity.id.clone())]).enumerate() {
             let marked = subscription.client.tag(&subscription.url(kind, &id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await;
@@ -342,23 +313,25 @@ impl Kind<Subscription> for Machine {
             }
             Change::Resize(size) => subscription.patch(found, request, json!({ "properties": { "hardwareProfile": { "vmSize": size.name(PROVIDER)? } } })).await,
             Change::Retain(disposition) => {
-                let (machine, exclusive) = join(find(subscription, id), check_exclusive(subscription, found, Some(*disposition))).await;
+                let (machine, exclusive) = join(find::<VirtualMachine>(subscription, VIRTUAL_MACHINES, id), check_exclusive(subscription, found, Some(*disposition))).await;
                 exclusive?;
-                let storage = machine?.storage_profile.retained(*disposition);
+                let mut storage = machine?.storage_profile;
+                let kept = |retention| Some(if retention == DiskRetention::Delete { DeleteOption::Delete } else { DeleteOption::Detach });
+                storage.os_disk.delete_option = kept(disposition.boot);
+                storage.data_disks.iter_mut().for_each(|disk| disk.delete_option = kept(disposition.data));
                 subscription.patch(found, request, json!({ "properties": { "storageProfile": storage } })).await
             }
         }
     }
 
     async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let attached = async {
-            let foreign = connected(subscription, found).await?.into_iter().filter(|part| part.mark.is_some() && part.mark != found.owner).collect::<Vec<_>>();
-            let machine = OptionFuture::from((!foreign.is_empty()).then(|| find(subscription, &found.identity.id))).await.transpose()?;
-            let lost = foreign.into_iter().find(|part| machine.as_ref().is_some_and(|machine| machine.deletes(&part.card)));
-            lost.map_or(Ok(()), |part| Err(PROVIDER.refuse(part.id, Refusal::Foreign)))
-        };
-        let (exclusive, attached) = join(check_exclusive(subscription, found, None), attached).await;
-        exclusive.and(attached)
+        let machine = find::<VirtualMachine>(subscription, VIRTUAL_MACHINES, &found.identity.id);
+        let (exclusive, connected, machine) = join3(check_exclusive(subscription, found, None), connected(subscription, found), machine).await;
+        let (connected, NetworkProfile { network_interfaces }) = (exclusive.and(connected)?, machine?.network_profile);
+        let is_deleted = |held: &Resource<InterfaceSettings>| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete));
+        let deleted = network_interfaces.iter().filter(|held| is_deleted(held)).filter_map(|held| held.id.as_deref()).collect::<Vec<_>>();
+        let lost = connected.into_iter().find(|part| found.owner.as_ref() != Some(&part.mark) && deleted.iter().any(|id| is_same(PROVIDER, id, &part.card)));
+        lost.map_or(Ok(()), |part| Err(PROVIDER.refuse(part.id, Refusal::Foreign)))
     }
 }
 
@@ -375,8 +348,8 @@ fn queried<'text>(mut url: Url, query: impl IntoIterator<Item = (&'text str, &'t
     url
 }
 
-async fn find(subscription: &Subscription, id: &str) -> Result<VirtualMachine, ProviderError> {
-    let found = subscription.client.find::<Resource<VirtualMachine>>(&subscription.url(VIRTUAL_MACHINES, id)?).await?;
+async fn find<P: DeserializeOwned>(subscription: &Subscription, kind: ResourceType, id: &str) -> Result<P, ProviderError> {
+    let found = subscription.client.find::<Resource<P>>(&subscription.url(kind, id)?).await?;
     found.and_then(|native| native.properties).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
 }
 
@@ -422,15 +395,16 @@ struct Connected {
     card: String,
     kind: ResourceType,
     id: String,
-    mark: Option<Owner>,
+    mark: Owner,
 }
 
 async fn connected(subscription: &Subscription, machine: &Observation<Machine>) -> Result<Vec<Connected>, ProviderError> {
     let cards = cards(subscription, machine.observed.interfaces.iter().map(|held| held.id.as_str()).collect()).await?;
     let parts = cards.iter().flat_map(|(id, card)| {
         let deleted = configurations(card).filter_map(|part| public(part).transpose()).filter_ok(|address| address.properties.as_ref().is_some_and(PublicIp::is_deleted));
-        let addresses = deleted.map(|address| address.and_then(|address| Ok(Connected { card: id.clone(), kind: PUBLIC_ADDRESSES, id: address.path()?.to_owned(), mark: address.owner() })));
-        iter::once(Ok(Connected { card: id.clone(), kind: NETWORK_INTERFACES, id: id.clone(), mark: card.owner() })).chain(addresses)
+        let addresses = deleted.map(|address| address.and_then(|address| Ok((PUBLIC_ADDRESSES, address.path()?.to_owned(), address.owner()))));
+        let marked = iter::once(Ok((NETWORK_INTERFACES, id.clone(), card.owner()))).chain(addresses);
+        marked.filter_map_ok(|(kind, part, mark)| Some(Connected { card: id.clone(), kind, id: part, mark: mark? }))
     });
     parts.collect()
 }
@@ -487,9 +461,8 @@ async fn network(subscription: &Subscription, launch: &Launch, request: &Request
 }
 
 async fn check_interface(subscription: &Subscription, id: &str, wanted: &NetworkAttachment) -> Result<(), ProviderError> {
-    let found = subscription.client.find::<Resource<NetworkInterface>>(&subscription.url(NETWORK_INTERFACES, id)?).await?;
-    let held = found.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-    let is_joined = configurations(&held).filter_map(|part| part.subnet.as_ref()?.id.as_deref()).any(|subnet| is_same(PROVIDER, subnet, &wanted.subnet));
-    let is_usable = is_joined && (!wanted.ip_forwarding || held.properties.is_some_and(|settings| settings.enable_ip_forwarding == Some(true)));
+    let held = find::<NetworkInterface>(subscription, NETWORK_INTERFACES, id).await?;
+    let is_joined = held.ip_configurations.iter().filter_map(|part| part.properties.as_ref()?.subnet.as_ref()?.id.as_deref()).any(|subnet| is_same(PROVIDER, subnet, &wanted.subnet));
+    let is_usable = is_joined && (!wanted.ip_forwarding || held.enable_ip_forwarding == Some(true));
     is_usable.ok_or_else(|| PROVIDER.refuse(id, "the network interface is in another subnet, or forwards no traffic"))
 }

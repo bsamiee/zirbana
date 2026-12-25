@@ -16,7 +16,7 @@ use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::{Limits, Logs, Restart, Scope, Start, Stop};
-use zirbana_service_manager::{Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
+use zirbana_service_manager::{Field, Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
@@ -91,15 +91,15 @@ pub async fn wait_ready(name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), D
 pub(crate) fn refused(failures: NEVec<ServiceError>, prefix: &str, environment: Option<&Name>) -> DeploymentError {
     let translate = |failure: &ServiceError| {
         let ServiceError::Unsupported { service, field, manager, found } = failure else { return None };
-        let at = Site::from(Segment::Daemon(service.strip_prefix(prefix)?.parse().ok()?));
-        let at = match field {
-            zirbana_service_manager::Field::WorkingDirectory => at.key("cwd"),
-            zirbana_service_manager::Field::User => at.key("user"),
-            zirbana_service_manager::Field::Environment => at.key("env"),
-            zirbana_service_manager::Field::After => at.key("after"),
-            zirbana_service_manager::Field::OpenFiles => at.keys(&["limits", "files"]),
+        let field: &[&str] = match field {
+            Field::WorkingDirectory => &["cwd"],
+            Field::User => &["user"],
+            Field::Environment => &["env"],
+            Field::After => &["after"],
+            Field::OpenFiles => &["limits", "files"],
             _ => return None,
         };
+        let at = Site::from(Segment::Daemon(service.strip_prefix(prefix)?.parse().ok()?)).keys(field);
         Some(at.refuse(format!("{manager} cannot honor `{found}`")))
     };
     let refusals = failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec);
@@ -128,21 +128,18 @@ pub fn resolve_programs(
     daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
     found: &BTreeMap<(Scope, String), PathBuf>,
 ) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, NEVec<Refusal>> {
-    let resolve = |daemon: &Daemon<_, Scope>, program: &str| {
-        let answered = found.get(&(daemon.scope, program.to_owned())).ok_or_else(|| format!("no `{program}` is on the search path of its host"))?;
-        let path = answered.to_str().ok_or_else(|| format!("`{}` is not UTF-8 text", answered.display()))?;
-        path.parse::<Program>().map_err(|invalid| invalid.to_string()).and_then(|absolute| absolute.bare().is_none().then_some(absolute.clone()).ok_or_else(|| format!("`{path}` is no path from `/`")))
+    let absolute = |scope: Scope, program: &str| {
+        let path = found.get(&(scope, program.to_owned())).ok_or_else(|| format!("no `{program}` is on the search path of its host"))?;
+        let path = path.to_str().ok_or_else(|| format!("`{}` is not UTF-8 text", path.display()))?;
+        let located = path.parse::<Program>().map_err(|invalid| invalid.to_string())?;
+        Some(located).filter(|located| located.bare().is_none()).ok_or_else(|| format!("`{path}` is no path from `/`"))
     };
-    let (located, refused): (Vec<_>, Vec<_>) = daemons
-        .into_iter()
-        .map(|daemon| match (daemon.command.program.bare(), &daemon.binary) {
-            (Some(program), Binary::Present) => match resolve(&daemon, program) {
-                Ok(absolute) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
-                Err(reason) => Err(Site::from(&daemon.id).key("command").index(0).refuse(reason)),
-            },
-            (..) => Ok(daemon),
-        })
-        .partition_result();
+    let resolved = daemons.into_iter().map(|daemon| {
+        let Some(program) = daemon.command.program.bare().filter(|_| matches!(daemon.binary, Binary::Present)) else { return Ok(daemon) };
+        let program = absolute(daemon.scope, program).map_err(|reason| Site::from(&daemon.id).key("command").index(0).refuse(reason))?;
+        Ok::<_, Refusal>(Daemon { command: CommandLine { program, ..daemon.command }, ..daemon })
+    });
+    let (located, refused): (Vec<_>, Vec<_>) = resolved.partition_result();
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)
 }
 

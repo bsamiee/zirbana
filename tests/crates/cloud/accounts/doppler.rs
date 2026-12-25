@@ -1,11 +1,9 @@
-#![cfg(target_os = "linux")]
-
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use zirbana_accounts::Refusal;
+use zirbana_accounts::doppler::Client;
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
-use zirbana_secret_stores::doppler::Client;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -24,7 +22,7 @@ fn doppler(request: &Request<Bytes>) -> Option<Value> {
 #[case::a_project_the_token_does_not_belong_to("blog", "production", Err(Refusal::Invalid("the token belongs to another config")))]
 fn a_store_answers_for_the_config_that_was_asked(#[case] project: &str, #[case] config: &str, #[case] want: Result<Option<&str>, Refusal>) -> Outcome {
     online(Answers(doppler), async |_| {
-        let read = Client::connect(&"dp.st.production.1".into())?.download(project, config).await;
+        let read = Client::connect("dp.st.production.1")?.download(project, config).await;
         let found = read.map(|secrets| secrets.and_then(|held| held.get("DATABASE_URL").map(SecretString::expose_secret).map(str::to_owned)));
         assert_eq!(found.map_err(|error| error.refusal()), want.map(|held| held.map(str::to_owned)).map_err(Some));
         Ok(())

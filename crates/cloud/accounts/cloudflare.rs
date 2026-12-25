@@ -2,7 +2,7 @@ use core::num::NonZero;
 
 use async_trait::async_trait;
 use derive_more::{Deref, Display, From};
-use futures::{TryStreamExt, stream};
+use futures::TryStreamExt;
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
@@ -55,8 +55,6 @@ impl Client {
             let next = result_info.and_then(|info| info.next(page, rows.len()));
             Ok((rows, Ok(next)))
         })
-        .map_ok(|rows| stream::iter(rows.into_iter().map(Ok)))
-        .try_flatten()
         .try_collect()
         .await
     }

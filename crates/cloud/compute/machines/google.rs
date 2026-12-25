@@ -14,11 +14,11 @@ use google_cloud_oslogin_common::model::SshPublicKey;
 use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, current, last, marks, zone_of};
-use zirbana_accounts::google::{Project, optional};
+use zirbana_accounts::compute_engine::{Native, current, last, marks, zone_of};
+use zirbana_accounts::google::{Mutation, Project, optional};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::google::{performance, placed_id};
 use crate::disks::{Disk, check_exclusive, launched};
 use crate::hardware::Hardware;
@@ -169,7 +169,7 @@ impl Kind<Project> for Machine {
             interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
             public: addresses(public)?,
             private: addresses(private)?,
-            removal: Removal::Stopped,
+            ..
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })
@@ -208,7 +208,7 @@ async fn uses_os_login(project: &Project, instance: Option<&Metadata>) -> Result
     };
     match stated(instance) {
         Some(is_on) => Ok(is_on),
-        None => project.client.cached(&format!("{}/{OS_LOGIN}", project.id), everywhere).await,
+        None => project.client.cache.get(&format!("{}/{OS_LOGIN}", project.id), everywhere).await,
     }
 }
 

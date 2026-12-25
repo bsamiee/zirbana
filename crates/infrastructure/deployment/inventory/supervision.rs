@@ -20,7 +20,7 @@ use zirbana_service_manager::{Manager, Observation, ProcessState, Service, Servi
 use super::{Inventory, Reached, each};
 use crate::changes::{Live, Standing, machine};
 use crate::continuity::schedule;
-use crate::machines::bootstrap::{Destination, destination, released};
+use crate::machines::bootstrap::{Destination, Release, destination};
 use crate::machines::daemons::{located, manager, planned, refused, service, service_prefix};
 use crate::plan::Planner;
 use crate::state::Snapshot;
@@ -114,7 +114,7 @@ impl Host<'_> {
         let (mut relays, record) = (worker::Relays::new(instances), &state.services);
         let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, awaited.clone(), *bound).await?;
-        let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
+        let version = Release::remote(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
         Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
     }
 

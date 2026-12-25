@@ -1,7 +1,8 @@
+use core::cell::RefCell;
 use core::convert::identity;
 use core::fmt::Debug;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -19,16 +20,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_path_to_error::Track;
 use tokio::sync::Mutex;
+use tokio::task_local;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
 use crate::provider::Provider;
-use crate::reach::{look, reached, unreached};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const REPEATS: usize = 3;
+
+task_local! {
+    static LOOKS: RefCell<BTreeMap<String, Result<(), (Provider, Arc<ProviderError>)>>>;
+}
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -111,8 +116,7 @@ impl Client {
         Ok(url)
     }
 
-    #[cfg(feature = "cloudflare")]
-    pub(crate) fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Self, ProviderError> { Ok(Self { endpoint: self.url(path)?, ..self.clone() }) }
+    pub fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Self, ProviderError> { Ok(Self { endpoint: self.url(path)?, ..self.clone() }) }
 
     pub fn within(&self, link: &str) -> Result<Url, ProviderError> {
         let url = self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link"))?;
@@ -151,13 +155,23 @@ impl Client {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
             copy.url_mut().clone_from(address);
             copy.headers_mut().extend(authorization.map(|held| (AUTHORIZATION, held.clone())));
-            exchange(client, copy, Call { provider: self.provider, endpoint: Box::new(address.clone()) }).await
+            let answered = async {
+                let mut response = client.execute(copy).await?;
+                let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
+                let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken))?;
+                Ok((status, headers, body))
+            };
+            let call = Call { provider: self.provider, endpoint: Box::new(address.clone()) };
+            match answered.await {
+                Ok((status, headers, body)) => Ok(Response { call, status, headers, body }),
+                Err(source) => Err(ProviderError::Exchange { call, source }),
+            }
         };
         let attempt = async || {
             let answer = hop(request.url()).await.map_err(Err)?;
             let moved = answer.headers.get(LOCATION).filter(|_| is_safe && answer.status.is_redirection()).and_then(|link| self.within(request.url().join(link.to_str().ok()?).ok()?.as_str()).ok());
             match OptionFuture::from(moved.as_ref().map(hop)).await.transpose().map_err(Err)?.unwrap_or(answer) {
-                answer if answer.status == StatusCode::TOO_MANY_REQUESTS || is_read && is_passing(answer.status) => Err(Ok(answer)),
+                answer if answer.status == StatusCode::TOO_MANY_REQUESTS || is_read && matches!(answer.status.as_u16(), 408 | 500 | 502..=599) => Err(Ok(answer)),
                 answer => Ok(answer),
             }
         };
@@ -198,20 +212,22 @@ impl Client {
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
-        self.send(stating(self.request(method, path)?, body)).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
+        self.send(body.into_iter().fold(self.request(method, path)?, RequestBuilder::json)).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
     }
 
     pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { present(self.submit(Method::DELETE, path, None::<&Value>).await).map(drop) }
 
-    pub fn follow<T>(&self, first: Url, next: fn(&mut T) -> Option<String>) -> impl Stream<Item = Result<T, ProviderError>> + '_
-    where T: DeserializeOwned + Send + 'static {
+    pub fn follow<Page, Row>(&self, first: Url, read: fn(Page) -> (Vec<Row>, Option<String>)) -> impl Stream<Item = Result<Row, ProviderError>> + '_
+    where
+        Page: DeserializeOwned + 'static,
+        Row: Send + 'static,
+    {
         pages(self.provider, String::from(first), move |link: String| {
-            let read = async move {
-                let mut page = self.send(self.to(Method::GET, &link)?).await?.decode()?;
-                let following = next(&mut page).filter(|stated| !stated.is_empty());
-                Ok((page, Ok(following)))
+            let answered = async move {
+                let (rows, next) = read(self.send(self.to(Method::GET, &link)?).await?.decode()?);
+                Ok((rows, Ok(next.filter(|stated| !stated.is_empty()))))
             };
-            read.boxed()
+            answered.boxed()
         })
     }
 }
@@ -253,13 +269,6 @@ pub(crate) fn builder() -> ClientBuilder {
         .timeout(Duration::from_mins(1))
 }
 
-pub(crate) fn stating(request: RequestBuilder, body: Option<&impl Serialize>) -> RequestBuilder {
-    match body {
-        Some(body) => request.json(body),
-        None => request,
-    }
-}
-
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_try_init(|| builder().https_only(true).build().map_err(ProviderError::Client)).cloned()
@@ -282,55 +291,37 @@ pub fn stated(body: Value) -> Value {
     }
 }
 
-fn is_passing(status: StatusCode) -> bool { status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED }
-
-async fn exchange(client: &reqwest::Client, request: Request, call: Call) -> Result<Response, ProviderError> {
-    let answered = async {
-        let mut response = client.execute(request).await?;
-        let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
-        let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken))?;
-        Ok((status, headers, body))
-    };
-    match answered.await {
-        Ok((status, headers, body)) => Ok(Response { call, status, headers, body }),
-        Err(source) => Err(ProviderError::Exchange { call, source }),
-    }
-}
-
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
-    let milliseconds = || ["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
-    let seconds = || {
-        [
-            "retry-after",
-            "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after",
-            "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after",
-            "x-ms-ratelimit-microsoft.costmanagement-client-retry-after",
-        ]
-        .into_iter()
-        .filter_map(|name| text(name)?.parse().ok())
-        .max()
-        .map(Duration::from_secs)
-    };
+    const SECONDS: [&str; 4] = [
+        "retry-after",
+        "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after",
+        "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after",
+        "x-ms-ratelimit-microsoft.costmanagement-client-retry-after",
+    ];
+    let longest = |names: &[&'static str]| names.iter().filter_map(|name| text(name)?.parse::<u64>().ok()).max();
+    let milliseconds = || longest(&["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"]).map(Duration::from_millis);
+    let seconds = || longest(&SECONDS).map(Duration::from_secs);
     let date = || DateTimeParser::new().parse_timestamp(text("retry-after")?).ok()?.duration_since(Timestamp::now()).try_into().ok();
     milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }
 
 // --- [PAGES]
 
-pub fn pages<'read, Cursor, Page, Fetch>(provider: Provider, first: Cursor, request: impl FnMut(Cursor) -> Fetch + 'read) -> impl Stream<Item = Result<Page, ProviderError>> + 'read
+pub fn pages<'read, Cursor, Page, Fetch>(provider: Provider, first: Cursor, request: impl FnMut(Cursor) -> Fetch + 'read) -> impl Stream<Item = Result<Page::Item, ProviderError>> + 'read
 where
     Cursor: Clone + Ord + 'read,
-    Page: 'read,
+    Page: IntoIterator + 'read,
     Fetch: Future<Output = Result<(Page, Result<Option<Cursor>, ProviderError>), ProviderError>> + 'read,
 {
-    stream::try_unfold((Ok(Some(first)), BTreeSet::new(), (provider, request)), async |(cursor, mut seen, (target, mut read))| match cursor? {
+    let read = stream::try_unfold((Ok(Some(first)), BTreeSet::new(), (provider, request)), async |(cursor, mut seen, (target, mut read))| match cursor? {
         None => Ok(None),
         Some(cursor) => {
             seen.insert(cursor.clone()).then_some(()).ok_or_else(|| ProviderError::sdk(target, "read the next page")("the provider repeated a page"))?;
             let (page, next) = read(cursor).await?;
             Ok(Some((page, (next, seen, (target, read)))))
         }
-    })
+    });
+    read.map_ok(|page| stream::iter(page.into_iter().map(Ok))).try_flatten()
 }
 
 pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (Vec<T>, Option<ProviderError>) {
@@ -338,3 +329,28 @@ pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (V
     let read = rows.map_ok(|row| held.push(row)).try_collect::<()>().await;
     (held, read.err())
 }
+
+// --- [REACH]
+
+pub async fn look_once<T>(work: impl Future<Output = T>) -> T { LOOKS.scope(RefCell::default(), work).await }
+
+pub(crate) fn look(host: &str) -> Option<Result<(), ProviderError>> {
+    let found = LOOKS.try_with(|looks| looks.borrow().get(host).cloned()).unwrap_or(Some(Ok(())))?;
+    Some(found.map_err(|(provider, source)| ProviderError::Unreachable { provider, source }))
+}
+
+pub(crate) fn reached(host: &str) { settle(host, Ok(())); }
+
+pub(crate) fn unreached(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
+    match look(host) {
+        Some(Err(earlier)) => earlier,
+        Some(Ok(())) => failure,
+        None => {
+            let source = Arc::new(failure);
+            settle(host, Err((provider, Arc::clone(&source))));
+            ProviderError::Unreachable { provider, source }
+        }
+    }
+}
+
+fn settle(host: &str, found: Result<(), (Provider, Arc<ProviderError>)>) { LOOKS.try_with(|looks| drop(looks.borrow_mut().insert(host.to_owned(), found))).unwrap_or_default(); }

@@ -1,5 +1,4 @@
 use core::iter;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Report;
@@ -14,9 +13,9 @@ use zirbana::machine::{Identity, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
+use zirbana_accounts::doppler;
 use zirbana_placement::services::{Instance, ServicePlacement, hosted_service};
 use zirbana_registry::AuthConfig;
-use zirbana_secret_stores::doppler;
 
 use super::AccountError;
 use super::credentials::{CLOUDFLARE, DOPPLER, ROOT_KEY, Secret, app_variable, machine_variable};
@@ -40,13 +39,10 @@ impl Secrets {
     pub(crate) fn inherited() -> Self { Self::stated(env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?.into())))) }
 
     pub(crate) async fn managed(host: &Host, project: &Name, config: &Name) -> Result<Self, AccountError> {
-        let unset = || AccountError::MissingCredential { target: format!("Doppler project {project}, config {config}"), credential: Secret::credential(None, DOPPLER) };
-        Self::read(host.doppler_token.as_ref().ok_or_else(unset)?, project, config).await
-    }
-
-    pub(crate) async fn read(token: &SecretString, project: &Name, config: &Name) -> Result<Self, AccountError> {
-        let absent = || AccountError::Unavailable { target: format!("Doppler config `{config}` of project `{project}`"), missing: "secrets the token reads" };
-        let mut held = Self::stated(doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?);
+        let target = || format!("Doppler config `{config}` of project `{project}`");
+        let token = host.doppler_token.as_ref().ok_or_else(|| AccountError::MissingCredential { target: target(), credential: Secret::credential(None, DOPPLER) })?;
+        let read = doppler::Client::connect(token.expose_secret())?.download(project.as_ref(), config.as_ref()).await?;
+        let mut held = Self::stated(read.ok_or_else(|| AccountError::Unavailable { target: target(), missing: "secrets the token reads" })?);
         Ok(Self { docker_auth_config: held.names.remove(AuthConfig::VARIABLE), ..held })
     }
 }
@@ -115,9 +111,6 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
 fn backing(document: &Document) -> impl Iterator<Item = (Secret, Subject)> {
     document.state.iter().flat_map(|store| [Secret::Named(literal!(VariableName, ROOT_KEY)), Secret::from(store)]).map(|secret| (secret, Subject::Backend))
 }
-
-#[must_use]
-pub fn input_variables(wanted: &BTreeSet<(Secret, Subject)>) -> BTreeSet<Cow<'_, str>> { wanted.iter().flat_map(|(secret, _)| secret.variables().chain(secret.ancillary_variables())).collect() }
 
 pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool) -> Result<(), NEVec<Refusal>> {
     let refused = wanted.into_iter().filter(|(secret, _)| !secret.is_supplied(&held, allow_ambient));

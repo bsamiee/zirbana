@@ -78,8 +78,6 @@ impl ProviderError {
         })
     }
 
-    pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "more than one resource", resource: resource.to_string() } }
-
     pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "incomplete identity or address data", resource: resource.to_string() } }
 
     pub fn unread(location: impl fmt::Display) -> impl Fn(Self) -> Self { move |source| Self::Unread { location: location.to_string(), source: Box::new(source) } }
@@ -97,35 +95,37 @@ impl ProviderError {
 
     #[must_use]
     pub fn mutation(self) -> Self {
-        let is_refused = self.status().is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
-        let is_rejected = is_refused || Answer::of(&self).is_unsent || matches!(self, Self::Unconfirmed(_) | Self::Unissued(_) | Self::Unreachable { .. } | Self::Refused { .. });
-        if is_rejected { self } else { self.unconfirmed() }
+        let Answer { status, is_unsent, .. } = Answer::of(&self);
+        let is_refused = status.is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
+        if is_refused || is_unsent || matches!(self, Self::Unreachable { .. } | Self::Refused { .. }) { self } else { self.unconfirmed() }
     }
 
     #[must_use]
-    pub fn status(&self) -> Option<StatusCode> {
-        match self.origin() {
-            Self::Answered { status, .. } => Some(*status),
-            Self::Unissued(source) => source.status().filter(|status| matches!(status.as_u16(), 400 | 401 | 403)).map(|_| StatusCode::UNAUTHORIZED),
-            Self::Sdk { status, .. } => *status,
-            _ => None,
-        }
-    }
+    pub fn status(&self) -> Option<StatusCode> { self.answer().status }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> { if let Self::Answered { after, .. } | Self::Sdk { after, .. } = self.origin() { *after } else { None } }
+    pub fn retry_after(&self) -> Option<Duration> { self.answer().after }
 
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
+
+    fn answer(&self) -> Answer {
+        match self.origin() {
+            Self::Answered { status, after, .. } => Answer { status: Some(*status), after: *after, .. },
+            Self::Sdk { status, after, .. } => Answer { status: *status, after: *after, .. },
+            Self::Unissued(source) => Answer::unissued(source.status().is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 403))),
+            _ => Answer::default(),
+        }
+    }
 
     fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Answer {
-    pub status: Option<StatusCode>,
-    pub after: Option<Duration>,
-    pub is_unsent: bool,
+    pub status: Option<StatusCode> = None,
+    pub after: Option<Duration> = None,
+    pub is_unsent: bool = false,
 }
 
 impl Answer {
@@ -146,18 +146,12 @@ impl Answer {
     }
 
     fn unconnected(cause: &(dyn error::Error + 'static)) -> Option<Self> {
-        let is_unsent = cause.downcast_ref().is_some_and(reqwest::Error::is_builder) || is_unconnected(cause);
-        is_unsent.then(|| Self { is_unsent, ..Self::default() })
+        (is_unconnected(cause) || cause.downcast_ref().is_some_and(reqwest::Error::is_builder)).then_some(Self { is_unsent: true, .. })
     }
 
-    fn told(cause: &(dyn error::Error + 'static)) -> Option<Self> {
-        let error = cause.downcast_ref::<ProviderError>()?;
-        let is_unsent = matches!(error.origin(), ProviderError::Unissued(_));
-        (is_unsent || error.status().is_some()).then(|| Self { status: error.status(), after: error.retry_after(), is_unsent })
-    }
+    fn told(cause: &(dyn error::Error + 'static)) -> Option<Self> { cause.downcast_ref().map(ProviderError::answer).filter(|told| told.is_unsent || told.status.is_some()) }
 
-    #[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]
-    pub(crate) fn unissued(is_refused: bool) -> Self { Self { status: is_refused.then_some(StatusCode::UNAUTHORIZED), after: None, is_unsent: true } }
+    pub(crate) fn unissued(is_refused: bool) -> Self { Self { status: is_refused.then_some(StatusCode::UNAUTHORIZED), is_unsent: true, .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

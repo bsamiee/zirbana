@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use rstest::rstest;
 use zirbana::errors::Subject;
-use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
+use zirbana_deployment::accounts::requirements::{Scope, required, unheld};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -85,7 +85,7 @@ fn one_complete_credential_is_enough_and_a_session_token_stays_optional() -> Res
     const HELD: [&str; 7] = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"];
     let document = decode(SHARED)?;
     let wanted = required(&document, document.environments.first().ok_or("the declared environment")?, Scope::Deploy(Vec::new()));
-    assert!(input_variables(&wanted).contains("R2_SESSION_TOKEN"), "a session token is read where one is set");
+    assert!(wanted.iter().any(|(secret, _)| secret.variables().any(|variable| variable == "R2_SESSION_TOKEN")), "a session token is read where one is set");
     assert_refused(unheld(wanted, |name| HELD.contains(&name), false), &["`app:portfolio`", "`app:portfolio/setting:stripeKey`"], SHARED);
     Ok(())
 }
