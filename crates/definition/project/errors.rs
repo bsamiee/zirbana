@@ -16,9 +16,7 @@ pub struct InvalidValue {
 }
 
 impl InvalidValue {
-    pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self {
-        Self { expected: expected.into(), found: Some(found.into()).filter(|text| !text.contains(['@', '"'])) }
-    }
+    pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self { Self { expected: expected.into(), found: Some(found.into()).filter(|text| !text.contains(['@', '"'])) } }
 
     pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }

@@ -157,8 +157,7 @@ impl CompatibleBucket {
         let path = url.path().trim_matches('/');
         let path = path.strip_suffix(bucket).filter(|above| above.is_empty() || above.ends_with('/')).unwrap_or(path).trim_end_matches('/');
         let above = |domain: &str| host.strip_suffix(domain).filter(|above| above.is_empty() || above.ends_with('.'));
-        let global =
-            [("amazonaws.com", Service::Amazon), ("amazonaws.com.cn", Service::Amazon), ("backblazeb2.com", Service::Backblaze), ("storage.googleapis.com", Service::Google)];
+        let global = [("amazonaws.com", Service::Amazon), ("amazonaws.com.cn", Service::Amazon), ("backblazeb2.com", Service::Backblaze), ("storage.googleapis.com", Service::Google)];
         let global = global.into_iter().find(|(domain, _)| above(domain).is_some()).map(|(_, service)| service);
         let account = || above("r2.cloudflarestorage.com").map(|account| Service::Cloudflare(Some(account)));
         global.or_else(account).unwrap_or(Service::Server { host, port: url.port(), path })

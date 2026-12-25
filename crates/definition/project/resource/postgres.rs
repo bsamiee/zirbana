@@ -86,7 +86,10 @@ text! {
 pub enum Extension {
     Name(ExtensionName),
     #[display("{name} {version}")]
-    Version { name: ExtensionName, version: ExtensionVersion },
+    Version {
+        name: ExtensionName,
+        version: ExtensionVersion,
+    },
 }
 
 impl Extension {
