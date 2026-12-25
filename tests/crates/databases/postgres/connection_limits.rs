@@ -26,7 +26,7 @@ const LARGEST_TEMP_FILE_LIMIT: i32 = 1 << 30;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn destinations(login: &LoginSpec<'_>) -> u64 { login.pooled_clients.values().map(|&clients| clients.min(1)).sum() }
+fn destinations(login: &LoginSpec<'_>) -> u64 { login.pooled_clients.values().map(|&clients| clients.min(1)).sum::<u64>().max(1) }
 
 fn demand<'wanted>(wanted: &ServerSpec<'wanted>) -> (BTreeMap<&'wanted str, u64>, u64) {
     let own = wanted.databases.iter().flat_map(|database| {
@@ -65,7 +65,7 @@ fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState
     prop_assert!(servers >= through_pool && servers + pooler.clients < files && clients <= pooler.clients, "{servers} connections and {clients} clients on {files} descriptors: {pooler:?}");
     prop_assert!(pooler.users.values().all(|user| user.connections <= user.clients), "a role has connections no client can use: {pooler:?}");
     for login in wanted.logins {
-        let (asked, user) = (login.pooled_clients.values().sum::<u64>(), pooler.users.get(login.role).copied());
+        let (asked, user) = (login.pooled_clients.values().sum::<u64>().max(1), pooler.users.get(login.role).copied());
         let expected = user.map(|user| (user.pool_size * destinations(login), if files > AMPLE { asked } else { user.clients.min(asked) }));
         prop_assert_eq!(user.map(|user| (user.connections, user.clients)), expected, "connections and clients of {}, which asks for {}", login.role, asked);
     }
