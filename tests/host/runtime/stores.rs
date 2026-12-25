@@ -1,6 +1,5 @@
 use core::assert_matches;
 use core::error::Error;
-use core::num::NonZero;
 use core::time::Duration;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,16 +14,17 @@ use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
-use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_accounts::{Provider, ProviderError, Refusal};
-use zirbana_backup::{ArchiveFormat, Objects, Repository, RepositoryError, Subject};
+use zirbana_accounts::Provider;
+use zirbana_backup::{Objects, Store as ArchiveStore};
+use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::Docker;
+use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
 use zirbana_state::{Claim, Environment, Files, Holder, Postgres, Scope, StateFailure, StateKey, Store};
@@ -98,27 +98,9 @@ pub(crate) async fn keeps_state(store: impl Store + 'static, backend: &str) -> R
 }
 
 pub(crate) async fn keeps_archives(store: Arc<dyn ObjectStore>, provider: Provider, backend: &str) -> Result<(), Box<dyn Error>> {
-    let format = ArchiveFormat { content_type: "application/x-tar", metadata_name: "snapshot" };
-    let repository = Repository::<String>::new(Arc::new(Objects { store, provider }), format!("{backend}/production/backups/"), format);
-    let orders = Subject { service: "postgres".to_owned(), name: "orders".to_owned() };
-    let file = NamedTempFile::new()?;
-    let contents = (0_u32..).flat_map(u32::to_le_bytes).take(17 * 1024 * 1024).collect::<Vec<_>>();
-    fs_err::write(file.path(), &contents)?;
-    let ids = [1, 2, 3].map(Uuid::from_u128);
-    for id in ids {
-        let saved = repository.save(&orders, id, &"primary".to_owned(), file.path(), None).await?;
-        assert_eq!((saved.id, saved.bytes), (id, u64::try_from(contents.len())?), "the saved archive");
-        assert_eq!(repository.save(&orders, id, &"primary".to_owned(), file.path(), None).await?, saved, "saving it again returns the same archive");
-        sleep(Duration::from_millis(1_100)).await;
-    }
-    assert_matches!(repository.save(&orders, ids[0], &"replica".to_owned(), file.path(), None).await, Err(RepositoryError::Conflict { .. }));
-    let locked = repository.save(&orders, Uuid::from_u128(4), &"primary".to_owned(), file.path(), Some(Timestamp::now())).await;
-    assert_matches!(locked, Err(RepositoryError::Storage(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. })));
-    let copy = NamedTempFile::new()?;
-    assert_eq!(repository.open(&orders, ids[2], copy.reopen()?).await?, "primary", "metadata of the opened archive");
-    assert!(fs_err::read(copy.path())? == contents, "the opened archive differs from the saved one");
-    repository.retain(&orders, NonZero::new(2).ok_or("two is not zero")?, NonZero::<usize>::MIN).await?;
-    assert_eq!(repository.list(None).await?.iter().map(|archive| archive.id).collect::<Vec<_>>(), [ids[2], ids[1]], "the newest two remain");
+    let (store, line) = (Arc::new(Objects { store, provider }), Line::intact());
+    an_archive_keeps_its_first_contents(&format!("{backend}/first/"), Arc::clone(&store) as Arc<dyn ArchiveStore>).await?;
+    a_cut_backup_keeps_what_it_reports(&line, &format!("{backend}/kept/"), Arc::clone(&store) as Arc<dyn ArchiveStore>, store).await?;
     Ok(())
 }
 
