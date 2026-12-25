@@ -196,6 +196,23 @@ fn capacity_and_private_paths_are_admitted_again_from_fresh_observations() -> Re
     Ok(())
 }
 
+#[rstest]
+#[case::alone(r#""db":{"postgres":{}}"#, "", &[32])]
+#[case::beside_a_large_app(r#""db":{"postgres":{}}"#, r#","memory":"28GiB""#, &[4])]
+#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#","memory":"28GiB""#, &[2, 2])]
+fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] memory: &str, #[case] want: &[u64]) -> Result<(), Failure> {
+    let source = app("portfolio", &format!(r#","resources":{{{resources}}},"processes":{{"web":{{"port":3000{memory}}}}}"#));
+    let definition = decode(&document(&source, ONE))?;
+    let environment = definition.environments.first().ok_or(Failure::Environment)?;
+    let mut evidence = observed(environment);
+    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
+    let placement = solved(&definition, environment, evidence)?;
+    let capacity = Some("32GiB".parse()?);
+    let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();
+    assert_eq!(got, want, "{resources} beside an app with {memory:?}");
+    Ok(())
+}
+
 // --- [HOSTING]
 
 #[rstest]

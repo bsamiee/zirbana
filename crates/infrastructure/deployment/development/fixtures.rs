@@ -44,7 +44,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         .await
         .transpose()?;
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
-    let installed = InstalledServer::new(&requested, &BTreeMap::new(), (None, 1)).map_err(invalid)?;
+    let installed = InstalledServer::new(&requested, &BTreeMap::new(), None).map_err(invalid)?;
     let project = ownership::fixture(owner.clone());
     let lock = home.path(Location::FixtureLock { instance: &project.name });
     let isolation = match asked.instance {

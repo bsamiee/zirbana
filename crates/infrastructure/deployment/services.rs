@@ -16,6 +16,7 @@ use zirbana::app::process::{Probe, Ready};
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::containers::is_running;
@@ -130,6 +131,7 @@ struct ServicePlan<'definition> {
     requirements: Requirements,
     volume: Option<String>,
     installation: Option<Installation>,
+    memory: Option<Size>,
     requests: Vec<ShareRequest<'definition>>,
 }
 
@@ -157,10 +159,10 @@ pub(crate) struct Services<'definition> {
 
 // --- [ENGINES]
 
-fn container(engine: ServiceEngine, category: ServiceKind, secrets: &BTreeMap<Generated, SecretString>) -> Option<ServiceContainer> {
+fn container(engine: ServiceEngine, category: ServiceKind, memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> Option<ServiceContainer> {
     match engine {
-        ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, secrets)),
-        ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, secrets)),
+        ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, memory, secrets)),
+        ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, memory, secrets)),
         ServiceEngine::Seaweedfs => Some(seaweedfs::container(secrets)),
         ServiceEngine::Traefik => Some(traefik::container()),
         ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
@@ -189,6 +191,7 @@ impl<'definition> Services<'definition> {
         postgres: &'definition BTreeMap<String, Setting>,
         bound: NonZero<usize>,
         inputs: &SchemaInputs,
+        memory: impl Fn(&Instance) -> Option<Size>,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
         let bindings = Bindings::new(instances);
         let transfers = bindings.transfer_counts();
@@ -201,7 +204,7 @@ impl<'definition> Services<'definition> {
             let plan = requirements.and_then(|requirements| {
                 let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
                 let volume = requirements.volume.map(|_| project.container_name(source.name()));
-                Ok(ServicePlan { source, requirements, volume, installation, requests })
+                Ok(ServicePlan { source, requirements, volume, installation, memory: memory(source), requests })
             });
             (plan.map_err(|error| Box::new((source.address(), error))), refused)
         });
@@ -286,16 +289,14 @@ impl<'definition> Services<'definition> {
         undrawn.is_empty().ok_or_else(|| DeploymentError::foreign(FailureClass::Defect, RecordError::Missing { instance: name.clone(), field: undrawn }))?;
         let (image, containers, server, installed, installation) = match &plan.installation {
             None => {
-                let container = container(source.placed, source.category, &stored.instance.secrets).ok_or_else(|| unsupported(source))?;
+                let container = container(source.placed, source.category, plan.memory, &stored.instance.secrets).ok_or_else(|| unsupported(source))?;
                 (pinned(source.placed.image()), Definition::Described(Box::new(container)), None, None, None)
             }
             Some(requested) => {
                 let is_held = plan.volume.as_ref().is_some_and(|unit| observed.volumes.iter().any(|volume| volume.name == *unit));
                 let preserved = if is_held { requested.clone().preserving(stored.instance.postgres.as_deref()) } else { Ok(requested.clone()) };
                 let installation = preserved.map_err(postgres::invalid(name))?;
-                let servers = self.entries.iter().filter(|other| other.installation.is_some()).count();
-                let memory = host.ingress.and_then(|_| u64::try_from(host.daemon.info.mem_total?).ok());
-                let installed = InstalledServer::new(&installation, self.postgres, (memory, servers)).map_err(postgres::invalid(name))?;
+                let installed = InstalledServer::new(&installation, self.postgres, plan.memory).map_err(postgres::invalid(name))?;
                 let server = ServiceTarget { docker: host.docker, project: self.project, stored, bound: self.bound }.postgres()?;
                 let containers = Definition::Specified(server.containers(&installed.configuration())?);
                 (installed.image.clone(), containers, Some(server), Some(installed), Some(installation))
