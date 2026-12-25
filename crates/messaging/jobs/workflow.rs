@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 
 use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
@@ -12,6 +13,7 @@ use crate::duration::PositiveDuration;
 use crate::errors::{JobsError, StepError};
 use crate::job::{CancellationReason, Envelope, Lease};
 use crate::worker::Worker;
+use crate::worker::state_machine::{Input, Recorded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,7 +22,7 @@ pub struct Delivery<'worker> {
     pub(crate) worker: &'worker Worker,
     pub(crate) envelope: Envelope,
     pub(crate) cancelled: watch::Receiver<Option<CancellationReason>>,
-    pub(crate) turn: Mutex<()>,
+    pub(crate) turn: Mutex<Option<String>>,
     pub(crate) released: AtomicBool,
     pub(crate) cooperative: AtomicBool,
 }
@@ -47,7 +49,7 @@ pub(crate) struct StepRequest {
     pub(crate) position: Option<NonZero<u32>>,
     pub(crate) operation: Operation,
     pub(crate) result: Option<Box<RawValue>>,
-    pub(crate) delay: Option<PositiveDuration>,
+    pub(crate) delay: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,15 +66,16 @@ impl Worker {
         self.record(lease, (OperationKind::Step, name), result, None).await
     }
 
-    pub async fn sleep(&self, lease: &Lease, duration: PositiveDuration) -> Result<bool, JobsError> { Ok(self.record(lease, (OperationKind::Sleep, "sleep"), None, Some(duration)).await?.is_some()) }
+    pub async fn sleep(&self, lease: &Lease, duration: Duration) -> Result<bool, JobsError> { Ok(self.record(lease, (OperationKind::Sleep, "sleep"), None, Some(duration)).await?.is_some()) }
 
     pub async fn wait(&self, lease: &Lease, name: &str, timeout: PositiveDuration) -> Result<Option<SignalResult>, JobsError> {
-        let received = self.record(lease, (OperationKind::Wait, name), None, Some(timeout)).await?;
+        let received = self.record(lease, (OperationKind::Wait, name), None, Some(timeout.get())).await?;
         Ok(received.map(|text| serde_path_to_error::deserialize(text.as_ref())).transpose()?)
     }
 
-    async fn record(&self, lease: &Lease, (kind, name): (OperationKind, &str), result: Option<Box<RawValue>>, delay: Option<PositiveDuration>) -> Result<Option<Box<RawValue>>, JobsError> {
-        self.request_step(StepRequest { lease: *lease, position: None, operation: Operation { kind, name: name.to_owned() }, result, delay }).await
+    async fn record(&self, lease: &Lease, (kind, name): (OperationKind, &str), result: Option<Box<RawValue>>, delay: Option<Duration>) -> Recorded {
+        let request = StepRequest { lease: *lease, position: None, operation: Operation { kind, name: name.to_owned() }, result, delay };
+        self.answered(|reply| Input::StepRequested(request, reply)).await
     }
 }
 
@@ -81,7 +84,7 @@ impl Delivery<'_> {
     pub const fn envelope(&self) -> &Envelope { &self.envelope }
 
     pub(crate) async fn reason(&self) -> CancellationReason {
-        self.cancelled.clone().wait_for(Option::is_some).await.map_or(CancellationReason::Lost, |reason| reason.unwrap_or(CancellationReason::Lost))
+        self.cancelled.clone().wait_for(Option::is_some).await.ok().and_then(|reason| *reason).unwrap_or(CancellationReason::Lost)
     }
 
     pub async fn cancelled(&self) -> CancellationReason {
@@ -106,14 +109,16 @@ impl Delivery<'_> {
     }
 
     pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce() -> Result<R, StepError<E>>) -> Result<R, StepError<E>> {
-        let _turn = self.turn.lock().await;
-        match self.worker.step(&self.envelope.lease, name, None).await? {
+        let mut unfinished = self.turn.lock().await;
+        let recorded = self.worker.step(&self.envelope.lease, name, None).await?;
+        *unfinished = recorded.is_none().then(|| name.to_owned());
+        match recorded {
             Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
-            None => perform().await,
+            None => perform().await.inspect(|_| *unfinished = None),
         }
     }
 
-    pub async fn sleep(&self, duration: PositiveDuration) -> Result<bool, JobsError> {
+    pub async fn sleep(&self, duration: Duration) -> Result<bool, JobsError> {
         let _turn = self.turn.lock().await;
         self.worker.sleep(&self.envelope.lease, duration).await.inspect(|&woke| self.released.store(!woke, Ordering::Relaxed))
     }
