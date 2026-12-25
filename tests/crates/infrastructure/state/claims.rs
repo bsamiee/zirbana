@@ -96,7 +96,6 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] o
         Ok::<_, StateFailure>(Some((address, beside)))
     };
     let ended = paused(async {
-        environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.release().await?;
         interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>()
     })??;
     prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
