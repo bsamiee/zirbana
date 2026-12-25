@@ -1,0 +1,184 @@
+use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::{env, io};
+
+use jiff::Timestamp;
+use proptest::array::uniform2;
+use proptest::collection::vec;
+use proptest::prelude::{Just, Strategy, any, prop_oneof};
+use proptest::sample::{Index, subsequence};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::runtime::{Builder, Runtime};
+use uuid::Uuid;
+use zirbana::literal;
+use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::reference::{Address, Segment};
+use zirbana::resource::Request;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::host::{Engine, Host};
+use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
+use zirbana_placement_tests::{Backend, backends};
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{Files, Holder, Scope, StateFailure};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) enum Step {
+    Apply { chosen: Vec<Name>, changed: Vec<Name>, unfinished: Vec<Name> },
+    Repair,
+    Return(Index),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Past {
+    pub backend: Backend,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone)]
+struct Release {
+    identity: DeploymentIdentity,
+    covered: Vec<Name>,
+    moved: Vec<Name>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Recorded {
+    pub state: Snapshot,
+    pub releases: Vec<(DeploymentIdentity, BTreeMap<Name, Uuid>)>,
+    running: BTreeMap<Name, Uuid>,
+    last: Option<Release>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn pasts() -> impl Strategy<Value = Past> {
+    backends().prop_flat_map(|backend| {
+        let apps = backend.document.apps.iter().map(|app| app.id.name().clone()).collect::<Vec<_>>();
+        let some = subsequence(apps.clone(), 0..=apps.len());
+        let apply = (uniform2(some.clone()), prop_oneof![Just(Vec::new()), some]).prop_map(|([chosen, changed], unfinished)| Step::Apply { chosen, changed, unfinished }).boxed();
+        let step = prop_oneof![3 => apply.clone(), 1 => Just(Step::Repair), 1 => any::<Index>().prop_map(Step::Return)];
+        (Just(backend), apply, vec(step, 0..6)).prop_map(|(backend, first, later)| Past { backend, steps: iter::once(first).chain(later).collect() })
+    })
+}
+
+impl Past {
+    pub(crate) fn recorded(&self) -> Result<Recorded, StateFailure> { self.steps.iter().try_fold(Recorded::default(), |held, step| held.after(&self.backend, step)) }
+}
+
+impl Recorded {
+    pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
+        let identity = || {
+            let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
+            let revision = Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(number + 1) };
+            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
+        };
+        match step {
+            Step::Apply { chosen, changed, unfinished } => {
+                let covered = backend.document.apps.iter().map(|app| app.id.name()).filter(|app| chosen.is_empty() || chosen.contains(app));
+                let moved = covered.filter(|app| changed.contains(app) || !self.running.contains_key(*app)).cloned().collect();
+                let release = Release { identity: identity()?, covered: chosen.clone(), moved };
+                self.released(backend, release, unfinished)
+            }
+            Step::Repair => match self.last.clone() {
+                Some(last) => self.released(backend, last, &[]),
+                None => Ok(self),
+            },
+            Step::Return(_) if self.releases.is_empty() => Ok(self),
+            Step::Return(index) => {
+                let (_, target) = index.get(&self.releases);
+                let removed = self.running.keys().filter(|app| !target.contains_key(*app)).cloned().collect::<Vec<_>>();
+                let moved = target.iter().filter(|(app, request)| self.running.get(*app) != Some(*request)).map(|(app, _)| app.clone()).collect::<Vec<_>>();
+                let release = Release { identity: identity()?, covered: if removed.is_empty() { moved.clone() } else { Vec::new() }, moved };
+                let Self { mut state, releases, mut running, last } = self;
+                state.records.retain(|address, _| !matches!(address.segments(), [Segment::App(app), ..] if removed.contains(app)));
+                running.retain(|app, _| !removed.contains(app));
+                Self { state, releases, running, last }.released(backend, release, &[])
+            }
+        }
+    }
+
+    fn released(mut self, backend: &Backend, release: Release, unfinished: &[Name]) -> Result<Self, StateFailure> {
+        let Release { identity, covered, moved } = &release;
+        let (holders, declared) = match covered.as_slice() {
+            [] => (BTreeSet::from([Address::from(Segment::Release)]), Some(Box::new(backend.environment.clone()))),
+            chosen => (chosen.iter().map(|app| Segment::App(app.clone()).into()).collect(), self.state.declared.take()),
+        };
+        self.state.declared = declared;
+        self.state.begin_release(identity, &holders)?;
+        for app in backend.document.apps.iter().filter(|app| moved.contains(app.id.name())) {
+            let (name, owner) = (app.id.name(), Address::from(&app.id));
+            let (work, receipt, is_finished) = (json!({ "app": app, "revision": identity.revision }), json!({ "for": owner }), !unfinished.contains(name));
+            let mut request = |address: Address| {
+                let record = self.state.records.entry(address).or_default();
+                let id = record.intend(Action::Update, work.clone(), receipt.clone());
+                if is_finished {
+                    record.complete(Outputs::default());
+                }
+                id
+            };
+            let stored = app.resources.iter().filter(|(_, held)| !matches!(held, Request::Process(_))).map(|(key, held)| held.address(&app.id, key));
+            stored.chain([owner.child(Segment::Process(literal!(Name, "web")))]).for_each(|address| _ = request(address));
+            if is_finished {
+                self.running.insert(name.clone(), request(owner.child(Segment::Release)));
+            }
+        }
+        if moved.iter().all(|app| !unfinished.contains(app)) {
+            self.state.commit_release(&holders)?;
+            let earlier = self.releases.last().filter(|_| !covered.is_empty()).map_or_default(|(_, apps)| apps.clone());
+            let running = self.running.iter().filter(|(app, _)| covered.is_empty() || covered.contains(app));
+            let named = earlier.into_iter().chain(running.map(|(app, request)| (app.clone(), *request))).collect::<BTreeMap<_, _>>();
+            self.releases.retain(|(held, _)| held != identity);
+            self.releases.push((identity.clone(), named));
+        }
+        Ok(Self { last: Some(release), ..self })
+    }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) struct Checkout {
+    pub document: Document,
+    pub environment: Name,
+    pub host: Host,
+    pub store: ClaimStore,
+    _home: TempDir,
+}
+
+impl Checkout {
+    pub(crate) fn of(document: Document) -> io::Result<Self> {
+        let home = TempDir::new_in("/tmp")?;
+        let folder = home.path().to_owned();
+        let store = ClaimStore::new(Files::new(EngineHome::User(&folder).path(Location::Directory(Directory::Store))), &document.backend, None);
+        let host = Host {
+            root: folder.clone(),
+            home: folder,
+            path: env::var_os("PATH").unwrap_or_default(),
+            engine: Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?,
+            auth_config: None,
+            doppler_token: None,
+            started: Timestamp::now(),
+        };
+        Ok(Self { document, environment: literal!(Name, "production"), host, store, _home: home })
+    }
+
+    pub(crate) async fn state(&self) -> Result<Snapshot, StateFailure> { self.store.read(&self.environment).await }
+
+    pub(crate) async fn update<T>(&self, change: impl FnOnce(&mut Snapshot) -> T) -> Result<T, StateFailure> {
+        let claim = self.store.open(&self.environment, Scope::everything(), &holder()).await?;
+        let changed = claim.update(|state| Ok::<_, StateFailure>(change(state))).await;
+        claim.release().await.and(changed)
+    }
+}
+
+pub(crate) fn holder() -> Holder {
+    Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }
+}
+
+pub(crate) fn runtime() -> io::Result<Runtime> { Builder::new_current_thread().enable_all().build() }
