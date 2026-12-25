@@ -76,7 +76,8 @@ impl Client {
             Some(action) => match action.status.as_deref() {
                 Some("in-progress") => Ok(Progress::Pending { after: None }),
                 Some("completed") => Ok(Progress::Finished),
-                status => Ok(Progress::Failed { reason: format!("action {id} is {}", status.unwrap_or("without a status")) }),
+                Some("errored") => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
+                status => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("the status of {id} is {status:?}"))),
             },
         }
     }

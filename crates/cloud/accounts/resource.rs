@@ -152,8 +152,8 @@ impl<T> Observation<T> {
 pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     match provider {
         Provider::Azure => {
-            let folded = |text: &str| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()).collect::<Vec<_>>();
-            folded(left) == folded(right)
+            let [left, right] = [left, right].map(|text| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()));
+            left.eq(right)
         }
         _ => left == right,
     }

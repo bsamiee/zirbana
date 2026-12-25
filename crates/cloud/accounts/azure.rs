@@ -13,7 +13,7 @@ use azure_core::http::{ClientOptions, Method, Url};
 use azure_core::time::OffsetDateTime;
 use azure_identity::{
     ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
-    WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
+    UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
 use backon::{ExponentialBuilder, Retryable};
 use futures::future::BoxFuture;
@@ -93,10 +93,7 @@ impl Client {
         let client_options = ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() };
         let credential: Arc<dyn TokenCredential> = match credential {
             Credential::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
-            Credential::ClientSecret { tenant, client, secret } => {
-                let options = ClientSecretCredentialOptions { client_options };
-                ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?
-            }
+            Credential::ClientSecret { tenant, client, secret } => client_secret(client_options, tenant, client, secret)?,
             Credential::WorkloadIdentity { tenant, client, token_file } => workload_identity(client_options, Some((tenant, client, token_file)))?,
             Credential::Environment => environment(client_options)?,
         };
@@ -202,14 +199,24 @@ impl TokenCredential for IssuedToken {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn environment(client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>, ProviderError> {
-    Ok(match () {
-        () if env::var_os("AZURE_FEDERATED_TOKEN_FILE").is_some() => workload_identity(client_options, None)?,
-        () if ["IDENTITY_ENDPOINT", "MSI_ENDPOINT"].into_iter().any(|name| env::var_os(name).is_some())
-            || env::var("AZURE_TOKEN_CREDENTIALS").is_ok_and(|value| value.eq_ignore_ascii_case("ManagedIdentityCredential")) =>
-            ManagedIdentityCredential::new(Some(ManagedIdentityCredentialOptions { client_options, ..ManagedIdentityCredentialOptions::default() }))
-                .map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?,
-        () => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
+    let stated = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+    let selected = stated("AZURE_TOKEN_CREDENTIALS");
+    let is_selected = |credential: &str| selected.as_ref().is_some_and(|selected| ["prod", credential].into_iter().any(|name| selected.eq_ignore_ascii_case(name)));
+    let is_tried = |credential: &str| selected.is_none() || is_selected(credential);
+    Ok(match ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"].map(stated) {
+        [Some(tenant), Some(client), Some(secret)] if is_tried("EnvironmentCredential") => client_secret(client_options, &tenant, &client, &secret)?,
+        _ if is_tried("WorkloadIdentityCredential") && stated("AZURE_FEDERATED_TOKEN_FILE").is_some() => workload_identity(client_options, None)?,
+        [_, client, _] if is_selected("ManagedIdentityCredential") || selected.is_none() && stated("IDENTITY_ENDPOINT").is_some() => {
+            let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(UserAssignedId::ClientId), client_options };
+            ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
+        }
+        _ => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
     })
+}
+
+fn client_secret(client_options: ClientOptions, tenant: &str, client: &str, secret: &str) -> Result<Arc<dyn TokenCredential>, ProviderError> {
+    let options = ClientSecretCredentialOptions { client_options };
+    Ok(ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?)
 }
 
 fn workload_identity(client_options: ClientOptions, settings: Option<(&str, &str, &Path)>) -> Result<Arc<dyn TokenCredential>, ProviderError> {

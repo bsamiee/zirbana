@@ -83,8 +83,8 @@ impl Client {
     pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
         let request = self.api.request(method, path.iter().copied())?.headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
         let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
-            StatusCode::OK => Ok(None),
-            _ => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.to_string().into()))),
+            StatusCode::ACCEPTED => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.to_string().into()))),
+            _ => response.accepted().map(|_| None),
         });
         started.map_err(ProviderError::mutation)
     }

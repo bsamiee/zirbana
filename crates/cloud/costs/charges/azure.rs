@@ -64,10 +64,7 @@ struct Amount(Decimal);
 impl TryFrom<Box<RawValue>> for Amount {
     type Error = rust_decimal::Error;
 
-    fn try_from(stated: Box<RawValue>) -> Result<Self, Self::Error> {
-        let digits = stated.get().trim_matches('"');
-        digits.parse().or_else(|_| Decimal::from_scientific(digits)).map(Self)
-    }
+    fn try_from(stated: Box<RawValue>) -> Result<Self, Self::Error> { stated.get().trim_matches('"').parse().map(Self) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

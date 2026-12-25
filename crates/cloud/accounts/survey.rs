@@ -9,7 +9,7 @@ use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::resource::{Lookup, Observation, Owner, Recorded, is_same};
+use crate::resource::{Identity, Lookup, Observation, Owner, Recorded, is_same};
 use crate::supplier::{Resource, Standing, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -124,7 +124,12 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     pub async fn survey<'input>(&self, records: &Records, declared: &[Declaration<'input, T>]) -> Survey<T>
     where T::Change<'input>: Copy + Into<&'static str> {
         let (mut listed, unlisted): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
-        let stated = declared.iter().map(|wanted| (wanted, listed.extract_if(.., |held| is_same(self.provider(), &held.identity.id, wanted.id)).next())).collect::<Vec<_>>();
+        let stated = declared.iter().map(|wanted| {
+            let sole = listed.iter().positions(|held| is_same(self.provider(), &held.identity.id, wanted.id)).exactly_one().ok();
+            let held = sole.map(|at| listed.remove(at));
+            (wanted, held.map(|held| Observation { identity: Identity { id: wanted.id.to_owned(), ..held.identity }, ..held }))
+        });
+        let stated = stated.collect::<Vec<_>>();
         let answered = join_all(stated.into_iter().map(async |(wanted, held)| match held {
             Some(found) => Ok((wanted, Some(found))),
             None => self.read(Lookup::Id(wanted.id)).await.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)),

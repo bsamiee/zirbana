@@ -8,7 +8,7 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::web_identity_token::{self, StaticConfiguration};
-use aws_sdk_sts::config::{Credentials, Region};
+use aws_sdk_sts::config::{Credentials, Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_http_client::proxy::ProxyConfig;
@@ -92,31 +92,28 @@ impl Scope for Account {
 // --- [ACCOUNTS]
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
-    let region = region.map(|region| Region::new(region.to_owned()));
-    let loader = aws_config::defaults(BehaviorVersion::latest()).region(RegionProviderChain::first_try(region.clone()).or_default_provider());
-    match credential {
-        Credential::Key { id, secret, session_token } => loader.credentials_provider(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
+    let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
+    let config = aws_config::defaults(BehaviorVersion::latest()).region(region).load().await;
+    let credentials = match credential {
+        Credential::Key { id, secret, session_token } => Some(SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured"))),
         Credential::WebIdentity { role, token_file } => {
             let identity = StaticConfiguration { web_identity_token_file: token_file.to_path_buf(), role_arn: role.to_owned(), session_name: SESSION.to_owned() };
-            let provider = web_identity_token::Builder::default().configure(&ProviderConfig::default().with_region(region)).static_configuration(identity);
-            loader.credentials_provider(provider.build())
+            let settings = ProviderConfig::default().with_region(config.region().cloned());
+            Some(SharedCredentialsProvider::new(web_identity_token::Builder::default().configure(&settings).static_configuration(identity).build()))
         }
         Credential::AssumeRole { role, external_id } => {
-            let provider = AssumeRoleProvider::builder(role).session_name(SESSION);
+            let provider = AssumeRoleProvider::builder(role).session_name(SESSION).configure(&config);
             let provider = match external_id {
                 Some(id) => provider.external_id(id),
                 None => provider,
             };
-            let provider = match region {
-                Some(region) => provider.region(region),
-                None => provider,
-            };
-            loader.credentials_provider(provider.build().await)
+            Some(SharedCredentialsProvider::new(provider.build().await))
         }
-        Credential::Environment => loader,
-    }
-    .load()
-    .await
+        Credential::Environment => config.credentials_provider(),
+    };
+    let mut connected = config.into_builder();
+    connected.set_credentials_provider(credentials);
+    connected.build()
 }
 
 fn pooled() -> SharedHttpClient {

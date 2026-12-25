@@ -47,6 +47,8 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
 
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
+- `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login. `AZURE_CLIENT_ID` alone names a user-assigned identity
+- Set `AZURE_TOKEN_CREDENTIALS` to `prod` on a virtual machine that has a managed identity, or to `dev` to use the login alone
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client` and `hostinger::Client` take an API token
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
