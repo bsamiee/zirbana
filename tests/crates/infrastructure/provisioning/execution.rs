@@ -12,7 +12,7 @@ use proptest::sample::select;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
-use zirbana_provisioning::execution::{Event, Execution, Outputs, Run};
+use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
 
 use crate::{Failed, Node, Work, change, changes, drawn, earlier, nodes, scope};
@@ -44,7 +44,7 @@ fn a_graph_runs_as_reviewed_within_its_limits_and_starts_nothing_once_stopped(
             let waited = if work.is_idle { step.idle(working).await.is_ok() } else { working.await == () };
             let done = Ran { from, to: began.elapsed(), work, is_done: waited && !work.is_failing };
             ran.borrow_mut().insert(step.change.address, done);
-            done.is_done.then(Outputs::default).ok_or(work)
+            done.is_done.then(Outputs::default).ok_or_else(|| ChangeError { address: step.change.address, request: None, fault: Fault::Rejected(String::new()) })
         });
         let stopping = async {
             sleep(Duration::from_secs(stopped.unwrap_or(1_000)) + Duration::from_millis(500)).await;

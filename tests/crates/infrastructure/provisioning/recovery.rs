@@ -87,7 +87,7 @@ async fn finished(environment: &Environment, cloud: &Cloud, graph: &Graph<String
     let running = CancellationToken::new();
     let mut ended = run(environment, cloud, graph, &running).await?;
     let lost = ended.failed.values().filter_map(|failure| match failure {
-        Failure::Effect(Failed::Supplier(Failure::Change(ChangeError { address, request: Some(request), fault: Refused::Unresolved(_) }))) => Some((address.clone(), *request)),
+        Failed::Supplier(Failure::Change(ChangeError { address, request: Some(request), fault: Refused::Unresolved(_) })) => Some((address.clone(), *request)),
         _ => None,
     });
     let lost = lost.collect::<Vec<_>>();

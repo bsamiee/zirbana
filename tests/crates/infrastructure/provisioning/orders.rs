@@ -87,9 +87,9 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
     let Execution { completed, mut failed, .. } = execution.await;
     let fault = match failed.pop_first().map(|(_, failure)| failure) {
         None => return Ok(if completed.is_empty() { Answer::Withheld } else { Answer::Done }),
-        Some(Failure::Change(error) | Failure::Effect(Failed::Change(error) | Failed::Supplier(Failure::Change(error)))) => error.fault,
-        Some(Failure::Effect(Failed::Supplier(Failure::Effect(error)))) => return Ok(error.refusal().filter(|_| error.rejected()).map_or(Answer::Lost, Answer::Refused)),
-        Some(Failure::Effect(other)) => return Err(other),
+        Some(Failed::Change(error) | Failed::Supplier(Failure::Change(error))) => error.fault,
+        Some(Failed::Supplier(Failure::Effect(error))) => return Ok(error.refusal().filter(|_| error.rejected()).map_or(Answer::Lost, Answer::Refused)),
+        Some(other) => return Err(other),
     };
     match fault {
         Fault::Stale => Ok(Answer::Stale),
@@ -204,5 +204,21 @@ async fn a_run_that_settles_records_what_shows_and_sends_nothing(#[case] cut: Op
         assert_eq!(ordered(&claim, &cloud.behind(&Arc::new(Line::new(cut, 1))), wanted(Act::Create(1)), None, false).await?, Answer::Lost);
     }
     assert_eq!((ordered(&claim, &cloud, wanted(Act::Create(1)), None, true).await?, cloud.sent().len()), (want, sent));
+    Ok(())
+}
+
+#[rstest]
+#[case::an_order_known_by_its_name(Act::Create(1), Progress::Expired, 10)]
+#[case::a_change_that_does_nothing(Act::Resize, Progress::Finished, 1)]
+#[tokio::test(start_paused = true)]
+async fn an_order_without_effect_is_not_repeated_in_a_rush_and_never_after_the_time_of_its_change(#[case] act: Act, #[case] fate: Progress, #[case] most: usize) -> Result<(), Failed> {
+    let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());
+    let held = placed(&cloud);
+    cloud.end_operations(fate, false);
+    let slow = cloud.slowed(Duration::from_millis(100), Duration::ZERO);
+    let change = Change { within: Some(SignedDuration::from_mins(1)), ..wanted(act) };
+    assert_eq!(ordered(&claim, &slow, change, Some(&held), false).await?, Answer::Unfinished);
+    let sent = cloud.sent().into_iter().map(|at| at.duration_since(began)).collect::<Vec<_>>();
+    assert!(sent.len() <= most && sent.iter().all(|at| *at < Duration::from_mins(1)), "{sent:?}");
     Ok(())
 }
