@@ -59,7 +59,8 @@ async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, H
 
 #[cfg(target_os = "linux")]
 fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&str]) -> io::Result<Output> {
-    const PRIVATELY: &str = r#"cp --preserve=mode "$1" "$2" && sed --in-place "$3" "$2" && mount --bind "$2" "$1" && shift 3 && exec "$@""#;
+    const PRIVATELY: &str = r#"cp --preserve=mode "$1" "$2" && sed --in-place "$3" "$2" && mount --bind "$2" "$1" &&
+        { test ! -d /run/nscd || mount --types tmpfs none /run/nscd; } && shift 3 && exec "$@""#;
     let (user, group) = (getuid().as_raw(), getgid().as_raw());
     let mut command = Command::new("sudo");
     command.args(["--non-interactive", "unshare", "--mount", "sh", "-c", PRIVATELY, "sh", file]).arg(trial.home.path().join("private")).arg(edit);
