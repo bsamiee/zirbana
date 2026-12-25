@@ -29,7 +29,7 @@ use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::{NAMESPACE, labelled};
-use crate::state::{Claim, ClaimStore};
+use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -128,15 +128,13 @@ async fn entered(host: &Host, holding: &Lock, store: ClaimStore) -> Result<Claim
     let root = host.root.clone();
     let disk = task::spawn_blocking(move || mounted_at(&root)).await.map_err(io::Error::from)??;
     let claim = opened(&store, holding, &host.claimant("run the local environment")).await?;
-    let held = claim.state().checkout.clone();
-    let checkout = Checkout { folder: host.root.clone().into_os_string(), disk, docker: held.as_ref().and_then(|held| held.docker.clone()) };
-    if held.as_ref() != Some(&checkout) {
-        let registering = claim.update(|state| {
-            state.checkout = Some(checkout);
-            Ok::<_, DeploymentError>(())
-        });
-        registering.await?;
-    }
+    let registering = claim.update(|state| {
+        let docker = state.checkout.take().and_then(|held| held.docker);
+        state.checkout = Some(Checkout { folder: host.root.clone().into_os_string(), disk, docker });
+        state.keep_key(&Snapshot::fresh_key());
+        Ok::<_, DeploymentError>(())
+    });
+    registering.await?;
     Ok(claim)
 }
 

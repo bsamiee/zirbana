@@ -25,6 +25,7 @@ use validated::Validated;
 
 pub(crate) use self::occupancy::Occupancy;
 use self::occupancy::is_same_storage;
+pub use self::occupancy::stops_first;
 use self::transactions::{Former, Stage, retained_address, staged_address, transaction_id};
 pub(crate) use self::transactions::{Named, Phase, Record, Transaction};
 use crate::client::Docker;

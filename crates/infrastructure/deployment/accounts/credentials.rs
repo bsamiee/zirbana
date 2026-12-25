@@ -49,6 +49,7 @@ pub const BACKBLAZE: CredentialSets = CredentialSets { any: &[&["B2_APPLICATION_
 
 pub const CLOUDFLARE: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN"]], .. };
 pub const R2: CredentialSets = CredentialSets { any: &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], beside: Some(R2_SESSION_TOKEN), .. };
+pub const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], ..R2 };
 pub const R2_SESSION_TOKEN: &str = "R2_SESSION_TOKEN";
 
 pub const DIGITALOCEAN: CredentialSets = CredentialSets { any: &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], .. };
@@ -146,7 +147,7 @@ impl From<&HostedService> for Secret {
             HostedService::GoogleCloudSql(_) => GOOGLE,
             HostedService::DigitaloceanPostgres(_) => DIGITALOCEAN,
             HostedService::DigitaloceanSpaces(_) => SPACES,
-            HostedService::CloudflareR2 {} => R2,
+            HostedService::CloudflareR2 {} => R2_BUCKETS,
             HostedService::DopplerProject {} => DOPPLER,
         };
         Self::credential(offering.credential_scope(), sets)

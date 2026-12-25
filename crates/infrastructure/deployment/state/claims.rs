@@ -20,7 +20,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Draft, Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
-use super::Snapshot;
+use super::{Snapshot, differing};
 use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::requirements::unheld;
@@ -222,8 +222,7 @@ impl Claim {
     pub(crate) async fn require_parts(&self, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.require_current().await?;
         let current = self.state().parts(&self.scope)?;
-        let changed = current.keys().chain(expected.keys()).find(|part| current.get(*part) != expected.get(*part));
-        changed.map_or(Ok(()), |part| Err(self.changed(part)))
+        differing(&current, expected, PartialEq::eq).next().map_or(Ok(()), |part| Err(self.changed(part)))
     }
 
     fn changed(&self, address: &Address) -> StateFailure { StateFailure::Changed { environment: self.environment.to_string(), address: address.to_string() } }

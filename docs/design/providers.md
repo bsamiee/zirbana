@@ -29,6 +29,7 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
+- `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN`, as Cloudflare's own API alone tells who reads a bucket
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
 
 When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off.
