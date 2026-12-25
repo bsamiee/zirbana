@@ -8,12 +8,11 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
-from shutil import copyfile
 import signal
 from typing import Any, ClassVar, Final, Literal, Never
 import pytest
 from zirbana.engine import Engine
-from zirbana.jobs import Failed, Job, Retry, subscribe, work
+from zirbana.jobs import Failed, Job, PROTOCOL, Retry, subscribe, work
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -49,8 +48,9 @@ def span(text: str) -> timedelta:
 
 
 def scripted(folder: Path, **exchange: object) -> Engine:
-    """Return an engine that plays an exchange and notes the answers to each of its turns."""
-    copyfile(SDKS / "engine.js", folder / "internal")
+    """Return an engine that plays an exchange and notes its process and the answers to each of its turns."""
+    note = "import { writeFileSync } from 'node:fs';\nwriteFileSync('pid', String(process.pid));\n"
+    (folder / "internal").write_text(note + (SDKS / "engine.js").read_text(encoding="utf-8"), encoding="utf-8")
     (folder / "work").write_text(json.dumps(exchange), encoding="utf-8")
     return Engine(directory=folder, executable="node")
 
@@ -60,10 +60,15 @@ def answers(folder: Path) -> list[list[Any]]:
     return [json.loads(line) for line in (folder / "answers").read_text(encoding="utf-8").splitlines()]
 
 
-def await_exit() -> None:
+def process(folder: Path) -> int:
+    """Return the process the engine ran in."""
+    return int((folder / "pid").read_text(encoding="utf-8"))
+
+
+def await_exit(folder: Path) -> None:
     """Block the loop until the engine has exited, and leave it unreaped."""
     with suppress(ChildProcessError):
-        os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        os.waitid(os.P_PID, process(folder), os.WEXITED | os.WNOWAIT)
 
 
 async def working(engine: Engine, handler: Callable[[Job], Awaitable[Retry | Failed | None]], shutdown: asyncio.Event | None = None) -> None:
@@ -129,12 +134,12 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
                     observed["results"].append({"signal": await job.wait(name, timeout=span(timeout))})
                 except TimeoutError:
                     observed["results"].append("timeout")
+            case {"answers": "postponed"}:
+                return Retry(span(CONTRACT["outcomes"]["postponed"]["retry"]["delay"]))
             case {"answers": str(answer)}:
-                match OUTCOMES[answer]:
-                    case {"retry": {"delay": delay}}:
-                        return Retry(span(delay))
-                    case {"failed": failed}:
-                        return Failed(**failed)
+                return Failed(**CONTRACT["outcomes"][answer]["failed"])
+            case _:
+                pytest.fail(f"The contract holds an unknown word {word}")
         return None
 
     async def handler(job: Job) -> Retry | Failed | None:
@@ -153,10 +158,10 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
         runner.run(working(scripted(tmp_path, **row), handler, shutdown))
 
     assert observed == {name: row.get(name, []) for name in observed}
-    assert [record.exc_info[1] for record in caplog.records if record.name == work.__module__ and record.exc_info] == raised
-    assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
+    assert [record.exc_info[1] for record in caplog.records if record.name == work.__module__ and isinstance(record.exc_info, tuple)] == raised
+    assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([{"protocol": PROTOCOL, **CONTRACT["opening"]}], *(turn["worker"] for turn in row["turns"])) if turn]
     with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+        os.waitpid(process(tmp_path), os.WNOHANG)
 
 
 @pytest.mark.parametrize(
@@ -180,7 +185,7 @@ def test_a_second_cancellation_stops_the_engine_waits_for_cleanup_and_keeps_an_e
             await asyncio.Event().wait()
         finally:
             if status is not None:
-                await_exit()
+                await_exit(tmp_path)
             worker.cancel()
             for _ in range(100):
                 await asyncio.sleep(0)
@@ -193,7 +198,7 @@ def test_a_second_cancellation_stops_the_engine_waits_for_cleanup_and_keeps_an_e
     assert cleaned == ["a1"]
     assert ("None" if status is None else f"status {status}") in str(cancelled.value.__cause__)
     with pytest.raises(ChildProcessError):
-        os.waitpid(-1, os.WNOHANG)
+        os.waitpid(process(tmp_path), os.WNOHANG)
 
 
 def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path: Path) -> None:

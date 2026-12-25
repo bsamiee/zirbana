@@ -11,5 +11,6 @@
     "subnets": {"id": "4de7ac8b-495b-4884-9a69-1050c6793cd6", "name": "new-subnet", "ip_range": "10.20.0.0/16", "region": "nyc3"},
     "vpcs": {"id": "5a4981aa-9653-4bd1-bef5-d6bff52042e4", "name": "env.prod-vpc", "region": "nyc1", "ip_range": "10.10.10.0/24", "default": false},
     "domains": {"name": "example.com"},
-    "records": {"id": 28448429, "type": "NS", "name": "@", "data": "ns1.digitalocean.com", "priority": null, "port": null, "ttl": 1800, "weight": null, "flags": null, "tag": null}
+    "records": {"id": 28448429, "type": "NS", "name": "@", "data": "ns1.digitalocean.com", "priority": null, "port": null, "ttl": 1800, "weight": null, "flags": null, "tag": null},
+    "databases": {"id": "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30", "name": "backend", "engine": "pg", "version": "14", "connection": {"host": "db.example.com", "port": 25060, "user": "doadmin", "password": "example_password", "ssl": true, "database": ""}, "private_connection": {"host": "private-db.example.com", "port": 25060, "user": "doadmin", "password": "example_password", "ssl": true, "database": ""}, "num_nodes": 2, "region": "nyc3", "status": "creating", "created_at": "2019-01-11T18:37:36Z", "size": "db-s-2vcpu-4gb", "tags": ["production"], "private_network_uuid": "d455e75d-4858-4eec-8c95-da2f0a5f93a7", "storage_size_mib": 61440}
 }

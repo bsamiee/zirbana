@@ -97,16 +97,19 @@ impl Cloud for Answers {
 #[derive(Debug)]
 pub struct Moto {
     address: String,
-    is_rest: bool,
+    is_enveloped: bool,
     tokens: Mutex<BTreeMap<String, Bytes>>,
 }
 
 impl Moto {
     #[must_use]
-    pub fn ec2(address: String) -> Self { Self { address, is_rest: false, tokens: Mutex::default() } }
+    pub fn ec2(address: String) -> Self { Self { address, is_enveloped: false, tokens: Mutex::default() } }
 
     #[must_use]
-    pub fn route53(address: String) -> Self { Self { is_rest: true, ..Self::ec2(address) } }
+    pub fn route53(address: String) -> Self { Self { is_enveloped: true, ..Self::ec2(address) } }
+
+    #[must_use]
+    pub fn rds(address: String) -> Self { Self::route53(address) }
 
     fn tokens(&self) -> MutexGuard<'_, BTreeMap<String, Bytes>> { self.tokens.lock() }
 }
@@ -142,11 +145,11 @@ impl Cloud for Moto {
     fn refusal(&self, status: StatusCode) -> Reply {
         let (status, code) = if status == StatusCode::TOO_MANY_REQUESTS { (StatusCode::SERVICE_UNAVAILABLE, "RequestLimitExceeded") } else { (status, "AccessDenied") };
         let error = format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>");
-        reply(status, if self.is_rest { format!("<ErrorResponse>{error}</ErrorResponse>") } else { format!("<Response><Errors>{error}</Errors></Response>") })
+        reply(status, if self.is_enveloped { format!("<ErrorResponse>{error}</ErrorResponse>") } else { format!("<Response><Errors>{error}</Errors></Response>") })
     }
 
     fn writes(&self, request: &Request<Bytes>) -> bool {
-        let is_read = if self.is_rest { request.method() == Method::GET || request.uri().path().ends_with("/tags/hostedzone") } else { request.body().starts_with(b"Action=Describe") };
+        let is_read = request.method() == Method::GET || request.uri().path().ends_with("/tags/hostedzone") || request.body().starts_with(b"Action=Describe");
         !is_read
     }
 }

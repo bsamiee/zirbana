@@ -1,11 +1,11 @@
 use std::error::Report;
 use std::io;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 
-use crate::archives::{Archive, Subject};
+use crate::archives::{Archive, Subject, Unread};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,8 +19,10 @@ pub enum RepositoryError {
     Damaged { subject: Subject, id: Uuid, expected: String, found: String },
     #[error("cannot read or write the description of the archive for `{subject}` ({id})")]
     Description { subject: Subject, id: Uuid, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{}", .left.iter().format_with("; ", |(subject, id, source), entry| entry(&format_args!("cannot remove the archive or upload for `{subject}` ({id}): {}", Report::new(source)))))]
-    Unremoved { removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)> },
+    #[error("{}", .left.iter().map(|(subject, id, source)| Either::Left(format!("cannot remove the archive or upload for `{subject}` ({id}): {}", Report::new(source)))).chain(.unread.iter().map(Either::Right)).format("; "))]
+    Unremoved { removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>, unread: Vec<Unread> },
+    #[error(transparent)]
+    Unread(#[from] Unread),
     #[error(transparent)]
     Source(#[from] io::Error),
     #[error(transparent)]

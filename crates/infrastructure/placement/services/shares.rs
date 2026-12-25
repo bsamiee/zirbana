@@ -36,17 +36,19 @@ impl Share {
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
     pub fn logins(&self) -> impl Iterator<Item = (&Address, String)> {
-        let generated = matches!(self.kind, ShareKind::Database { .. }).then_some(EngineRole::VARIANTS).into_iter().flatten().map(move |&role| engine_role(&self.native_name, role));
-        let own = iter::chain([self.native_name.clone()], generated).map(move |login| (&self.owner, login));
-        own.chain(self.kind.received_queues().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender))))
+        let roles = if matches!(self.kind, ShareKind::Database { .. }) { EngineRole::VARIANTS } else { &[] };
+        let own = iter::chain([self.native_name.clone()], roles.iter().map(move |&role| engine_role(&self.native_name, role))).map(move |login| (&self.owner, login));
+        own.chain(self.kind.received().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender))))
     }
 
-    pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> {
-        installation(match &self.kind {
+    pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> {
+        match &self.kind {
             ShareKind::Database { extensions, .. } => Some((self.object(), extensions)),
             ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
-        })
+        }
     }
+
+    pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> { installation(self.database()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -75,9 +77,9 @@ impl ShareKind {
         .flatten()
     }
 
-    pub(super) fn received_queues(&self) -> impl Iterator<Item = (&Address, &BTreeMap<Address, usize>)> {
-        self.messages().filter_map(|MessageBinding { name, delivery, .. }| match delivery {
-            DeliveryMode::Stored { senders, .. } => Some((name, senders)),
+    pub fn received(&self) -> impl Iterator<Item = (&MessageBinding, &BTreeMap<Address, usize>)> {
+        self.messages().filter_map(|message| match &message.delivery {
+            DeliveryMode::Stored { senders, .. } => Some((message, senders)),
             DeliveryMode::Forwarded(_) => None,
         })
     }

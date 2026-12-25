@@ -62,6 +62,10 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
             let zones = objects.within(place).filter(|zone| call.asks("dnsName").is_none_or(|name| zone["dnsName"] == name));
             Some(json!({ "managedZones": zones.collect_vec() }))
         }
+        ["v1", .., "backups"] => {
+            let copies = objects.within(place).filter(|copy| call.asks("filter").is_some_and(|filter| filter == format!("instance={}", copy["instance"])));
+            Some(json!({ "backups": copies.collect_vec() }))
+        }
         [.., collection] if objects.publishes(collection) => Some(json!({ "items": objects.rows(place).map(|(held, _)| whole(objects, held)).collect_vec() })),
         _ => whole(objects, place),
     }
@@ -96,6 +100,10 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
             let kept = held.into_iter().filter(|peering| peering["name"] != *name).chain((!added.is_null()).then(|| added.clone()));
             edited(objects, &owner, &json!({ "peerings": kept.collect_vec() }))
         }
+        ("POST", [server @ .., "restoreBackup"]) => {
+            objects.hold(server.join("/"), objects.like("instances", at(&call.body, "/restoreInstanceSettings")));
+            Ok(Value::Null)
+        }
         ("POST", [.., collection]) => {
             let held = format!("{place}/{}", text(&call.body, "/name"));
             if objects.held.contains_key(&held) {
@@ -118,7 +126,18 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
             }
             Ok(object)
         }
-        ("PATCH" | "PUT", _) => edited(objects, place, &call.body),
+        ("PUT", _) => {
+            drop(objects.edit(place, &json!({ "settings": null })));
+            edited(objects, place, &call.body)
+        }
+        ("PATCH", _) => edited(objects, place, &call.body),
+        ("DELETE", ["v1", "projects", project, "instances", name]) if call.asks("enableFinalBackup") == Some("true") => {
+            let removed = objects.remove(place).ok_or(StatusCode::NOT_FOUND)?;
+            let copies = format!("projects/{project}/backups");
+            let copy = format!("{copies}/{}", objects.within(&format!("v1/{copies}")).count() + 1);
+            objects.hold(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": at(&removed, "/databaseVersion"), "state": "SUCCESSFUL" }));
+            Ok(Value::Null)
+        }
         ("DELETE", _) => objects.remove(place).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND),
         _ => Err(StatusCode::NOT_FOUND),
     }

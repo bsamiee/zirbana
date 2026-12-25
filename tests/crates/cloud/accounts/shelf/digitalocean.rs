@@ -8,7 +8,7 @@ use crate::internet::{Reply, reply};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const UNIQUE: [(&str, &str); 6] = [("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
+const UNIQUE: [(&str, &str); 7] = [("databases", "name"), ("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -37,6 +37,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { withdraw(rules, &changed) });
             reply(StatusCode::NO_CONTENT, "")
         }
+        ("PUT", ["databases", id, "resize" | "firewall"]) => objects.edit(&format!("databases/{id}"), &call.body).map_or_else(missing, |_| reply(StatusCode::NO_CONTENT, "")),
+        ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.within("databases").all(|held| held["name"] != copy["database_name"])) => missing(),
         ("POST", [.., collection]) => {
             let is_taken = |(kind, field): &(&str, &str)| kind == collection && objects.within(&place).any(|held| Some(&held[*field]) == call.body.get(*field));
             if UNIQUE.iter().any(is_taken) {
@@ -65,7 +67,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let [page, size] = [("page", 1), ("per_page", 20)].map(|(field, default)| call.asks(field).and_then(|count| count.parse().ok()).unwrap_or(default));
             let kept = call.query.iter().filter(|(field, _)| *field != "page").format_with("", |(field, value), line| line(&format_args!("&{field}={value}")));
             let links = if page * size < listed.len() { json!({ "pages": { "next": format!("https://api.digitalocean.com/v2/{place}?page={}{kept}", page + 1) } }) } else { json!({}) };
-            answered(StatusCode::OK, &json!({ (*collection): listed.iter().skip((page - 1) * size).take(size).collect_vec(), "links": links, "meta": { "total": listed.len() } }))
+            let rows = Some(listed.iter().skip((page - 1) * size).take(size).collect_vec()).filter(|rows| *collection != "databases" || !rows.is_empty());
+            answered(StatusCode::OK, &json!({ (*collection): rows, "links": links, "meta": { "total": listed.len() } }))
         }
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
         _ => missing(),

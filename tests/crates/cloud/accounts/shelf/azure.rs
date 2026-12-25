@@ -20,6 +20,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let missing = || answered(StatusCode::NOT_FOUND, &json!({ "error": { "code": "ResourceNotFound", "message": format!("The Resource {place} was not found.") } }));
     match (method, path.as_slice()) {
         ("GET", [.., "instanceView"]) => answered(StatusCode::OK, &objects.published("instanceView")),
+        ("GET", [.., "capabilities"]) => answered(StatusCode::OK, &json!({ "value": [objects.published("capabilities")] })),
         ("GET", [.., "all"]) => {
             let zone = place.trim_end_matches("all");
             let (shown, next) = call.page("$skipToken", RECORD_SETS, objects.held.iter().filter(|(held, _)| held.starts_with(zone)).map(|(_, set)| set));
@@ -60,6 +61,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let tags = json!({ "tags": at(&call.body, "/properties/tags") });
             objects.edit(&placed(&owner.join("/")), &tags).map_or_else(missing, |_| answered(StatusCode::OK, &call.body))
         }
+        ("PATCH", _) => objects.edit(&place, &call.body).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
         ("DELETE", _) => match objects.remove(&place) {
             None => reply(StatusCode::NO_CONTENT, ""),
             Some(_) if is_in_dns => reply(StatusCode::OK, ""),
