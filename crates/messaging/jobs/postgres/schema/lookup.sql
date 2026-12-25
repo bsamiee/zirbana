@@ -109,10 +109,7 @@ begin
     if (held.stream, coalesce(held.remote_database, to_jsonb(held.remote_app))) is distinct from (define_queue.stream, coalesce(define_queue.remote_database, to_jsonb(define_queue.remote_app)))
        and held.name is not null then
         perform from jobs.queue q where q.name = held.name for update;
-        if (case when held.stream = define_queue.stream and held.remote_app is not null and define_queue.remote_app is not null
-                 then held.pruned_through > held.receipts_pruned_through
-                      or exists (select from jobs.outbox o where o.queue = held.name and (o.acknowledged_at is not null or o.accepted_position is not null))
-                 else jobs.holds_records(held) end) then
+        if (held.stream, held.remote_app, define_queue.remote_app is null) is distinct from (define_queue.stream, '', false) and jobs.holds_records(held) then
             raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
         end if;
         delete from jobs.schedule s where s.queue = held.name;
@@ -133,5 +130,5 @@ begin
     end if;
     delete from jobs.outbox o where o.queue = forget_destination.name and o.acknowledged_at is not null;
     update jobs.outbox o set accepted_position = null where o.queue = forget_destination.name and o.accepted_position is not null;
-    update jobs.queue q set receipts_pruned_through = q.pruned_through where q.name = forget_destination.name;
+    update jobs.queue q set remote_app = '', remote_database = null, receipts_pruned_through = q.pruned_through where q.name = forget_destination.name;
 end $$;

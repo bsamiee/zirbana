@@ -40,7 +40,7 @@ async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::
 // --- [PURPOSE]
 
 #[tokio::test]
-async fn a_queue_changes_its_purpose_once_no_send_remains_and_its_destination_once_none_is_open() -> Result<(), Box<dyn Error>> {
+async fn a_queue_changes_its_purpose_only_once_no_open_or_committed_send_remains() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "purpose", &[]).await?;
     let rows = iproduct!(0..4_usize, 0..4_usize, [true, false]).filter(|(from, to, _)| from != to);
@@ -65,9 +65,8 @@ async fn a_queue_changes_its_purpose_once_no_send_remains_and_its_destination_on
             }
             change.await
         };
-        let is_refused = commits && ![&held, &wanted].iter().all(|queue| matches!(queue.location, QueueLocation::Remote { .. }));
-        assert_eq!(code(answer), is_refused.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}");
-        assert_eq!(defined(&pool, &name).await?, Some(if is_refused { held } else { wanted }), "the definition afterwards");
+        assert_eq!(code(answer), commits.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}, as a relay of the old destination can still deliver what waits");
+        assert_eq!(defined(&pool, &name).await?, Some(if commits { held } else { wanted }), "the definition afterwards");
         Ok::<_, Box<dyn Error>>(())
     });
     for outcome in changed.buffer_unordered(3).collect::<Vec<_>>().await {
