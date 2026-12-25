@@ -141,6 +141,7 @@ sqlx-sqlite   = { version = "0.9.1", default-features = false, features = ["bund
 # --- [DERIVES]
 
 derive_more = { version = "2.1.1", default-features = false }
+nutype      = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
 strum       = { version = "0.28.0", default-features = false, features = ["derive"] }
 
 # --- [ENCODING]
