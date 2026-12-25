@@ -112,7 +112,7 @@ impl Holder {
     }
 
     async fn acquire(&mut self, instance: Isolation) -> Result<Lease<HashMap<String, String>>, LeaseError> {
-        self.client.acquire([LeaseRequest::new(json!({"postgres": {}}), instance)]).await?.pop().unwrap_or(Err(LeaseError::Closed))
+        self.client.acquire([LeaseRequest { request: json!({"postgres": {}}), instance, ttl_ms: None }]).await?.pop().unwrap_or(Err(LeaseError::Closed))
     }
 
     async fn leave(mut self) -> Result<(), Box<dyn Error>> {

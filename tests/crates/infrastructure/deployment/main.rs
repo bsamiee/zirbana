@@ -39,8 +39,10 @@ use zirbana_state::StateFailure;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod accounts;
 mod environments;
 mod incus;
+mod ownership;
 mod peering;
 mod provisioning;
 mod releases;

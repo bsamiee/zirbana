@@ -45,8 +45,7 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
         removed => removed,
     };
     let policy = Policy { grace: Duration::from_secs(10), idle: Some(Duration::from_mins(1)), .. };
-    let (outcome, locks) = listener.serve(policy, clean, pending()).await;
-    drop(locks?);
+    let (outcome, _claim) = listener.serve(policy, clean, pending()).await;
     outcome.stop?;
     Ok(())
 }
@@ -90,15 +89,15 @@ A key that failed does not keep an idle server alive. When the server ends, `Out
 
 `hold_or_start` connects, or starts one server for the endpoint however many callers arrive at once. Its time covers both. `start` has to return the server's own process, which `report_ready` answers through the given descriptor. When a wrapper starts the server as its own child, the call fails and kills the wrapper alone. Give the server a process group of its own, or Ctrl+C ends it together with its callers.
 
-| [INDEX] | [SERVER_ENDS]                   | [LEASES]                                                                                   |
-| :-----: | :------------------------------ | :----------------------------------------------------------------------------------------- |
-|  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup                                                    |
-|  [02]   | Its `shutdown` future completes | Due cleanups run. The rest is in `Outcome::remaining`, or cleaned with `clean_on_shutdown` |
-|  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                                                          |
+| [INDEX] | [SERVER_ENDS]                   | [LEASES]                                                                                     |
+| :-----: | :------------------------------ | :------------------------------------------------------------------------------------------- |
+|  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup                                                      |
+|  [02]   | Its `shutdown` future completes | Due cleanups run, and all others with `clean_on_shutdown`. `Outcome::remaining` has the rest |
+|  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                                                            |
 
-After a kill, `Client::closed` returns to each holder. The next caller starts a new server, which knows none of the earlier leases. Remove what is left between `Endpoint::claim` and `report_ready`: no other server of the endpoint runs then, and no caller has a lease. The same work belongs after `serve` while you keep the returned locks, which hold back the next server. When resources must not wait for a next caller, give them a second owner that outlives the server.
+After a kill, `Client::closed` returns to each holder. The next caller starts a new server, which knows none of the earlier leases. Remove what is left between `Endpoint::claim` and `report_ready`: no other server of the endpoint runs then, and no caller has a lease. The same work belongs after `serve` while you keep the returned `Claim`, which holds back the next server. When resources must not wait for a next caller, give them a second owner that outlives the server.
 
-`connect` reaches a running server without starting one, for `status`. A connection that asks for no hold is closed after `connection_timeout`, which is `idle` if you state none. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
+`connect` reaches a running server without starting one, for `status`. State a `connection_timeout` to close a connection that asks for no hold, or a silent one keeps the server running. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
 
 Every connection takes a file descriptor of the server. When none is left, new callers wait, so raise its limit for many of them.
 
@@ -107,7 +106,7 @@ Every connection takes a file descriptor of the server. When none is left, new c
 `server::Exclusive` gives each request a resource of its own, such as a database for one test. It serves one connection, for instance the standard streams of a process that a test runner started. `acquire` creates a resource and returns the values its user needs. `release` removes it when the user returns the lease, when its `ttl_ms` is over, or when the connection ends, also through a killed test runner.
 
 - Users get the error of a failed `release` and can return the lease again. The end of the connection tries it once more
-- `ExclusiveOutcome::unreleased` holds each resource that could not be released, with its error
+- `serve` returns each resource that could not be released, with its error
 - Requests end when their user cancels them, ends its input or loses the connection. `serve` then drops their acquisition, so `acquire` has to undo what it began when it is dropped. Wait for such work after `serve`, before the process ends
 - `concurrency` bounds acquisitions, and releases beside them. Further requests wait, and can be cancelled meanwhile
 

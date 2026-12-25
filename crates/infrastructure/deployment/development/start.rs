@@ -162,7 +162,7 @@ impl<'run> Starting<'run> {
             Some(reached) => Some(reached.clone()),
             None => {
                 guest::converge(document, host, needs, *bound).await?;
-                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await? }
+                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await?.left() }
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
@@ -234,7 +234,7 @@ impl<'run> Starting<'run> {
         let (services, refused) = self.environment.resolved(&self.inputs);
         let is_whole = instance.shares.iter().all(|share| refused.iter().all(|(owner, _)| *owner != share.owner));
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
-        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await
+        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await.map(drop)
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {

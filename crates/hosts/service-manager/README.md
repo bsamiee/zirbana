@@ -43,7 +43,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
 }
 ```
 
-`recover` undoes what an interrupted run left, `observe` reads the host, `plan` compares, and `apply` changes the host. `ServiceManager::reconcile` makes all four calls when nobody reviews the plan. For a reviewer, `ServiceManager::compare` names each setting and variable that differs, and `Plan::of` keeps the services that were accepted. `parallel` bounds how many services start at the same time.
+`recover` undoes what an interrupted run left, `observe` reads the host, `plan` compares, and `apply` changes the host. `ServiceManager::reconcile` makes all four calls when nobody reviews the plan. For a reviewer, `ServiceManager::compare` names each setting and variable that differs and a change that was interrupted, and `Plan::of` keeps the services that were accepted. `parallel` bounds how many services start at the same time.
 
 `Machine::Local` is this computer, and `Machine::from` takes an SSH client. Create the client with `Client::open`, as the lock and the return from a lost connection need connections of their own.
 
@@ -88,7 +88,7 @@ When `systemctl edit`, `systemctl mask` or a package put another file over a uni
 
 Services that do not depend on a failed one are changed all the same, and `apply` returns every error. It does not wait until a restored service is ready.
 
-After a kill, or when no new connection was possible, call `recover`. Until then, an `apply` that changes a service in the same scope is refused with `ServiceError::Interrupted`, and `Plan::interrupted` lists the services concerned. `recover` returns each of them to its former version, also one that already runs the new version. Then observe and plan again. `recover` can be interrupted and repeated. A cut while a program is sent needs no `recover`.
+After a kill, or when no new connection was possible, call `recover`. Until then, an `apply` that changes a service in the same scope is refused with `ServiceError::Interrupted`, and `Plan::interrupted` lists the services concerned. `recover` keeps a service that started in its new version and answers its readiness check once, as `apply` does too. It returns every other one to its former version. Then observe and plan again. `recover` can be interrupted and repeated. A cut while a program is sent needs no `recover`.
 
 `apply` holds a lock for its prefix and scope, and a second caller waits for it without a limit. The plan of the second is older than the changes of the first, so let one caller at a time work on a prefix.
 

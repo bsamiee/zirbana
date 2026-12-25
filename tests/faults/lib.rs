@@ -14,6 +14,7 @@ use proptest::collection::vec;
 use proptest::prelude::{Strategy, any, prop_oneof};
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
+use tempfile::TempDir;
 use tokio::runtime::Builder;
 use tokio::sync::RwLock;
 use tokio::task::yield_now;
@@ -128,6 +129,13 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             return Ok(met);
         }
     }
+}
+
+pub fn unflushed() -> io::Result<TempDir> {
+    TempDir::new_in(cfg_select! {
+        target_os = "linux" => "/dev/shm",
+        _ => std::env::temp_dir(),
+    })
 }
 
 pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>) -> Result<T, TestCaseError> {

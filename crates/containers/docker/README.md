@@ -72,6 +72,8 @@ From the moment the new one is ready until the old one gives them up, aliases re
 
 - Files outside volumes go with the old container. Volumes your request names always stay
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
+- Containers that stay get a named volume for each path that their image or request declares and nothing is mounted on. It belongs to the `identity` in the project, and serves the container again when it returns, also under another name
+- Containers of a session, with a deadline or with `AutoRemove` get anonymous volumes, and so does each container of `Docker::create`
 - Old containers with `AutoRemove` are deleted when they stop. If the new one fails, neither is left
 - First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
 
@@ -114,7 +116,7 @@ Each plan asks these probes again for a running container. State the IDs of cont
 |  [04]   | `remove_expired`                  | Containers past their deadline, and ended helpers        | Named volumes                            |
 |  [05]   | `prune_images`                    | Names of images that `keep` refuses, on the whole engine | Images of running or stopped containers  |
 
-Removing a container for good also deletes its anonymous volumes, those its image declares included, unless another container uses them. Only a replacement keeps them. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
+Removing a container for good also deletes its anonymous volumes, unless another container uses them. Only a replacement keeps them. `Observation::storage` says which volumes of a container a removal keeps and which go. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
 
 ### [04.1]-[SESSIONS_AND_DEADLINES]
 

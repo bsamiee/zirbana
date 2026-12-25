@@ -1,13 +1,12 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, DataPointFlags, Histogram, HistogramDataPoint, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
-use opentelemetry_proto::tonic::trace::v1::span::{Event, SpanKind};
-use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
-use opentelemetry_proto::tonic::trace::v1::{Span, Status};
+use opentelemetry_proto::tonic::metrics::v1::{DataPointFlags, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
+use opentelemetry_proto::tonic::trace::v1::Span;
+use opentelemetry_proto::tonic::trace::v1::span::Event;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -17,7 +16,7 @@ use zirbana_faults::ran;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::storage::{Latency, LatencyChange, Query, Severity, StoreError};
 
-use crate::fixtures::{Failure, SECOND, at, attributes, emptied, history, line, logs, metrics, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, emptied, history, line, logs, metrics, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,21 +28,10 @@ const KINDS: [&str; 2] = ["Declined", "Timeout"];
 
 fn everything() -> Query { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() } }
 
-fn request(id: u64, route: &str, millis: u64, is_failed: bool) -> Span {
-    Span {
-        trace_id: u128::from(id + 1).to_be_bytes().into(),
-        span_id: (id + 1).to_be_bytes().into(),
-        kind: SpanKind::Server.into(),
-        attributes: attributes(&[("http.request.method", "GET"), ("http.route", route)]),
-        start_time_unix_nano: SECOND,
-        end_time_unix_nano: SECOND + millis * 1_000_000,
-        status: is_failed.then(|| Status { code: StatusCode::Error.into(), message: String::new() }),
-        ..Span::default()
-    }
-}
+#[expect(clippy::cast_precision_loss, reason = "A count of at most 120 requests is exact in a double")]
+const fn share(side: Latency) -> f64 { side.failed as f64 / side.requests as f64 }
 
-#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "A share of at most 1,600 pairs of requests is exact in a double")]
-fn rounded(rate: f64, pairs: u64) -> i128 { (rate * pairs as f64).round() as i128 }
+const fn rounded(rate: f64) -> f64 { (rate * 1.0e9).round() }
 
 fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     let sorted = requests.iter().map(|(millis, _)| *millis).sorted_unstable().collect::<Vec<_>>();
@@ -56,18 +44,18 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
 
 #[property_test]
 fn a_series_reads_as_its_samples_do_by_hand(
-    #[strategy = btree_map((0..2_usize, 1..END), option::weighted(0.8, 0..100_u32), 1..24)] samples: BTreeMap<(usize, u64), Option<u32>>,
-    #[strategy = select(vec![Instrument::Counter, Instrument::Delta, Instrument::Gauge, Instrument::UpDownCounter, Instrument::UpDownDelta])] instrument: Instrument,
-    #[strategy = (0..END, 0..END)] period: (u64, u64),
-    #[strategy = option::of(1..30_u64)] step: Option<u64>,
-    #[strategy = 3..9_usize] size: usize,
+    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..100_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
+    #[strategy = select(INSTRUMENTS.to_vec())] instrument: Instrument,
+    #[strategy = (0..60_u32, 0..60_u32)] period: (u32, u32),
+    #[strategy = option::of(1..30_u32)] step: Option<u32>,
+    #[strategy = (3..9_usize, 1..5_usize)] sizes: (usize, usize),
 ) {
-    let (since, until) = (period.0.min(period.1), period.0.max(period.1));
-    let read = ran(async {
+    let ((since, until), (size, limit)) = ((period.0.min(period.1), period.0.max(period.1)), sizes);
+    let page = ran(async {
         let store = emptied().await?;
         for held in samples.iter().collect::<Vec<_>>().chunks(size) {
-            let points = held.iter().map(|((series, second), value)| {
-                let (whole, point) = Series { time: at(*second), start: None, name: "jobs", unit: "", instrument }
+            let points = held.iter().map(|((series, second), (value, start))| {
+                let (whole, point) = Series { time: at((*second).into()), start: start.map(|start| at(start.into())), name: "jobs", unit: "", instrument }
                     .point(number(value.unwrap_or_default().into()), [opentelemetry::KeyValue::new("queue", series.to_string())]);
                 (whole, if value.is_none() { NumberDataPoint { value: None, flags: DataPointFlags::NoRecordedValueMask as u32, ..point } } else { point })
             });
@@ -76,85 +64,47 @@ fn a_series_reads_as_its_samples_do_by_hand(
                 store.record(&sent, at(END), None, &[]).await?;
             }
         }
-        let step = step.map(|step| SignedDuration::from_secs(step.cast_signed()));
-        Ok(store.series(&Query { since: Some(at(since)), until: Some(at(until)), step, ..Query::default() }, at(END)).await?.records)
+        let (step, limit) = (step.map(|step| SignedDuration::from_secs(step.into())), NonZero::new(u32::try_from(limit)?));
+        Ok(store.series(&Query { since: Some(at(since.into())), until: Some(at(until.into())), step, limit, ..Query::default() }, at(END)).await?)
     })?;
-    let read = read.into_iter().map(|series| {
-        (
-            series.attributes.get("queue").and_then(|queue| queue.as_str()).map(str::to_owned),
-            series.samples.iter().map(|held| (held.at.as_second().cast_unsigned(), held.value, held.rate)).collect::<Vec<_>>(),
-        )
-    });
 
-    let expected = (0..2_usize).filter_map(|series| {
-        let held = samples.iter().filter(|((owner, second), _)| *owner == series && (since..=until).contains(second)).map(|((_, second), value)| (*second, value.map(f64::from))).collect::<Vec<_>>();
-        let mut slots = BTreeMap::<u64, (u64, Option<f64>, f64, u64)>::new();
-        let priors = core::iter::once(None).chain(held.iter().copied().map(Some));
-        for (&(second, value), earlier) in held.iter().zip(priors) {
-            let slot = slots.entry(step.map_or(0, |step| (second - since) / step)).or_default();
-            (slot.0, slot.1) = (second, value);
-            let change = earlier.and_then(|(began, before)| {
-                let grown = match instrument {
-                    Instrument::Delta => value?,
-                    Instrument::Counter if value? < before? => value?,
-                    Instrument::Counter => value? - before?,
-                    Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta => return None,
-                };
-                Some((grown, second - began))
-            });
-            change.into_iter().for_each(|(grown, elapsed)| (slot.2, slot.3) = (slot.2 + grown, slot.3 + elapsed));
-        }
-        let slots =
-            slots.into_values().map(|(second, value, grown, elapsed)| (second, value, (elapsed > 0).then(|| grown / f64::from(u32::try_from(elapsed).unwrap_or(u32::MAX))))).collect::<Vec<_>>();
-        (!slots.is_empty()).then(|| (Some(series.to_string()), slots))
+    let grown = |(began, (before, _)): (u32, (Option<u32>, Option<u32>)), (second, (value, start)): (u32, (Option<u32>, Option<u32>))| match instrument {
+        Instrument::Delta => value,
+        Instrument::Counter if start.is_some_and(|start| began < start && start <= second) => value.and(before).and(value),
+        Instrument::Counter => value.zip(before).map(|(value, before)| value.checked_sub(before).unwrap_or(value)),
+        Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta => None,
+    };
+    let slot = |second: u32| step.map_or(0, |step| (second - since) / step);
+    let expected = (0..4_usize).map(|series| {
+        let held = samples.range((series, since)..=(series, until)).map(|((_, second), sample)| (*second, *sample)).collect::<Vec<_>>();
+        let changes = held.iter().tuple_windows().filter_map(|(then, now)| Some((slot(now.0), grown(*then, *now)?, now.0 - then.0))).collect::<Vec<_>>();
+        let last = held.iter().map(|&(second, (value, _))| (slot(second), (second, value))).collect::<BTreeMap<_, _>>();
+        let read = last.into_iter().map(|(index, (second, value))| {
+            let (growth, elapsed) = changes.iter().filter(|change| change.0 == index).fold((0, 0), |(growth, elapsed), change| (growth + change.1, elapsed + change.2));
+            (at(second.into()), value.map(f64::from), (elapsed > 0).then(|| f64::from(growth) / f64::from(elapsed)))
+        });
+        (format!("jobs queue=\"{series}\""), read.collect::<Vec<_>>())
     });
-    prop_assert_eq!(read.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    let expected = expected.filter(|(_, read)| !read.is_empty()).collect::<Vec<_>>();
+    let read = page.records.iter().map(|series| (series.to_string().lines().take(1).collect::<String>(), series.samples.iter().map(|held| (held.at, held.value, held.rate)).collect::<Vec<_>>()));
+    prop_assert_eq!(read.collect::<Vec<_>>(), expected.iter().take(limit).cloned().collect::<Vec<_>>());
+    prop_assert_eq!(page.omitted.map_or(0, NonZero::get), expected.len().saturating_sub(limit) as u64);
 }
 
 #[tokio::test]
 async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Failure> {
     let (_folder, store) = history()?;
-    let time_unix_nano = SECOND;
-    let histogram = Histogram {
-        data_points: vec![HistogramDataPoint { time_unix_nano, count: 4, sum: Some(2.5), ..HistogramDataPoint::default() }],
-        aggregation_temporality: AggregationTemporality::Cumulative.into(),
-    };
     let quantile_values = vec![summary_data_point::ValueAtQuantile { quantile: 0.5, value: 7.0 }];
-    let summary = Summary { data_points: vec![SummaryDataPoint { time_unix_nano, count: 3, sum: 21.0, quantile_values, ..SummaryDataPoint::default() }] };
-    let named = |name: &str, data| Metric { name: name.to_owned(), unit: "s".to_owned(), data: Some(data), ..Metric::default() };
-    store.record(&metrics(&[], vec![named("wait", metric::Data::Histogram(histogram)), named("size", metric::Data::Summary(summary))]), at(2), None, &[]).await?;
+    let point = SummaryDataPoint { time_unix_nano: SECOND, count: 3, sum: 21.0, quantile_values, ..SummaryDataPoint::default() };
+    let data = Some(metric::Data::Summary(Summary { data_points: vec![point] }));
+    store.record(&metrics(&[], vec![Metric { name: "size".to_owned(), unit: "s".to_owned(), data, ..Metric::default() }]), at(2), None, &[]).await?;
     let read = async |name: &str| {
         let page = store.series(&Query { metric: Some(name.to_owned()), ..everything() }, at(2)).await?;
-        Ok::<_, StoreError>(page.records.into_iter().map(|series| (series.to_string(), series.unit, series.samples.first().and_then(|held| held.value))).collect::<Vec<_>>())
+        Ok::<_, StoreError>(page.records.iter().map(ToString::to_string).collect::<Vec<_>>())
     };
-    let row = |name: &str, unit: &str, value| (name.to_owned(), unit.to_owned(), Some(value));
-    assert_eq!(read("wait").await?, [row("wait_count", "", 4.0), row("wait_sum", "s", 2.5)]);
-    assert_eq!(read("size_sum").await?, [row("size_sum", "s", 21.0)]);
-    assert_eq!(read("size").await?, [row("size quantile=0.5", "s", 7.0), row("size_count", "", 3.0), row("size_sum", "s", 21.0)]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_counter_that_began_again_counts_from_its_start_even_where_it_ends_higher() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let counted = |second, start, value| Series { time: at(second), start: Some(at(start)), name: "jobs", unit: "", instrument: Instrument::Counter }.point(number(value), []);
-    store.record(&metrics(&[], zirbana_telemetry::metrics::metrics([counted(10, 1, 100), counted(20, 15, 150), counted(30, 15, 170)])), at(END), None, &[]).await?;
-    let read = store.series(&Query { step: Some(SignedDuration::from_secs(1)), ..everything() }, at(END)).await?.records;
-    assert_eq!(read.iter().flat_map(|series| &series.samples).map(|sample| sample.rate).collect::<Vec<_>>(), [None, Some(15.0), Some(2.0)]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn series_beyond_the_limit_are_counted_once_each() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let sampled = |second| Series { time: at(second), start: None, name: "jobs", unit: "", instrument: Instrument::Gauge };
-    for second in 1..4 {
-        let points = ["e", "a", "d", "b", "c"].map(|queue| sampled(second).point(number(second), [opentelemetry::KeyValue::new("queue", queue)]));
-        store.record(&metrics(&[], zirbana_telemetry::metrics::metrics(points)), at(END), None, &[]).await?;
-    }
-    let page = store.series(&Query { limit: NonZero::new(2), step: Some(SignedDuration::from_secs(1)), ..everything() }, at(END)).await?;
-    let read = page.records.iter().map(|series| (series.to_string(), series.samples.len())).collect::<Vec<_>>();
-    assert_eq!((read, page.omitted.map(NonZero::get)), (vec![("jobs queue=\"a\"".to_owned(), 3), ("jobs queue=\"b\"".to_owned(), 3)], Some(3)));
+    let row = |name: &str, value: &str| format!("{name}\n    {} · {value}", at(1));
+    assert_eq!(read("size_sum").await?, [row("size_sum", "21 s")]);
+    assert_eq!(read("size").await?, [row("size quantile=0.5", "7 s"), row("size_count", "3"), row("size_sum", "21 s")]);
     Ok(())
 }
 
@@ -162,7 +112,7 @@ async fn series_beyond_the_limit_are_counted_once_each() -> Result<(), Failure> 
 
 #[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(
-    #[strategy = vec((select(RELEASES.to_vec()), vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..20)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
+    #[strategy = vec((select(RELEASES.to_vec()), vec((0..120_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..40)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = ran(async {
@@ -180,67 +130,59 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
     let every = ROUTES.into_iter().cartesian_product([after, before]).filter_map(|(route, release)| Some((Some(route.to_owned()), Some(release.to_owned()), Some(held(route, release)?))));
     prop_assert_eq!(each.into_iter().map(|row| (row.route, row.service.deployment, row.latency)).collect::<Vec<_>>(), every.collect::<Vec<_>>());
 
-    let change = |now: Latency, then: Latency| {
-        let [p50_ns, p95_ns, p99_ns] = [(now.p50_ns, then.p50_ns), (now.p95_ns, then.p95_ns), (now.p99_ns, then.p99_ns)].map(|(now, then)| now.cast_signed() - then.cast_signed());
-        (p50_ns, p95_ns, p99_ns, i128::from(now.failed * then.requests) - i128::from(then.failed * now.requests))
+    let change = |(now, then): (Latency, Latency)| {
+        let [p50_ns, p95_ns, p99_ns] = [(now.p50_ns, then.p50_ns), (now.p95_ns, then.p95_ns), (now.p99_ns, then.p99_ns)].map(|(later, earlier)| later.cast_signed() - earlier.cast_signed());
+        LatencyChange { p50_ns, p95_ns, p99_ns, error_rate: rounded(share(now) - share(then)) }
     };
     let both = ROUTES.into_iter().map(|route| (Some(route.to_owned()), held(route, after), held(route, before))).filter(|(_, now, then)| now.is_some() || then.is_some());
-    let both = both.map(|(route, now, then)| (route, now, then, now.zip(then).map(|(now, then)| change(now, then)))).collect::<Vec<_>>();
-    let read = compared.into_iter().map(|row| {
-        let whole = |stated: LatencyChange| {
-            let requests = row.latency.zip(row.baseline).map_or(0, |(now, then)| now.requests * then.requests);
-            (stated.p50_ns, stated.p95_ns, stated.p99_ns, rounded(stated.error_rate, requests))
-        };
-        (row.route, row.latency, row.baseline, row.change.map(whole))
-    });
+    let both = both.map(|(route, now, then)| (route, now, then, now.zip(then).map(change))).collect::<Vec<_>>();
+    let read = compared.into_iter().map(|row| (row.route, row.latency, row.baseline, row.change.map(|moved| LatencyChange { error_rate: rounded(moved.error_rate), ..moved })));
     prop_assert_eq!(read.collect::<Vec<_>>(), both);
-}
-
-#[tokio::test]
-async fn a_percentile_is_the_least_time_that_covers_its_share() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    store.record(&traces(&[], (1..=100).map(|millis| request(millis, "/cart", millis, millis > 90)).collect()), at(END), None, &[]).await?;
-    let read = store.latencies(&everything(), at(END)).await?.records.into_iter().filter_map(|row| row.latency).collect::<Vec<_>>();
-    assert_eq!(read, [Latency { requests: 100, failed: 10, p50_ns: 50_000_000, p95_ns: 95_000_000, p99_ns: 99_000_000 }]);
-    Ok(())
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[property_test]
-fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..4_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
+fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = ran(async {
         let store = emptied().await?;
-        for (&second, &(kind, form)) in &failures {
-            let thrown = attributes(&[("exception.type", kind), ("exception.message", &second.to_string())]);
-            let severity_number = SeverityNumber::Error.into();
-            let ended = Span { end_time_unix_nano: second * SECOND, ..request(second, "/cart", 0, true) };
-            let batch = match form {
-                0 => traces(&[], vec![Span { events: vec![Event { time_unix_nano: second * SECOND, name: "exception".to_owned(), attributes: thrown, ..Event::default() }], ..ended }]),
-                1 => logs(&[], vec![line(second, "fine"), LogRecord { attributes: thrown, ..line(second, "thrown") }]),
-                2 => traces(&[], vec![ended]),
-                _ => logs(&[], vec![LogRecord { severity_number, ..line(second, "refused") }]),
-            };
-            for _ in 0..=usize::from(form % 2 == 0) {
+        for sent in &failures.iter().chunks(5) {
+            let (spans, records) = sent.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(&second, &(kind, form))| {
+                let message = second.to_string();
+                let (typed, untyped) = (attributes(&[("exception.type", kind), ("exception.message", &message)]), attributes(&[("exception.message", &message)]));
+                let thrown = |stated| vec![Event { time_unix_nano: second * SECOND, name: "exception".to_owned(), attributes: stated, ..Event::default() }];
+                let ended = Span { end_time_unix_nano: second * SECOND, ..request(second, "/cart", 0, true) };
+                match form {
+                    0 => Either::Left(Span { events: thrown(typed), ..ended }),
+                    1 => Either::Right(LogRecord { attributes: typed, ..line(second, "thrown") }),
+                    2 => Either::Left(ended),
+                    3 => Either::Right(LogRecord { severity_number: SeverityNumber::Error.into(), ..line(second, "refused") }),
+                    _ => Either::Left(Span { events: thrown(untyped), status: None, ..ended }),
+                }
+            });
+            let records = records.into_iter().chain([line(END, "fine")]).collect();
+            for batch in [traces(&[], spans.clone()), traces(&[], spans), logs(&[], records)] {
                 store.record(&batch, at(END), None, &[]).await?;
             }
         }
         Ok(store.errors(&everything(), at(END)).await?.records)
     })?;
-    let groups = KINDS.into_iter().filter_map(|kind| {
-        let seconds = |forms: &[usize]| failures.iter().filter(|(_, (held, form))| *held == kind && forms.contains(form)).map(|(second, _)| *second).collect::<Vec<_>>();
-        let (all, spans) = (seconds(&[0, 1]), seconds(&[0]));
-        let (first, last) = (*all.first()?, *all.last()?);
-        Some((last, Some(kind.to_owned()), Some(last.to_string()), first, spans.len() as u64, (all.len() - spans.len()) as u64))
-    });
-    let alone = failures.iter().filter(|(_, (_, form))| *form >= 2).map(|(&second, (_, form))| (second, None, None, second, u64::from(*form == 2), u64::from(*form == 3)));
-    let mut expected = groups.chain(alone).collect::<Vec<_>>();
-    expected.sort_unstable_by_key(|group| core::cmp::Reverse(group.0));
-    let second = |time: Timestamp| time.as_second().cast_unsigned();
-    prop_assert_eq!(
-        read.into_iter().map(|group| (second(group.last), group.exception.kind, group.exception.message, second(group.first), group.span_events, group.log_records)).collect::<Vec<_>>(),
-        expected
-    );
+    let row = |seconds: &[u64], kind: Option<&str>| {
+        let (&first, &last) = seconds.first().zip(seconds.last())?;
+        let forms = seconds.iter().filter_map(|second| failures.get(second)).map(|(_, form)| *form).collect::<Vec<_>>();
+        let (spans, latest) = (forms.iter().filter(|form| *form % 2 == 0).count(), *forms.last()?);
+        let message = match latest {
+            2 => None,
+            3 => Some("refused".to_owned()),
+            _ => Some(last.to_string()),
+        };
+        Some((at(last), kind.map(str::to_owned), (latest % 2 == 0).then(|| "GET /cart".to_owned()), message, at(first), spans as u64, (forms.len() - spans) as u64))
+    };
+    let groups = KINDS.into_iter().filter_map(|kind| row(&failures.iter().filter(|(_, (held, form))| *held == kind && *form < 2).map(|(second, _)| *second).collect::<Vec<_>>(), Some(kind)));
+    let alone = failures.iter().filter(|(_, (_, form))| *form >= 2).filter_map(|(second, _)| row(&[*second], None));
+    let expected = groups.chain(alone).sorted_unstable_by_key(|group| core::cmp::Reverse(group.0)).collect::<Vec<_>>();
+    let read = read.into_iter().map(|group| (group.last, group.exception.kind, group.name, group.exception.message, group.first, group.span_events, group.log_records));
+    prop_assert_eq!(read.collect::<Vec<_>>(), expected);
 }
 
 // --- [RECORDS] -------------------------------------------------------------------------

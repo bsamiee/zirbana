@@ -155,10 +155,10 @@ impl ZoneProvider for Subscription {
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
         let apex = zone.observed.apex()?;
         let requests = changes.iter().map(|change| {
-            let key = change.key();
+            let key = &change.key;
             let current = held.iter().find(|row| row.observed.key == *key);
             let revision = current.map_or(Ok(Revision::New), |row| row.revision.as_deref().map(Revision::Match).ok_or_else(|| ProviderError::incomplete(PROVIDER, key)))?;
-            let body = change.desired().map(|set| encode(set, current, owner)).transpose()?;
+            let body = change.desired.as_ref().map(|set| encode(set, current, owner)).transpose()?;
             Ok((url(self, &zone.identity.id, &[key.kind.into(), &relative(&key.name, &apex)])?, revision, body))
         });
         let requests = requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |(url, revision, body)| {

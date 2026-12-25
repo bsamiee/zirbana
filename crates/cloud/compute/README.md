@@ -133,7 +133,8 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 
 `Offer::prices` are public prices on demand for Linux. Boot disk, public address and traffic are not in them, except where the plan includes them, nor is a discount of your account. `storage_prices` reads the rate of a disk per GiB on AWS, DigitalOcean and Google Cloud.
 
-- `warnings` and `price_warnings` name each fact the provider left out. No price and a warning is not free of charge
+- `is_unavailable` says that an order would fail
+- `notes` and `price_warnings` name each fact the provider left out. No price and a warning is not free of charge
 - `Availability::Offered` says that the size is sold there, and not that a server is free at this moment
 - Google Cloud samples the use of newer machine families, and `Quota::observed` says when. Later machines are missing
 - `reservations` reads free capacity reservations on AWS and Google Cloud. From others, an empty list says nothing

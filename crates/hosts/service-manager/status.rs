@@ -52,6 +52,8 @@ pub enum ActiveState {
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
     pub enabled: Option<bool>,
     pub restarts: Option<u32>,
     pub finished: bool,

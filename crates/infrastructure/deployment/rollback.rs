@@ -94,7 +94,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let selected = selected(&state, release, &apps)?;
     let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let proposal = Proposal::restoring(run, &restored, environment, host, &contents, &selected).await?;
-    let basis = proposal.basis().cloned().unwrap_or_default();
+    let basis = proposal.basis().cloned().map_or_else(|| state.parts(&zirbana_state::Scope::everything()), Ok)?;
     Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis, apps, plan: Some(Box::new(proposal.into_report())) })
 }
 
@@ -115,7 +115,9 @@ impl Rollback {
         if proposal.report().partial() {
             return Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())));
         }
-        proposal.basis().is_none_or(|basis| *basis == self.basis).ok_or_else(changed)?;
+        let mut basis = state.parts(&zirbana_state::Scope::write(self.basis.keys()))?;
+        basis.extend(proposal.basis().cloned().into_iter().flatten());
+        (basis == self.basis).ok_or_else(changed)?;
         Box::pin(proposal.apply(run, Some(Promotion { source, restores, expected: None }))).await
     }
 }

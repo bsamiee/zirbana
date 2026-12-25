@@ -1,6 +1,5 @@
-
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsString;
 
@@ -70,7 +69,7 @@ struct Service {
 
 enum Destination {
     Machine(zirbana_ssh::Client),
-    Container { docker: Docker, id: String, execution: Box<ExecConfig> },
+    Container(Box<(Docker, String, ExecConfig)>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,6 +99,7 @@ impl<'run> Lookup<'run> {
             (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
         };
         let connections = operator.environment.map(|named| operator.connections(named));
+        let tasks = state.records.values().filter_map(|record| TaskRun::latest(record).map(|run| run.container)).collect::<BTreeSet<_>>();
         let listed = stream::iter(machines)
             .map(async |(name, machine)| {
                 let listing = async {
@@ -107,9 +107,8 @@ impl<'run> Lookup<'run> {
                         Some((connections, machine)) => connections.docker(machine, state).await?,
                         None => operator.docker(None, state).await?,
                     };
-                    let task = self.task(name);
                     let held = docker.project_containers(&operator.project).await?;
-                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, task.as_deref())).collect::<Vec<_>>())
+                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, &tasks)).collect::<Vec<_>>())
                 };
                 listing.await.map_err(|error| error.at(Segment::Machine(name.clone())))
             })
@@ -149,17 +148,7 @@ impl<'run> Lookup<'run> {
         described.collect()
     }
 
-    fn task(&self, machine: &Name) -> Option<String> {
-        let [Segment::App(_), Segment::Process(_), ..] = self.subject else { return None };
-        let attempts = self.state.records.iter().filter(|(address, _)| address.segments().starts_with(self.subject)).filter_map(|(_, record)| {
-            let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
-            let run = TaskRun::latest(record).filter(|run| run.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
-            Some((at, run.container))
-        });
-        attempts.max().map(|(_, container)| container)
-    }
-
-    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
+    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, tasks: &BTreeSet<String>) -> Option<Container> {
         let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id.clone()?);
         let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
         let (address, service) = match labelled(labels, WorkloadLabel::Application) {
@@ -167,7 +156,7 @@ impl<'run> Lookup<'run> {
                 let process = ProcessReference::from_hostname(label).ok()?;
                 let replica = match actual.strip_prefix(&process_name(project, process.app.name(), &process.process, None))? {
                     "" => None,
-                    _ if stored == actual && task == Some(id.as_str()) => None,
+                    _ if stored == actual && tasks.contains(&id) => None,
                     suffix => Some(suffix.strip_prefix('.').and_then(|text| text.parse::<NonZero<u32>>().ok().filter(|index| index.to_string() == text))?),
                 };
                 let is_session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|identity| *identity.name() == process.process);
@@ -237,7 +226,7 @@ impl Connect {
                 ExecConfig { cmd: Some(words.collect::<Result<_, _>>()?), ..ExecConfig::default() }
             }
         };
-        Ok(Destination::Container { docker, id, execution: Box::new(execution) })
+        Ok(Destination::Container(Box::new((docker, id, execution))))
     }
 }
 
@@ -248,7 +237,10 @@ impl Destination {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
                 Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)
             }
-            Self::Container { docker, id, execution } => terminal::attached(&docker, &id, *execution, console).await,
+            Self::Container(container) => {
+                let (docker, id, execution) = *container;
+                terminal::attached(&docker, &id, execution, console).await
+            }
         }
     }
 }

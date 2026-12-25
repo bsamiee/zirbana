@@ -22,7 +22,7 @@ Saved deployments and removals that stopped halfway can be applied again, as the
 |  [04]   | Charges of what already runs                                  | Nothing, `cost` reports them           |
 |  [05]   | Machine, account or price that does not answer                | `unresolved`, and it cannot be saved   |
 
-When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
+Each command looks once at a supplier while it plans. If nobody can reach it, every address that needs it says so once. `apply` asks again when a change starts. When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
 
 ## [02]-[APPLY]
 

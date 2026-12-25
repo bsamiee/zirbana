@@ -11,7 +11,7 @@ use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::reference::{Address, Segment};
 use zirbana::route::Edge;
-use zirbana_accounts::{Lookup, Recorded, Refusal};
+use zirbana_accounts::{Recorded, Refusal};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::{Docker, Project, projects};
@@ -62,7 +62,7 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
     let (tunnels, _) = accounts.edge(zone, tunnel).await?;
     let origin = &tunnel.origin;
     let (held, _) = obtain(&*tunnels, address, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
-    Ok(object(&held, origin)?)
+    object(step, &held, origin)
 }
 
 pub(super) async fn connected(
@@ -93,7 +93,7 @@ pub(super) async fn connected(
 
 pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
     let Some(held) = state.held(address)? else { return Ok(None) };
-    Ok(client(named, accounts, address).await?.read(Lookup::Id(&held.identity.id)).await?.map(|found| found.identity.id))
+    Ok(client(named, accounts, address).await?.recorded(&held).await?.map(|found| found.identity.id))
 }
 
 pub(crate) async fn remove<'docker>(

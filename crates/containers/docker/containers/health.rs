@@ -155,19 +155,21 @@ impl Waiting<'_> {
             Some(ContainerStateStatusEnum::RESTARTING) => Ok(Some(ended(held))),
             Some(ContainerStateStatusEnum::RUNNING) => match self.probed(held).await {
                 Ok(None) if matches!(self.docker.host(), Host::VirtualMachine(_)) => unpublished(held, self.probe.longest_answer()).await,
-                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(held).await? => {
+                Err(error) => {
+                    let now = self.docker.container(self.id).await?;
+                    let is_unanswered = matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. });
+                    if !is_unanswered && now.as_ref().is_some_and(|now| is_running(now) && started(now) == started(held)) {
+                        return Err(error);
+                    }
                     tracing::debug!(container = self.name, error = %Report::new(&error), "a probe got no answer");
                     self.helper = None;
-                    Ok(Some(NotReady::Unprobed))
+                    let stopped = now.filter(|now| matches!(now.state.as_ref().and_then(|state| state.status), Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::EXITED)));
+                    Ok(Some(stopped.as_ref().map_or(NotReady::Unprobed, ended)))
                 }
                 probed => probed,
             },
             _ => Err(self.failed(ended(held))),
         }
-    }
-
-    async fn has_ended(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        Ok(self.docker.container(self.id).await?.filter(is_running).is_none_or(|now| started(&now) != started(held)))
     }
 
     async fn probed(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {

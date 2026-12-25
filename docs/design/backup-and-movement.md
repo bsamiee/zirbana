@@ -54,7 +54,7 @@ zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.pr
 
 Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state. `backup list` also says until when the lock of an archive holds.
 
-After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Runs of the timer remove what earlier runs left half uploaded, and `backup create` does so for an interrupted command. Neither can at [Google and Azure](../../crates/storage/backup/README.md#06-stores). Azure removes it after a week, and Google with a lifecycle rule alone.
+After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. When you lower `keep`, the plan says `data: deleted`. Runs of the timer remove what earlier runs left half uploaded, and `backup create` does so for an interrupted command. Neither can at [Google and Azure](../../crates/storage/backup/README.md#06-stores). Azure removes it after a week, and Google with a lifecycle rule alone.
 
 Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you delete them at the store.
 

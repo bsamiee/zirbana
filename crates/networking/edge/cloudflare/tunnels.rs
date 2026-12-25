@@ -43,13 +43,7 @@ impl Tunnels {
     pub fn new(client: Client, account: Uuid) -> Self { Self { client, account: account.simple().to_string() } }
 
     pub async fn connect(client: Client) -> Result<Self, ProviderError> {
-        #[derive(Deserialize)]
-        struct Account {
-            id: Uuid,
-            name: String,
-        }
-
-        let accounts = client.list::<Account>(|| client.request(Method::GET, ["accounts"])).await?;
+        let accounts = client.accounts().await?;
         match accounts.as_slice() {
             [account] => Ok(Self::new(client, account.id)),
             [] => Err(PROVIDER.refuse("the token", "it reaches no account")),

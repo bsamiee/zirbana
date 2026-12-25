@@ -19,7 +19,7 @@ use zirbana_leases::{Client, Isolation, LeaseError, LeaseKey, LeaseRequest};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const fn shared(request: u32) -> LeaseRequest<u32> { LeaseRequest::new(request, Isolation::Shared) }
+const fn shared(request: u32) -> LeaseRequest<u32> { LeaseRequest { request, instance: Isolation::Shared, ttl_ms: None } }
 
 fn decode(bytes: &[u8]) -> Result<LeaseRequest<u32>, String> {
     let mut input = serde_json::Deserializer::from_slice(bytes);
@@ -48,7 +48,7 @@ async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_i
         released.borrow_mut().push((*resource, Instant::now()));
         (*resource != stuck).ok_or_else(|| io::Error::from(ErrorKind::ResourceBusy))
     };
-    let server = Exclusive { concurrency, max_pending: NonZero::<usize>::MIN, .. };
+    let server = Exclusive { concurrency, .. };
     let serving = server.serve(far, &key, abandoning.notified().map(|()| LeaseError::Closed), decode, acquire, release);
     let calling = async {
         let (mut client, _) = Client::attach(&mut near, limit).await?;
@@ -77,10 +77,10 @@ async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_i
         }
         Ok::<_, Box<dyn Error>>(())
     };
-    let (outcome, called) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
+    let ((outcome, unreleased), called) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
     called?;
-    assert_matches!(outcome.result, Err(LeaseError::LeaseLost(_)));
-    assert_eq!(outcome.unreleased.into_iter().map(|(_, resource, _)| resource).collect::<Vec<_>>(), [stuck]);
+    assert_matches!(outcome, Err(LeaseError::LeaseLost(_)));
+    assert_eq!(unreleased.into_iter().map(|(resource, _)| resource).collect::<Vec<_>>(), [stuck]);
     let (mut taken, mut returned) = (acquired.into_inner(), released.into_inner().into_iter().map(|(resource, _)| resource).collect::<Vec<_>>());
     taken.sort_unstable();
     returned.sort_unstable();
@@ -118,8 +118,8 @@ async fn a_user_that_ends_its_input_is_answered_and_waits_for_no_acquisition() -
         let read = answers.into_iter().flatten().map(|line| line.parse::<Value>().map(|answer| (answer.get("id").and_then(Value::as_u64), answer.pointer("/error/code").and_then(Value::as_i64))));
         Ok::<_, Box<dyn Error>>(read.collect::<Result<BTreeMap<_, _>, _>>()?)
     };
-    let (outcome, answered) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
-    outcome.result?;
+    let ((outcome, _), answered) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
+    outcome?;
     let wanted = BTreeMap::from([(Some(0), None), (Some(1), None), (Some(2), Some(-32800)), (Some(3), Some(-32800))]);
     assert_eq!((answered?, released.take(), begun.elapsed()), (wanted, vec![HELD], Duration::ZERO));
     Ok(())
