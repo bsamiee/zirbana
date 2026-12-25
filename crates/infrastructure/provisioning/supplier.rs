@@ -74,7 +74,7 @@ impl<T: Native> Wanted<'_, T> {
     async fn submit(&self, supplier: &dyn Supplier<T>, request: Uuid) -> Result<Submission, ProviderError> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
-            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request) }).await,
+            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
         }
