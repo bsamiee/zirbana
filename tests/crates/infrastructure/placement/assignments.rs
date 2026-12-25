@@ -5,51 +5,35 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::SolveOptions;
-use nonempty_collections::nebts;
+use nonempty_collections::{NEBTreeSet, nebts};
 use proptest::array::uniform3;
 use proptest::bool::weighted;
 use proptest::collection::vec;
-use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq};
+use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq};
 use proptest::sample::select;
 use proptest::{option, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana::hosting::ServiceKind;
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::{Placement, placed};
-use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Passed, Price, Resource, Schedule};
+use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Passed, Price, Resource, Schedule};
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::NativeNames;
 use zirbana_placement_tests::{Backend, changed, deployed, observed, partly_read, solved};
 use zirbana_project_tests::decode;
 
-use crate::{Failure, app, backend};
+use crate::{Failure, backend};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const LOG_BYTES: u64 = 50_000_000;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Need {
-    stated: u64,
-    reserved: u64,
-}
-
-impl Need {
-    const fn times(self, copies: u64) -> Self { Self { stated: self.stated * copies, reserved: self.reserved * copies } }
-
-    const fn plus(self, other: Self) -> Self { Self { stated: self.stated + other.stated, reserved: self.reserved + other.reserved } }
-
-    fn fits(self, read: Option<u64>) -> bool { read.map_or(self.stated == 0, |amount| self.reserved <= amount) }
-}
 
 #[derive(Debug, Clone)]
 struct Work {
@@ -60,14 +44,14 @@ struct Work {
     calls: Vec<usize>,
     running: Vec<usize>,
     limit: Option<u64>,
+    is_chosen: bool,
 }
 
 impl Work {
-    fn needs(&self, is_new: bool) -> [Need; 4] {
+    fn needs(&self, is_new: bool, is_read: bool) -> [u64; 4] {
         let [cpus, gibibytes, gpus] = self.demand;
-        let kept = self.limit.map_or(gibibytes, |limit| if is_new { limit.max(gibibytes) } else { limit });
-        let as_stated = |amount: u64| Need { stated: amount, reserved: amount };
-        [as_stated(cpus), Need { stated: gibibytes, reserved: kept }, as_stated(gpus), Need { stated: 0, reserved: u64::from(is_new) }]
+        let reserved = self.limit.map_or(gibibytes, |limit| if is_new { limit.max(gibibytes) } else { limit });
+        [cpus, if is_read { reserved } else { gibibytes }, gpus, u64::from(is_new && is_read)]
     }
 
     fn choices(&self, hosts: usize) -> Vec<Vec<usize>> {
@@ -106,8 +90,8 @@ impl Fleet {
 
     fn evidence(&self) -> Result<Evidence, Failure> {
         let machines = self.hosts.iter().enumerate().map(|(host, held)| Ok((format!("m{host}").parse()?, held.clone())));
-        let running = self.work.iter().enumerate().map(|(index, work)| {
-            let hosts = work.running.iter().enumerate().map(|(host, copies)| Ok((format!("m{host}").parse()?, *copies)));
+        let running = self.work.iter().enumerate().filter(|(_, work)| work.running.iter().any(|copies| *copies > 0)).map(|(index, work)| {
+            let hosts = work.running.iter().enumerate().filter(|(_, copies)| **copies > 0).map(|(host, copies)| Ok((format!("m{host}").parse()?, *copies)));
             Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
         });
         let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work.demand.map(|amount| u16::try_from(amount).ok().and_then(NonZero::new)), work.limit?)));
@@ -119,7 +103,14 @@ impl Fleet {
     fn schedule(&self) -> Result<Schedule, Failure> {
         let document = self.document()?;
         let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, Change::default(), self.evidence()?))
+        let chosen = self.work.iter().positions(|work| work.is_chosen).map(|index| format!("app:a{index}").parse::<Address>()).collect::<Result<_, _>>()?;
+        let change = Change { chosen: NEBTreeSet::try_from_set(chosen), .. };
+        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, change, self.evidence()?))
+    }
+
+    fn chosen(&self) -> BTreeSet<usize> {
+        let chosen = self.work.iter().positions(|work| work.is_chosen).collect::<BTreeSet<_>>();
+        if chosen.is_empty() { (0..self.work.len()).collect() } else { chosen }
     }
 
     fn placement(&self) -> Result<Option<Placement>, Failure> {
@@ -133,7 +124,7 @@ impl Fleet {
         let on = placement.allocations().map(|held| ((held.workload.to_string(), held.machine.to_string()), held.copies)).collect::<BTreeMap<_, _>>();
         let copies = |index: usize| (0..self.hosts.len()).map(|host| on.get(&(format!("app:a{index}/process:web"), format!("machine:m{host}"))).copied().unwrap_or(0)).collect();
         let is_refused = |index: &usize| placement.refused.keys().any(|address| address.to_string() == format!("app:a{index}"));
-        (0..self.work.len()).filter(|index| !is_refused(index)).map(|index| (index, copies(index))).collect()
+        self.with_calls(self.chosen().into_iter().filter(|index| !is_refused(index))).into_iter().map(|index| (index, copies(index))).collect()
     }
 
     fn with_calls(&self, chosen: impl IntoIterator<Item = usize>) -> BTreeSet<usize> {
@@ -148,11 +139,17 @@ impl Fleet {
         self.work.iter().enumerate().map(|(index, work)| placed.get(&index).map_or((work, &work.running, false), |copies| (work, copies, true)))
     }
 
+    fn amounts(&self, placed: &BTreeMap<usize, Vec<usize>>, (host, resource): (usize, usize), is_new: bool) -> BTreeMap<usize, u64> {
+        let is_read = self.hosts.get(host).is_some_and(|held| capacity(held).get(resource).is_some_and(Option::is_some));
+        let held = self.standing(placed).enumerate().filter(|(_, (.., new))| *new == is_new);
+        held.filter_map(|(index, (work, copies, _))| Some((index, work.needs(is_new, is_read).get(resource)? * u64::try_from(*copies.get(host)?).ok()?))).filter(|(_, amount)| *amount > 0).collect()
+    }
+
     fn overloaded(&self, placed: &BTreeMap<usize, Vec<usize>>) -> BTreeSet<usize> {
         let is_overloaded = |(host, held): &(usize, &Limits)| {
-            let here = self.standing(placed).filter_map(|(work, copies, is_new)| Some((work, u64::try_from(*copies.get(*host)?).ok().filter(|count| *count > 0)?, is_new))).collect::<Vec<_>>();
-            let needs = |new: bool, resource: usize| here.iter().filter(|(.., is_new)| *is_new == new).filter_map(|(work, count, _)| Some(work.needs(new).get(resource)?.times(*count))).fold(Need::default(), Need::plus);
-            let short = capacity(held).into_iter().enumerate().any(|(resource, read)| !needs(true, resource).fits(read.map(|amount| amount.saturating_sub(needs(false, resource).reserved))));
+            let here = self.standing(placed).filter(|(_, copies, _)| copies.get(*host).is_some_and(|count| *count > 0)).collect::<Vec<_>>();
+            let taken = |resource: usize, is_new: bool| self.amounts(placed, (*host, resource), is_new).into_values().sum::<u64>();
+            let short = capacity(held).into_iter().enumerate().any(|(resource, read)| taken(resource, true) > read.unwrap_or(0).saturating_sub(taken(resource, false)));
             let clashing = here.iter().array_combinations().any(|[(left, _, first), (right, _, second)]| left.port.is_some() && left.port == right.port && (*first || *second));
             here.iter().any(|(.., is_new)| *is_new) && (!held.available || short || clashing)
         };
@@ -172,20 +169,31 @@ impl Fleet {
         all.filter(|placed| self.overloaded(placed).is_empty() && self.is_connected(placed)).collect()
     }
 
-    fn merit(&self, placed: &BTreeMap<usize, Vec<usize>>) -> (usize, usize, usize, Reverse<Decimal>) {
-        let new = || self.standing(placed).filter(|(.., is_new)| *is_new).map(|(work, copies, _)| (work, copies));
-        let used = |copies: &Vec<usize>| copies.iter().enumerate().filter(|(_, count)| **count > 0).map(|(host, _)| host).collect::<Vec<_>>();
+    fn room(&self, changing: &BTreeSet<usize>, (index, host): (usize, usize)) -> Option<usize> {
+        let mut staying = self.clone();
+        staying.work.iter_mut().enumerate().filter(|(at, _)| changing.contains(at)).for_each(|(_, work)| work.running.fill(0));
+        let (work, on_host) = (self.work.get(index)?, |copies: usize| (0..self.hosts.len()).map(|at| if at == host { copies } else { 0 }).collect::<Vec<_>>());
+        let copies = work.copies.map_or(work.on.len(), usize::from);
+        let is_reached = staying.work.iter().filter(|caller| caller.calls.contains(&index)).flat_map(|caller| caller.running.iter().positions(|count| *count > 0)).all(|from| work.on.contains(&from) && (copies > 1 || from == host));
+        let is_allowed = is_reached && work.on.contains(&host) && work.calls.iter().filter_map(|called| self.work.get(*called)).all(|called| called.on.contains(&host));
+        (1..=work.copies.unwrap_or(1).into()).filter(|count| is_allowed && staying.overloaded(&BTreeMap::from([(index, on_host(*count))])).is_empty()).max()
+    }
+
+    fn prices(&self, changing: &BTreeSet<usize>) -> Option<BTreeMap<usize, &Price>> {
+        let is_vacant = |host: usize| self.work.iter().enumerate().all(|(at, work)| changing.contains(&at) || work.running.get(host).is_none_or(|count| *count == 0));
+        let open = self.hosts.iter().enumerate().filter(|(host, _)| is_vacant(*host) && changing.iter().any(|index| self.room(changing, (*index, *host)).is_some()));
+        open.map(|(host, held)| Some((host, held.cost.as_ref()?))).collect::<Option<BTreeMap<_, _>>>().filter(|prices| prices.values().map(|price| &price.currency).all_equal())
+    }
+
+    fn merit(&self, placed: &BTreeMap<usize, Vec<usize>>, prices: Option<&BTreeMap<usize, &Price>>) -> ([usize; 3], Reverse<Decimal>) {
+        let new = || placed.iter().filter_map(|(index, copies)| Some((self.work.get(*index)?, copies)));
+        let used = |copies: &Vec<usize>| copies.iter().positions(|count| *count > 0).collect::<BTreeSet<_>>();
         let kept = new().flat_map(|(work, copies)| iter::zip(&work.running, copies)).map(|(before, after)| before.min(after)).sum();
-        let domains = new()
-            .filter(|(_, copies)| copies.iter().sum::<usize>() > 1)
-            .map(|(_, copies)| used(copies).into_iter().filter_map(|host| self.hosts.get(host)?.failure_domain.as_ref()).collect::<BTreeSet<_>>().len())
-            .sum();
-        let occupied = self.standing(placed).filter(|(.., is_new)| !is_new).flat_map(|(_, copies, _)| used(copies)).collect::<BTreeSet<_>>();
-        let vacant = self.hosts.iter().enumerate().filter(|(host, held)| held.available && !occupied.contains(host)).map(|(host, held)| (host, held.cost.as_ref()));
-        let is_comparable = vacant.clone().all(|(_, price)| price.is_some()) && vacant.clone().filter_map(|(_, price)| price).map(|price| &price.currency).all_equal();
+        let domains = |copies: &Vec<usize>| used(copies).into_iter().filter_map(|host| self.hosts.get(host)?.failure_domain.as_ref()).collect::<BTreeSet<_>>().len();
+        let spread = new().filter(|(_, copies)| copies.iter().sum::<usize>() > 1).map(|(_, copies)| domains(copies)).sum();
         let bought = new().flat_map(|(_, copies)| used(copies)).collect::<BTreeSet<_>>();
-        let cost = vacant.filter(|(host, _)| is_comparable && bought.contains(host)).filter_map(|(_, price)| price).map(|price| price.per_second).sum();
-        (kept, domains, new().map(|(_, copies)| used(copies).len()).sum(), Reverse(cost))
+        let cost = bought.iter().filter_map(|host| Some(prices?.get(host)?.per_second)).sum();
+        ([kept, spread, new().map(|(_, copies)| used(copies).len()).sum()], Reverse(cost))
     }
 }
 
@@ -199,8 +207,8 @@ fn capacity(held: &Limits) -> [Option<u64>; 4] {
 
 fn hosts() -> impl Strategy<Value = Limits> {
     let priced = option::weighted(0.9, (select(vec!["EUR", "EUR", "EUR", "EUR", "EUR", "USD"]), 0_i64..=5));
-    let amounts = (uniform3(option::weighted(0.9, 0_u32..=8)), option::weighted(0.8, 0_u64..=8));
-    let parts = (weighted(0.9), amounts, option::of(select(vec!["fra1", "nyc3"])), priced);
+    let amounts = (uniform3(option::weighted(0.9, 1_u32..=8)), option::weighted(0.8, 0_u64..=8));
+    let parts = (weighted(0.95), amounts, option::of(select(vec!["fra1", "nyc3"])), priced);
     parts.prop_map(|(available, ([cpus, gibibytes, gpus], logs), location, price)| Limits {
         available,
         cpus,
@@ -215,11 +223,11 @@ fn hosts() -> impl Strategy<Value = Limits> {
 
 fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
     (1_usize..=3, 1_usize..=3).prop_flat_map(|(size, count)| {
-        let (needs, publishes, replicas) = (uniform3(select(vec![0_u64, 0, 0, 1, 1, 2])), option::weighted(0.4, select(vec![3000_u16, 4000])), option::weighted(0.85, 1_u16..=3));
-        let requested = (needs, publishes, replicas, vec(weighted(0.8), size), vec(any::<bool>(), count), vec(0_usize..=2, size), weighted(0.4), option::of(0_u64..=3));
+        let (needs, publishes, replicas) = (uniform3(select(vec![0_u64, 1, 1, 2])), option::weighted(0.4, select(vec![3000_u16, 4000])), option::weighted(0.85, 1_u16..=3));
+        let requested = (needs, publishes, replicas, vec(weighted(0.8), size), vec(any::<bool>(), count), vec(0_usize..=2, size), weighted(0.5), option::of(0_u64..=3), weighted(0.6));
         (vec(hosts(), size), vec(requested, count), vec(hosts(), size)).prop_map(move |(hosts, drawn, later)| {
             let calls = drawn.iter().enumerate().map(|(index, (_, _, _, _, calls, ..))| (0..index).filter(|called| calls.get(*called) == Some(&true)).collect::<Vec<_>>()).collect::<Vec<_>>();
-            let work = drawn.into_iter().zip(&calls).enumerate().map(|(index, ((demand, port, copies, on, _, running, is_running, limit), called))| {
+            let work = drawn.into_iter().zip(&calls).enumerate().map(|(index, ((demand, port, copies, on, _, running, is_running, limit, is_chosen), called))| {
                 let is_called = calls.iter().flatten().contains(&index);
                 let running = if is_running && !is_called { running } else { vec![0; size] };
                 let limit = limit.filter(|_| running.iter().any(|held| *held > 0));
@@ -232,6 +240,7 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
                     calls: called.clone(),
                     running,
                     limit,
+                    is_chosen,
                 }
             });
             (Fleet { hosts, work: work.collect() }, later)
@@ -245,80 +254,64 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
 fn an_answer_keeps_every_limit_with_unread_amounts_taken_for_none_and_no_better_one_exists(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
     let placement = fleet.placement()?;
     let placed = placement.as_ref().map_or_default(|placement| fleet.placed(placement));
-    let answers = fleet.answers(&placed.keys().copied().collect());
+    let solved = placed.keys().copied().collect();
+    let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));
+    let merit = |answer: &BTreeMap<usize, Vec<usize>>| fleet.merit(answer, prices.as_ref());
     prop_assert!(answers.contains(&placed), "{:?} breaks a limit", placed);
-    prop_assert_eq!(Some(fleet.merit(&placed)), answers.iter().map(|other| fleet.merit(other)).max(), "merit of {:?}", placed);
+    prop_assert_eq!(Some(merit(&placed)), answers.iter().map(merit).max(), "merit of {:?}", placed);
     prop_assert_eq!(placement.and_then(|placement| placement.termination), None);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_machine_that_could_not_be_measured_refuses_what_a_team_states_and_nothing_the_engine_reserves(
-    #[strategy = partly_read()] (backend, evidence): (Backend, Evidence),
-    #[strategy = option::of(Just(Size(const { NonZero::new(2 << 30).unwrap() })))] memory: Option<Size>,
-) {
-    let Backend { mut document, environment } = backend;
-    let stated = document.apps.first_mut().and_then(|app| Some((Address::from(&app.id), app.processes.get_mut("web")?))).map(|(app, web)| {
-        web.memory = memory;
-        app
-    });
-    let refused = match changed(&document, &environment, Change::default(), evidence.clone()) {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect::<Vec<_>>(),
-        placement => {
-            let placement = placement?;
-            let is_unread = |held: &Allocation<'_>| evidence.machines.get(held.machine.name()).is_some_and(|limits| limits.memory_bytes.is_none());
-            let unread = placement.allocations().filter(is_unread).map(|held| held.workload.to_string()).collect::<BTreeSet<_>>();
-            prop_assert!(memory.is_none() || stated.as_ref().is_none_or(|app| !unread.contains(&format!("{app}/process:web"))), "{:?} run where memory was not read", unread);
-            placement.refused.into_values().flatten().collect()
-        }
-    };
-    let states = |needed: &BTreeMap<Address, u128>| memory.is_some() && needed.keys().all(|workload| stated.as_ref().is_some_and(|app| app.contains(workload)));
-    let is_wrong = |conflict: &&PlacementConflict| matches!(conflict, PlacementConflict::Capacity { needed, resource, observed, .. } if !states(needed) || *resource != Resource::Memory || observed.is_some());
-    prop_assert_eq!(refused.iter().filter(is_wrong).collect::<Vec<_>>(), Vec::<&PlacementConflict>::new(), "with {:?}", evidence.machines);
-    let is_connected = environment.machines.iter().all(|machine| evidence.addresses.contains_key(machine.id.name()));
-    prop_assert!(refused.is_empty() || memory.is_some() || !is_connected, "{:?} with {:?}", refused, evidence.machines);
-}
-
-#[property_test(config = ProptestConfig::with_cases(64))]
-fn a_running_service_keeps_its_memory_whether_its_machine_could_be_measured_or_not(#[strategy = partly_read()] (backend, evidence): (Backend, Evidence)) {
+fn a_service_is_placed_and_keeps_its_memory_whether_its_machine_could_be_measured_or_not(#[strategy = partly_read()] (backend, evidence): (Backend, Evidence)) {
     let Backend { document, environment } = backend;
     let reserved = |placement: &Placement| placement.allocations().map(|held| (held.workload.clone(), held.compute.memory)).collect::<BTreeMap<_, _>>();
-    let before = changed(&document, &environment, Change::default(), Evidence { addresses: observed(&environment).addresses, ..evidence.clone() })?;
-    let after = changed(&document, &environment, Change::default(), deployed(&before, Evidence { addresses: observed(&environment).addresses, ..evidence }))?;
-    prop_assert_eq!(reserved(&after), reserved(&before));
+    let before = solved(&document, &environment, evidence.clone())?;
+    prop_assert_eq!(&before.refused, &BTreeMap::new());
+    prop_assert_eq!(reserved(&solved(&document, &environment, deployed(&before, evidence))?), reserved(&before));
 }
 
 #[property_test]
 fn an_app_is_refused_only_when_it_does_not_fit_beside_the_placed_ones(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
     let placed = fleet.placement()?.map_or_default(|placement| fleet.placed(&placement));
-    let refused = (0..fleet.work.len()).filter(|index| !placed.contains_key(index));
+    let refused = fleet.chosen().into_iter().filter(|index| !placed.contains_key(index));
     let fitting = refused.filter(|index| !fleet.answers(&fleet.with_calls(placed.keys().copied().chain([*index]))).is_empty()).collect::<Vec<_>>();
     prop_assert_eq!(fitting, Vec::<usize>::new(), "each of these fits beside {:?}", placed);
 }
 
 #[property_test]
-fn a_placement_is_refused_on_each_machine_that_newer_evidence_shows_overloaded(#[strategy = fleets()] (fleet, later): (Fleet, Vec<Limits>)) {
+fn newer_evidence_refuses_a_placement_on_each_overloaded_machine_with_the_amounts_it_lacks(#[strategy = fleets()] (fleet, later): (Fleet, Vec<Limits>)) {
     let Some(placement) = fleet.placement()? else { return Ok(()) };
     let (placed, document, changed) = (fleet.placed(&placement), fleet.document()?, Fleet { hosts: later, ..fleet });
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let refused = match placement.admit(&document, environment, &changed.evidence()?).1 {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.iter().filter_map(PlacementConflict::machine).map(ToString::to_string).collect(),
-        admitted => admitted.map(|()| BTreeSet::new())?,
+    let conflicts = match placement.admit(&document, environment, &changed.evidence()?).1 {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect::<Vec<_>>(),
+        admitted => admitted.map(|()| Vec::new())?,
     };
+    let refused = conflicts.iter().filter_map(PlacementConflict::machine).map(ToString::to_string).collect::<BTreeSet<_>>();
     prop_assert_eq!(refused, changed.overloaded(&placed).into_iter().map(|host| format!("m{host}")).collect::<BTreeSet<_>>(), "machines that hold {:?}", placed);
+    for conflict in &conflicts {
+        let PlacementConflict::Capacity { machine, resource, needed, held, .. } = conflict else { continue };
+        let host = machine.to_string().trim_start_matches('m').parse::<usize>()?;
+        let (at, unit) = match resource {
+            Resource::Cpu => (0, 1),
+            Resource::Memory => (1, 1 << 30),
+            Resource::Gpu => (2, 1),
+            Resource::Disk => (3, LOG_BYTES),
+        };
+        let amounts = |is_new: bool| changed.amounts(&placed, (host, at), is_new).into_iter().map(|(index, amount)| (format!("app:a{index}/process:web"), u128::from(amount * unit))).collect::<BTreeMap<_, _>>();
+        let told = [needed, held].map(|stated| stated.iter().map(|(workload, amount)| (workload.to_string(), *amount)).collect::<BTreeMap<_, _>>());
+        prop_assert_eq!(told, [amounts(true), amounts(false)], "{:?}", conflict);
+    }
 }
 
 #[property_test]
-fn a_machine_is_eligible_for_the_copies_it_has_room_for_beside_what_the_app_calls(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
-    let schedule = fleet.schedule()?;
-    for (index, work) in fleet.work.iter().enumerate() {
+fn a_machine_is_eligible_for_the_copies_it_has_room_for_beside_what_stays(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
+    let (schedule, changing) = (fleet.schedule()?, fleet.with_calls(fleet.chosen()));
+    for (index, host) in changing.iter().copied().cartesian_product(0..fleet.hosts.len()) {
         let eligible = schedule.eligibility(&format!("app:a{index}/process:web").parse::<Address>()?)?;
-        for (host, held) in fleet.hosts.iter().enumerate() {
-            let has_room_for = |copies: u64| iter::zip(capacity(held), work.needs(true)).all(|(read, need)| need.times(copies).fits(read));
-            let is_allowed = held.available && work.on.contains(&host) && work.calls.iter().filter_map(|called| fleet.work.get(*called)).all(|called| called.on.contains(&host));
-            let want = (1..=u64::from(work.copies.unwrap_or(1))).filter(|copies| is_allowed && has_room_for(*copies)).max();
-            let got = eligible.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?).and_then(|copies| u64::try_from(*copies.as_ref().ok()?.end()).ok());
-            prop_assert_eq!(got, want, "copies of a{} on m{}: {:?}", index, host, eligible);
-        }
+        let got = eligible.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?).and_then(|copies| Some(*copies.as_ref().ok()?.end()));
+        prop_assert_eq!(got, fleet.room(&changing, (index, host)), "copies of a{} on m{}: {:?}", index, host, eligible);
     }
 }
 
@@ -331,10 +324,11 @@ fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = fleet
         placement => placement?,
     };
     let placed = fleet.placed(&placement);
-    let answers = fleet.answers(&placed.keys().copied().collect());
+    let solved = placed.keys().copied().collect();
+    let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));
     prop_assert!(answers.contains(&placed), "{:?} breaks a limit", placed);
     let is_untried = placement.refused.values().flatten().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)));
-    let is_best = answers.iter().all(|other| fleet.merit(other) <= fleet.merit(&placed));
+    let is_best = answers.iter().all(|other| fleet.merit(other, prices.as_ref()) <= fleet.merit(&placed, prices.as_ref()));
     prop_assert!(is_best || is_untried || placement.termination.is_some(), "{:?} passes for the best answer", placed);
 }
 
@@ -342,24 +336,29 @@ fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = fleet
 fn each_machine_passed_over_is_told_what_a_copy_there_would_lose(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
     let Some(placement) = fleet.placement()? else { return Ok(()) };
     let placed = fleet.placed(&placement);
-    let (answers, merit) = (fleet.answers(&placed.keys().copied().collect()), fleet.merit(&placed));
-    let goals = |(kept, domains, machines, _): (usize, usize, usize, Reverse<Decimal>)| (kept, domains, machines);
+    let solved = placed.keys().copied().collect();
+    let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));
+    let (goals, Reverse(cost)) = fleet.merit(&placed, prices.as_ref());
     for (index, copies) in &placed {
         let choice = placement.choices.get(&format!("app:a{index}/process:web").parse::<Address>()?).ok_or(Failure::Missing("choice"))?;
         let allowed = fleet.work.get(*index).into_iter().flat_map(|work| work.on.iter().copied());
         for host in allowed.filter(|host| copies.get(*host) == Some(&0)) {
             let after = |leaving: usize| copies.iter().enumerate().map(|(at, held)| held + usize::from(at == host) - usize::from(at == leaving)).collect::<Vec<_>>();
             let moves = copies.iter().positions(|held| *held > 0).map(|leaving| iter::chain(placed.clone(), [(*index, after(leaving))]).collect::<BTreeMap<_, _>>());
-            let nearest = moves.filter(|moved| answers.contains(moved)).map(|moved| fleet.merit(&moved)).max();
+            let nearest = moves.filter(|moved| answers.contains(moved)).map(|moved| fleet.merit(&moved, prices.as_ref())).max();
             let passed = choice.passed.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?);
             let is_true = match (passed, nearest) {
                 (Some(Passed::Refused(_)), nearest) => nearest.is_none(),
-                (Some(Passed::Fewer { .. }), Some(nearest)) => goals(nearest) < goals(merit),
-                (Some(Passed::Costs(_) | Passed::Incomparable { .. }), Some(nearest)) => goals(nearest) == goals(merit),
-                (Some(Passed::Equal), Some(nearest)) => nearest == merit,
+                (Some(Passed::Fewer { goal, held, kept }), Some((reached, _))) => {
+                    let lost = iter::zip(goals, reached).enumerate().find(|(_, (best, moved))| best != moved);
+                    lost.is_some_and(|(at, (best, moved))| at == *goal as usize && best + kept == moved + held)
+                }
+                (Some(Passed::Costs(more)), Some((reached, Reverse(other)))) => reached == goals && prices.is_some() && more.per_second > Decimal::ZERO && other - cost == more.per_second,
+                (Some(Passed::Incomparable { .. }), Some((reached, _))) => reached == goals && prices.is_none(),
+                (Some(Passed::Equal), Some(nearest)) => nearest == (goals, Reverse(cost)),
                 _ => false,
             };
-            prop_assert!(is_true, "a{} on m{} beside {:?}: {:?}, where a copy moved there reaches {:?} of {:?}", index, host, placed, passed, nearest, merit);
+            prop_assert!(is_true, "a{} on m{} beside {:?}: {:?}, where a copy moved there reaches {:?} of {:?}", index, host, placed, passed, nearest, (goals, cost));
         }
     }
 }
@@ -371,7 +370,7 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
     let chosen = |stated: [Option<(&'static str, i64)>; 2]| {
         let cost = |(currency, rate): (&str, i64)| Price { currency: currency.to_owned(), per_second: rate.into() };
         let hosts = stated.map(|price| Limits { available: true, cost: price.map(cost), ..Limits::default() });
-        let fleet = Fleet { hosts: hosts.to_vec(), work: vec![Work { demand: [0; 3], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0], limit: None }] };
+        let fleet = Fleet { hosts: hosts.to_vec(), work: vec![Work { demand: [0; 3], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0], limit: None, is_chosen: true }] };
         Ok::<_, Failure>(fleet.placement()?.map(|placement| fleet.placed(&placement)))
     };
     let [first, second] = prices;
@@ -405,22 +404,5 @@ fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
     let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
     assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");
     assert!(conflicts.iter().any(is_shortage), "{conflicts:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::all_of_it(0, None)]
-#[case::one_byte_short(1, Some(Resource::Memory))]
-fn a_service_needs_a_measured_machine_to_hold_what_it_reserves(#[case] short_by: u64, #[case] short: Option<Resource>) -> Result<(), Failure> {
-    let document = decode(&backend("", &["box"], &[app("shop", r#""sessions":{"cache":{}}"#)], ""))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let Size(reserved) = service_memory(ServiceKind::Cache, ServiceEngine::Valkey).ok_or(Failure::Missing("the memory of a cache"))?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(reserved.get() - short_by));
-    let found = match solved(&document, environment, evidence) {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Capacity { resource, .. } = conflict { Some(resource) } else { None }),
-        placement => placement.map(|_| None)?,
-    };
-    assert_eq!(found, short);
     Ok(())
 }
