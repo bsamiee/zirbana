@@ -23,21 +23,29 @@ pub async fn release<H: Host>(proxy: &Proxy<H>, backend: SocketAddr) -> Result<(
         response_timeout: None,
     };
     let (routes, within) = (Routes::new([route])?, Duration::from_secs(30));
-    let change = proxy.prepare("orders", &routes, None).await?;
-    if let Err(error) = proxy.switch(&change, &routes, within).await {
-        proxy.restore(&change, within).await?;
-        return Err(error);
+    let loaded = proxy.loaded().await?;
+    if loaded.serves("orders", &routes) {
+        return Ok(());
     }
-    proxy.drain(&change, within).await.map(drop)
+    let change = proxy.prepare("orders", &routes, &loaded, None).await?;
+    match proxy.switch(&change, &routes, within).await {
+        Ok(loaded) => proxy.drain(&change.retired, &loaded, within).await.map(drop),
+        Err(error) => {
+            proxy.restore(&change, within).await?;
+            Err(error)
+        }
+    }
 }
 ```
 
 - Start Traefik with `traefik::startup::Startup::arguments`. `Startup::healthcheck` is the command that asks whether it is up
+- `loaded` reads what the proxy runs, once for any number of files. `serves` tells whether a file is loaded with exactly these routes
 - `prepare` names one file of routes, which changes as a whole. Give hostnames that change independently their own files
 - `Switch` records the previous routes and the backends that lose traffic. Store it before `switch`, and pass it to a later `prepare`
-- `switch` returns once the proxy serves the new routes alone. Empty `Routes` remove the file
+- `switch` returns the loaded configuration once the proxy serves the new routes alone. Empty `Routes` remove the file
 - `RouteError::Unloaded` holds what Traefik said about routes it did not load
-- `drain` waits until no retired backend is routed by any file or holds a connection. `Drain` names what is left when the time ends
+- `switch` fails at once when Traefik refuses a route. While another file states the same route, it waits
+- `drain` waits until no retired backend holds a connection, besides those that a file still routes. `Drain` names both
 - `hand_over` joins them: it switches and drains, or restores and drains the new backends
 - `Proxy::install` writes any other file of routers, middlewares and services from `traefik::configuration`
 - `Routes::with_upstreams` moves every backend to another address and keeps its scheme, path and query

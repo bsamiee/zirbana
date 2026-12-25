@@ -16,9 +16,14 @@ slow-timeout = { period = "10s", terminate-after = 2 }
 # --- [HOST]
 
 [profile.host]
-default-filter = "binary(host) & not test(/^(account|platform|remote::build)::/)"
+default-filter = "binary(host) & not test(/^remote::build::/)"
 test-threads   = 14
 
 [[profile.host.overrides]]
 filter       = "test(/^(app|database|image|remote::release)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.host.overrides]]
+filter           = "test(/^runtime::interruption::/)"
+slow-timeout     = { period = "120s", terminate-after = 5 }
+threads-required = 4
