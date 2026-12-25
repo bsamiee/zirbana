@@ -12,7 +12,7 @@ use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
-use zirbana::resource::queue::{Queue, Receive, Role};
+use zirbana::resource::queue::{Queue, Receive, Received, Role};
 use zirbana::resource::stream::Stream;
 
 use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind};
@@ -32,8 +32,8 @@ struct Need<'app> {
 impl Need<'_> {
     fn deliveries<'needs>(&'needs self, publishing: &BTreeMap<&Address, Vec<&'needs Self>>) -> Option<BTreeMap<&'needs Address, DeliveryMode>> {
         let (home, retention, partition, size) = match self.request {
-            Request::Stream(Stream { retention, partition, size, .. }) => Some((&self.owner, *retention, *partition, *size)),
-            Request::Queue(Queue { name: None, retention, .. }) | Request::Receive(Receive { queue: Queue { retention, .. }, .. }) =>
+            Request::Stream(Stream { retention, entries_per_partition, size, .. }) => Some((&self.owner, *retention, *entries_per_partition, *size)),
+            Request::Queue(Queue { name: None, retention, .. }) | Request::Receive(Receive { queue: Received { retention, .. }, .. }) =>
                 Some((self.database.as_ref().unwrap_or(&self.owner), *retention, None, None)),
             _ => None,
         }?;
@@ -84,7 +84,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, native:
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
         let stated = overrides.iter().find(|row| row.app == app.id);
         app.resources.iter().map(move |(key, request)| {
-            let database = app.publishing_database(key).ok().flatten().and_then(|database| app.address(database));
+            let database = app.publishing_database(key).and_then(|database| app.address(database));
             let origin = stated.and_then(|row| row.resources.get(key));
             Need { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, origin, replicas }
         })

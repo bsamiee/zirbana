@@ -8,7 +8,7 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use zirbana::machine::{Capacity, Machine, Retirement};
+use zirbana::machine::{Capacity, Machine, Reach, Retirement};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Refusal, Supplier};
@@ -21,7 +21,7 @@ use zirbana_state::StateFailure;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
 use crate::inventory::Provision;
-use crate::machines::connections::{Connections, login_key};
+use crate::machines::connections::{Connections, login, login_key};
 use crate::network::Topology;
 use crate::state::{Claim, Snapshot, object};
 use crate::suppliers::{Identities, obtain, unsupported_by};
@@ -87,7 +87,10 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
 fn retains(machine: &Machine, recorded: &Capacity) -> Result<(), DeploymentError> {
     let is_here = recorded.provider_scope() == machine.capacity.provider_scope();
     is_here.ok_or_else(|| unsupported(machine, format!("its server is recorded as {recorded}, in another account or location than declared. Retire that server first")))?;
-    let login = machine.server_connection().filter(|_| recorded.launches() && machine.capacity.launches());
+    let login = match machine.reach() {
+        Reach::Created(login) if launch(recorded, &login).is_some() => Some(login),
+        _ => None,
+    };
     let launched = |capacity: &Capacity| launch(capacity, login.as_ref()?);
     let stated = |capacity: &Capacity| BTreeMap::<String, BTreeMap<String, Value>>::deserialize(serde_json::to_value(capacity)?);
     let (held, wanted) = (stated(recorded)?, stated(&machine.capacity)?);
@@ -104,7 +107,7 @@ fn retains(machine: &Machine, recorded: &Capacity) -> Result<(), DeploymentError
     })
 }
 
-fn awaits_first_login(machine: &Machine, state: &Snapshot) -> bool { machine.capacity.launches() && !state.hosts.contains_key(machine.id.name()) }
+fn awaits_first_login(machine: &Machine, state: &Snapshot) -> bool { matches!(machine.reach(), Reach::Created(_)) && !state.hosts.contains_key(machine.id.name()) }
 
 fn outstanding(machine: &Machine, held: Option<&Recorded>, Observation { identity, observed, .. }: &Observation<machines::Machine>, state: &Snapshot) -> Result<Option<Provision>, DeploymentError> {
     let is_sized = size(&machine.capacity).zip(provider(&machine.capacity)).is_some_and(|(size, provider)| size.matches(observed, provider));
@@ -128,7 +131,7 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::E
 // --- [LIFECYCLE]
 
 pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
-    let login = machine.server_connection().map(|login| (login.user, login.private));
+    let login = login(machine).ok().map(|login| (login.user, login.private));
     Ok(json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
 }
 
@@ -146,7 +149,7 @@ pub(crate) async fn converge(
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let attachment = topology.attachment(&machine.id, Identities::of(state, ordering))?;
-        let launch = machine.server_connection().and_then(|login| launch(&machine.capacity, &login));
+        let launch = launch(&machine.capacity, &login(machine)?);
         let launch = launch.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);

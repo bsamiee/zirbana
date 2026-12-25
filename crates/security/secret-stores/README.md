@@ -30,6 +30,5 @@ Your token only has to read the config. `connect` sends nothing, so a wrong toke
 - Doppler adds `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT` to the values. Leave them out when you pass the map on
 - Each call reads the present values. Nothing is cached, and nothing tells you of a later change
 - Lost answers, status 429 and passing server errors are repeated up to three times before you get the error
-- Values are `SecretString`. Debug output hides them, and their memory is erased when they are dropped
 
 [Security](../../../docs/design/security.md#01-secrets) describes how a deployment uses Doppler.

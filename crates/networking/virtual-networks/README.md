@@ -138,14 +138,7 @@ At AWS, Azure and Google Cloud the run allows the machine to forward. Its operat
 
 ## [06]-[REFUSALS]
 
-`Topology::new` sends no request. It refuses networks that share an owner, new subnets outside their network, repeated destinations of routes, and peers with overlapping ranges or at different suppliers. It does not compare the subnets of a network with each other. What the run creates also has to meet these limits:
-
-| [INDEX] | [SUPPLIER]   | [NETWORK]                                  | [SUBNET]                         | [REFUSED_BESIDES]                         |
-| :-----: | :----------- | :----------------------------------------- | :------------------------------- | :---------------------------------------- |
-|  [01]   | AWS          | IPv4, `/16` to `/28`, one private block    | Same, or IPv6 `/44` to `/64`     | NAT gateway                               |
-|  [02]   | Azure        | At least one IPv4 range                    | IPv4, `/2` to `/29`              | NAT gateway, ICMP from an IPv6 source     |
-|  [03]   | DigitalOcean | Private IPv4, `/16` to `/28`               | Same                             | IPv6 routes, NAT gateway without `size`   |
-|  [04]   | Google Cloud | Not compared, as subnets alone hold ranges | IPv4, `/4` to `/29`, in a region | NAT gateway, route into a declared subnet |
+`Topology::new` sends no request and refuses what contradicts itself, but does not compare the subnets of a network with each other. Ranges have to fit the limits of the supplier. DigitalOcean takes private IPv4 alone, from `/16` to `/28`.
 
 `reconcile` stops before the first change when a resource has another owner, is outside the selected region, or would lose a range or move. Networks can gain ranges at AWS and Azure. With `ingress`, it also stops for these subnets:
 - Azure subnet with a security group of somebody else

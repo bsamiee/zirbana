@@ -82,28 +82,26 @@ On Google Cloud, the APIs of Compute Engine, Cloud Billing and Cloud Monitoring 
 
 Every `create` can cost money, except on Incus. So can `Resize` and `Grow`, and on Hostinger `upgrade` and `set_renewal`. Reserved addresses are billed while no machine uses them. Nothing compares an order with its price or your quota, so read the [offer](#05-offers_and_quotas) first.
 
-- `Machine` takes a size, a boot disk, a network and the `Launch` settings of its provider
-- `Disk` takes a size, and if you want a kind and a snapshot to copy. Empty ones are raw devices without a filesystem
+- `Disk` without a snapshot to copy is a raw device without a filesystem
 - `Snapshot` copies one disk as it is at that moment. What the guest has not written yet is missing
 - `Image` copies the boot disk of a stopped machine, and is refused for any other
-- `Address` takes a family. DigitalOcean assigns a new IPv4 address to `Request::machine`, and no other provider reads that field
+- `Address`: DigitalOcean assigns a new IPv4 address to `Request::machine`, and no other provider reads that field
 
 Boot disks take a size and kind on AWS, Azure and Google Cloud, and a size on Incus. DigitalOcean and Hostinger refuse both, as the plan fixes the disk. Sizes are names from the catalog. Incus takes `Size::Limits` with processors and memory.
 
 ## [04]-[CHANGES]
 
-| [INDEX] | [RESOURCE]          | [CHANGE]           | [NEEDS]                                            | [NOT_OFFERED_BY]               |
-| :-----: | :------------------ | :----------------- | :------------------------------------------------- | :----------------------------- |
-|  [01]   | `Machine`           | `Power::On`, `Off` |                                                    |                                |
-|  [02]   | `Machine`           | `Power::Cut`       |                                                    | Hostinger                      |
-|  [03]   | `Machine`           | `Resize`           | Stopped machine                                    | Hostinger, which has `upgrade` |
-|  [04]   | `Machine`           | `Retain`           | Disks nobody else owns                             | DigitalOcean, Hostinger        |
-|  [05]   | `Disk`              | `Grow`             | Larger size than now                               | Hostinger                      |
-|  [06]   | `Disk`              | `Attach`, `Detach` | Disk that no other machine holds                   | Hostinger                      |
-|  [07]   | `Address`           | `Assign`, `Move`   | Unassigned address, except on AWS and DigitalOcean | Hostinger, Incus               |
-|  [08]   | `Snapshot`, `Image` | None               |                                                    |                                |
+| [INDEX] | [RESOURCE] | [CHANGE]           | [NEEDS]                                            | [NOT_OFFERED_BY]               |
+| :-----: | :--------- | :----------------- | :------------------------------------------------- | :----------------------------- |
+|  [01]   | `Machine`  | `Power::On`, `Off` |                                                    |                                |
+|  [02]   | `Machine`  | `Power::Cut`       |                                                    | Hostinger                      |
+|  [03]   | `Machine`  | `Resize`           | Stopped machine                                    | Hostinger, which has `upgrade` |
+|  [04]   | `Machine`  | `Retain`           | Disks nobody else owns                             | DigitalOcean, Hostinger        |
+|  [05]   | `Disk`     | `Grow`             | Larger size than now                               | Hostinger                      |
+|  [06]   | `Disk`     | `Attach`, `Detach` | Disk that no other machine holds                   | Hostinger                      |
+|  [07]   | `Address`  | `Assign`, `Move`   | Unassigned address, except on AWS and DigitalOcean | Hostinger, Incus               |
 
-`Power::Off` asks the guest to stop, and `Power::Cut` does not wait for it. A cut can lose what the guest has not written. On AWS and Google Cloud, any stop erases the local SSDs of the machine. `Detach` does not look into the guest either, so unmount the disk there first. After `Grow`, extend the partition and filesystem in the guest.
+`Power::Cut` does not wait for the guest, and can lose what it has not written. On AWS and Google Cloud, any stop erases the local SSDs of the machine. `Detach` does not look into the guest either, so unmount the disk there first. After `Grow`, extend the partition and filesystem in the guest.
 
 To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks, and call `remove`. Machines that run are refused, and so are disks and addresses still in use. One that failed to start is removed as it is.
 
@@ -111,7 +109,6 @@ To retire a machine, send `Power::Off` until it is `Stopped`, choose what happen
 
 - `PowerState::Halted` on Azure is off and still billed. The first `Power::Off` ends there, and a second one releases the machine
 - `PowerState::Halted` on Incus means that the machine does not answer. Only `Power::Cut` ends it
-- `Power::On` resumes a suspended machine
 - DigitalOcean bills a stopped Droplet like a running one. Only removal ends that
 - Where `Address::moves_directly` is false, unassign an address before you assign it. It answers nowhere in between
 - Except on DigitalOcean, an assigned address replaces the one the machine was launched with. Connections to that one end
@@ -159,7 +156,7 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 }
 ```
 
-`Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and what your declaration changes on it. `failures` lists what could not be read, and `absent` the IDs that do not exist.
+`Records` holds the objects and orders you know. `Inventory` prints one line for each object with its holder, and what your declaration changes on it.
 
 ## [07]-[PROVIDER_DETAILS]
 
@@ -177,7 +174,6 @@ Azure:
 
 Google Cloud:
 - Machines take their SSH key from metadata. Organizations that enforce OS Login refuse the order
-- Machines with GPUs, TPUs or much local SSD, bare metal and H4D stop for host maintenance. Others are moved while they run
 
 DigitalOcean:
 - New Droplets start `root` with an expired password, which refuses every command over SSH. Name another `Launch::user`
@@ -185,7 +181,6 @@ DigitalOcean:
 
 Hostinger:
 - Orders buy a subscription that renews. Without `Launch::payment_method`, they charge the default one of the account
-- `Account::quote` reads the amount and term of a price before you order it
 - `status` does more than read: once an order is paid, it sends the setup. Ask it until it is `Finished`
 - `Progress::Awaiting` means that the order is unpaid, or that its setup failed and has to be finished in hPanel. Do not order again
 - After a lost reply, `awaiting_setup` lists the servers bought since a time. `set_up` completes the one you choose

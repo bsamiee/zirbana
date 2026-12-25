@@ -25,7 +25,7 @@ Run it again after a changed configuration or an interruption. It does what is l
 
 ## [01]-[ON_THE_MAC]
 
-Lima runs the machine with Apple's virtualization framework, without `sudo`. That needs macOS 13. On an Intel Mac, Debian 13 needs macOS 15.5. On Linux, `Lima::install` returns `LimaError::UnsupportedPlatform`. The package needs nightly Rust and a Tokio runtime.
+Lima runs the machine with Apple's virtualization framework, without `sudo`. That needs macOS 13. On an Intel Mac, Debian 13 needs macOS 15.5. The package needs nightly Rust and a Tokio runtime.
 
 | [INDEX] | [PATH]                          | [CONTENT]                                                                    |
 | :-----: | :------------------------------ | :--------------------------------------------------------------------------- |

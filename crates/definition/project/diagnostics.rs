@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 
 use crate::decoding::read;
@@ -13,14 +14,20 @@ use crate::reference::{Address, LOCAL};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, derive_more::Display)]
+#[display(
+    "{}{refusal}{}",
+    position.iter().format_with("", |place, write| write(&format_args!("{place}: "))),
+    related.iter().format_with("", |place, write| write(&format_args!("\n  related: {place}")))
+)]
 pub struct Diagnostic {
     pub position: Option<SourcePosition>,
     pub related: Vec<SourcePosition>,
     pub refusal: Refusal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display("{}:{_1}", _0.display())]
 pub struct SourcePosition(pub PathBuf, pub NonZero<u32>);
 
 #[derive(Debug)]
@@ -49,8 +56,9 @@ impl SourceMap {
 
     #[must_use]
     pub fn locate(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> NEVec<Diagnostic> {
-        let scopes = iter::chain([environment], document.environments.iter().filter(|_| environment.is_none()).map(Some));
-        let declared = scopes.flat_map(|scope| document.declarations(scope)).map(|declaration| (declaration.address, declaration.at)).rev().collect::<BTreeMap<_, _>>();
+        let others = document.environments.iter().filter(|_| environment.is_none()).flat_map(Environment::declarations);
+        let declared = iter::chain(document.declarations(environment), others).map(|declaration| (declaration.address, declaration.at)).collect_vec();
+        let declared = declared.into_iter().rev().collect::<BTreeMap<_, _>>();
         let position = |site: &Site| self.position(&pointer(&declared, environment.map(|scope| Address::from(&scope.id)).as_ref(), site));
         refusals
             .into_nonempty_iter()
@@ -66,10 +74,13 @@ impl SourceMap {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn pointer(declared: &BTreeMap<Address, Site>, within: Option<&Address>, Site { subject, field }: &Site) -> Pointer {
-    let above = match subject {
-        Subject::Backend => Pointer::default(),
-        Subject::Local => Pointer(vec![Segment::Key(LOCAL.to_owned())]),
-        Subject::Declared(address) => declared.get(address).or_else(|| declared.get(within?)).map_or_else(Pointer::default, |held| pointer(declared, within, held)),
-    };
-    above.join(field.0.iter().cloned())
+    match subject {
+        Subject::Backend => field.clone(),
+        Subject::Local => Pointer(vec![Segment::Key(LOCAL.to_owned())]).join(field.0.iter().cloned()),
+        Subject::Declared(address) if let Some(held) = declared.get(address) => pointer(declared, within, held).join(field.0.iter().cloned()),
+        Subject::Declared(address) => {
+            let mut owners = iter::successors(address.parent(), Address::parent).chain(within.cloned());
+            owners.find_map(|owner| declared.get(&owner)).map_or_else(Pointer::default, |held| pointer(declared, within, held))
+        }
+    }
 }

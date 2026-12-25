@@ -154,7 +154,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 
 Interruption, data and cost show as `unknown` until you state them, and one unknown price makes the total unknown.
 
-`Graph::new` refuses a graph that cannot run as it stands: a missing producer, an output of another type, a circle, or removal and replacement of something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
+`Graph::new` refuses to remove or replace something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
 
 To run part of a graph, call `select`. It adds what the chosen changes need and names the others they can affect.
 
@@ -166,7 +166,7 @@ State does not show what somebody changed at the supplier. When you make the pla
 
 ## [03]-[RUNS]
 
-Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` returns the completed changes with their outputs, the failed ones with their errors, and the withheld ones with what they waited for. An empty list there means that the run stopped before their turn.
+Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` names what each withheld change waited for. An empty list there means that the run stopped before its turn.
 
 A change can also follow another one through `after` without needing it. `Step::earlier` returns an output of that one, or nothing if it did not complete. The record does not keep the value, so a resumed change reads it again.
 

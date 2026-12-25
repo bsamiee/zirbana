@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::{Capacity, Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
@@ -121,7 +121,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
         Some(name) => vec![declared_machine(named, name)?],
-        None => named.machines.iter().filter(|machine| machine.uses_ssh()).collect(),
+        None => named.machines.iter().filter(|machine| machine.reach() != Reach::Priced).collect(),
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
     let (state, unrecorded, observed) = run
@@ -337,6 +337,6 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
 }
 
 fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {
-    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.uses_ssh());
+    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.reach() != Reach::Priced);
     declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no declared server or direct SSH host with this name", environment.id) })
 }
