@@ -130,7 +130,7 @@ def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callab
     """Ask for what the resource declares, and close the session after a read, a malformed value and a refusal."""
     found, received = exchange("fixture", LEASE.format(answer=answer))
 
-    assert [want in text for want, text in zip(seen, found, strict=True)] == [True]
+    assert [want in text and "zirbana exec" not in text for want, text in zip(seen, found, strict=True)] == [True]
     request = {"request": {"postgres": {"extensions": ["pg_trgm"]}}, "instance": "own"}
     assert received == [{"jsonrpc": "2.0", "id": 1, "method": "fixture", "params": request}, "closed"]
 

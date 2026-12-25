@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
+using System.Text.Encodings.Web;
 
 namespace Zirbana;
 
@@ -17,16 +18,18 @@ public sealed class Resource<T>(string app, string variable, Func<Variables, str
 
     public string? Request => request;
 
-    public T Read() => Read(Environment.GetEnvironmentVariable);
+    public T Read() => Read(Environment.GetEnvironmentVariable, true);
 
-    public T Read(Func<string, string?> source)
+    public T Read(Func<string, string?> source) => Read(source, false);
+
+    public T Find(Variables variables) => find(variables, variable);
+
+    private T Read(Func<string, string?> source, bool isEnvironment)
     {
         Variables variables = new(source);
         T found = Find(variables);
-        return variables.Faults is [] ? found : throw new ResourceException(app, variables.Faults);
+        return variables.Faults is [] ? found : throw new ResourceException(app, variables.Faults, isEnvironment);
     }
-
-    public T Find(Variables variables) => find(variables, variable);
 }
 
 public sealed class Variables(Func<string, string?> source)
@@ -68,11 +71,11 @@ public sealed class Variables(Func<string, string?> source)
 
 public sealed record Fault(string Variable, string? Value, string? Expected)
 {
-    public override string ToString() => Value is null ? $"{Variable} is not set" : $"{Variable} holds \"{Value}\", not {Expected}";
+    public override string ToString() => Value is null ? $"{Variable} is not set" : $"{Variable} holds \"{JavaScriptEncoder.UnsafeRelaxedJsonEscaping.Encode(Value)}\", not {Expected}";
 }
 
-public sealed class ResourceException(string app, IReadOnlyList<Fault> faults)
-    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}: start it with `zirbana exec app:{app} -- <command>`")
+public sealed class ResourceException(string app, IReadOnlyList<Fault> faults, bool isEnvironment)
+    : InvalidOperationException($"app {app} cannot read its resources: {string.Join(", ", faults)}{(isEnvironment ? $": start it with `zirbana exec app:{app} -- <command>`" : "")}")
 {
     public string App { get; } = app;
 
