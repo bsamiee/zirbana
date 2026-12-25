@@ -6,10 +6,10 @@ pub mod health;
 pub mod helpers;
 pub mod ports;
 
-use core::fmt;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::container::StartContainerResult;
@@ -237,16 +237,15 @@ impl Docker {
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let left = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
+        let volumes = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
         self.stop(container).await?;
+        self.remove_with(container, false).await?;
+        let standing = future::join_all(volumes.iter().map(|volume| self.volume(volume))).await;
+        let left = iter::zip(&volumes, standing).filter(|(_, found)| !matches!(found, Ok(None))).map(|(volume, _)| volume).join(" ");
         if !left.is_empty() {
-            tracing::warn!(
-                container = name_of(&held),
-                volumes = left.join(" "),
-                "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them"
-            );
+            tracing::warn!(container = name_of(&held), volumes = left, "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them");
         }
-        self.remove_with(container, false).await
+        Ok(())
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> { self.remove_with(container, true).await }
