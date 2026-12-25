@@ -48,12 +48,15 @@ S3 and R2 have no conditional write for these settings, so writers at the same m
 
 B2 refuses a write over a newer revision, so both parts stay there.
 
-- When a statement of others already decides anonymous access, `public` is refused. A custom domain of R2 keeps a bucket public until it is disabled
-- Turning `public` on opens the public access block of the bucket, and turning it off closes the block again
+- When a statement of others already decides anonymous access, `public` is refused
+- Custom domains of R2 keep a bucket public, so the plan refuses a private one until they are disabled
+- Turning `public` on opens the public access block of the bucket, and turning it off closes the block before the policy goes
 - `append_only` holds all versions until they expire, for at most 36,500 days, or 3,000 on B2. Existing versions get the same hold
 - Uploads that began before the lock escape it. The change names the key and is complete once such an upload ends
 - Unlocking ends the default retention `append_only` set and removes replaced versions a day after their hold ends. A lock of others stays
 - Expiry also removes replaced versions and aborts unfinished multipart uploads
+- Expiry rules of others stay, and the shortest one applies. B2 rules have no name, so the bucket info records which one is ours
+- Once one change of a list took effect, every later failure is unconfirmed
 - Object Lock protects versions. A newer version or delete marker can still hide an object
 
 ## [03]-[OBJECTS]

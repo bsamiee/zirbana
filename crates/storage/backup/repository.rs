@@ -45,16 +45,16 @@ impl Repository {
     pub async fn latest(&self, subject: &Subject) -> Result<Option<Archive>, RepositoryError> {
         let mut listed = self.listed(Some(subject)).await?;
         listed.sort_unstable_by_key(|(.., saved)| Reverse(*saved));
-        let newest = stream::iter(listed).map(Ok::<_, RepositoryError>).try_fold(None::<Archive>, async |newest, (subject, id, saved)| match newest {
+        let newest = stream::iter(listed).map(Ok::<_, RepositoryError>).try_fold(None::<Archive>, async |newest, (_, id, saved)| match newest {
             Some(newest) if newest.captured.as_second() > saved.as_second() => Ok(Some(newest)),
-            newest => Ok(newest.into_iter().chain(self.find(&subject, id).await?).max_by_key(Archive::order)),
+            newest => Ok(newest.into_iter().chain(self.find(subject, id).await?).max_by_key(Archive::order)),
         });
         newest.await
     }
 
     async fn listed(&self, subject: Option<&Subject>) -> Result<Vec<(Subject, Uuid, Timestamp)>, RepositoryError> {
         let listed = self.store.list(&format!("{}{}", self.prefix, subject.map_or_default(Subject::path))).await?;
-        Ok(listed.into_iter().filter_map(|(key, saved)| self.source(&key).map(|(subject, id)| (subject, id, saved))).collect())
+        Ok(listed.into_iter().filter_map(|(key, saved)| self.source(&key).map(|(source, id)| (source, id, saved))).collect())
     }
 
     async fn read(&self, listed: Vec<(Subject, Uuid, Timestamp)>, concurrency: NonZero<usize>) -> Result<Vec<Archive>, RepositoryError> {
@@ -129,7 +129,7 @@ impl Repository {
     pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool + Sync, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
         let is_selected = |key: &str, received| self.source(key).is_some_and(|(_, id)| select(id, received));
         let failed = self.store.discard_unfinished(&format!("{}{}", self.prefix, subject.path()), &is_selected, concurrency).await?;
-        let left = failed.into_iter().filter_map(|(key, source)| self.source(&key).map(|(subject, id)| (subject, id, source)));
+        let left = failed.into_iter().filter_map(|(key, failure)| self.source(&key).map(|(source, id)| (source, id, failure)));
         unless_left(Vec::new(), left.collect()).map(drop)
     }
 }
