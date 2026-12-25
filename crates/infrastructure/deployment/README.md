@@ -22,6 +22,7 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
 - Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
+- `Plan::executable` stays out of the JSON of a report. Before the first apply of an environment it holds the key of the digests in it, so keep that file as you keep the state
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
 - `continuity` archives and restores data separately
