@@ -7,7 +7,6 @@ use itertools::Itertools;
 use secrecy::ExposeSecret;
 use tokio::process::Command;
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
