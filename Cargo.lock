@@ -9857,6 +9857,7 @@ dependencies = [
  "zirbana-reverse-proxy",
  "zirbana-service-manager",
  "zirbana-ssh",
+ "zirbana-ssh-tests",
  "zirbana-state",
  "zirbana-telemetry",
  "zirbana-terminal",
@@ -9958,6 +9959,7 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-postgres",
  "zirbana-resources",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -10429,6 +10431,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
