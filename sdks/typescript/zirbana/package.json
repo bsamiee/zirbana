@@ -77,7 +77,6 @@
   "devDependencies": {
     "@opentelemetry/api": "catalog:",
     "@types/node": "catalog:",
-    "postgres": "catalog:",
     "typescript": "catalog:"
   }
 }

@@ -138,9 +138,9 @@ jobs:
             - name: Stage engines from their wheels
               run: |-
                   mkdir engines
-                  for folder in wheels/*; do
-                    platform="${folder#wheels/wheel-}" package="sdks/typescript/cli-$platform" native="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
-                    unzip -jq "$folder"/*.whl '*.data/scripts/zirbana' -d "$package"
+                  for package in sdks/typescript/cli-*; do
+                    platform="${package#*/cli-}" native="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
+                    unzip -jq "wheels/wheel-$platform"/*.whl '*.data/scripts/zirbana' -d "$package"
                     mkdir -p "$native"
                     ln "$package/zirbana" "$native"
                     ln "$package/zirbana" "engines/zirbana-$platform"

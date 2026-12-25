@@ -7,10 +7,10 @@ dotnet add package Zirbana.Engine
 ```
 
 - .NET 11 or later, on Linux (x64, arm64) or a Mac with Apple silicon
-- Docker for tests. [Without one](../../../docs/design/development.md#06-docker), Zirbana installs it
+- Docker for tests. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
 - [Engine](#04-engine), a native program which the package contains
-- Definition in `backend.ts` or `backend.py`, whose [npm](../../typescript/zirbana/README.md) or [PyPI](../../python/zirbana/README.md) package has the `zirbana` command
-- [`Zirbana`](../Zirbana/README.md), which comes with this package, for connections and `SendAsync`
+- Definition in `backend.ts` or `backend.py`, whose [npm](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md) or [PyPI](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md) package has the `zirbana` command
+- [`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md), which comes with this package, for connections and `SendAsync`
 
 No version is on NuGet before the first release. Until then, [reference a checkout](#041-checkout).
 
@@ -44,7 +44,7 @@ internal sealed class Receipts(Engine engine, ILogger<Receipts> logger) : Backgr
 }
 ```
 
-Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries and dead letters. C# has none of its steps, sleeps, waits, schedules and stream readers.
+Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) covers retries and dead letters. C# has none of its steps, sleeps, waits, schedules and stream readers.
 
 - Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
 - Return `Outcome.Retry(delay)` to choose the wait, or `Outcome.Failed(reason)` to keep the job as a dead letter without another attempt
@@ -82,7 +82,7 @@ await using Fixture db = await new Engine().FixtureAsync(search);
 Console.WriteLine(db.Connection.Database);
 ```
 
-Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains.
+Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains.
 
 - Fixtures hold no rows and no queue, so `SendAsync` fails in them. Run such a test under `zirbana exec app:shop -- <command>`
 - `dedicated: true` starts a server for one fixture, to count connections or change logins
@@ -92,7 +92,7 @@ Fixtures of one test process share a server, each with its own database. The ser
 
 ## [03]-[OPERATE]
 
-`Engine` runs any [command](../../../cli/README.md) from a program.
+`Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
 
 ```csharp
 using System.Diagnostics;
@@ -106,9 +106,9 @@ using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
 Console.WriteLine(document.RootElement);
 ```
 
-- `RunAsync` returns both output streams and the [exit status](../../../cli/README.md#03-results), also of a command that failed
+- `RunAsync` returns both output streams and the [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), also of a command that failed
 - When its token is cancelled, `RunAsync` asks the engine to stop, waits until it has and throws with what it wrote to standard error
-- Repeat an `apply` that was stopped. It [continues with what is missing](../../../cli/README.md#041-apply_stopped)
+- Repeat an `apply` that was stopped. It [continues with what is missing](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped)
 - `Command` returns a `ProcessStartInfo`, for `logs --follow` and commands that need a terminal. Start it with `Process.Start`
 - `Environment` adds variables to those of the program
 
@@ -128,6 +128,6 @@ Package and engine have one version. The engine refuses a definition of another 
 
 ### [04.1]-[CHECKOUT]
 
-Add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj`. It contains no engine, so [build one](../../../README.md#02-run) and state its path, as in `new Engine { Executable = "/path/to/zirbana/target/debug/zirbana" }`.
+Add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj`. It contains no engine, so [build one](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run) and state its path, as in `new Engine { Executable = "/path/to/zirbana/target/debug/zirbana" }`.
 
 Images hold neither a project outside your own folder nor that engine. Run a worker on your computer instead, with `zirbana exec app:mail -- dotnet run --project Mail`.

@@ -1,18 +1,11 @@
 {
+  "extends": "../../../tsconfig.base.json",
   "include": ["*.ts", "providers/*.ts"],
   "compilerOptions": {
-    "rootDir": ".",
-    "outDir": "dist",
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
     "declaration": true,
-    "module": "nodenext",
-    "types": ["node"],
-    "erasableSyntaxOnly": true,
-    "verbatimModuleSyntax": true,
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedIndexedAccess": true,
-    "noPropertyAccessFromIndexSignature": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "noUnusedLocals": true
+    "rootDir": ".",
+    "outDir": "dist"
   }
 }

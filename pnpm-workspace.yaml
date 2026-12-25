@@ -1,6 +1,5 @@
 packages:
   - examples/*
-  - examples/*/api
   - sdks/typescript/*
 minimumReleaseAge: 0
 access: public

@@ -18,7 +18,7 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 |  [08]   | Python and .NET SDKs        | `pytest`                                                                        |
 |  [09]   | Python lint and types       | `ruff check` and `ty check`                                                     |
 |  [10]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts`                           |
-|  [11]   | TypeScript lint and types   | `oxlint` and `tsc -p tests/tsconfig.json`                                       |
+|  [11]   | TypeScript lint and types   | `oxlint`                                                                        |
 
 - Rows 01, 02 and 06 skip every host suite. Run rows 03, 05 and 07 as well, or a broken one stays unseen
 - Host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`

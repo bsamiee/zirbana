@@ -7,7 +7,7 @@ uv add zirbana
 ```
 
 - Python 3.15 or later, on Linux (x64, arm64) or a Mac with Apple silicon
-- Docker for everything that runs on your computer. [Without one](../../../docs/design/development.md#06-docker), Zirbana installs it
+- Docker for everything that runs on your computer. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
 - [Engine](#06-engine), a native program which the wheel contains and which provides the `zirbana` command
 - Psycopg to send jobs, which `uv add 'zirbana[postgres]'` installs
 
@@ -59,9 +59,9 @@ uv run zirbana up
 curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. [Deployment](../../../README.md#03-deploy) to the machine takes its SSH key and `uv run zirbana apply production`.
+It answers `shop_db`. [Deployment](https://github.com/bsamiee/zirbana/blob/main/README.md#03-deploy) to the machine takes its SSH key and `uv run zirbana apply production`.
 
-Suppliers have a module each, such as `from zirbana import aws`. [Shape](../../../docs/SHAPE.md) explains the whole definition.
+Suppliers have a module each, such as `from zirbana import aws`. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition.
 
 ## [02]-[APP_ACCESS]
 
@@ -106,7 +106,7 @@ async def handle(job: Job) -> None:
 asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
 ```
 
-Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
+Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) covers retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
 
 - Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
 - Return `Retry(timedelta(minutes=10))` to choose the wait, or `Failed(reason)` to keep the job as a dead letter without another attempt
@@ -138,7 +138,7 @@ def test_finds_a_similar_word() -> None:
 
 For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`.
 
-Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains.
+Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains.
 
 - Fixtures hold no rows and no queue, so `send` fails in them. Run such a test under `uv run zirbana exec app:shop -- <command>`
 - `instance="own"` starts a server for one fixture, to count connections or change logins
@@ -148,7 +148,7 @@ Fixtures of one test process share a server, each with its own database. The ser
 
 ## [05]-[OPERATE]
 
-`Engine` runs any [command](../../../cli/README.md) from a program.
+`Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
 
 ```python
 import json
@@ -160,9 +160,9 @@ plan.check_returncode()
 print(json.loads(plan.stdout))
 ```
 
-- `run` returns both output streams as bytes and the [exit status](../../../cli/README.md#03-results), also of a command that failed
+- `run` returns both output streams as bytes and the [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), also of a command that failed
 - Past `timeout` seconds, `run` asks the engine to stop, waits until it has and raises `TimeoutExpired` with what it wrote
-- Repeat an `apply` that was stopped. It [continues with what is missing](../../../cli/README.md#041-apply_stopped)
+- Repeat an `apply` that was stopped. It [continues with what is missing](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped)
 - `start` returns a `Popen` on the program's own streams, for `logs --follow` and commands that need a terminal. `start_async` returns an `asyncio` process
 - `environment` adds variables to those of the program
 - `Engine` runs `backend.py` with the Python of the program, as it puts the folder of that interpreter first on `PATH`
@@ -180,7 +180,7 @@ Package and engine have one version. The engine refuses a definition of another 
 
 ### [06.1]-[CHECKOUT]
 
-Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](../../../README.md#02-run), which has Rust.
+Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run), which has Rust.
 
 ```sh
 uv add --editable '/path/to/zirbana/sdks/python/zirbana[postgres]'
