@@ -2,7 +2,6 @@ use std::path::Path;
 
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand};
 use itertools::Itertools;
-use zirbana_filesystem::existing;
 
 use super::{GeneratedFile, Library, Target, Workspace};
 use crate::errors::{ProjectError, refused, unread};
@@ -14,9 +13,9 @@ const LIBRARY: &str = "zirbana-resources";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option<&str>) -> Result<Option<GeneratedFile>, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option<&str>) -> Result<GeneratedFile, ProjectError> {
     let requested = folder.join("Cargo.toml");
-    let Some(manifest) = existing(fs_err::tokio::canonicalize(&requested).await).map_err(unread(&requested))? else { return Ok(None) };
+    let manifest = fs_err::tokio::canonicalize(&requested).await.map_err(unread(&requested))?;
     let query = MetadataCommand::new().cargo_path("cargo").manifest_path(&manifest).current_dir(folder).no_deps().cargo_command();
     let packages = workspace.evaluated::<Metadata>(query, &manifest, "Cargo").await?.packages;
     let package = packages.iter().find(|package| package.manifest_path == manifest);
@@ -45,6 +44,6 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option
     let shared = dependencies.any(|held| held.name == LIBRARY && held.rename.is_none() && held.target.is_none() && !held.optional);
     match library.or(dependency).or(module) {
         Some(holder) => Err(ProjectError::Taken { target: written, holder }),
-        None => Ok(Some(GeneratedFile { path: written, target: Target::Rust { library: if shared { Library::Referenced } else { Library::Embedded } } })),
+        None => Ok(GeneratedFile { path: written, target: Target::Rust { library: if shared { Library::Referenced } else { Library::Embedded } } }),
     }
 }

@@ -1,226 +1,313 @@
-use core::error::Error;
-use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::Arc;
-use std::{env, io};
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
+use axum::Router;
+use axum::body::Body;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use itertools::{Either, Itertools};
+use futures::stream;
+use itertools::Itertools;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
-use tempfile::TempDir;
+use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
+use zirbana::decoding::read;
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, Retirement, StorageDisposition};
-use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::provider::incus::{Endpoint, Machine};
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::errors::Subject;
+use zirbana::literal;
+use zirbana::machine::Retirement;
+use zirbana::project::{Document, DocumentError, Project};
+use zirbana::reference::{Address, Id};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::retirement::report::{Outcome, Settlement, Target};
-use zirbana_deployment::retirement::{self, Applied, Selection};
-use zirbana_deployment::state::{ClaimStore, Snapshot};
+use zirbana_deployment::host::Run;
+use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::retirement::report::Settlement;
+use zirbana_deployment::retirement::{Selection, plan};
+use zirbana_deployment::state::Snapshot;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::{Files, Holder};
+use zirbana_provisioning::record::Record;
 
-use crate::incus::{found, refused, serve, submitted};
+use crate::environments::Checkout;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const INSTANCE: &str = "/1.0/instances/build-03?project=fleet";
+const OBJECTS: [&str; 4] = ["disk:data", "disk:ledger", "disk:restored", "snapshot:daily"];
+
+const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom?project=studio";
+
+const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
+
 const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [SUPPLIER]
+
 #[derive(Debug, Clone, Copy)]
-enum Instance {
-    Stopped(Uuid),
-    Missing,
+enum Answer {
     Forbidden,
-    RouteMissing,
+    NoRoute,
+    Replaced,
 }
 
+impl Answer {
+    fn response(self) -> Option<Response> {
+        match self {
+            Self::Forbidden => Some(StatusCode::FORBIDDEN.into_response()),
+            Self::NoRoute => Some((StatusCode::NOT_FOUND, "{}").into_response()),
+            Self::Replaced => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ledger {
+    owner: Option<Uuid>,
+    origin: &'static str,
+}
+
+#[derive(Debug, Default)]
 struct Incus {
-    owner: Uuid,
-    instance: Instance,
-    receipt: Option<Uuid>,
-    polled: Option<Uuid>,
-    changes: Vec<(Method, Uri)>,
+    answers: BTreeMap<String, Answer>,
+    loss: Option<(bool, Answer)>,
+    removed: Vec<String>,
 }
 
 impl Incus {
-    fn answer(&mut self, method: Method, uri: Uri) -> Response {
-        match (method, self.receipt) {
-            (Method::GET, _) if uri == INSTANCE || uri == format!("{INSTANCE}&recursion=1").as_str() => match self.instance {
-                Instance::Stopped(immutable) => {
-                    let devices = json!({"root": {"type": "disk", "path": "/", "pool": "default"}});
-                    found(&json!({
-                        "name": "build-03", "location": "none", "status": "Stopped", "status_code": 102, "type": "virtual-machine", "architecture": "x86_64",
-                        "config": {"user.owning-request": self.owner, "volatile.uuid": immutable}, "devices": devices, "expanded_devices": devices,
-                        "description": "", "ephemeral": false, "profiles": ["default"], "stateful": false
-                    }))
+    fn said(&mut self, method: &Method, uri: &Uri) -> Option<Response> {
+        let path = uri.path().trim_start_matches("/1.0/");
+        let answer = self.answers.get(path).copied();
+        let is_expired = self.loss.is_some() && (path.starts_with("operations/") || answer.is_none() && self.removed.iter().any(|removed| removed == path));
+        match (method, answer) {
+            _ if uri.query().is_none_or(|query| query.split('&').all(|pair| pair != "project=studio")) => Answer::Forbidden.response(),
+            (&Method::GET, Some(answer)) => answer.response(),
+            (&Method::GET, None) if is_expired => Some((StatusCode::NOT_FOUND, json!({"type": "error", "error_code": 404, "error": "Not Found"}).to_string()).into_response()),
+            (&Method::DELETE, _) => {
+                self.removed.push(path.to_owned());
+                let (has_receipt, then) = self.loss?;
+                self.answers.insert(path.to_owned(), then);
+                let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
+                if has_receipt {
+                    Some((StatusCode::ACCEPTED, accepted).into_response())
+                } else {
+                    Some(Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response())
                 }
-                Instance::Missing => refused(StatusCode::NOT_FOUND, "Instance not found"),
-                Instance::Forbidden => refused(StatusCode::FORBIDDEN, "Forbidden"),
-                Instance::RouteMissing => (StatusCode::NOT_FOUND, json!({"message": "Route not found"}).to_string()).into_response(),
-            },
-            (Method::GET, Some(id)) if uri == format!("/1.0/operations/{id}?project=fleet").as_str() => {
-                self.polled = Some(id);
-                refused(StatusCode::NOT_FOUND, "Operation not found")
             }
-            (Method::GET, _) => refused(StatusCode::FORBIDDEN, "Forbidden"),
-            (Method::DELETE, receipt) if uri == INSTANCE => {
-                self.changes.push((Method::DELETE, uri));
-                self.instance = Instance::Forbidden;
-                submitted(receipt)
+            _ => None,
+        }
+    }
+
+    fn shown(&self, uri: &Uri, answer: Response<Bytes>) -> Response {
+        let is_replaced = matches!(self.answers.get(uri.path().trim_start_matches("/1.0/")), Some(Answer::Replaced));
+        answer
+            .map(|body| if is_replaced { String::from_utf8_lossy(&body).replace("2026-12-24", "2026-12-25").replace(&ORIGINAL.to_string(), &ELSEWHERE.to_string()).into() } else { body })
+            .map(Body::from)
+    }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+struct Account {
+    checkout: Checkout,
+    incus: Arc<Mutex<Incus>>,
+    _server: AbortOnDropHandle<io::Result<()>>,
+}
+
+impl Account {
+    async fn open(ledger: Ledger) -> Outcome<Self> {
+        let checkout = Checkout::of(Document::new(literal!(Name, "tools")))?;
+        let shelf = Arc::new(Shelf::incus(|objects| {
+            objects.stock("resources", "resources", &json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}}));
+            objects.stock("state", "projects/studio/state", &json!({"resources": {}}));
+            objects.stock("instances", "instances/build-03", &json!({"name": "build-03", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}}));
+        }));
+        shelf.reset().await?;
+        let mark = ledger.owner.map_or(Value::Null, |owner| json!({"user.owning-request": owner}));
+        let volume = json!({"name": "ledger", "content_type": "block", "config": joined(&json!({"size": "20GiB"}), &mark)});
+        assert_eq!(shelf.answer(Request::post(VOLUMES).body(volume.to_string().into())?).await.status(), StatusCode::ACCEPTED, "the ledger exists before the project does");
+        let incus = Arc::<Mutex<Incus>>::default();
+        let peer = Arc::clone(&incus);
+        let router = Router::new().fallback(async move |method: Method, uri: Uri, body: Bytes| {
+            let said = peer.lock().said(&method, &uri);
+            let mut request = Request::new(body);
+            (*request.method_mut(), *request.uri_mut()) = (method, uri.clone());
+            match said {
+                Some(said) => said,
+                None => {
+                    let answer = shelf.answer(request).await;
+                    peer.lock().shown(&uri, answer)
+                }
             }
-            (change, _) => {
-                self.changes.push((change, uri));
-                refused(StatusCode::FORBIDDEN, "Forbidden")
+        });
+        let served = axum::serve(UnixListener::bind(checkout.host.home.join("incus.sock"))?, router).into_future();
+        Ok(Self { checkout, incus, _server: AbortOnDropHandle::new(tokio::spawn(served)) })
+    }
+
+    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
+
+    fn document(&self, stated: &[&str], protected: &str, ledger: Ledger) -> Result<Document, DocumentError> {
+        let placed = json!({"on": "machine:web", "detached": true});
+        let row = |address: &&str| {
+            let own = match *address {
+                "snapshot:daily" => json!({"source": "disk:data"}),
+                "disk:ledger" => joined(&placed, &json!({(ledger.origin): "fast/ledger"})),
+                "disk:restored" if stated.contains(&"snapshot:daily") => joined(&placed, &json!({"size": "20GiB", "snapshot": "snapshot:daily"})),
+                _ => joined(&placed, &json!({"size": "20GiB"})),
+            };
+            joined(&own, &json!({"id": address, "protect": *address == protected}))
+        };
+        let [snapshots, disks] = [true, false].map(|is_snapshot| stated.iter().filter(|address| address.starts_with("snapshot:") == is_snapshot).map(row).collect::<Value>());
+        let web = json!({
+            "id": "machine:web",
+            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
+            "connection": {"identity": {"sshAgent": {"socket": self.checkout.host.home.join("agent.sock")}}},
+        });
+        let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
+        Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "environments": [production]}).to_string().as_bytes()).map(Project::into_document)
+    }
+
+    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome {
+        let Checkout { environment, host, .. } = &self.checkout;
+        let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
+        let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
+        let failed = failures.iter().map(|failure| match failure {
+            DeploymentError::At { subject: Subject::Declared(address), .. } => address.to_string(),
+            DeploymentError::Change(error) => error.address.to_string(),
+            other => other.to_string(),
+        });
+        assert_eq!(failed.collect::<BTreeSet<_>>(), refused.into_iter().chain(["machine:web"]).map(str::to_owned).collect(), "{failures:#?}");
+        let whole = BTreeSet::from(["release".parse::<Address>()?]);
+        Ok(self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??)
+    }
+
+    async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<Option<BTreeSet<String>>, DeploymentError> {
+        let (Checkout { environment, host, .. }, [reviewed, applied], run) = (&self.checkout, answers, Run::new("destroy", Timestamp::now()));
+        self.peer().answers.clone_from(reviewed);
+        let planned = Box::pin(plan(&run, document, environment, host, Selection::Obsolete { data: data.clone() })).await;
+        self.peer().answers.clone_from(applied);
+        let settled = match planned {
+            Ok(planned) => Box::pin(planned.apply(&run, document, host)).await,
+            Err(error) => Err(error),
+        };
+        self.peer().answers.clear();
+        match settled {
+            Err(DeploymentError::Destination { .. }) => Ok(None),
+            settled => {
+                let left = settled?.outcomes.into_iter().filter(|outcome| matches!(outcome.settlement, Settlement::Removed | Settlement::Absent));
+                Ok(Some(left.map(|outcome| outcome.target.to_string()).collect()))
             }
         }
     }
 }
 
-struct Fleet {
-    home: TempDir,
-    environment: Name,
-    document: Document,
-    store: ClaimStore,
-    incus: Arc<Mutex<Incus>>,
-    _server: AbortOnDropHandle<io::Result<()>>,
+fn joined(left: &Value, right: &Value) -> Value { [left, right].into_iter().filter_map(Value::as_object).flatten().map(|(field, held)| (field.clone(), held.clone())).collect() }
+
+fn native(state: &Snapshot, address: &str) -> Outcome<String> {
+    let id = state.held(&address.parse()?)?.ok_or_else(|| format!("{address} is not recorded"))?.identity.id;
+    Ok(match id.split('/').collect::<Vec<_>>().as_slice() {
+        [pool, volume] => format!("storage-pools/{pool}/volumes/custom/{volume}"),
+        [pool, volume, snapshot] => format!("storage-pools/{pool}/volumes/custom/{volume}/snapshots/{snapshot}"),
+        _ => format!("instances/{id}"),
+    })
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-impl Fleet {
-    async fn start(receipt: Option<Uuid>) -> Result<Self, Box<dyn Error>> {
-        let home = TempDir::new_in("/tmp")?;
-        let socket = home.path().join("incus.sock");
-        let retire = |name, project: &str| {
-            let capacity = Capacity::Incus(Machine { endpoint: Endpoint::Unix(socket.display().to_string().parse()?), project: project.parse()?, .. });
-            Ok::<_, Box<dyn Error>>(Retirement { machine: Id::parse_name(name)?, capacity, provider_id: "build-03".parse()?, storage: StorageDisposition::Delete })
-        };
-        let worker = retire("worker", "fleet")?;
-        let spare = retire("spare", "reserve")?;
-        let environment = Name::try_new("production")?;
-        let backend = Name::try_new("tools")?;
-        let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &backend, None);
-        let started = Timestamp::now();
-        let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".into(), command: "create".to_owned(), started };
-        let claim = store.open(&environment, zirbana_state::Scope::everything(), &holder).await?;
-        let owner = claim
-            .update(|state| {
-                let mut record = |Retirement { machine, capacity, provider_id, .. }: &Retirement, immutable: Uuid| {
-                    let id = Uuid::new_v4();
-                    let outputs = Outputs::default().with("object", &json!({"identity": {"id": provider_id, "immutable": immutable}, "owner": id}))?.with("scope", &capacity.provider_scope())?;
-                    let created = Request {
-                        id,
-                        at: started,
-                        action: Action::Create,
-                        work: Value::Null,
-                        inputs: Outputs::default(),
-                        dependencies: BTreeSet::new(),
-                        scope: None,
-                        protected: false,
-                        basis: None,
-                        receipt: None,
-                        outcome: Some(Ok(outputs)),
-                        ended: None,
-                    };
-                    state.records.insert(machine.into(), Record { standing: Some(created), latest: None });
-                    state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
-                    Ok::<_, Box<dyn Error>>(id)
-                };
-                record(&spare, uuid!("91c3e6da-08f5-4b72-8a1d-5b0e47f2c96a"))?;
-                record(&worker, ORIGINAL)
-            })
-            .await?;
-        claim.release().await?;
-        let named = Environment { id: Id::try_from(environment.clone())?, retire_machines: vec![worker, spare], .. };
-        let document = Document { environments: vec![named], ..Document::new(backend) };
-        let incus = Arc::new(Mutex::new(Incus { owner, instance: Instance::Stopped(ORIGINAL), receipt, polled: None, changes: Vec::new() }));
-        let peer = Arc::clone(&incus);
-        let server = serve(&socket, move |method, uri, _| peer.lock().answer(method, uri))?;
-        Ok(Self { home, environment, document, store, incus, _server: server })
-    }
-
-    fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
-
-    fn checkout(&self, folder: &str) -> io::Result<Host> {
-        let root = self.home.path().join(folder);
-        fs_err::create_dir(&root)?;
-        let engine = Engine::read(env::current_exe()?)?;
-        Ok(Host { root, home: self.home.path().to_owned(), path: OsString::new(), engine, auth_config: None, doppler_token: None, started: Timestamp::now() })
-    }
-
-    async fn plan(&self, host: &Host) -> Result<retirement::Retirement, DeploymentError> {
-        retirement::plan(&Run::new("retire", host.started), &self.document, &self.environment, host, Selection::Obsolete { data: BTreeSet::new() }).await
-    }
-
-    async fn apply(&self, plan: &retirement::Retirement, host: &Host) -> Result<Applied, DeploymentError> { Box::pin(plan.apply(&Run::new("retire", host.started), &self.document, host)).await }
-
-    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
-}
-
-#[track_caller]
-fn assert_report(outcomes: &[Outcome], completed: Option<&Target>, unavailable: &[&str]) {
-    let (blocked, settled): (BTreeSet<String>, Vec<_>) = outcomes.iter().partition_map(|Outcome { target, settlement }| match settlement {
-        Settlement::Unavailable(_) => Either::Left(target.to_string()),
-        Settlement::Removed | Settlement::Absent => Either::Right(Some(target)),
-        Settlement::Kept(_) => Either::Right(None),
-    });
-    let expected = unavailable.iter().map(|machine| format!("machine:{machine}")).collect();
-    assert_eq!((settled, blocked), (completed.map(Some).into_iter().collect(), expected), "{outcomes:?}");
+fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
+    let production = Environment { retire_machines, ..Environment::new(Id::parse_name("production")?) };
+    Ok(Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::gateway_after_lost_reply(None, Instance::RouteMissing)]
-#[case::namesake_after_lost_reply(None, Instance::Stopped(uuid!("2b84e7a9-160d-4c3f-9e52-f07ca6d1485b")))]
-#[case::expired_operation_with_unreadable_target(Some(uuid!("5ccce042-e8d3-4432-9dca-9c9ce03f0ff4")), Instance::Forbidden)]
+#[case::protected(Ledger { owner: None, origin: "adopt" }, "disk:restored", &[("disk:restored", ""), ("disk:ledger", "disk:ledger")])]
+#[case::needed_by_what_stays(
+    Ledger { owner: None, origin: "adopt" },
+    "",
+    &[("disk:data", ""), ("snapshot:daily", ""), ("disk:restored", "disk:restored"), ("disk:data snapshot:daily", "disk:data snapshot:daily")]
+)]
+#[case::read_alone(Ledger { owner: None, origin: "existing" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
+#[case::of_another_owner(Ledger { owner: Some(ELSEWHERE), origin: "adopt" }, "", &[("disk:ledger", ""), ("disk:restored", "disk:restored")])]
 #[tokio::test]
-async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] receipt: Option<Uuid>, #[case] unknown: Instance) -> Result<(), Box<dyn Error>> {
-    let fleet = Fleet::start(receipt).await?;
-    let worker = Id::<{ Kind::Machine }>::parse_name("worker")?;
-    let mut owned = fleet.state().await?;
-    let first = fleet.checkout("first")?;
-    assert_report(&fleet.apply(&fleet.plan(&first).await?, &first).await?.outcomes, None, &["worker", "spare"]);
-    assert_eq!(fleet.peer().polled, receipt, "the issued operation expired while the instance was unreadable");
-    let pending = fleet.state().await?;
-    let (address, target) = (Address::from(&worker), Target::Resource((&worker).into()));
-    let request = pending.record(&address).and_then(Record::open).ok_or("missing pending retirement")?;
+async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledger, #[case] protected: &str, #[case] steps: &[(&str, &str)]) -> Outcome {
+    let (account, plain) = (Account::open(ledger).await?, BTreeMap::new());
+    let refused = ledger.owner.map(|_| "disk:ledger");
+    account.apply(&account.document(&OBJECTS, protected, ledger)?, refused).await?;
+    let (document, owned) = (emptied(Vec::new())?, account.checkout.state().await?);
+    let mut kept = OBJECTS.into_iter().filter(|address| Some(*address) != refused).map(|address| (address.to_owned(), address == protected)).collect::<BTreeMap<_, _>>();
+    let mut removed = Vec::new();
+    for (named, gone) in steps {
+        let [named, gone] = [named, gone].map(|addresses| addresses.split_whitespace().map(str::to_owned).collect::<BTreeSet<_>>());
+        let reported = account.destroy(&document, &named, [&plain, &plain]).await?.unwrap_or_default();
+        removed.extend(gone.iter().map(|address| native(&owned, address)).collect::<Outcome<Vec<_>>>()?);
+        kept.retain(|address, _| !gone.contains(address));
+        let held = account.checkout.state().await?.records.into_iter().filter_map(|(address, record)| Some((address.to_string(), record.standing?.protected)));
+        let sent = account.peer().removed.iter().cloned().sorted().collect::<Vec<_>>();
+        assert_eq!((reported, sent, held.collect()), (gone, removed.iter().cloned().sorted().collect(), kept.clone()), "after {named:?} was named");
+    }
+    Ok(())
+}
 
-    let second = fleet.checkout("second")?;
-    fleet.peer().instance = unknown;
-    let unresolved = fleet.plan(&second).await?;
-    assert_report(&fleet.apply(&unresolved, &second).await?.outcomes, None, &["worker", "spare"]);
-    assert_report(&unresolved.outcomes, None, &["worker", "spare"]);
+#[rstest]
+#[case::unreadable_disk("disk:restored", true, Answer::Forbidden)]
+#[case::disk_made_again("disk:restored", false, Answer::Replaced)]
+#[case::snapshot_without_a_route("snapshot:daily", true, Answer::NoRoute)]
+#[case::unreadable_machine("machine:worker", false, Answer::Forbidden)]
+#[tokio::test]
+async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(#[case] address: &str, #[case] has_receipt: bool, #[case] unknown: Answer) -> Outcome {
+    let (ledger, is_machine) = (Ledger { owner: None, origin: "existing" }, address.starts_with("machine:"));
+    let account = Account::open(ledger).await?;
+    let retired = [("worker", "studio"), ("spare", "reserve")].into_iter().map(|(name, project)| {
+        let capacity = json!({"incus.machine": {"endpoint": {"unix": account.checkout.host.home.join("incus.sock")}, "project": project}});
+        read::<Retirement>(json!({"machine": format!("machine:{name}"), "capacity": capacity, "providerId": "build-03", "storage": "delete"}).to_string().as_bytes())
+    });
+    let retired = retired.collect::<Result<Vec<_>, _>>()?;
+    let recording = account.checkout.update(|state| {
+        for Retirement { machine, capacity, provider_id, .. } in &retired {
+            let record = state.records.entry(machine.into()).or_default();
+            _ = record.intend(Action::Create, Value::Null, Value::Null);
+            let object = json!({"identity": {"id": provider_id, "immutable": ORIGINAL}, "owner": ELSEWHERE});
+            record.complete(Outputs::default().with("object", &object)?.with("scope", &capacity.provider_scope())?);
+            state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
+        }
+        Ok::<_, serde_json::Error>(())
+    });
+    recording.await??;
+    let stated = ["disk:data", address].into_iter().filter(|address| address != &"machine:worker").collect::<Vec<_>>();
+    account.apply(&account.document(&stated, "", ledger)?, None).await?;
+    let owned = account.checkout.state().await?;
+    let (path, data) = (native(&owned, address)?, (!is_machine).then(|| address.to_owned()).into_iter().collect::<BTreeSet<_>>());
+    let document = emptied(if is_machine { retired } else { Vec::new() })?;
+    let (plain, hidden) = (BTreeMap::new(), BTreeMap::from([(path.clone(), unknown)]));
+    account.peer().loss = Some((has_receipt, unknown));
+    let first = account.destroy(&document, &data, [&plain, &plain]).await?;
+    assert_eq!((first, account.peer().removed.as_slice()), (Some(BTreeSet::new()), [path.clone()].as_slice()), "{address} was asked to go and nobody knows whether it did");
+    let pending = account.checkout.state().await?;
+    let request = pending.record(&address.parse()?).and_then(Record::open).ok_or("the deletion left no open request")?.id;
 
-    fleet.peer().instance = Instance::Missing;
-    let reviewed = fleet.plan(&second).await?;
-    fleet.peer().instance = unknown;
-    assert_report(&fleet.apply(&reviewed, &second).await?.outcomes, None, &["worker", "spare"]);
-    assert_eq!(fleet.state().await?.basis()?, pending.basis()?, "{unknown:?} preserves the pending request and ownership");
+    for reviewed in [&hidden, &plain] {
+        let repeated = account.destroy(&document, &data, [reviewed, &hidden]).await?;
+        assert_eq!(
+            (repeated.unwrap_or_default(), account.checkout.state().await?.basis()?),
+            (BTreeSet::new(), pending.basis()?),
+            "{address} stays open when reviewed with {reviewed:?} and removed with {unknown:?}"
+        );
+    }
 
-    fleet.peer().instance = Instance::Missing;
-    assert_report(&fleet.apply(&reviewed, &second).await?.outcomes, Some(&target), &["spare"]);
-    let after = fleet.state().await?;
-    let removal = after.record(&address).ok_or("missing retirement")?;
+    let confirmed = account.destroy(&document, &data, [&plain, &plain]).await?;
+    let after = account.checkout.state().await?;
+    let removal = after.record(&address.parse()?).ok_or("the deletion left no record")?;
     let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, matches!(latest.outcome, Some(Ok(_)))));
-    assert_eq!((removal.standing.is_none(), settled), (true, Some((request.id, Action::Remove, true))), "the original request gains its removal");
-    owned.hosts.remove(worker.name());
-    assert_eq!(after.hosts, owned.hosts, "only the worker loses its server and host key");
-    assert_report(&fleet.plan(&second).await?.outcomes, None, &["spare"]);
-    assert_eq!(fleet.peer().changes, [(Method::DELETE, Uri::from_static(INSTANCE))], "one delete reaches the selected project");
+    assert_eq!((confirmed, removal.standing.is_none(), settled), (Some(BTreeSet::from([address.to_owned()])), true, Some((request, Action::Remove, true))), "the original request gains its removal");
+    let hosts = owned.hosts.into_iter().filter(|(name, _)| *address != format!("machine:{name}")).collect::<BTreeMap<_, _>>();
+    assert_eq!(after.hosts, hosts, "only a machine that left loses its host key");
+
+    drop(account.destroy(&document, &data, [&plain, &plain]).await?);
+    assert_eq!(account.peer().removed, [path], "one deletion reaches the selected project");
     Ok(())
 }
