@@ -92,3 +92,11 @@ fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: 
     engine.wait_with_output()?;
     released(holders)
 }
+
+#[test]
+fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let answer = Answer::of(&mut project.engine(&["--timeout", "3s", "exec", "app:site", "--", "sh", "-c", "sleep 4; echo done"]))?;
+    assert_eq!(answer, Answer { status: Some(0), stdout: "done\n".to_owned(), stderr: String::new() });
+    Ok(())
+}
