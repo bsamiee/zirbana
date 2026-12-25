@@ -27,7 +27,7 @@ use crate::worker::exchanges;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
+pub(super) fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
 
 fn order(of: &Wanted, on: &Wanted) -> Option<Order> {
     match (of.address.segments(), on.address.segments()) {

@@ -18,6 +18,7 @@ use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, Service
 use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::accounts::requirements;
+use crate::development::checkouts::locked;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
@@ -82,7 +83,7 @@ pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>,
             None => {
                 machine.is_none().ok_or_else(|| request.refused("select a named environment to use --machine"))?;
                 let project = checkout(&document.backend, &host.root);
-                let holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| run.bounded(async || host.lock(&project).await.map_err(DeploymentError::from))));
+                let holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| run.bounded(async || locked(&host.home, &project.name).await.map_err(DeploymentError::from))));
                 let _holding = holding.await.transpose()?;
                 let services = manager(Machine::Local, &host.home);
                 run.bounded(async || request.act(run, installed(None, &services, &format!("{}{}", service_prefix(&project), name.name())).await).await).await?
