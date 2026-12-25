@@ -109,13 +109,12 @@ async fn a_python_project_keeps_its_folders_for_the_step_that_builds_it(
     #[case] step: &str,
     #[values(Content::Application, |from| Content::Files { folder: "site".into(), from: Some(from) })] content: fn(Application) -> Content,
 ) -> Result<(), Box<dyn Error>> {
-    const PROJECT: &str = "echo '[project]' > pyproject.toml; echo 'version = 1' > uv.lock; echo 'serve()' > main.py";
-    const METADATA: &str = r#"{"members":[{"path":"/repo","id":"shop"}],"resolution":{"shop":{"source":{"editable":"/repo"}}}}"#;
+    const PROJECT: &str = r#"echo '[project]' > pyproject.toml; echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock; echo 'serve()' > main.py"#;
     let home = TempDir::new()?;
     shell(home.path(), PROJECT, &[]).await?;
     let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command, cache: vec!["target".into()], .. };
     let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
-    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(METADATA.into())).await?;
+    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
     let dockerfile = &capture.definition().dockerfile;
     let kept = dockerfile.lines().filter(|line| line.contains("target=$KEPT_0")).collect::<Vec<_>>();
     assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
