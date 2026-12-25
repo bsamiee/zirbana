@@ -1,9 +1,9 @@
 [package]
-name = "xtask"
+name              = "xtask"
 version.workspace = true
 edition.workspace = true
-description = "Maintain the generated packages and pinned images of this repository"
-publish = false
+description       = "Maintain the generated packages and pinned images of this repository"
+publish           = false
 
 [[bin]]
 name  = "xtask"
@@ -12,23 +12,20 @@ test  = false
 bench = false
 
 [dependencies]
-cargo_metadata.workspace = true
-clap.workspace = true
-fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
-itertools = { workspace = true, features = ["use_std"] }
-jsonc-parser = { workspace = true, features = ["cst"] }
-oci-spec.workspace = true
-semver.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "time"] }
-toml_edit.workspace = true
-zirbana.workspace = true
-zirbana-bindings.workspace = true
-zirbana-filesystem.workspace = true
+cargo_metadata.workspace        = true
+clap.workspace                  = true
+fs-err.workspace                = true
+itertools                       = { workspace = true, features = ["use_std"] }
+oci-spec.workspace              = true
+serde_json.workspace            = true
+serde_path_to_error.workspace   = true
+tokio                           = { workspace = true, features = ["net", "rt", "time"] }
+toml_edit.workspace             = true
+zirbana.workspace               = true
+zirbana-bindings.workspace      = true
+zirbana-filesystem.workspace    = true
 zirbana-configuration.workspace = true
-zirbana-registry.workspace = true
+zirbana-registry.workspace      = true
 
 [lints]
 workspace = true
