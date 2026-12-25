@@ -75,6 +75,7 @@ async def handle(job: Job) -> Failed | None:
     except TimeoutError:
         return Failed("nobody paid")
     await job.step("mail", lambda: deliver(job.payload, number))
+    return None
 
 
 asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
