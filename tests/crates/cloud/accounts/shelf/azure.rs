@@ -75,7 +75,7 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
     };
     let properties = match place.split('/').nth_back(1)? {
         "virtualnetworks" => json!({ "subnets": list("subnets"), "virtualNetworkPeerings": list("virtualnetworkpeerings") }),
-        "networksecuritygroups" => json!({ "securityRules": list("securityrules"), "subnets": users("networkSecurityGroup") }),
+        "networksecuritygroups" => json!({ "subnets": users("networkSecurityGroup") }),
         "routetables" => json!({ "subnets": users("routeTable") }),
         "virtualnetworkpeerings" => {
             let network = place.split("/virtualnetworkpeerings/").next()?;
