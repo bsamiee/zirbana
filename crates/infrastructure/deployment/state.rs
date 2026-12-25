@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::Asset;
+use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;

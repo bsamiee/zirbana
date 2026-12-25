@@ -1,7 +1,6 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
 use core::num::NonZero;
-use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -9,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::decoding::{Either, OneOrMore};
-use crate::environment::Environment;
-use crate::errors::{Refusal, Site, Subject, listed, repeated};
+use crate::environment::Scope;
+use crate::errors::{Refusal, Site, listed, repeated};
 use crate::names::{Name, VariableName};
 use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
@@ -223,14 +222,7 @@ pub(crate) fn check_services(root: &Site, hosted: &[HostedService], self_hosted:
     supplied.into_iter().chain(listed(&root.key("selfHosted"), self_hosted))
 }
 
-pub(crate) fn check_local(instances: &[Instance], apps: &[App]) -> Vec<Refusal> {
-    let root = Site::from(Subject::Local);
-    let hosted = root.rows("instances", instances).filter(|(_, instance)| instance.hosted.is_some()).map(|(at, _)| at.key("hosted").refuse("an instance on this computer runs here"));
-    let serving = served(&root, instances, apps, |app| apps.iter().all(|held| held.id.name() != app).then(|| format!("`{}:{app}` is not declared", Kind::App)));
-    serving.chain(hosted).collect()
-}
-
-fn served<'app>(root: &Site, instances: &[Instance], apps: impl IntoIterator<Item = &'app App, IntoIter: Clone>, absent: impl Fn(&Name) -> Option<String>) -> impl Iterator<Item = Refusal> {
+pub(crate) fn served<'app>(root: &Site, instances: &[Instance], apps: impl IntoIterator<Item = &'app App, IntoIter: Clone>, absent: impl Fn(&Name) -> Option<String>) -> impl Iterator<Item = Refusal> {
     let apps = apps.into_iter();
     let queued = |queue: &Address| {
         let mut requests = apps.clone().flat_map(|app| app.queues().map(move |(key, role, address)| (app, key, role, address))).filter(|(.., address)| address == queue).peekable();
@@ -253,12 +245,12 @@ fn served<'app>(root: &Site, instances: &[Instance], apps: impl IntoIterator<Ite
     refused.collect_vec().into_iter().chain(twice).chain(general)
 }
 
-pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let running = apps.iter().filter(|app| environment.runs(&app.id));
-    let serving = served(root, &environment.instances, running, |app| Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| environment.app(declared, &app).map(drop)).err());
+pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
+    let Scope { site: root, environment, running, .. } = scope;
+    let serving = served(root, &environment.instances, running.iter().copied(), |app| Id::try_from(app.clone()).map_err(|invalid| invalid.to_string()).and_then(|app| scope.app(&app).map(drop)).err());
     let instances = root.rows("instances", &environment.instances).flat_map(|(at, Instance { service, hosted, volume, .. })| {
         let unhosted = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server());
-        let absent = volume.as_ref().and_then(|volume| environment.absent(volume));
+        let absent = volume.as_ref().and_then(|volume| scope.absent(volume));
         [unhosted.map(|offering| at.key("hosted").refuse(format!("{offering} does not serve `{service}`"))), absent.map(|reason| at.key("volume").refuse(reason))].into_iter().flatten()
     });
     let places = root.rows("place", &environment.place);
@@ -268,14 +260,14 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App], declar
             Workload::Declared(address) => match address.segments() {
                 [Segment::App(_), Segment::Process(_)] => ProcessReference::try_from(address)
                     .map_err(|invalid| invalid.to_string())
-                    .and_then(|reference| environment.process(declared, &reference))
+                    .and_then(|reference| scope.process(&reference))
                     .map(|found| found.is_none_or(|(_, process)| !process.run.is_task())),
-                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => environment.absent(address.clone()).map_or(Ok(false), Err),
+                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => scope.absent(address.clone()).map_or(Ok(false), Err),
                 _ => Err(format!("`{address}` is no process, container, daemon or instance")),
             },
         };
         let copied = (found == Ok(false) && *replicas != Replicas::default()).then(|| at.key("replicas").refuse(format!("{workload} runs once. A process that runs continuously can have copies")));
-        let misplaced = on.iter().flatten().filter_map(|id| Some(at.key("on").refuse(environment.absent(id)?)));
+        let misplaced = on.iter().flatten().filter_map(|id| Some(at.key("on").refuse(scope.absent(id)?)));
         let missing = found.err().map(|reason| at.key("workload").refuse(reason));
         missing.into_iter().chain(copied).chain(misplaced).chain(listed(&at.key("on"), on.iter().flatten())).collect_vec()
     });

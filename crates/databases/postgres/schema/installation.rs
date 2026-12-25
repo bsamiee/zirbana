@@ -3,12 +3,11 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 
 use super::changes::Catalog;
 use super::digest;
-use crate::connection::{LOCK_TIMEOUT, execute_formatted};
+use crate::connection::{LOCK_TIMEOUT, execute, identifier, literal, milliseconds};
 use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -75,24 +74,18 @@ pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'
 
 pub async fn reconcile_owned(connection: &mut PgConnection, owner: &str, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> {
     let mut transaction = connection.begin().await?;
-    let (assume, restore): (String, String) = sqlx::query_as(
-        "SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I; SET LOCAL ROLE %I', current_database(), $1::text, $1::text),
-                format('SET LOCAL ROLE %I', current_user)",
-    )
-    .bind(owner)
-    .fetch_one(&mut *transaction)
-    .await?;
-    execute(&mut transaction, &assume).await?;
+    let (database, administrator) = sqlx::query_as::<_, (String, String)>("SELECT current_database()::text, current_user::text").fetch_one(&mut *transaction).await?;
+    execute(&mut transaction, format!("GRANT CONNECT, CREATE ON DATABASE {} TO {1}; SET LOCAL ROLE {1}", identifier(&database), identifier(owner))).await?;
     let change = declared.settle(&mut transaction).await?;
-    execute(&mut transaction, &restore).await?;
+    execute(&mut transaction, format!("SET LOCAL ROLE {}", identifier(&administrator))).await?;
     transaction.commit().await?;
     Ok(change)
 }
 
 impl SchemaObjects<'_> {
     async fn lock(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        execute(connection, &format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL check_function_bodies = off; SET LOCAL lock_timeout = {}", super::milliseconds(self.lock_timeout)))
-            .await?;
+        let settings = format!("SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL check_function_bodies = off; SET LOCAL lock_timeout = {}", milliseconds(self.lock_timeout));
+        execute(connection, settings).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.name).execute(connection).await.map(drop)
     }
 
@@ -103,7 +96,7 @@ impl SchemaObjects<'_> {
             Some(Observed { is_current: true, .. }) => SchemaChange::Unchanged,
             Some(Observed { receipt, live, .. }) => self.repair(connection, &receipt, live).await.map(|()| SchemaChange::Repaired)?,
         };
-        execute(connection, self.rows).await?;
+        execute(connection, self.rows.to_owned()).await?;
         Ok(change)
     }
 
@@ -124,16 +117,16 @@ impl SchemaObjects<'_> {
     fn signature(&self, live: &Catalog) -> String { digest([self.objects, self.indexes, self.routines].map(str::to_owned).into_iter().chain(live.stated())) }
 
     async fn create(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
-        execute_formatted(connection, sqlx::query_scalar("SELECT format('CREATE SCHEMA %I', $1::text)").bind(self.name)).await?;
+        execute(connection, format!("CREATE SCHEMA {}", identifier(self.name))).await?;
         let objects = sqlx::query(AssertSqlSafe(self.objects)).fetch_all(&mut *connection).await?;
         let objects = objects.iter().map(|row| row.try_get::<String, _>("sql")).collect::<Result<Vec<_>, _>>()?;
-        Ok(execute(connection, &[&objects.iter().join("\n;\n"), self.indexes, self.routines].join("\n;\n")).await?)
+        Ok(execute(connection, objects.iter().map(String::as_str).chain([self.indexes, self.routines]).join("\n;\n")).await?)
     }
 
     async fn define(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
         self.create(connection).await?;
         self.record(connection).await?;
-        Ok(execute(connection, self.rows).await?)
+        Ok(execute(connection, self.rows.to_owned()).await?)
     }
 
     async fn exposed(&self, connection: &mut PgConnection) -> Result<Option<String>, sqlx::Error> {
@@ -148,18 +141,17 @@ impl SchemaObjects<'_> {
 
     async fn record(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
         if let Some(revoke) = self.exposed(connection).await?.filter(|_| self.private_functions) {
-            execute(connection, &revoke).await?;
+            execute(connection, revoke).await?;
         }
         let live = self.catalog(connection).await?;
         let receipt = Receipt { schema: self.name.to_owned(), signature: self.signature(&live), objects: live.names().map(str::to_owned).collect() };
-        let comment = sqlx::query_scalar("SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::jsonb::text)").bind(self.name).bind(Json(receipt));
-        Ok(execute_formatted(connection, comment).await?)
+        let receipt = serde_json::to_string(&receipt).map_err(|source| sqlx::Error::Encode(source.into()))?;
+        Ok(execute(connection, format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))).await?)
     }
 
     async fn repair(&self, connection: &mut PgConnection, receipt: &Receipt, live: Catalog) -> Result<(), PostgresError> {
         let mut scratch = connection.begin().await?;
-        let set_aside = sqlx::query_scalar("SELECT format('ALTER SCHEMA %I RENAME TO %I', $1::text, left($1::text, 52) || '_' || pg_backend_pid())").bind(self.name);
-        execute_formatted(&mut scratch, set_aside).await?;
+        execute(&mut scratch, format!("ALTER SCHEMA {} RENAME TO {}", identifier(self.name), identifier(&format!("former {:.16}", digest([self.name]))))).await?;
         self.create(&mut scratch).await?;
         let wanted = self.catalog(&mut scratch).await?;
         scratch.rollback().await?;
@@ -171,11 +163,9 @@ impl SchemaObjects<'_> {
             PostgresError::Hazards { hazards, .. } => replaced(&hazards.first().path),
             other => other,
         })?;
-        execute(connection, &changes.together.join(";\n")).await?;
+        execute(connection, changes.together.join(";\n")).await?;
         self.record(connection).await?;
         let repaired = self.catalog(connection).await?.installed(&wanted.names().map(str::to_owned).collect()).map_err(|foreign| replaced(&foreign))?;
         repaired.stated().eq(wanted.stated()).ok_or_else(|| replaced(self.name))
     }
 }
-
-async fn execute(connection: &mut PgConnection, statement: &str) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop) }
