@@ -131,10 +131,12 @@ After each retry, sleep and wait, the handler starts again from its first line. 
 Deployments with other steps meet jobs that started with the old ones. Workers compare each step, sleep and wait with the record by position, kind and name. A job that meets another operation, or completes before it read all of them, becomes a dead letter without a retry.
 
 - Code inside steps can change, and so can everything after the last recorded operation of the open jobs
-- Before you rename, remove, insert or reorder steps, send new jobs to a new queue. Keep the old handler until the old queue is empty
+- Before you rename, remove, insert or reorder steps, give `work` a new `version`. Keep a worker of the old version running until its jobs ended
 - After an accident, deploy the former order and replay the dead letters. They continue after their recorded steps
 
-`version` in the options of `work` helps only while old and new replicas run side by side: a started job stays with its version. About 30 seconds after the last old worker stopped, the newest version takes the job and compares its steps.
+New jobs go to the newest `version` that has a worker, and a started job stays with its own. An old worker therefore runs empty beside the new one. About 30 seconds after the last old worker stopped, the newest version takes its jobs and compares their steps.
+
+In a rolling release, the first replica of a new version takes all new jobs until the others follow.
 
 ## [06]-[SCHEDULES]
 

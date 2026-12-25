@@ -17,6 +17,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use zirbana_faults::abandoned;
 use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, SignalResult, WorkerConfig, WorkerEvent};
+use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::{Failed, work};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -286,4 +287,9 @@ async fn a_handler_continues_the_trace_of_its_send() -> Result<(), Failed> {
     assert_ne!(sent, TraceId::INVALID, "the send ran inside a recorded span");
     assert_eq!(handled.get(), sent, "the trace of the handler");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_version_in_memory_finishes_its_runs_and_takes_no_new_job() -> Result<(), Failed> {
+    an_older_version_finishes_its_runs_and_takes_no_new_job(&MemoryQueue::new(PositiveDuration::week())).await
 }

@@ -12,10 +12,11 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::timeout;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
+use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::work;
 use zirbana_postgres::roles::privileges::grant_schema;
 
-use super::queue::{installed, local, remote, stream};
+use super::queue::{Held, installed, local, remote, stream};
 use super::server::{sqlstate, until};
 use crate::support::shared;
 
@@ -172,11 +173,17 @@ async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another
     second.step(&started.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
     second.complete(started.lease.completion(Outcome::Retry { delay: Some(Duration::from_millis(1)), reason: None })).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
-    let taken = work(&first).await?;
-    assert_eq!(taken.decode::<&str>()?, "fresh", "an older version passes a run it cannot read");
-    first.complete(taken.lease.completion(Outcome::Completed)).await?;
     schema.route_to_version(&pool, ORDERS, "v1").await?;
     assert_eq!(work(&first).await?.lease.id, started.lease.id, "the run after it was routed to v1");
+    assert_eq!(work(&second).await?.decode::<&str>()?, "fresh", "a new job beside it");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn an_older_version_in_postgresql_finishes_its_runs_and_takes_no_new_job() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "draining", &[local(ORDERS)]).await?;
+    an_older_version_finishes_its_runs_and_takes_no_new_job(&Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() }).await?;
     Ok(server.dropped(&pool).await?)
 }
 

@@ -115,7 +115,7 @@ async fn charge_order(delivery: &Delivery<'_>, charge: impl AsyncFn(Uuid) -> io:
 - `None` from `wait` and `false` from `sleep` mean that the job is suspended. Return any outcome, as the worker ignores it
 - Return a retry when a step fails. Until it succeeds, `JobsError::UnfinishedStep` refuses every other operation, and completing the job retries it
 
-When you [change recorded operations](../../../docs/design/jobs-and-streams.md#05-workflows), state a new `WorkerConfig::version` and keep a worker of the old one until its runs ended. Started runs stay with their version while a worker of it is present. One `lease` after the last one stopped, they go to the newest version present. If its operations differ, they end as dead letters with the cause `Diverged`. This query counts what each version has left:
+When you [change recorded operations](../../../docs/design/jobs-and-streams.md#05-workflows), state a new `WorkerConfig::version` and keep a worker of the old one until its runs ended. New jobs go to the newest version present, and started runs stay with theirs while a worker of it is present. One `lease` after the last one stopped, they go to the newest version present. If its operations differ, they end as dead letters with the cause `Diverged`. This query counts what each version has left:
 
 ```sql
 SELECT run_version, count(*) FROM jobs.job WHERE queue = 'receipts' AND finished_at IS NULL GROUP BY run_version;

@@ -61,11 +61,16 @@ create or replace function jobs.notify_relay(remote_queue text) returns void lan
     select pg_notify(jobs.channel(null), notify_relay.remote_queue)
 $$;
 
+create or replace function jobs.takes_new(queue text, version text) returns boolean language sql stable as $$
+    select not exists (select from jobs.worker_version own join jobs.worker_version other on other.queue = own.queue and other.first_leased_at > own.first_leased_at and other.present_until > jobs.now()
+                       where own.queue = takes_new.queue and own.version = takes_new.version)
+$$;
+
 create or replace function jobs.is_ready_for(waiting jobs.job, version text) returns boolean language sql stable as $$
     select (waiting.ordering_key is null or not exists (
                 select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key
                     and e.finished_at is null and e.stream_position < waiting.stream_position))
-       and (waiting.run_version is null or is_ready_for.version is null or waiting.run_version = is_ready_for.version or not exists (
+       and (is_ready_for.version is null or waiting.run_version = is_ready_for.version or not exists (
                 select from jobs.worker_version other left join jobs.worker_version own on own.queue = other.queue and own.version = is_ready_for.version
                 where other.queue = waiting.queue and other.version <> is_ready_for.version and other.present_until > jobs.now()
                     and (other.version = waiting.run_version or other.first_leased_at > own.first_leased_at)))
