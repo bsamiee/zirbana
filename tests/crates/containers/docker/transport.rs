@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::future::ready;
 use core::time::Duration;
 
 use bollard::errors::Error::DockerResponseServerError;
@@ -32,6 +33,27 @@ async fn a_request_past_its_limit_is_named_and_the_next_one_is_answered() -> Res
     let (served, answered) = timeout(Duration::from_secs(20), async { tokio::join!(serving, calling) }).await?;
     served?;
     assert_eq!(answered?.and_then(|held| held.id).as_deref(), Some("next"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_fence_keeps_every_write_from_the_engine_and_lets_reads_pass() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let docker = Docker::connect(Host::socket(&socket))?.fenced(|| Box::pin(ready(Err("the claim ended".into())))).with_request_timeout(Duration::from_secs(10));
+    let serving = async {
+        let (mut reading, _) = listener.accept().await?;
+        reading.read_buf(&mut Vec::with_capacity(4096)).await?;
+        reading.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"Id\":\"web\"}").await
+    };
+    let calling = async {
+        assert_matches!(docker.stop("web").await, Err(DockerError::Fenced(reason)) if reason.to_string() == "the claim ended");
+        docker.container("web").await
+    };
+    let (served, read) = timeout(Duration::from_secs(20), async { tokio::join!(serving, calling) }).await?;
+    served?;
+    assert_eq!(read?.and_then(|held| held.id).as_deref(), Some("web"));
     Ok(())
 }
 
