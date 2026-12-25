@@ -1,11 +1,21 @@
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
+use hex::FromHex;
+use jiff::SignedDuration;
+use serde::de::Error;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use url::{Host, Url};
+use url::{Position, Url};
 
 use crate::routes::RouteError;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const BRACES: &str = "{{";
+
+const TEMPLATED_BRACES: &str = r#"{{"{{"}}"#;
+
+const RESERVED: &[u8] = b":/?#[]@!$&'()*+,;=%";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,39 +26,45 @@ struct Document {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Routes {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub routers: BTreeMap<String, Router>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub middlewares: BTreeMap<String, Middleware>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, Service>,
-    #[serde(default, rename = "serversTransports", skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(rename = "serversTransports", skip_serializing_if = "BTreeMap::is_empty")]
     pub transports: BTreeMap<String, Transport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct Router {
-    #[serde(default)]
     pub entry_points: BTreeSet<String>,
-    #[serde(default)]
     pub rule: String,
-    #[serde(default)]
     pub priority: usize,
-    #[serde(default)]
     pub service: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub middlewares: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responding_timeouts: Option<RespondingTimeouts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RespondingTimeouts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_timeout: Option<Timeout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tls {
-    #[serde(default)]
-    pub cert_resolver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_resolver: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,15 +101,31 @@ pub struct Server {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Transport {
-    pub max_idle_conns_per_host: isize,
+    pub max_idle_conns_per_host: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub forwarding_timeouts: Option<Timeouts>,
+    pub forwarding_timeouts: Option<ForwardingTimeouts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Timeouts {
-    pub response_header_timeout: String,
+pub struct ForwardingTimeouts {
+    #[serde(rename = "responseHeaderTimeout", skip_serializing_if = "Option::is_none")]
+    pub response_header: Option<Timeout>,
+    #[serde(rename = "idleConnTimeout", skip_serializing_if = "Option::is_none")]
+    pub idle_connection: Option<Timeout>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Timeout(pub SignedDuration);
+
+impl From<Timeout> for String {
+    fn from(Timeout(limit): Timeout) -> Self { format!("{}ns", limit.as_nanos()) }
+}
+
+impl TryFrom<String> for Timeout {
+    type Error = jiff::Error;
+
+    fn try_from(limit: String) -> Result<Self, Self::Error> { limit.parse().map(Self) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -101,15 +133,41 @@ pub struct Timeouts {
 // --- [ENCODING]
 
 impl Routes {
-    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(toml::from_slice::<Document>(file)?.http.unwrap_or_default()) }
+    pub fn read(file: &[u8]) -> Result<Self, RouteError> {
+        let document = str::from_utf8(file).map_err(toml::de::Error::custom)?.replace(TEMPLATED_BRACES, BRACES);
+        Ok(toml::from_str::<Document>(&document)?.http.unwrap_or_default())
+    }
 
-    pub fn render(&self) -> Result<Vec<u8>, RouteError> { Ok(toml::to_string(&Document { http: (*self != Self::default()).then(|| self.clone()) })?.into_bytes()) }
+    pub fn render(&self) -> Result<Vec<u8>, RouteError> {
+        let document = toml::to_string(&Document { http: (*self != Self::default()).then(|| self.clone()) })?;
+        Ok(document.replace(BRACES, TEMPLATED_BRACES).into_bytes())
+    }
 }
 
-pub(super) fn literal(value: &str) -> String { Value::from(value).to_string().replace('{', r"\u007b").replace('}', r"\u007d") }
+// --- [RULES]
+
+pub(super) fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
+
+pub(super) fn routing_path(path: &str) -> Vec<u8> {
+    let (first, escaped) = path.split_once('%').map_or((path, None), |(first, escaped)| (first, Some(escaped)));
+    let decoded = escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| {
+        match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
+            Some(([byte], rest)) if RESERVED.contains(&byte) => format!("%{byte:02X}{rest}").into_bytes(),
+            Some((byte, rest)) => [byte.as_slice(), rest.as_bytes()].concat(),
+            None => format!("%25{part}").into_bytes(),
+        }
+    });
+    first.bytes().chain(decoded).collect()
+}
 
 #[must_use]
-pub fn segment_rule(path: &str) -> String { format!("Path({}) || PathPrefix({})", literal(path), literal(&format!("{path}/"))) }
+pub fn segment_rule(path: &str) -> String {
+    let path = routing_path(path);
+    match path.as_slice() {
+        [.., b'/'] => format!("PathPrefix({})", literal(&path)),
+        exact => format!("Path({}) || PathPrefix({})", literal(exact), literal(&[exact, b"/"].concat())),
+    }
+}
 
 // --- [UPSTREAMS]
 
@@ -118,26 +176,18 @@ impl LoadBalancer {
 }
 
 impl Server {
-    pub(super) fn endpoint(&self) -> Option<(Url, SocketAddr)> {
+    fn endpoint(&self) -> Option<(Url, SocketAddr)> {
         let url = Url::parse(&self.url).ok()?;
-        let address = match url.host()? {
-            Host::Ipv4(host) => Some(IpAddr::V4(host)),
-            Host::Ipv6(host) => Some(IpAddr::V6(host)),
-            Host::Domain(_) => None,
-        }?;
-        let port = url.port_or_known_default()?;
-        Some((url, SocketAddr::new(address, port)))
+        let socket = format!("{}:{}", url.host()?, url.port_or_known_default()?).parse().ok()?;
+        Some((url, socket))
     }
 
     pub(super) fn replace_address(&mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<(), RouteError> {
-        let unnamed = || RouteError::Upstream(self.url.clone());
-        let (mut url, prior) = self.endpoint().ok_or_else(unnamed)?;
-        let current = addresses.get(&prior).ok_or_else(unnamed)?;
-        url.set_ip_host(current.ip()).and_then(|()| url.set_port(Some(current.port()))).map_err(|()| unnamed())?;
-        self.url = match (url.scheme(), url.path(), url.query(), url.fragment()) {
-            ("http", "/", None, None) if url.username().is_empty() && url.password().is_none() => format!("http://{current}"),
-            _ => url.into(),
-        };
+        let moved = self.endpoint().and_then(|(url, prior)| {
+            let target = Some(&url[Position::AfterPort..]).filter(|target| *target != "/").unwrap_or_default();
+            Some(format!("{}{}{target}", &url[..Position::BeforeHost], addresses.get(&prior)?))
+        });
+        self.url = moved.ok_or_else(|| RouteError::Upstream(self.url.clone()))?;
         Ok(())
     }
 }
