@@ -33,9 +33,9 @@ pub struct Generate {}
 #[serde(transparent)]
 #[display("{text}")]
 struct Evaluated<'text> {
-    value: Value,
     #[serde(skip)]
     text: Cow<'text, str>,
+    value: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,7 +65,7 @@ pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Hos
         let value = Document::schema().to_value();
         return reply.send(&Evaluated { text: format!("{value}\n").into(), value });
     }
-    defined(lifetime, host, async |_, definition| reply.send(&Evaluated { value: definition.value()?, text: String::from_utf8_lossy(definition.bytes()) })).await
+    defined(lifetime, host, async |_, definition| reply.send(&Evaluated { text: String::from_utf8_lossy(definition.bytes()), value: definition.value()? })).await
 }
 
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
