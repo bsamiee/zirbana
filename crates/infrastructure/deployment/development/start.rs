@@ -11,6 +11,7 @@ use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
+use zirbana::container;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::images::Image;
@@ -154,7 +155,7 @@ impl<'run> Starting<'run> {
     // --- [ENGINE]
 
     async fn prepare(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { document, host, project, lifetime, bound, .. } = self.environment;
+        let LocalEnvironment { document, host, project, resources, lifetime, bound, .. } = self.environment;
         let (home, needs) = (EngineHome::User(&host.home), self.environment.needs_docker());
         let reached = match &self.reached {
             Some(reached) => Some(reached.clone()),
@@ -170,7 +171,9 @@ impl<'run> Starting<'run> {
             Ok::<_, DeploymentError>(())
         });
         binding.await?;
-        let (runs_apps, network) = (*lifetime == Lifetime::Session && !document.apps.is_empty(), self.project.network());
+        let runs_apps = *lifetime == Lifetime::Session && !document.apps.is_empty();
+        let ends_together = resources.containers.iter().all(|container| matches!(container.lifetime, container::Lifetime::Ephemeral));
+        let network = if ends_together { &self.project } else { project }.network();
         let observed = docker.observe_project(project, *bound).await?;
         let observed = if runs_apps && !observed.replacing(project).is_empty() {
             docker.recover_replacements(&self.project, |_| true).await?;
