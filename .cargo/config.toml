@@ -34,21 +34,20 @@ feature-unification = "workspace"
 # --- [DEV]
 
 [profile.dev.package]
-aws-sdk-cloudwatch   = { hint-mostly-unused = true }
 aws-sdk-costexplorer = { hint-mostly-unused = true }
 aws-sdk-ec2          = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
 aws-sdk-iam          = { hint-mostly-unused = true }
 aws-sdk-pricing      = { hint-mostly-unused = true }
 aws-sdk-route53      = { hint-mostly-unused = true }
 aws-sdk-sso          = { hint-mostly-unused = true }
+zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
 
 # --- [DIST]
 
 [profile.dist]
-rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes"]
+rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes", "-Cllvm-args=-enable-machine-outliner=never"]
 
 [profile.dist.package]
-aws-sdk-cloudwatch         = { hint-mostly-unused = true }
 aws-sdk-costexplorer       = { hint-mostly-unused = true }
 aws-sdk-iam                = { hint-mostly-unused = true }
 aws-sdk-pricing            = { hint-mostly-unused = true }

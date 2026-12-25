@@ -30,7 +30,7 @@ Paths start at the folder of the definition, which has to hold the lockfile too.
 |  [05]   | `files`  | None, or that of the project which produces them                 | None                                 |
 |  [06]   | `image`  | None                                                             | Digest in the reference              |
 
-Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun and Yarn need their exact version in `packageManager`, or a `.yarnrc.yml` that names a checked-in Yarn. Yarn 1 is refused.
+Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun and Yarn need their exact version in `packageManager`. Yarn 1 is refused.
 
 By default, the build runs the `build` script of a Node project and of each workspace package it uses, `uv sync`, `dotnet publish` or `cargo install`. On top of a pinned base image, the app's image holds:
 
@@ -89,19 +89,19 @@ Repeated builds reuse the steps whose files did not change, and share downloaded
 
 `<digest>` is that of the capture. Whoever can pull the image can also read the source it was built from, so keep the repository private for closed code. `plan --out` uploads the captures before anyone approves the plan. Another runner then applies it without your source files, and builds the images that do not exist yet.
 
-Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again.
+Images that the repository holds are not built again. Environments with one repository and the same platforms share it, so production gets the image that staging ran. After a change of `registry`, or when someone deleted the image, the next `apply` publishes it again. To build an unchanged app anew, delete its tags.
 
 Zirbana deletes nothing from a registry. Cleanup rules there must keep the images of the releases you want to go back to.
 
-Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. Machines that refuse port forwarding receive the whole image each time.
+Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. On Linux this file lies in `/var/tmp`, as `/tmp` is memory on some distributions. Set `TMPDIR` for another folder. Machines that refuse port forwarding receive the whole image each time.
 
 Machines keep an image while [a release needs it](releases.md#05-rollback). To go back more than one release, declare a `registry`.
 
-Images built by `up` stay on the development computer until the last checkout of the backend is gone and `zirbana prune` or its timer runs.
+Each `up` removes the earlier images of the apps it built and those of apps that left the definition, and `zirbana prune` those of checkouts that are gone.
 
 ## [05]-[FAILURES]
 
-Failed builds stop the release of their app. The version that runs keeps running, and other apps continue. Schema changes of the app's databases do not wait for the build and can be applied although it failed. The error names the step and shows the end of its output, up to 64 KiB. Add `-v` to follow the output of every step.
+Failed builds stop the release of their app. The version that runs keeps running, and other apps continue. Schema changes of the app's databases do not wait for the build and can be applied although it failed. The error names the step and shows the last 64 KiB of its output. Add `-v` to follow the output of every step.
 
 Builds are not retried. Run the same command again, also after a runner died and [its claim](releases.md#04-claims_and_state) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time [end with one image](../../crates/containers/registry/README.md#02-write).
 

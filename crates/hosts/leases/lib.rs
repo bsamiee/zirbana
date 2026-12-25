@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter, io_error_too_many_open_files, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
 mod client;
 #[cfg(unix)]

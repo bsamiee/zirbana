@@ -3,13 +3,13 @@ use aws_sdk_ec2::types::{self, BlockDeviceMapping, EbsBlockDevice, ImageState, R
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags};
-use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Submission};
 
-use super::Image;
+use super::{Image, check_stopped};
 use crate::disks::bytes;
 use crate::hardware::architecture;
+use crate::machines::Machine;
 use crate::machines::aws::PROVIDER;
-use crate::machines::{Machine, PowerState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -18,7 +18,6 @@ impl Kind<Account> for Image {
     type Native = Regional<types::Image>;
 
     const ENDPOINT: &'static str = "image-id";
-    const REPLAY: Replay = Replay::Mark;
 
     async fn observe(_: &Account, native: Regional<types::Image>) -> Result<Observation<Self>, ProviderError> {
         let root = native.block_device_mappings().iter().find(|mapping| mapping.device_name() == native.root_device_name()).and_then(BlockDeviceMapping::ebs);
@@ -37,7 +36,7 @@ impl Kind<Account> for Image {
 
     async fn create(account: &Account, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        (machine.observed.power == PowerState::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("an image is captured from a stopped instance")))?;
+        check_stopped(machine, PROVIDER)?;
         let tags = [ResourceType::Image, ResourceType::Snapshot].map(|kind| owner_tags(kind, owner)).to_vec();
         let call = account.writer(&machine.location).create_image().instance_id(id).name(Owner::name("image", owner)).no_reboot(true).set_tag_specifications(Some(tags));
         made(call.send().await.map_err(write_error("capture the EC2 image"))?.image_id, owner)
