@@ -1,78 +1,78 @@
 use core::iter;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
+use procfs_core::process::{MountInfo, MountInfos};
+use procfs_core::{FromBufRead, ProcResult};
 use serde::{Deserialize, Serialize};
+use serde_with::{VecSkipError, serde_as};
 
-use super::Fact;
-use crate::commands::Privilege;
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Filesystem {
-    pub id: u64,
+    pub device: String,
     pub kind: String,
+    pub mount: PathBuf,
+    pub read_only: bool,
     pub capacity_bytes: u64,
     pub free_bytes: u64,
     pub available_bytes: u64,
     pub total_inodes: u64,
     pub free_inodes: u64,
-    pub mount: Fact<Mount>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Mount {
-    pub target: PathBuf,
-    pub source: String,
-    pub options: String,
 }
 
 impl Filesystem {
     pub async fn observe(machine: &Machine, path: &Path) -> Result<Self, MachineError> {
-        #[derive(Deserialize)]
-        struct Capacity {
-            id: String,
-            kind: String,
-            unit: u64,
-            total: u64,
-            free: u64,
-            available: i128,
-            total_inodes: u64,
-            free_inodes: i128,
-        }
-        const CAPACITY: &str = r#"exec stat -f -c '{"id":"%i","kind":"%T","unit":%S,"total":%b,"free":%f,"available":%a,"total_inodes":%c,"free_inodes":%d}' -- "$1""#;
-        const MOUNTS: &str = r#"readlink -f -- "$1" && exec cat /proc/self/mountinfo"#;
-        let subject = format!("filesystem at `{}`", path.display());
-        let [capacity, mounts] = machine.batch([CAPACITY, MOUNTS], [path.as_os_str()]).await?.map(|output| machine.require_success(output, || format!("read the {subject}")));
-        let Capacity { id, kind: named, unit, total, free, available, total_inodes, free_inodes } = machine.decode(&subject, &capacity?)?;
-        let (kind, mount) = match mounts.and_then(|reply| mounted(&String::from_utf8_lossy(&reply)).ok_or_else(|| machine.malformed(format!("mount of the {subject}"), None))) {
-            Ok((kind, mount)) => (kind, Ok(mount)),
-            Err(failure) => (named, Err(failure)),
-        };
-        Ok(Self {
-            id: u64::from_str_radix(&id, 16).map_err(|source| machine.malformed(&subject, Some(source.into())))?,
-            kind,
-            capacity_bytes: total.saturating_mul(unit),
-            free_bytes: free.saturating_mul(unit),
-            available_bytes: u64::try_from(available).unwrap_or(0).saturating_mul(unit),
-            total_inodes,
-            free_inodes: u64::try_from(free_inodes).map_or(total_inodes, |left| left.min(total_inodes)),
-            mount: mount.into(),
-        })
+        const READ: &str = r#"timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$1" && readlink -f -- "$1" && exec cat /proc/self/mountinfo"#;
+        let reply = machine.exec(shell(READ, [path]), &[], Privilege::User).await?;
+        let reply = String::from_utf8_lossy(&reply);
+        let held = reply.splitn(3, '\n').collect_array().and_then(|[sizes, resolved, table]| {
+            let mut mounts = mounts(table.as_bytes()).ok()?;
+            Self::sized(Path::new(resolved).ancestors().find_map(|folder| mounts.remove_entry(folder))?, sizes)
+        });
+        held.ok_or_else(|| machine.malformed(format!("filesystem at `{}`", path.display()), None))
+    }
+
+    pub async fn local(machine: &Machine) -> Result<Vec<Self>, MachineError> {
+        const SIZES: &str = r#"for path do timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$path" 2>/dev/null || echo; done"#;
+        let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
+        let mounts = mounts(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
+        let is_disk = |(path, mount): &(PathBuf, MountInfo)| path == Path::new("/") || mount.fs_type == "zfs" || mount.mount_source.as_ref().is_some_and(|source| source.starts_with("/dev/"));
+        let disks = mounts.into_iter().filter(is_disk).sorted_by_key(|(_, mount)| is_read_only(mount)).unique_by(|(_, mount)| mount.majmin.clone()).collect::<Vec<_>>();
+        let sizes = machine.exec(shell(SIZES, disks.iter().map(|(path, _)| path)), &[], Privilege::User).await?;
+        let held = iter::zip(disks, String::from_utf8_lossy(&sizes).lines()).filter_map(|(disk, sizes)| Self::sized(disk, sizes)).collect::<Vec<_>>();
+        (!held.is_empty()).then_some(held).ok_or_else(|| machine.malformed("filesystem sizes", None))
     }
 
     #[must_use]
-    pub fn writable_bytes(&self) -> Option<u64> {
-        let mount = self.mount.0.as_ref().ok()?;
-        let refuses = mount.options.split(',').any(|option| option == "ro") || (self.total_inodes > 0 && self.free_inodes == 0);
-        Some(if refuses { 0 } else { self.available_bytes })
+    pub const fn writable_bytes(&self) -> u64 { if self.read_only || (self.total_inodes > 0 && self.free_inodes == 0) { 0 } else { self.available_bytes } }
+
+    fn sized((path, mount): (PathBuf, MountInfo), sizes: &str) -> Option<Self> {
+        let stated = sizes.split(' ').map_while(|size| size.parse::<i128>().ok()).map(|size| u64::try_from(size).ok());
+        let [Some(unit), Some(capacity), Some(free), available, Some(total_inodes), free_inodes] = stated.collect_array()? else { return None };
+        let read_only = is_read_only(&mount);
+        Some(Self {
+            device: mount.mount_source.unwrap_or_default(),
+            kind: mount.fs_type,
+            mount: path,
+            read_only,
+            capacity_bytes: capacity.saturating_mul(unit),
+            free_bytes: free.saturating_mul(unit),
+            available_bytes: available.unwrap_or(0).saturating_mul(unit),
+            total_inodes,
+            free_inodes: free_inodes.unwrap_or(total_inodes),
+        })
     }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BlockDevice {
@@ -88,8 +88,9 @@ pub struct BlockDevice {
     pub uuid: Option<String>,
     #[serde(rename(deserialize = "partuuid"))]
     pub partition_uuid: Option<String>,
+    #[serde_as(deserialize_as = "VecSkipError<_>")]
     #[serde(rename(deserialize = "mountpoints"))]
-    pub mounts: Vec<Option<PathBuf>>,
+    pub mounts: Vec<PathBuf>,
     pub serial: Option<String>,
     pub wwn: Option<String>,
     pub hctl: Option<String>,
@@ -111,31 +112,8 @@ impl BlockDevice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn mounted(reply: &str) -> Option<(String, Mount)> {
-    struct Entry<'table> {
-        id: &'table str,
-        parent: &'table str,
-        target: PathBuf,
-        options: [&'table str; 2],
-        kind: &'table str,
-        source: &'table str,
-    }
-    let plain = |field: &str| [(r"\040", " "), (r"\011", "\t"), (r"\012", "\n"), (r"\134", "\\")].into_iter().fold(field.to_owned(), |text, (escape, character)| text.replace(escape, character));
-    let (path, table) = reply.split_once('\n')?;
-    let entries = table.lines().map(|line| {
-        let (place, filesystem) = line.split_once(" - ")?;
-        let [id, parent, _, _, target, options] = place.split(' ').next_chunk().ok()?;
-        let [kind, source, shared] = filesystem.splitn(3, ' ').collect_array()?;
-        Some(Entry { id, parent, target: plain(target).into(), options: [options, shared], kind, source })
-    });
-    let entries = entries.collect::<Option<Vec<_>>>()?;
-    let root = entries.iter().find(|entry| entry.target == Path::new("/"))?;
-    let entered = iter::successors(Some(root), |held| {
-        let children = entries.iter().filter(|Entry { parent, .. }| *parent == held.id);
-        children.filter(|entry| entry.target != root.target && Path::new(path).starts_with(&entry.target)).min_by_key(|entry| entry.target.as_os_str().len())
-    });
-    let Entry { target, options, kind, source, .. } = entered.last()?;
-    let (access, rest) = options.iter().flat_map(|options| options.split(',')).partition::<Vec<_>, _>(|option| matches!(*option, "ro" | "rw"));
-    let access = if access.contains(&"ro") { "ro" } else { "rw" };
-    Some(((*kind).to_owned(), Mount { target: target.clone(), source: plain(source), options: iter::once(access).chain(rest).unique().join(",") }))
+fn mounts(table: &[u8]) -> ProcResult<BTreeMap<PathBuf, MountInfo>> {
+    Ok(MountInfos::from_buf_read(table)?.0.into_iter().map(|mount| (mount.mount_point.display().to_string().replace(r"\040", " ").into(), mount)).collect())
 }
+
+fn is_read_only(MountInfo { mount_options, super_options, .. }: &MountInfo) -> bool { [mount_options, super_options].iter().any(|options| options.contains_key("ro")) }

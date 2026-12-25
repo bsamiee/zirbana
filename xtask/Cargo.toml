@@ -25,6 +25,7 @@ zirbana.workspace               = true
 zirbana-bindings.workspace      = true
 zirbana-filesystem.workspace    = true
 zirbana-configuration.workspace = true
+zirbana-jobs                    = { workspace = true, features = ["bindings"] }
 zirbana-registry.workspace      = true
 
 [lints]
