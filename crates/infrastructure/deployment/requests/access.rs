@@ -2,7 +2,7 @@ use std::ffi::OsString;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_with::{FromInto, serde_as};
+use serde_with::{As, FromInto};
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::Moment;
@@ -10,7 +10,6 @@ use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Connect {
@@ -21,15 +20,13 @@ pub struct Connect {
     pub environment: Target,
     #[arg(last = true, help = "Run this command and its arguments after `--`")]
     #[schemars(with = "Vec<String>", description = "The command and its arguments. Defaults to the target's shell or client")]
-    #[serde_as(as = "Vec<FromInto<String>>")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "As::<Vec<FromInto<String>>>::deserialize")]
     pub command: Vec<OsString>,
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
     pub stdin: Option<String>,
 }
 
-#[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
@@ -37,7 +34,7 @@ pub struct Exec {
     pub app: Id<{ Kind::App }>,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
-    #[serde_as(as = "Vec<FromInto<String>>")]
+    #[serde(deserialize_with = "As::<Vec<FromInto<String>>>::deserialize")]
     pub command: Vec<OsString>,
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]

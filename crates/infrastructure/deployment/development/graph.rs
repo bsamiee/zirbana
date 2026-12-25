@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
@@ -16,7 +16,6 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_state::records::Fingerprint;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
@@ -95,7 +94,7 @@ impl LocalEnvironment<'_> {
         });
         let environments = resources.containers.iter().map(|container| (Address::from(&container.id), json!(container.env)));
         let environments = environments.chain(resources.daemons.iter().map(|daemon| (Address::from(&daemon.id), json!(daemon.env))));
-        let sealed = environments.map(|(address, environment)| Ok((address, json!({ "environment": Fingerprint::of(&(key.expose_secret(), environment))? }))));
+        let sealed = environments.map(|(address, environment)| Ok((address, json!({ "environment": Snapshot::sealed(key, environment)? }))));
         runtimes.chain(sealed).collect()
     }
 

@@ -5,14 +5,15 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
 use zirbana_registry::RegistryError;
+use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
@@ -112,6 +113,15 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
         ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::Overridden { .. } | ServiceError::Unowned { .. } | ServiceError::Unsupported { .. } =>
             FailureClass::Refused,
         _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn route(error: &RouteError) -> FailureClass {
+    match error {
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
+        RouteError::Encode(_) => FailureClass::Defect,
+        RouteError::Unanswered { .. } => FailureClass::Retry,
+        RouteError::Decode(_) | RouteError::Answer(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
     }
 }
 

@@ -93,7 +93,15 @@ impl Run {
     #[must_use]
     pub fn new(command: &'static str, started: Timestamp) -> Self {
         let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
-        Self { parallel: processors(), command, began: now.checked_sub(elapsed).unwrap_or(now), timeout: None, cancellation: CancellationToken::new(), signals: pending().boxed().shared(), progress: None }
+        Self {
+            parallel: processors(),
+            command,
+            began: now.checked_sub(elapsed).unwrap_or(now),
+            timeout: None,
+            cancellation: CancellationToken::new(),
+            signals: pending().boxed().shared(),
+            progress: None,
+        }
     }
 
     #[must_use]

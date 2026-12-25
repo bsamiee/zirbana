@@ -41,7 +41,7 @@ use crate::rollout::Outcome;
 use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::Claim;
+use crate::state::{Claim, Snapshot};
 use crate::worker::routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -291,7 +291,8 @@ impl<'run> Starting<'run> {
     async fn identity(&self, held: &LocalApp<'run>, process: &Process) -> Result<Fingerprint, DeploymentError> {
         let settings = inherited(held.app)?.into_iter().map(|(name, value)| (name, OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>();
         let needed = held.needed.get_or_try_init(|| self.needed(held.app)).await?;
-        Ok(Fingerprint::of(&(process, settings, &held.image()?.reference.digest, needed))?)
+        let key = self.claim.state().key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
+        Ok(Snapshot::sealed(&key, (process, settings, &held.image()?.reference.digest, needed))?)
     }
 
     async fn needed(&self, app: &App) -> Result<Vec<Value>, DeploymentError> {

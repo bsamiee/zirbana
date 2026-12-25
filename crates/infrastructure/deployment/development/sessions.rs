@@ -92,16 +92,8 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
         tracing::info!(%key, "removed its objects");
         Ok::<_, DeploymentError>(())
     };
-    let policy = Policy {
-        grace: due,
-        idle: Some(idle),
-        cleanup_concurrency: bound,
-        connection_timeout: Some(within),
-        write_timeout: Some(within),
-        shutdown_drain: Some(within),
-        clean_on_shutdown: true,
-        ..
-    };
+    let policy =
+        Policy { grace: due, idle: Some(idle), cleanup_concurrency: bound, connection_timeout: Some(within), write_timeout: Some(within), shutdown_drain: Some(within), clean_on_shutdown: true, .. };
     let mut running = None;
     let mut reaping = pin!(async {
         let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None)))).await?;

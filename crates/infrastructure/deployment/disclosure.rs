@@ -18,7 +18,6 @@ use zirbana::route::{Acme, Ingress};
 use zirbana::telemetry::{Exporter, Scrape, Telemetry};
 use zirbana_accounts::ProviderError;
 use zirbana_docker::DockerError;
-use zirbana_docker::statistics::SampleError;
 use zirbana_machine::MachineError;
 use zirbana_placement::PlanError;
 use zirbana_postgres::PostgresError;
@@ -53,7 +52,7 @@ macro_rules! printed_as_errors {
     ($($error:ty),+ $(,)?) => { $(impl Printable for $error {})+ };
 }
 
-printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, SampleError, ScrapeError, ValkeyError }
+printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, ScrapeError, ValkeyError }
 
 pub trait Disclose {
     #[must_use]

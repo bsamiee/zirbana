@@ -274,7 +274,8 @@ impl Deploying<'_> {
         });
         join_all(recovering).await;
         let state = self.claim.state();
-        let interrupted = self.apps.values().filter(|held| held.app.is_some() && (execution.withheld.contains_key(&held.address) || execution.failed.get(&held.address).is_some_and(DeploymentError::is_unfinished)));
+        let interrupted =
+            self.apps.values().filter(|held| held.app.is_some() && (execution.withheld.contains_key(&held.address) || execution.failed.get(&held.address).is_some_and(DeploymentError::is_unfinished)));
         let releasing = interrupted.filter_map(|held| {
             let concerns = |address: &&Address| **address != held.address && held.concerns(address);
             let needs = execution.withheld.keys().chain(execution.failed.keys()).filter(concerns).cloned().collect::<BTreeSet<_>>();
@@ -291,10 +292,11 @@ impl Deploying<'_> {
     }
 
     async fn conclude(&self, finished: Option<&BTreeSet<Address>>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
-        let listing = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| match runtime.docker.project_containers(&self.operator.project).await {
-            Ok(listed) => Either::Left(listed),
-            Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
-        });
+        let listing =
+            self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| match runtime.docker.project_containers(&self.operator.project).await {
+                Ok(listed) => Either::Left(listed),
+                Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
+            });
         let (listed, unanswered): (Vec<_>, Vec<_>) = join_all(listing).await.into_iter().partition_map(|answer| answer);
         let running =
             listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();

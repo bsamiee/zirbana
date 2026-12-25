@@ -245,10 +245,9 @@ impl Snapshot {
 
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
-    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        let key = self.release_key.get_or_insert_with(Self::fresh_key);
-        Ok(Fingerprint::of(&(key.expose_secret(), inputs))?)
-    }
+    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> { Ok(Self::sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?) }
+
+    pub(crate) fn sealed(key: &SecretString, inputs: impl Serialize) -> serde_json::Result<Fingerprint> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
     // --- [RELEASES]
 

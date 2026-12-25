@@ -1,4 +1,3 @@
-use core::net::SocketAddr;
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum};
@@ -7,7 +6,7 @@ use serde_json::Value;
 use zirbana::errors::grouped;
 use zirbana::project::Document;
 use zirbana_docker::Label;
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::ports::served;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Resource, Run};
@@ -133,8 +132,8 @@ pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer
 impl From<&ContainerInspectResponse> for ObservedContainer {
     fn from(container: &ContainerInspectResponse) -> Self {
         let state = container.state.as_ref();
-        let published = container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).filter(|_| state.and_then(|state| state.running) == Some(true));
-        let ports = bindings(published).filter_map(|(target, address, port)| Some((target.to_owned(), [SocketAddr::new(address?, port?.get())])));
+        let reachable = served(container).filter(|_| state.and_then(|state| state.running) == Some(true));
+        let ports = reachable.filter_map(|port| Some((port.container.to_string(), [port.socket()?])));
         let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),

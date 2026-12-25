@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use uuid::Uuid;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -76,7 +77,7 @@ pub enum Exchange {
 pub enum Cancel {
     #[display("was cancelled by the caller")]
     Requested,
-    #[display("passed the backend's `timeout` of {_0}")]
+    #[display("passed its time limit of {_0}")]
     Timeout(Duration),
     #[display("took `{_0}`")]
     Signal(Signal),
@@ -127,7 +128,7 @@ pub enum DeploymentError {
     Foreign(Foreign),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
-    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
+    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, name, held))]
     Undeclared { kind: Kind, name: Name, held: Vec<Name> },
     #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
     Ended { command: &'static str, cancel: Cancel },
@@ -182,14 +183,14 @@ pub enum DeploymentError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery {
-    Unlock,
+pub enum Recovery<'error> {
+    Unlock { address: Option<&'error str> },
     Replan,
     ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
-    SettleRequest,
+    SettleRequest { request: Option<Uuid> },
 }
 
 impl DeploymentError {
@@ -203,21 +204,19 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()).filter(|address| !address.is_empty()) } else { None }) }
-
-    #[must_use]
-    pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
+    pub fn recovery(&self) -> Option<(Recovery<'_>, Option<&str>)> {
         match self {
             Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
                 source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
             Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
             Self::Failed(failures) => failures.iter().find_map(Self::recovery),
             Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
-            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
+            Self::Store(StateFailure::Held { environment, address, .. }) =>
+                Some((Recovery::Unlock { address: Some(address.as_str()).filter(|address| !address.is_empty()) }, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => Some((Recovery::SettleRequest { request: *request }, None)),
             Self::Retirement(error) => match error.as_ref() {
                 RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
@@ -248,14 +247,8 @@ impl DeploymentError {
             Self::Postgres(error) => class::postgres(error),
             Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
-            Self::IncompleteBackup
-            | Self::PartialPlan(_)
-            | Self::Regroup
-            | Self::Reported(_)
-            | Self::Repository(_)
-            | Self::Session { .. }
-            | Self::Unreleased { .. }
-            | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Regroup | Self::Reported(_) | Self::Repository(_) | Self::Session { .. } | Self::Unreleased { .. } | Self::Unresolved(_) =>
+                FailureClass::Unavailable,
             _ => FailureClass::Refused,
         }
     }
@@ -401,10 +394,10 @@ foreign! {
     },
     RecordError => |_| FailureClass::Refused,
     RegistryError => class::registry,
-    RouteError => |_| FailureClass::Unavailable,
+    RouteError => class::route,
     ServiceError => class::service,
     StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
-    ValkeyError => |_| FailureClass::Unavailable,
+    ValkeyError => |error: &_| if let ValkeyError::Snapshot { source } = error { source.into() } else { FailureClass::Unavailable },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -413,9 +406,9 @@ pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, De
     Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)
 }
 
-fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
+fn listed(kind: Kind, missing: &Name, held: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
+        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).filter(|name| *name != missing.as_ref()).collect::<Vec<_>>();
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),

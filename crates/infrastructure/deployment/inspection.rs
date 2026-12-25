@@ -11,7 +11,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Kind, LOCAL, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
@@ -22,6 +22,7 @@ use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
+use crate::ownership::checkout;
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -178,7 +179,10 @@ pub async fn history(run: &Run, document: &Document, host: &Host, environment: &
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
     let scope = if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) };
     run.bounded(async || {
-        let storage = ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?;
+        let storage = match environment.as_ref() {
+            LOCAL => stored(document, host, &environment).await?,
+            _ => ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?,
+        };
         let removed = storage.environment(&environment).take_over(&scope).await?;
         Ok(ClaimRemoval { environment, removed })
     })
@@ -245,7 +249,10 @@ async fn each(
 // --- [ACCESS]
 
 async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
-    ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await
+    match environment.as_ref() {
+        LOCAL => Ok(ClaimStore::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document)),
+        _ => ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await,
+    }
 }
 
 async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {

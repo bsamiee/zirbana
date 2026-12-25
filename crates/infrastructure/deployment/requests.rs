@@ -130,17 +130,17 @@ async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, wo
     answered.map_err(|error| error.within(environment.cloned()))
 }
 
-impl Recovery {
+impl Recovery<'_> {
     #[must_use]
     pub const fn request(self) -> &'static str {
         match self {
-            Self::Unlock => Unlock::NAME,
+            Self::Unlock { .. } => Unlock::NAME,
             Self::Replan => Plan::NAME,
             Self::ResumeRetirement => Destroy::NAME,
             Self::VerifyBackup => BackupList::NAME,
             Self::InspectState => Inspect::NAME,
             Self::RepairState => Repair::NAME,
-            Self::SettleRequest => Settle::NAME,
+            Self::SettleRequest { .. } => Settle::NAME,
         }
     }
 }

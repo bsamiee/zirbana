@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
-use zirbana_deployment::{DeploymentError, FailureClass};
+use zirbana_deployment::{DeploymentError, FailureClass, Recovery};
 use zirbana_jobs::bindings::ServeError;
 use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
@@ -61,8 +61,12 @@ impl program::Failure for Failed {
         let (recovery, environment) = error.recovery()?;
         let folder = self.directory.as_deref().and_then(Path::to_str).and_then(|folder| shlex::try_quote(folder).ok());
         let selected = folder.map_or_else(String::new, |folder| format!(" -C {folder}"));
-        let contested = error.contested().map_or_else(String::new, |address| format!(" {address}"));
-        Some(format!("{}{selected} {} {}{contested}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
+        let subject = match recovery {
+            Recovery::Unlock { address: Some(address) } => format!(" {address}"),
+            Recovery::SettleRequest { request: Some(request) } => format!(" {request}"),
+            _ => String::new(),
+        };
+        Some(format!("{}{selected} {} {}{subject}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
     }
 }
 
