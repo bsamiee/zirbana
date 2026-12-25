@@ -4,7 +4,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
@@ -82,7 +82,7 @@ impl Dependencies {
         let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
         let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
 
-        let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| {
+        let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Resource(ResourceKind::Cache)).flat_map(|instance| {
             let shares = instance.shares.iter().flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner]));
             shares.cloned().chain(instance.declared.as_ref().map(Address::from))
         });
@@ -102,7 +102,7 @@ impl Dependencies {
 
     fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
-    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.addresses().filter(|address| address.kind() != Kind::Machine) }
+    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
 
     #[must_use]
     pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }

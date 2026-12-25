@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
@@ -48,24 +48,25 @@ fn spelled(owner: &Address, separator: &str) -> String { owner.segments().iter()
 #[must_use]
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled(owner, &interface(category).separator.to_string()) }
 
-pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
+pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(pgbouncer::NAME) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(pgbouncer::NAME) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
-pub(super) fn derived(category: ServiceKind, owner: &Address) -> Name {
-    let claim = format!("{}-{}", owner.parent().map_or("shared", |_| "app"), spelled(owner, "-"));
-    Name::derived(&instance(category), &claim, companion(category)).expect("a category's word and a digest")
-}
+pub(super) fn derived(category: ServiceKind, claim: &str) -> Name { Name::derived(&instance(category), claim, companion(category)).expect("a category's word and a digest") }
+
+pub(super) fn server(category: ServiceKind, owner: &Address) -> Name { derived(category, &format!("{}-{}", owner.parent().map_or("shared", |_| "app"), spelled(owner, "-"))) }
 
 // --- [REFUSALS]
 
 fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl Iterator<Item = Refusal> {
-    let own = if matches!(share.kind, ShareKind::Bucket(_)) { share.object() } else { share.native_name.as_str() };
+    let object = share.object();
+    let own = if matches!(share.kind, ShareKind::Bucket(_)) { object } else { share.native_name.as_str() };
     let reserved = match (instance.placed.provider(), &share.kind) {
         (Some(HostedService::AwsObjectStorage(_)), _) if share.origin == Origin::Create && aws::reserves_bucket_name(own) => Some(format!("Amazon S3 reserves the bucket name `{own}`")),
-        (_, ShareKind::Database { .. }) if [".", ".."].contains(&share.object()) || share.object().contains(['/', '?', '#', '\t', '\n', '\r']) =>
-            Some(format!("connection URLs cannot name the database {:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways", share.object())),
+        (_, ShareKind::Database { .. }) if matches!(object, "." | "..") || object.contains(['/', '?', '#', '\t', '\n', '\r']) =>
+            Some(format!("connection URLs cannot name the database {object:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways")),
+        (None, ShareKind::Database { .. }) if object == pgbouncer::NAME => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
         (_, ShareKind::Database { .. }) if own == ADMINISTRATOR || own.starts_with("pg_") =>
             Some(format!("PostgreSQL reserves the login `{own}`, which `adopt` takes over with the database. `existing` gives the app a login of its own")),
         _ => None,
@@ -93,11 +94,10 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
         let scope = match instance.placed.provider() {
             Some(HostedService::AwsObjectStorage(_)) => "Amazon S3".to_owned(),
             Some(HostedService::DigitaloceanSpaces(spaces)) => format!("DigitalOcean Spaces in {}", spaces.region),
-            Some(offering) if instance.category == ServiceKind::ObjectStorage => offering.to_string(),
+            Some(offering) if instance.category == ServiceKind::Resource(ResourceKind::Bucket) => offering.to_string(),
             Some(_) | None => format!("`{server}`"),
         };
-        let is_exclusive = !share.is_read() || matches!(share.kind, ShareKind::Database { .. });
-        let object = is_exclusive.then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
+        let object = (!share.is_read()).then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
         let logins = share.logins().map(move |(holder, login)| (Claim::Login { server, login }, holder));
         let messages = share.kind.received().map(|(message, _)| (Claim::Message(&message.native_name), &message.name));
         iter::chain(object, logins).chain(messages).map(|(claim, owner)| (claim, Site::from(owner.clone())))

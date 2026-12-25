@@ -1,13 +1,14 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, EndpointSettings};
 use itertools::Itertools;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_registry::sha256;
 
 use crate::client::Docker;
 use crate::containers::{labels, name_of, names};
-use crate::errors::{Conflict, ConflictOwner, DockerError};
+use crate::errors::{Conflict, ConflictOwner, DockerError, decode};
 use crate::projects::replacement::{Handover, Retention};
 use crate::projects::{Label, Observation, Project};
 
@@ -33,26 +34,6 @@ pub(super) enum Stage {
     Incoming,
     Running,
     Stopped,
-    Removing,
-    Archiving,
-}
-
-impl Stage {
-    pub(super) const fn leaving(handover: Handover) -> Option<Self> {
-        match handover {
-            Handover::Complete => Some(Self::Removing),
-            Handover::Archive => Some(Self::Archiving),
-            Handover::Resume | Handover::RollBack => None,
-        }
-    }
-
-    const fn handover(self) -> Option<Handover> {
-        match self {
-            Self::Removing => Some(Handover::Complete),
-            Self::Archiving => Some(Handover::Archive),
-            Self::Incoming | Self::Running | Self::Stopped => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +44,12 @@ pub(crate) enum Phase {
     Leaving(Handover),
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Former {
+    pub(super) id: String,
+    pub(super) aliases: BTreeMap<String, EndpointSettings>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Record {
     pub(super) id: String,
@@ -70,6 +57,7 @@ pub(crate) struct Record {
     pub(super) name: String,
     pub(super) position: usize,
     pub(super) stage: Option<Stage>,
+    former: Option<Former>,
 }
 
 impl Record {
@@ -84,42 +72,49 @@ impl Record {
                 (transaction, position, None, address)
             }
         };
-        Some((transaction, Self { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage }))
+        let former = project.namespace.value(labels, Label::Predecessor).and_then(|recorded| decode("aliases of a former container", recorded.as_bytes()).ok());
+        Some((transaction, Self { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage, former }))
     }
 
     pub(super) const fn is_candidate(&self) -> bool { matches!(self.stage, None | Some(Stage::Incoming)) }
 
-    pub(crate) const fn was_running(&self) -> bool { matches!(self.stage, Some(Stage::Running | Stage::Removing | Stage::Archiving)) }
+    pub(crate) const fn was_running(&self) -> bool { matches!(self.stage, Some(Stage::Running)) }
 }
 
 #[derive(Debug)]
 pub(crate) struct Transaction {
-    pub(super) id: String,
+    pub(crate) id: String,
     pub(crate) records: Vec<Record>,
+    left: Option<Handover>,
 }
 
 impl Transaction {
-    pub(super) fn begin(name: &str, retention: Retention) -> Self { Self { id: format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove), records: Vec::new() } }
-
     pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Vec<Self> {
-        let read = containers.into_iter().filter_map(|held| Record::read(project, held)).into_group_map();
+        let containers = containers.into_iter().collect::<Vec<_>>();
+        let departed = |Former { id, .. }: &Former| {
+            let names = containers.iter().filter(|held| held.id == Some(id.as_str())).map(|held| held.name).collect::<Vec<_>>();
+            match names.as_slice() {
+                [] => Some(Handover::Complete),
+                names => names.contains(&retained_address(project, id).as_str()).then_some(Handover::Archive),
+            }
+        };
+        let read = containers.iter().filter_map(|held| Record::read(project, *held)).into_group_map();
         let unsettled = read.into_iter().filter(|(_, records)| records.iter().any(|record| record.stage.is_some()));
-        unsettled
-            .map(|(id, records)| Self { id: id.to_owned(), records: records.into_iter().sorted_by_key(|record| record.position).collect() })
-            .sorted_by(|one, other| one.id.cmp(&other.id))
-            .collect()
+        let transactions = unsettled.map(|(id, mut records)| {
+            records.sort_by_key(|record| record.position);
+            let left = records.iter().filter(|record| record.is_candidate()).find_map(|record| departed(record.former.as_ref()?));
+            Self { id: id.to_owned(), records, left }
+        });
+        transactions.sorted_by(|one, other| one.id.cmp(&other.id)).collect()
     }
 
-    pub(super) fn address(&self, project: &Project, stage: Stage, position: usize, name: &str) -> String { format!("{}{}.{stage}.{position}.{name}", staged_prefix(project), self.id) }
-
     pub(crate) fn phase(&self) -> Phase {
-        let left = self.predecessors().map(|record| record.stage?.handover()).collect::<Option<Vec<_>>>();
         let has_any = |stage| self.records.iter().any(|record| record.stage == stage);
-        match left.as_deref() {
-            Some([handover, ..]) => Phase::Leaving(*handover),
+        match self.left {
             _ if !has_any(None) => Phase::Preparing,
-            _ if self.keeps_predecessors() && !has_any(Some(Stage::Incoming)) => Phase::Kept,
-            _ => Phase::Installed,
+            Some(handover) => Phase::Leaving(handover),
+            None if self.keeps_predecessors() && !has_any(Some(Stage::Incoming)) => Phase::Kept,
+            None => Phase::Installed,
         }
     }
 
@@ -127,9 +122,16 @@ impl Transaction {
 
     pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
 
+    pub(super) fn installed(&self, id: &str) -> bool { self.candidates().any(|record| record.id == id) }
+
     pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 
     pub(super) fn predecessors(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| !record.is_candidate()) }
+
+    pub(super) fn aliases(&self, predecessor: &str) -> Option<&BTreeMap<String, EndpointSettings>> {
+        let former = self.candidates().filter_map(|record| record.former.as_ref()).find(|former| former.id == predecessor)?;
+        (!former.aliases.is_empty()).then_some(&former.aliases)
+    }
 
     pub(crate) fn name(&self) -> &str { self.candidates().chain(self.predecessors()).next().map_or(&self.id, |record| &record.name) }
 
@@ -165,12 +167,21 @@ impl Transaction {
 
 fn key(name: &str) -> String { sha256(name.as_bytes()).digest().to_owned() }
 
+pub(super) fn transaction_id(name: &str, retention: Retention) -> String { format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove) }
+
 fn staged_prefix(project: &Project) -> String { format!("{}.replacement.", project.namespace) }
+
+pub(super) fn staged_address(project: &Project, transaction: &str, stage: Stage, position: usize, name: &str) -> String { format!("{}{transaction}.{stage}.{position}.{name}", staged_prefix(project)) }
 
 pub(super) fn retained_address(project: &Project, id: &str) -> String { format!("{}.retained.{id}", project.namespace) }
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
+        project.orphans_finished().await;
+        self.read_transactions(project).await
+    }
+
+    pub(super) async fn read_transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
         let containers = self.project_containers(project).await?;
         let own = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
         let mut transactions = Transaction::read(project, containers.iter().flat_map(Named::listed));

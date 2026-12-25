@@ -4,12 +4,13 @@ use bollard::body_try_stream;
 use bollard::container::PathStatResponse;
 use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
-use futures::TryStreamExt;
+use futures::{TryStreamExt, future};
 use secrecy::{ExposeSecret, SecretSlice};
 use tar::{Archive, Builder, Header};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
+use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::client::{Docker, within};
 use crate::containers::exec::Limits;
@@ -65,7 +66,7 @@ impl Docker {
             header.set_mode(*mode);
             header.set_uid(u64::from(*uid));
             header.set_gid(u64::from(*gid));
-            archive.append_data(&mut header, relative(path)?, content)?;
+            archive.append_data(&mut header, path.trim_matches('/'), content)?;
         }
         self.upload_archive(container, "/", io::Cursor::new(archive.into_inner()?)).await
     }
@@ -101,10 +102,11 @@ impl Docker {
     }
 
     pub async fn replace_file(&self, namespace: &Namespace, container: &str, upload: Upload) -> Result<(), DockerError> {
-        let destination = format!("/{}", relative(&upload.path)?);
-        let held = self.container(container).await?.ok_or_else(|| DockerError::missing(container))?;
+        let destination = format!("/{}", upload.path.trim_matches('/'));
+        let (held, file) = future::join(self.container(container), self.file_status(container, &destination)).await;
+        let held = held?.ok_or_else(|| DockerError::missing(container))?;
         let id = id_of(&held)?.to_owned();
-        let mode = match self.file_status(&id, &destination).await? {
+        let mode = match file? {
             Some(file) => permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: id.clone(), path: destination.clone() })?,
             None => upload.mode,
         };
@@ -131,7 +133,7 @@ impl Docker {
         let words = |root: &str| command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect::<Vec<_>>();
         let own = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(words("")), ..ExecConfig::default() };
         match self.output(container, own).await {
-            Err(DockerError::Exited { status: 126 | 127, .. }) => {
+            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
                 self.run_beside(namespace, container, host, words("/proc/1/root")).await
             }
@@ -144,16 +146,10 @@ impl Docker {
     }
 
     async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>) -> Result<(), DockerError> {
-        let invocation = command.join(" ");
+        let invocation = line(&command);
         let started = HelperContainer::with_curl(self, namespace, host).await?;
-        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(container, invocation).map(drop)).await
+        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(|| invocation).map(drop).map_err(DockerError::exited(container))).await
     }
-}
-
-fn relative(path: &str) -> Result<&str, DockerError> {
-    let relative = path.trim_start_matches('/');
-    let named = !relative.contains('\0') && relative.split('/').all(|part| !matches!(part, "" | "." | ".."));
-    named.then_some(relative).ok_or_else(|| DockerError::InvalidPath { path: path.to_owned() })
 }
 
 fn regular_file(archive: &[u8]) -> io::Result<Option<Vec<u8>>> {

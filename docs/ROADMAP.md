@@ -19,8 +19,6 @@ Each company stands at the phase that closes its last gap, and phases without on
 Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
 
 Existing operations still lack these points, which precede phase 1:
-- Native identities, addresses and host keys reach later changes as typed outputs of the change that made them
-- Rollback knows for each app which migrations ran, and an app keeps its volumes under a new name
 - No command, plan or log prints a secret
 
 ## [01]-[ONE_MACHINE]
@@ -107,8 +105,8 @@ Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds a
 Missing:
 - Declared disks that are formatted, mounted at boot and grown together with their filesystem
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
-- Memory, processors, settings and volume per service instance, and sizes that differ by environment
-- Limits for containers, counted by placement
+- Memory, processors, settings and volume per service instance
+- Limits for containers, and memory and ports that other programs of a host hold, counted by placement
 - Reports that name the volumes a removal deletes. `destroy` lists anonymous volumes of a container as kept and deletes them
 
 Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
@@ -187,14 +185,14 @@ Done when a laptop closes during an `apply` and the release completes, and when 
 
 Ledger and tenant SaaS have to show that production is what was reviewed. Every team wants to know who changed the DNS record.
 
-Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` succeeds when it finds a difference, and fails after any `apply` from a laptop (`deployment/delivery.rs`).
+Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
 
 Within reach: `ZoneClient::plan` in `networking/dns`, `Bucket::changes` in `storage/object-storage`, `Proxy::loaded` in `networking/reverse-proxy` and the container comparison in `containers/docker` each name what differs.
 
 Missing:
 - Differences by field for every kind, with the declared, recorded and observed value
 - Objects in an account that nothing declares
-- Results that a person receives, and an exit status that says so
+- Results that a person receives
 
 Done when a DNS record and a container limit are changed by hand, and the next scheduled look reports both with their old and new values.
 
@@ -204,12 +202,12 @@ Ledger reconciles at night, analytics exports, marketplace pays sellers and deve
 
 Works: workers that a team writes run cron schedules with time zones and a rule for missed runs (`messaging/jobs/schedule.rs`). Definitions run a command for a release or a new database, never at a time.
 
-Within reach: `Schedule::Calendar` in `hosts/service-manager/schedule.rs` runs a program by cron pattern and zone under systemd and launchd, catches up after a reboot and reports its next and last run. Daemons cannot state it.
+Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a program by cron pattern and zone under systemd and launchd, ends a run past its limit, catches up after a reboot and reports its next and last run. Daemons cannot state it.
 
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
 - One record per due time with exit status and output, readable after its container is gone
-- Processes that run on request, with the same record
+- Processes that run on request with the same record, a failed `release` or seed task among them
 
 Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
 
@@ -313,6 +311,7 @@ Missing:
 - Service images that follow upstream releases. Their pins in `*/images.toml` move by hand
 - Host firewall from the same routes and operators as the provider's, which keeps the session that changes it
 - Packages, files and kernel settings that a team states
+- Releases that the state forgets once no rollback can reach them, as it keeps every one
 
 Needs the [controller](#022-controller) for the window and [lasting routes](#016-lasting_routes) for the reboot.
 
@@ -396,6 +395,7 @@ Missing:
 - One server for all processes of a test run
 - Docker or the Mac guest started on demand, as `up` does it
 - Rust fixtures from the generated resource
+- Fixtures that keep their data through a stop, for tests of a crash
 
 Done when the suite of an app with a queue, a bucket and a cache runs in parallel processes against one set of servers and leaves nothing behind.
 
@@ -462,6 +462,7 @@ Missing:
 - Drain, replacement and resize of one machine after another, with capacity ready first
 - Replacement under the same name, with its disks
 - Returning machines that serve nothing before they match the last release
+- Servers that a team keeps and takes out of an environment, left without engine, units and containers
 
 Needs the [controller](#022-controller), [storage](#015-storage) and [entrances](#042-entrances).
 
@@ -545,6 +546,7 @@ Within reach: `Build.cache` in `containers/build` reads and writes a cache in th
 Missing:
 - Builders apart from the serving machines: another machine, this computer or an address
 - Cache beside the declared `registry`
+- Registries on a company network, with a certificate of its own authority
 - Images kept in the registry while a release needs them, and removed afterwards
 - Copies into the registry of another environment
 
@@ -1037,4 +1039,4 @@ No company of the brief needs these capabilities. Each waits for the event that 
 |  [13]   | RustFS, Garage, Neon, Supabase                       | Guarantee that a supported supplier lacks            |
 |  [14]   | Public status page                                   | Customer that asks for one                           |
 
-Clusters are a target in the scope of the brief. Their one trace in the code is the refused value `cluster` of `scheduling`.
+Clusters are a target in the scope of the brief, and the code has no trace of them.

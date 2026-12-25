@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::{Capacity, Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
@@ -117,7 +117,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
         Some(name) => vec![declared_machine(named, name)?],
-        None => named.machines.iter().filter(|machine| machine.uses_ssh()).collect(),
+        None => named.machines.iter().filter(|machine| machine.reach() != Reach::Priced).collect(),
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
     let (state, unrecorded, observed) = run
@@ -207,7 +207,7 @@ fn supplied(address: &Address, record: &Record<Address>) -> Result<(), Deploymen
         [Segment::App(_), Segment::Release] => {
             let read = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().unwrap_or_default());
             let [standing, open] = [record.standing.as_ref(), record.open()].try_map(read)?;
-            let started = open.containers.values().filter(|replica| standing.containers.values().all(|held| held.id != replica.id)).count();
+            let started = open.containers.values().filter(|id| standing.containers.values().all(|held| held != *id)).count();
             let switched = open.routes.filter(|routes| standing.routes.as_ref() != Some(routes));
             let routes = switched.map_or_else(|| "unchanged".to_owned(), |routes| format!("sent to {}", routes.gateway));
             let between = format!("is between two releases (new containers: {started}, routes: {routes})");
@@ -228,6 +228,7 @@ async fn settle(
     engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
 ) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let state = claim.state();
+    let dockers = engines.iter().map(|(machine, engine)| (machine.clone(), claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
     let declared = state.declared.as_deref().unwrap_or(named);
     let adopting = named.machines.iter().filter(|machine| declared.machines.iter().all(|held| held.id != machine.id));
     let recorded = Environment { machines: declared.machines.iter().chain(adopting).cloned().collect(), ..declared.clone() };
@@ -239,16 +240,15 @@ async fn settle(
     let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| changes::machine(machine.name(), Some(Segment::Runtime))).collect::<BTreeSet<_>>();
     let recovering = interrupted.iter().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Value::Null) });
     let graph = Graph::new(resumed.into_iter().map(|order| Change { after: interrupted.clone(), ..order }).chain(recovering), [])?;
+    let connections = operator.connections(&recorded);
     let suppliers = Suppliers {
-        backend: &operator.document.backend,
-        connections: &operator.connections(&recorded),
-        claim,
         ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
-        dockers: &engines.iter().map(|(machine, engine)| (machine.clone(), engine.docker.clone())).collect(),
+        dockers: &dockers,
+        ..operator.suppliers(&connections, claim, &state)
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
-        [Segment::Machine(name), Segment::Runtime] if let Some(engine) = engines.get(name) => {
-            engine.docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
+        [Segment::Machine(name), Segment::Runtime] if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) => {
+            docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
             Ok(Outputs::default())
         }
         _ => Box::pin(suppliers.perform(step, None)).await,
@@ -305,13 +305,12 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let (connections, state) = (&operator.connections(named), claim.state());
         let is_held = is_direct || state.acquired(&address, &machine.origin)?.is_some();
         if !is_held {
-            let suppliers = Suppliers { backend: &document.backend, connections, claim, .. };
             let protected = changes::protected(document, Some(named)).contains(&address);
             let order = change(&state, address.clone(), acquisition(&machine.origin), servers::work(machine)?);
-            suppliers.settle(run, Change { protected, ..order }).await?;
+            operator.suppliers(connections, claim, &state).settle(run, Change { protected, ..order }).await?;
         }
         let current = claim.state();
-        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, &current).await }).await?;
+        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, (&*current).into()).await }).await?;
         let ssh_host_key = enrolled(machine, &current, &connection)?;
         let is_known = current.hosts.get(name) == Some(&ssh_host_key);
         if !is_known {
@@ -324,6 +323,6 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
 }
 
 fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {
-    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.uses_ssh());
+    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.reach() != Reach::Priced);
     declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no declared server or direct SSH host with this name", environment.id) })
 }

@@ -1,7 +1,8 @@
+use crate::errors::InvalidValue;
 use crate::names::{Key, Name};
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
-use crate::resource::RETENTION;
+use crate::resource::retention;
 use crate::schema::{Annotation, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -12,7 +13,7 @@ pub struct Queue {
     #[schemars(description = "Name shared by sending and receiving apps.", transform = Annotation::Named("queue"))]
     pub name: Option<Name> = None,
     #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
-    pub retention: Duration = RETENTION,
+    pub retention: Duration = retention(),
     #[schemars(description = "The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one.", transform = Annotation::Key("postgres"))]
     pub database: Option<Key> = None,
     #[serde(flatten)]
@@ -23,9 +24,30 @@ pub struct Queue {
 #[schemars(description = "Receiver for a named queue. Jobs run in the app's chosen PostgreSQL database.")]
 pub struct Receive {
     #[schemars(description = "Named queue this app receives from.", transform = Annotation::Copied("queue"))]
-    pub queue: Queue,
+    pub queue: Received,
     #[schemars(description = "The app's PostgreSQL request for processing jobs. State it when the app has more than one.", transform = Annotation::Key("postgres"))]
     pub database: Option<Key> = None,
+}
+
+#[record]
+#[schemars(rename = "ReceivedQueue", description = "Named queue as its receiver states it. Name, retention and options match those of the apps that send to it.")]
+pub struct Received {
+    #[schemars(description = "Name shared by sending and receiving apps.")]
+    pub name: Name,
+    #[schemars(description = "Retention of completed and dead-letter jobs. Defaults to 7 days.")]
+    #[serde(default = "retention")]
+    pub retention: Duration,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+impl TryFrom<Queue> for Received {
+    type Error = InvalidValue;
+
+    fn try_from(Queue { name, retention, options, database: _ }: Queue) -> Result<Self, Self::Error> {
+        let name = name.ok_or_else(|| InvalidValue::new("a queue one app can receive from another: state its `name`", "queue()"))?;
+        Ok(Self { name, retention, options })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]

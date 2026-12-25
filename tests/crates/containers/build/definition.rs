@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::str::FromStr;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -11,6 +12,7 @@ use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildError, Capture, Content, Ecosystem, EcosystemError, Image, WorkingTree};
 use zirbana_registry::platforms::parse;
+use zirbana_registry::{PinnedImage, RegistryError};
 
 use crate::shell;
 
@@ -24,7 +26,7 @@ type Change = fn(Application) -> Image;
 
 fn platform(name: &str) -> Platform { parse(name).unwrap_or_default() }
 
-fn one(name: &str, value: &str) -> BTreeMap<String, String> { BTreeMap::from([(name.to_owned(), value.to_owned())]) }
+fn one<K: FromStr + Ord>(name: &str, value: &str) -> BTreeMap<K, String> { name.parse().into_iter().map(|name| (name, value.to_owned())).collect() }
 
 fn image(application: Application) -> Image { Image { content: Content::Application(application), platforms: nev![platform("linux/amd64"), platform("linux/arm64")], .. } }
 
@@ -75,7 +77,7 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
         ("command", |application| image(Application { command: Some(nev!["true".to_owned()]), ..application })),
         ("argument", |application| image(Application { arguments: one("URL", "one"), ..application })),
         ("value of an argument", |application| image(Application { arguments: one("URL", "two"), ..application })),
-        ("secret", |application| image(Application { secrets: ["TOKEN".to_owned()].into(), ..application })),
+        ("secret", |application| image(Application { secrets: "TOKEN".parse().into_iter().collect(), ..application })),
         ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
     ];
     let home = TempDir::new()?;
@@ -99,7 +101,7 @@ async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change:
 }
 
 #[test]
-fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() {
+fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() -> Result<(), RegistryError> {
     let keys = [
         ("uv", "uv.lock", "1", "/repo", "list", false, "linux/amd64"),
         ("debian", "uv.lock", "1", "/repo", "list", false, "linux/amd64"),
@@ -111,7 +113,10 @@ fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() {
         ("uv", "uv.lock", "1", "/repo", "list", false, "linux/arm64"),
     ]
     .map(|(image, path, text, folder, word, network, name)| {
-        Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network }.key(&platform(name))
+        let image = &PinnedImage::parse(&format!("{image}@sha256:{}", "0".repeat(64)))?;
+        Ok::<_, RegistryError>(Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network }.key(&platform(name)))
     });
-    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len(), "{keys:?}");
+    let (count, distinct) = (keys.len(), keys.into_iter().collect::<Result<HashSet<_>, _>>()?);
+    assert_eq!(distinct.len(), count, "{distinct:?}");
+    Ok(())
 }

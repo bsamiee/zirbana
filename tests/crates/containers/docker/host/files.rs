@@ -3,13 +3,15 @@ use core::assert_matches;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::sink;
-use zirbana_docker::containers::exec::{Limits, Output};
+use tokio::time::timeout;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::{ContainerSpec, DockerError};
 use zirbana_registry::PinnedImage;
+use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
-use crate::{Outcome, PORT, echoing, engine, printing, project, refusal, shell, shown, stated};
+use crate::{ENDING, Outcome, PORT, echoing, engine, printing, project, refusal, shell, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -59,12 +61,21 @@ async fn an_exclusive_upload_covers_no_file_of_the_image_and_its_refusal_leaves_
 #[case::reads_all("sha256sum; echo done >&2", 0, "1f7a6345e9b0e88fbda1b3deadf54bb6f18ccbf548a244bf2de33179c243c0ff  -\n", "done\n")]
 #[case::reads_none("echo refused >&2; exit 9", 9, "", "refused\n")]
 #[tokio::test]
-async fn a_command_returns_both_streams_and_its_status_whatever_it_reads(#[case] script: &str, #[case] status: i64, #[case] stdout: &str, #[case] stderr: &str) -> Outcome<()> {
+async fn a_command_returns_both_streams_and_its_status_whatever_it_reads(#[case] script: &str, #[case] status: u32, #[case] stdout: &str, #[case] stderr: &str) -> Outcome<()> {
     let (engine, project) = (engine()?, project("files")?);
     let id = engine.converge(&echoing(&project, "web")).await.map_err(shown)?;
     let input = (0_u32..1 << 20).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     let captured = engine.capture(&id, shell(script), Some(&input), Limits { .. }).await?;
-    assert_eq!(captured, Output { stdout: stdout.into(), stderr: stderr.into(), status });
+    assert_eq!(captured, CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.into(), stderr: stderr.into() });
+    Ok(())
+}
+
+#[tokio::test]
+async fn output_past_its_limit_ends_a_command_that_still_reads() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("files")?);
+    let id = engine.converge(&echoing(&project, "web")).await.map_err(shown)?;
+    let captured = timeout(ENDING, engine.capture(&id, shell("cat"), Some(&vec![0; 4 << 20]), Limits { bytes: 4, .. })).await?;
+    assert_matches!(captured, Err(DockerError::OutputLimit { limit: 4, .. }));
     Ok(())
 }
 

@@ -28,6 +28,7 @@ pub enum WorkloadLabel {
     Ingress,
     ServiceEngine,
     Release,
+    Launch,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -46,9 +47,6 @@ pub fn checkout(backend: &Name, root: &Path) -> Project {
     let environment = (0..=spelled.len()).rev().find_map(|end| Name::try_new(format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-'))).ok());
     Project { folder: Some(root.display().to_string()), ..project(backend, &environment.expect("a checkout's name")) }
 }
-
-#[must_use]
-pub fn fixture(owner: Owner) -> Project { Project::new(NAMESPACE, format!("fixture.{}.{}", owner.session, owner.home)).owned_by(owner) }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
 
