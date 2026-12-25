@@ -83,7 +83,7 @@ impl<'request> DatabaseRequest<'request> {
             roles,
             extensions,
             settings,
-            schema: schema.map(SchemaInput::declared),
+            schema: schema.map(SchemaInput::desired),
             replicas: *replicas,
             reserved_connections: *reserved_connections,
             temp_file_percent: *temp_file_percent,
@@ -154,6 +154,7 @@ pub(crate) fn refused(failure: PostgresError, instance: &Name, owner: Option<&Ad
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
         PostgresError::Database(DatabaseRefusal::Connections { available, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
         PostgresError::Database(DatabaseRefusal::SchemaManagement { .. }) => at("structure").refuse("the database already took another folder").into(),
+        PostgresError::Database(refusal @ DatabaseRefusal::SchemaChanged { .. }) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
         failure => failure.into(),

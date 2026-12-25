@@ -47,6 +47,13 @@ impl<'files> Declaration<'files> {
     fn sql(self) -> impl Iterator<Item = (&'files PathBuf, &'files Vec<u8>)> { self.files.iter().filter(|(path, _)| is_sql(path)) }
 }
 
+#[derive(Debug, Clone, Copy, derive_more::From)]
+pub enum Desired<'files> {
+    Declared(Declaration<'files>),
+    #[from(skip)]
+    Applied(&'files str),
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {

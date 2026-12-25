@@ -69,7 +69,7 @@ Rollback selects a release of the environment, or one release of an app, and run
 
 Machines hold containers and images by need. An app keeps those of its running release, of the release that one replaced, and of a release that an unfinished run moves to or from. The last release of a removed app stays while a rollback by one release would bring that app back. Every other image or container that no such release and no container names goes at the end of the apply that made it unneeded, whatever its age or number. Without a `registry` a team can always go back one release. An older release takes its image from the declared `registry`, or from an engine that holds it for another reason. When neither has it, the plan names the app with the missing image, says that a `registry` keeps it, and changes nothing.
 
-Rollback refuses an app with another schema in that release, or with a release task that ran since. Restoring data uses the [restore contract](backup-and-movement.md).
+Rollback refuses an app with another schema in that release, or with a release task that ran since. It compares the schema that was applied last, reads no schema files and changes no schema. A database that holds another schema than its record says stops the release of its app. Restoring data uses the [restore contract](backup-and-movement.md).
 
 Promotion reuses an accepted artifact set and resolves the destination's settings and service bindings. A build that embeds destination values cannot be promoted as the same artifact. Environment order follows the source ref and release ancestry. An explicit rollback or promotion provides a new desired release. A delayed event cannot replace it merely by arriving later.
 
