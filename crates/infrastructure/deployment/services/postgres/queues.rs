@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
@@ -7,7 +6,7 @@ use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use zirbana::hosting::ServiceKind;
 use zirbana_jobs::postgres::Postgres;
-use zirbana_jobs::postgres::schema::{Definition, Privileges, QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Installed, Privileges, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{JobsError, PositiveDuration};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::Bindings;
@@ -16,7 +15,6 @@ use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_
 use zirbana_postgres::databases::Claim;
 use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
-use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
 
@@ -27,8 +25,6 @@ use crate::record::Instance;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const SCHEMA: &str = "jobs";
-
-static DECLARED: LazyLock<Definition> = LazyLock::new(|| Schema::default().definition());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -147,13 +143,14 @@ pub(super) async fn review<'request>(
     let reviewed = {
         let reviewing = stream::iter(homes).map(async |(database, roles, wanted, exists)| {
             let observed = async {
-                let current = if exists { server.endpoints.with_session(database, async |connection| is_current(connection, &DECLARED.schema_objects()).await).await } else { Ok(None) };
-                let is_current = match current {
-                    Ok(None) | Err(PostgresError::UnmanagedSchema { .. }) if wanted.is_empty() => return Ok(None),
-                    current => current? == Some(true),
+                let installed = async |connection: &mut PgConnection| Ok(Schema::default().installed(connection).await);
+                let installed = if exists { server.endpoints.with_session(database, installed).await?.map_err(failed(database))? } else { Installed::Absent };
+                let (is_current, retains_relay) = match installed {
+                    Installed::Absent | Installed::Foreign if wanted.is_empty() => return Ok(None),
+                    Installed::Foreign => return Err(PostgresError::UnmanagedSchema { schema: SCHEMA.to_owned() }.into()),
+                    Installed::Absent | Installed::Behind => (false, true),
+                    Installed::Current(work) => (true, is_retained(&work)),
                 };
-                let held = server.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
-                let retains_relay = !is_current || held.await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })?;
                 Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
@@ -164,10 +161,9 @@ pub(super) async fn review<'request>(
     (work, unread.into_iter().map(|failed| *failed).collect())
 }
 
-async fn retained(connection: &mut PgConnection) -> Result<bool, JobsError> {
-    let relay = Schema::default().relay_work(connection).await?;
-    Ok(relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none()))
-}
+fn is_retained(relay: &RelayWork) -> bool { relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none()) }
+
+fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |source| DeploymentError::Queues { database: database.to_owned(), source } }
 
 pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, live: &LiveState) -> impl Iterator<Item = LoginSpec<'request>> {
     work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| {
@@ -188,7 +184,7 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
     let changed = async |connection: &mut PgConnection| -> Result<(), JobsError> {
         let mut transaction = connection.begin().await?;
         if !is_current {
-            Box::pin(reconcile_owned(&mut transaction, relay, &DECLARED.schema_objects())).await.map_err(|source| JobsError::Schema { schema: SCHEMA.to_owned(), source: source.into() })?;
+            Box::pin(schema.reconcile_owned(&mut transaction, relay)).await?;
         }
         let held = schema.queues(&mut *transaction).await?;
         for retired in held.iter().filter(|queue| !wanted.iter().any(|wanted| wanted.name == queue.name)) {
@@ -203,8 +199,10 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)
     };
-    let attempt =
-        async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source });
+    unblocked(async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(failed(database))).await
+}
+
+pub(crate) async fn unblocked<T>(attempt: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let is_blocked = |failure: &DeploymentError| matches!(failure, DeploymentError::Queues { source: JobsError::Schema { source, .. }, .. } if source.code() == Some("55P03"));
-    attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
+    (async || attempt().await).retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
 }

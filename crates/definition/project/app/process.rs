@@ -331,7 +331,7 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
 impl<P: Port> fmt::Display for Supervision<Start, Restart, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
-        let limited = if let Attempts::Count(count) = attempts { format!(" at most {count} times") } else { String::new() };
+        let limited = if let Attempts::Count(count) = attempts { format!(" with at most {count} starts") } else { String::new() };
         let ready = ready.as_ref().map_or_else(|| "ready when started".to_owned(), ToString::to_string);
         write!(f, "start {start}, restart {restart}{limited}, {ready}{}, stop within {within}", led(", stop with ", *signal))
     }

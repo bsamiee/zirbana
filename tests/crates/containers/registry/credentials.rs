@@ -52,7 +52,7 @@ async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[cas
 #[case::name("ghcr.io", true)]
 #[case::port("ghcr.io:5000", true)]
 #[case::scheme("https://ghcr.io", false)]
-#[case::upper_case("GHCR.io", false)]
+#[case::port_that_is_no_number("ghcr.io:https", false)]
 #[case::port_zero("ghcr.io:0", false)]
 #[case::port_with_a_leading_zero("ghcr.io:0443", false)]
 #[case::port_past_the_last("ghcr.io:65536", false)]

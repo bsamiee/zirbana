@@ -31,12 +31,12 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
 
 async fn page(names: &[&str]) -> Outcome<Capture> {
-    let (checkout, snapshots) = (TempDir::new()?, TempDir::new()?);
+    let checkout = TempDir::new()?;
     fs_err::write(checkout.path().join("index.html"), unique("page"))?;
     let platforms = NEVec::try_from_vec(names.iter().filter_map(|name| platforms::parse(name)).collect()).ok_or("a platform")?;
     let image = Image { content: Content::Files { folder: "".into(), from: None }, platforms, .. };
     let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
-    Ok(WorkingTree::read(snapshots.path(), checkout.path()).await?.capture(&image, unasked).await?)
+    Ok(WorkingTree::read(checkout.path()).await?.capture(&image, unasked).await?)
 }
 
 async fn published(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
