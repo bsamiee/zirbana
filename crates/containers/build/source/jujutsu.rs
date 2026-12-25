@@ -8,7 +8,7 @@ use gix::{ObjectId, Repository};
 use tokio::process::Command;
 use zirbana_filesystem::existing;
 
-use crate::source::{Captured, Refusal, SourceError};
+use crate::source::{Captured, Refusal, SourceError, git};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +22,8 @@ pub(super) struct WorkingCopy {
 impl WorkingCopy {
     pub(super) fn capture(self, repository: &Repository) -> Result<Captured, SourceError> {
         let tree = repository.find_commit(self.commit)?.tree_id()?.detach();
-        Ok(Captured { tree, prefix: self.prefix, refused: self.conflicted })
+        let refused = self.conflicted.into_iter().chain(git::lfs_pointers(repository, tree)?).collect();
+        Ok(Captured { tree, prefix: self.prefix, refused })
     }
 }
 
@@ -30,7 +31,7 @@ impl WorkingCopy {
 
 pub(super) async fn working_copy(folder: &Path) -> Result<Option<WorkingCopy>, SourceError> {
     let Some(root) = workspace(folder)? else { return Ok(None) };
-    let working = ask(root, &["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
+    let working = ask(root, &["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ self.conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
     let store = ask(root, &["--ignore-working-copy", "git", "root"]).await?;
     let (commit, conflicted) = match working.split_once_str("\0") {
         Some((commit, paths)) => (commit, paths.split(|&byte| byte == 0).map(|path| (BString::from(path), Refusal::Conflicted)).collect()),

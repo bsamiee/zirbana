@@ -215,7 +215,7 @@ impl Accounts {
     pub(crate) async fn mesh_peers(&self, mesh: &network::Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
         let account = self.scope(mesh.credential_scope());
         let peers: Arc<dyn Supplier<Peer>> = match mesh {
-            network::Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.clone(), account.token(NETBIRD, mesh)?)?),
+            network::Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), account.token(NETBIRD, mesh)?)?),
             network::Mesh::Tailscale { tailnet, .. } => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
         };
         Ok(peers.discover().try_collect().await?)
