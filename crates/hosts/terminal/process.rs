@@ -143,16 +143,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         ending: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            command: command.into(),
-            input: Some(Box::pin(input)),
-            output: Box::pin(output),
-            ending: Some(ReusableBoxFuture::new(ending)),
-            ended: None,
-            halves: Arc::default(),
-            refused: Arc::new(refused),
-            checked: false,
-        }
+        Self { command: command.into(), input: Some(Box::pin(input)), output: Box::pin(output), ending: Some(ReusableBoxFuture::new(ending)), ended: None, halves: Arc::default(), refused: Arc::new(refused), checked: false }
     }
 
     pub fn map_err<Mapped: core::error::Error + Send + Sync + 'static>(self, map: impl Fn(Error) -> Mapped + Clone + Send + Sync + 'static) -> Process<Mapped> {

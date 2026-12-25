@@ -1,10 +1,11 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use itertools::Itertools;
 use jiff::Timestamp;
+use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use zirbana_machine::Machine;
 use zirbana_machine::facts::{Activity, Fact, FilesystemUsage, Host, Memory, Swap};
 use zirbana_telemetry::metrics::points;
@@ -34,5 +35,17 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
     assert_eq!(read, [8_192.0, 8_192.0, 1.0, 4_096.0, 1.0].map(whole));
     let unread = Host { memory: Fact(Err(Arc::new(machine.malformed("memory", None)))), ..host };
     assert_eq!(unread.metrics(observed).map(|metric| metric.name).filter(|name| name.starts_with("system.memory.") && !name.contains("pressure")).collect::<Vec<_>>(), [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_counter_states_the_boot_it_counts_from_and_a_level_has_no_start() -> Result<(), Box<dyn Error>> {
+    let observed = "2026-12-23T10:00:00Z".parse::<Timestamp>()?;
+    let host = Host::observe(&Machine::Local).await?;
+    let host = Host { activity: Activity { uptime_seconds: Fact(Ok(4_210.5)), ..host.activity }, ..host };
+    let sums = host.metrics(observed).filter_map(|metric| if let Some(Data::Sum(sum)) = metric.data { Some(sum) } else { None });
+    let starts = sums.flat_map(|sum| sum.data_points.into_iter().map(move |point| (sum.is_monotonic, point.start_time_unix_nano))).collect::<BTreeSet<_>>();
+    let booted = "2026-12-23T08:49:49.5Z".parse::<Timestamp>()?.as_nanosecond();
+    assert_eq!(starts, BTreeSet::from([(false, 0), (true, u64::try_from(booted)?)]));
     Ok(())
 }

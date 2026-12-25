@@ -9,6 +9,7 @@ use petgraph::graphmap::DiGraphMap;
 use zirbana_machine::files::Entry;
 
 use crate::errors::ServiceError;
+use crate::launchd;
 use crate::manager::{ServiceManager, is_mask};
 use crate::service::{FileKind, Readiness, Service, ServiceId, grouped};
 use crate::status::{ActiveState, Observation, ProcessState, ServiceStatus};
@@ -84,9 +85,57 @@ impl Plan {
     pub fn interrupted(&self) -> impl Iterator<Item = &Path> { self.interrupted.iter().map(PathBuf::as_path) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Difference {
+    #[display("program")]
+    Program,
+    #[display("process")]
+    Process,
+    #[display("enablement")]
+    Enablement,
+    #[display("loaded unit")]
+    Loaded,
+    #[display("{_0}")]
+    Setting(String),
+    #[display("variable {_0}")]
+    Variable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    pub status: Option<ServiceStatus>,
+    pub program: Option<[u8; 32]>,
+    pub is_installed: bool,
+    pub differences: BTreeSet<Difference>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
+    pub fn compare(&self, service: &Service, observation: &Observation) -> Result<Comparison, ServiceError> {
+        let Observation { files: held, services, digests, offline, .. } = observation;
+        let (id, wanted, status) = (&service.id, self.files(service)?, services.get(&service.id));
+        let settings = |files: &BTreeMap<PathBuf, Entry>| grouped::<_, _, Vec<_>>(self.owned_paths(id).iter().filter_map(|path| Some(settings(path, files.get(path)?))).flatten());
+        let (stated, found) = (settings(&wanted), settings(held));
+        let program = PathBuf::from(self.execution(service)?.0);
+        let is_copied = service.upload.as_ref().is_none_or(|source| digests.get(source).is_some_and(|sent| digests.get(&program) == Some(sent)));
+        let is_running = offline.contains(&id.scope) || service.start == Start::Manual || status.is_some_and(|status| is_loaded(service, status));
+        let is_enrolled = status.and_then(|status| status.enabled).is_none_or(|enabled| enabled == (service.start != Start::Manual));
+        let native = [
+            (!is_copied).then_some(Difference::Program),
+            (!is_running).then_some(Difference::Process),
+            (!is_enrolled).then_some(Difference::Enablement),
+            status.is_some_and(|status| status.needs_reload).then_some(Difference::Loaded),
+        ];
+        let stated = stated.keys().chain(found.keys()).filter(|setting| stated.get(*setting) != found.get(*setting)).cloned();
+        Ok(Comparison {
+            status: status.cloned(),
+            program: digests.get(&program).copied(),
+            is_installed: held.contains_key(&self.unit_path(id, service.start)),
+            differences: native.into_iter().flatten().chain(stated).collect(),
+        })
+    }
+
     pub fn plan(&self, prefix: &str, services: &[Service], observation: &Observation) -> Result<Plan, NEVec<ServiceError>> {
         let stated = services.iter().map(|Service { id, .. }| (id.name.as_str(), id)).collect::<BTreeMap<_, _>>();
         let (written, failed): (Vec<_>, Vec<_>) = services.iter().map(|service| self.files(service).map(|files| (service, files))).partition_result();
@@ -161,8 +210,7 @@ impl ServiceManager {
         let dishonored = stated.into_iter().filter_map(|(field, found)| Some((field, found.filter(|_| !self.manager.honors(id.scope, field))?)));
         let limit = observation.open_file_limit.filter(|_| id.scope == Scope::User);
         let absent = after.iter().filter(|before| self.manager.honors(id.scope, Field::After) && is_owned(prefix, before) && !named.contains_key(before.as_str())).join(", ");
-        let guarded =
-            working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
+        let guarded = working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
         let conflicting = [
             files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string())),
             (!absent.is_empty()).then_some((Field::After, absent)),
@@ -199,6 +247,20 @@ impl ServiceManager {
         let masks = units.into_iter().filter(|path| matches!(files.get(path), Some(Entry::Link(target)) if is_mask(target))).collect_vec();
         let masked = (status.masked && masks.is_empty()).then_some(unit);
         NEVec::try_from_vec(drop_ins.chain(status.fragment.filter(|path| !owned.contains(path))).chain(masks).chain(masked).unique().collect())
+    }
+}
+
+fn settings(path: &Path, entry: &Entry) -> Vec<(Difference, [String; 1])> {
+    let lines = |bytes: &[u8], named: fn(String) -> Difference| {
+        let stated = String::from_utf8_lossy(bytes);
+        stated.lines().filter_map(|line| line.split_once('=')).map(|(name, value)| (named(name.to_owned()), [value.to_owned()])).collect()
+    };
+    match (FileKind::of(path), entry) {
+        (_, Entry::Link(target)) => vec![(Difference::Enablement, [target.display().to_string()])],
+        (Some(FileKind::Env), Entry::File(bytes)) => lines(bytes, Difference::Variable),
+        (Some(FileKind::Logs), Entry::File(bytes)) => vec![(Difference::Setting("logs".to_owned()), [String::from_utf8_lossy(bytes).into_owned()])],
+        (Some(FileKind::Plist), Entry::File(bytes)) => launchd::settings(bytes),
+        (_, Entry::File(bytes)) => lines(bytes, Difference::Setting),
     }
 }
 

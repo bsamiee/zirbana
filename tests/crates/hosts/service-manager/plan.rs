@@ -35,6 +35,8 @@ const TRAITS: usize = 8;
 
 const GLOBAL: &str = "/usr/lib/systemd/system/service.d/10-all.conf";
 
+const UNIT: &str = "/home/dev/.config/systemd/user/example.sync.service";
+
 fn supervisor(manager: Manager) -> ServiceManager { services(manager, Path::new(home(manager))) }
 
 fn running() -> ServiceStatus { ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MAX }, ..ServiceStatus::default() } }
@@ -309,4 +311,30 @@ fn services_in_a_circle_and_names_given_twice_are_refused() {
     assert_matches!(refused(&circle).as_slice(), [ServiceError::DependencyCycle { services }] if *services == ["example.api", "example.db", "example.own"]);
     let twice = Scope::ALL.map(|scope| service("web", scope, &["/opt/run"]));
     assert_matches!(refused(&twice).as_slice(), [ServiceError::Duplicate { service }] if service == "example.web");
+}
+
+// --- [COMPARISON]
+
+#[rstest]
+#[case::as_declared(&[], None, &[])]
+#[case::edited_setting(&[(UNIT, "Restart=on-failure", "Restart=always")], None, &["Restart"])]
+#[case::added_setting(&[(UNIT, "[Service]", "[Service]\nMemoryMax=1024")], None, &["MemoryMax"])]
+#[case::edited_variable(&[(VARIABLES, "PATH=", "PATH=/opt:")], None, &["variable PATH"])]
+#[case::stopped(&[], Some(active(ProcessState::Ended(ExitStatus::Exited(1)), ActiveState::Failed, true)), &["process"])]
+#[case::disabled(&[], Some(active(RUNNING, ActiveState::Active, false)), &["enablement"])]
+#[case::changed_since_it_was_loaded(&[], Some(ServiceStatus { needs_reload: true, ..active(RUNNING, ActiveState::Active, true) }), &["loaded unit"])]
+fn a_comparison_names_what_differs_from_the_declaration(#[case] edits: &[(&str, &str, &str)], #[case] status: Option<ServiceStatus>, #[case] expected: &[&str]) -> Result<(), ServiceError> {
+    let (native, stated) = (supervisor(Manager::Systemd), sync());
+    let mut observed = installed(Manager::Systemd, &[&stated])?;
+    for (path, from, to) in edits {
+        if let Some(Entry::File(bytes)) = observed.files.get_mut(Path::new(path)) {
+            *bytes = String::from_utf8_lossy(bytes).replacen(from, to, 1).into_bytes();
+        }
+    }
+    observed.services.extend(status.map(|status| (stated.id.clone(), status)));
+    observed.digests.insert(PathBuf::from("/opt/sync/sync"), [7; 32]);
+    let compared = native.compare(&stated, &observed)?;
+    assert_eq!(compared.differences.iter().map(ToString::to_string).collect_vec(), expected);
+    assert_eq!((compared.is_installed, compared.program), (true, Some([7; 32])));
+    Ok(())
 }
