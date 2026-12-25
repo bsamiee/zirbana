@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
@@ -32,10 +31,10 @@ use crate::application::configuration::{self, Configuration};
 use crate::application::container::{Mode, Workload, process_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
-use crate::application::task::{Attempt, Task};
+use crate::application::task::{Attempt, Purpose, Task, data, data_identity};
 use crate::application::{AppHost, Runtime};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
-use crate::release::{Contents, Replica, Running, is_resumed};
+use crate::release::{Contents, Replica, Running, is_resumed, tasks};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
 
@@ -135,7 +134,7 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<String, Replica>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()) }.outputs()?;
+        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), tasks: tasks(&claim.state(), &self.name)? }.outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
             if !is_recorded {
@@ -256,8 +255,16 @@ impl<'run> Deploying<'run> {
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
         let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
-        let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
-        Box::pin(task.run(ready(identity), prepare, step)).await
+        let purpose = async {
+            let contents = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() })?;
+            let shares = data(&self.placement.dependencies, &self.placement.resources.instances, &app.id).into_iter().map(|(instance, share)| {
+                let serving = instance.placed.machine().map(|serving| self.host(serving.name())?.ready()).transpose()?;
+                Ok((instance.name(), share, serving.map(|serving| &serving.docker)))
+            });
+            let data = data_identity(&self.claim.state().services, &self.operator.project, shares.collect::<Result<Vec<_>, DeploymentError>>()?).await?;
+            Ok(Purpose::Release { contents, data })
+        };
+        Box::pin(task.run(purpose, prepare, step)).await
     }
 
     pub(super) fn wanted(&self) -> impl Iterator<Item = (&'run ProcessReference, &'run Id<{ Kind::Machine }>, String)> {

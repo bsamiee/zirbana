@@ -4,10 +4,9 @@ use std::ffi::OsString;
 use std::sync::nonpoison::Mutex;
 
 use bollard::models::{ContainerSummary, Network};
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::nev;
-use serde_json::Value;
 use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
@@ -18,11 +17,7 @@ use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
-use zirbana_placement::dependencies::Relation;
-use zirbana_placement::services::ShareKind;
-use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
-use zirbana_state::records::Fingerprint;
 
 use super::{Lifetime, LocalEnvironment, Session, cleanup, guest};
 use crate::DeploymentError;
@@ -30,7 +25,7 @@ use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, built, built_app, image};
 use crate::application::process::Launch;
-use crate::application::task::{Task, settle_interrupted};
+use crate::application::task::{Purpose, Task, data, data_identity, settle_interrupted};
 use crate::application::{AppHost, application, launching};
 use crate::disclosure::Kept;
 use crate::errors::both;
@@ -57,7 +52,6 @@ struct LocalApp<'run> {
     app: &'run App,
     image: OnceCell<Runnable> = OnceCell::const_new(),
     configuration: OnceCell<Configuration> = OnceCell::const_new(),
-    needed: OnceCell<Vec<Value>> = OnceCell::const_new(),
 }
 
 impl LocalApp<'_> {
@@ -286,32 +280,17 @@ impl<'run> Starting<'run> {
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
         let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request) };
         let prepare = async { self.configured(held).await.map(|(image, configuration)| (image, configuration.clone())) };
-        Box::pin(task.run(self.identity(held, process), prepare, step)).await
+        Box::pin(task.run(self.purpose(held, process), prepare, step)).await
     }
 
-    async fn identity(&self, held: &LocalApp<'run>, process: &Process) -> Result<Fingerprint, DeploymentError> {
-        let settings = inherited(held.app)?.into_iter().map(|(name, value)| (name, OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>();
-        let needed = held.needed.get_or_try_init(|| self.needed(held.app)).await?;
-        let key = self.claim.state().key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
-        Ok(sealed(&key, &(process, settings, &held.image()?.reference.digest, needed))?)
-    }
-
-    async fn needed(&self, app: &App) -> Result<Vec<Value>, DeploymentError> {
+    async fn purpose(&self, held: &LocalApp<'run>, process: &Process) -> Result<Purpose, DeploymentError> {
         let LocalEnvironment { document, resources, project, .. } = self.environment;
-        let (state, owner) = (self.claim.state(), Address::from(&app.id));
-        let (docker, record) = (&self.engine()?.docker, &state.services);
-        let dependencies = resources.dependencies(document);
-        let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == owner).map(|link| &link.to).collect::<BTreeSet<_>>();
-        let shares = resources.instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), share)));
-        let identities = shares.filter(|(_, share)| needed.contains(&share.owner)).map(async |(instance, share)| {
-            let stored = record.stored(instance)?.instance;
-            let database = match share.kind {
-                ShareKind::Database { .. } => Some(identity(docker, &project.container_name(instance), share.object()).await?),
-                _ => None,
-            };
-            Ok::<_, DeploymentError>(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database.map(|Identity { system, oid }| (system, oid))))?)
-        });
-        join_all(identities).await.into_iter().collect()
+        let settings = inherited(held.app)?.into_iter().map(|(name, value)| (name, OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>();
+        let (docker, state) = (Some(&self.engine()?.docker), self.claim.state());
+        let shares = data(&resources.dependencies(document), &resources.instances, &held.app.id).into_iter().map(|(instance, share)| (instance.name(), share, docker));
+        let key = state.key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
+        let contents = sealed(&key, &(process, settings, &held.image()?.reference.digest))?;
+        Ok(Purpose::Release { contents, data: data_identity(&state.services, project, shares).await? })
     }
 
     async fn retire(&self, is_leaving: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {

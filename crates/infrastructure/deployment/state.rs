@@ -22,6 +22,7 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
+use crate::application::task::Attempt;
 use crate::development::checkouts::Checkout;
 use crate::disclosure::Disclose;
 use crate::ownership::unit;
@@ -109,7 +110,7 @@ impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
         let (services, records) = (record::Record { instances: instances.collect() }, self.records.disclosed());
-        Self { records, services, declared: self.declared.map(|environment| Box::new(environment.disclosed())), release_key: None, ..self }
+        Self { records, services, declared: self.declared.disclosed(), release_key: None, ..self }
     }
 }
 
@@ -221,8 +222,12 @@ impl Snapshot {
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
-        let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
+        let (services, released) = (&self.services, self.running().into_keys().chain(self.releases.values().flatten().flat_map(|committed| committed.apps.keys().cloned())).collect::<BTreeSet<_>>());
+        let has_run =
+            |address: &Address, record: &Record<Address>| matches!(address.segments(), [Segment::App(app), Segment::Process(_)] if released.contains(app)) && Attempt::last_run(record).is_some();
+        self.records.retain(|address, record| {
+            record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some() || has_run(address, record)
+        });
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {

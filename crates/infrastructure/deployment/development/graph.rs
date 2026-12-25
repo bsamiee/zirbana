@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
-use secrecy::SecretString;
 use serde_json::{Value, json};
 use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;

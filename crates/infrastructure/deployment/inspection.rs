@@ -127,15 +127,15 @@ impl fmt::Display for Rewritten {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { backend, rewrite, environments, remaining } = self;
         match rewrite {
-            Rewrite::Moved { from, to } => writeln!(out, "Moving the state of {backend} from {} to {}", placed(from.as_deref()), placed(to.as_deref()))?,
+            Rewrite::Moved { from, to } => writeln!(out, "Moving the state of {backend} from {} to {}", placed((**from).as_deref()), placed((**to).as_deref()))?,
             Rewrite::Shared { readers } => write!(out, "Sealing the state of {backend}\n{}", recipients(readers))?,
         }
         environments.iter().try_for_each(|environment| writeln!(out, "  {environment} done"))?;
         remaining.iter().try_for_each(|environment| writeln!(out, "  {environment} is not finished"))?;
         match rewrite {
             _ if !remaining.is_empty() => writeln!(out, "Keep the definition and run the same command again to finish"),
-            Rewrite::Moved { to: Some(store), .. } => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(store).map_err(|_| fmt::Error)?),
-            Rewrite::Moved { to: None, .. } => writeln!(out, "Remove `state` from the definition"),
+            Rewrite::Moved { to, .. } if to.is_none() => writeln!(out, "Remove `state` from the definition"),
+            Rewrite::Moved { to, .. } => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(to).map_err(|_| fmt::Error)?),
             Rewrite::Shared { .. } if environments.is_empty() => writeln!(out, "No environment has state yet. Share again after the first `apply`"),
             Rewrite::Shared { .. } => Ok(()),
         }
@@ -248,7 +248,7 @@ async fn each<Beside>(
         Err(error) => Either::Right((environment.clone(), DeploymentError::from(error))),
     });
     let remaining = listed.into_iter().map(|(_, environment)| environment).filter(|environment| !environments.contains(*environment)).cloned().collect();
-    let failure = DeploymentError::all(DeploymentError::each(Segment::Environment, failed).err().into_iter().chain(ended)).err();
+    let failure = DeploymentError::all(failed.into_iter().map(|(name, error)| error.at(Segment::Environment(name))).chain(ended)).err();
     Ok((Rewritten { backend: document.backend.clone(), rewrite, environments, remaining }, failure))
 }
 

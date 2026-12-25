@@ -5,9 +5,10 @@ use std::process::{Child, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::Value;
 use zirbana::reference::LOCAL;
 
-use super::{Answer, Lifeline, Project, released};
+use super::{Answer, Lifeline, Project, parsed, released};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -96,10 +97,13 @@ fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<d
 fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring("")?;
     project.claim(LOCAL)?;
-    let holders = || Ok::<_, io::Error>(Answer::of(&mut project.engine(&["state", "inspect", LOCAL]))?.stdout.lines().filter(|line| line.starts_with("Held by")).count());
+    let holders = || {
+        let inspected = parsed(&Answer::of(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
+        Ok::<_, io::Error>(inspected.get("holders").and_then(Value::as_array).map(Vec::len))
+    };
     let before = holders()?;
     let ended = Answer::of(&mut project.engine(&["state", "unlock", LOCAL]))?;
-    assert_eq!((before, ended.status, holders()?), (1, Some(0), 0), "{ended:?}");
+    assert_eq!((before, ended.status, holders()?), (Some(1), Some(0), Some(0)), "{ended:?}");
     Ok(())
 }
 
