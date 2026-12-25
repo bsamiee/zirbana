@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setInterval } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { format } from 'node:util';
-import { type Declaration, declared, home, isRecord, mapped, shown } from '#/values';
+import { type Declaration, declared, home, isRecord, mapped, shown } from '#values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

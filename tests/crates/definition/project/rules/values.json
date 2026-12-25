@@ -1,0 +1,49 @@
+{
+    "schema": { "admitted": "<version>", "excluded": ["<version>.1"] },
+    "backend": "studio",
+    "delivery": { "github.delivery": { "production": "environment:production", "runner": { "admitted": "self-hosted", "excluded": [" "] } } },
+    "apps": [
+        {
+            "id": "app:shop",
+            "source": { "node": { "path": "./shop" } },
+            "resources": {
+                "db": {
+                    "postgres": {
+                        "extensions": {
+                            "admitted": ["vector", { "name": "postgis", "version": "3.6" }],
+                            "excluded": [[""], [{ "name": "postgis", "version": "" }], ["postgis", { "name": "postgis", "version": "3.6" }]]
+                        },
+                        "limits": { "tempFilePercent": { "admitted": 100, "excluded": [101] } }
+                    }
+                },
+                "login": { "identity": { "callback": { "admitted": "/login", "excluded": ["/login?next=/"] } } }
+            },
+            "processes": { "web": { "port": 3000, "keep": { "ready": { "admitted": { "tcp": 3000 }, "excluded": [{}, { "tcp": 3000, "exec": ["true"] }, "started"] } } } }
+        }
+    ],
+    "local": {
+        "daemons": [
+            { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[]] } },
+            { "id": "daemon:sync", "command": ["sync"], "after": { "admitted": ["daemon:net"], "excluded": [["daemon:net", "daemon:net"]] } }
+        ]
+    },
+    "environments": [
+        {
+            "id": "environment:production",
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "ingress": { "machine": "machine:socket", "certificates": { "email": { "admitted": "ops@example.com", "excluded": ["Ops <ops@example.com>"] } } },
+            "machines": [
+                { "id": "machine:socket", "capacity": { "incus.machine": { "project": "p", "endpoint": { "unix": { "admitted": "/run/incus.socket", "excluded": ["run/incus.socket"] } } } } },
+                { "id": "machine:remote", "capacity": { "incus.machine": { "project": "p", "endpoint": { "https": { "admitted": "https://incus.example", "excluded": ["http://incus.example"] } } } } }
+            ],
+            "volumes": [
+                {
+                    "admitted": { "id": "volume:data", "existing": "data" },
+                    "excluded": [{ "id": "volume:data", "existing": "data", "adopt": "data" }, { "id": "volume:data", "existing": "" }, { "id": "volume:data", "adopt": "" }]
+                }
+            ],
+            "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:socket"], "excluded": [[]] } }],
+            "routes": [{ "target": "app:shop/process:web", "path": { "admitted": "/shop", "excluded": ["/shop?page=1"] } }]
+        }
+    ]
+}

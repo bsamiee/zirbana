@@ -1,15 +1,13 @@
 use std::collections::BTreeMap;
 
-use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use reqwest::Url;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::http::{self, gather};
+use zirbana_accounts::http::{Client, gather};
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Listing, Period, Price, Product};
+use super::{Listing, Measure, Period, Price, Product};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,18 +29,6 @@ struct Meter {
     retail_price: Decimal,
 }
 
-impl From<Meter> for Product {
-    fn from(meter: Meter) -> Self {
-        let effective = meter.effective_start_date.map_or_else(String::new, |date| format!(", effective {date}"));
-        let product = format!("{} / {} / {} ({}, meter {}{effective})", meter.product_name, meter.sku_name, meter.name, meter.sku_id, meter.id);
-        let attributes = [("productName", meter.product_name), ("skuName", meter.sku_name), ("meterName", meter.name), ("armSkuName", meter.arm_sku_name)];
-        Self {
-            attributes: attributes.map(|(name, value)| (name.to_owned(), value)).into(),
-            prices: vec![Price { product, currency: meter.currency_code, amount: meter.retail_price, period: Period::Hour, .. }],
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Page {
@@ -53,23 +39,37 @@ struct Page {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn hourly(service: &str, region: &str, size: Option<&str>, at: Timestamp) -> Listing {
-    let (client, first) = match first_page(service, region, size) {
-        Ok(opened) => opened,
-        Err(error) => return error.into(),
-    };
-    let pages = client.follow(first, |page: &mut Page| page.next_page_link.take());
-    let (meters, failure) = gather(pages.map_ok(|page| stream::iter(page.items.into_iter().map(Ok))).try_flatten()).await;
-    let current = meters.into_iter().filter(|meter| meter.unit_of_measure == "1 Hour" && meter.tier_minimum_units.is_zero() && meter.effective_start_date.is_none_or(|date| date <= at));
-    let latest = current.sorted_by_key(|meter| meter.effective_start_date).map(|meter| ((meter.sku_id.clone(), meter.id.clone(), meter.currency_code.clone()), meter)).collect::<BTreeMap<_, _>>();
-    Listing { products: latest.into_values().map(Product::from).collect(), failure }
+    let (pages, failure) = pages(service, region, size).await.unwrap_or_else(|error| (Vec::new(), Some(error)));
+    let started = pages.into_iter().flat_map(|page| page.items).filter(|meter| meter.effective_start_date.is_none_or(|date| date <= at));
+    let meters = started.into_group_map_by(|meter| (meter.sku_id.clone(), meter.id.clone(), meter.currency_code.clone())).into_iter().collect::<BTreeMap<_, _>>();
+    let products = meters.into_values().flat_map(|rows| {
+        let tiers = rows.into_iter().max_set_by_key(|tier| tier.effective_start_date);
+        let is_flat = tiers.iter().all(|tier| tier.tier_minimum_units.is_zero());
+        tiers.into_iter().map(move |tier| product(tier, is_flat))
+    });
+    Listing { products: products.collect(), failure }
 }
 
-fn first_page(service: &str, region: &str, size: Option<&str>) -> Result<(http::Client, Url), ProviderError> {
-    let equals = |field: &str, value: &str| format!("{field} eq '{}'", value.replace('\'', "''"));
-    let region = region.to_ascii_lowercase();
-    let terms = [("serviceName", service), ("armRegionName", &region), ("priceType", "Consumption")].into_iter().chain(size.map(|size| ("armSkuName", size)));
-    let filter = terms.map(|(field, value)| equals(field, value)).join(" and ");
-    let query = [("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)];
-    let url = Url::parse_with_params("https://prices.azure.com/api/retail/prices", query).map_err(ProviderError::sdk(Provider::Azure, "address retail pricing"))?;
-    Ok((http::Client::new(Provider::Azure, http::client()?, url.clone())?, url))
+fn product(meter: Meter, is_flat: bool) -> Product {
+    let effective = meter.effective_start_date.map_or_default(|date| format!(", effective {date}"));
+    let product = format!("{} / {} / {} ({}, meter {}{effective})", meter.product_name, meter.sku_name, meter.name, meter.sku_id, meter.id);
+    let measured = match meter.unit_of_measure.as_str() {
+        "1 Hour" | "1/Hour" => Some((Measure::Item, Period::Hour)),
+        "1 GiB Hour" | "1 GiB/Hour" => Some((Measure::Gibibyte, Period::Hour)),
+        _ => None,
+    };
+    let rate =
+        Price::read(Provider::Azure, product, meter.currency_code, meter.retail_price, measured.filter(|_| is_flat), format_args!("{} from {}", meter.unit_of_measure, meter.tier_minimum_units));
+    let attributes = [("productName", meter.product_name), ("skuName", meter.sku_name), ("meterName", meter.name), ("armSkuName", meter.arm_sku_name)];
+    Product { attributes: attributes.map(|(name, value)| (name.to_owned(), value)).into(), rates: vec![rate] }
+}
+
+async fn pages(service: &str, region: &str, size: Option<&str>) -> Result<(Vec<Page>, Option<ProviderError>), ProviderError> {
+    let terms = [("serviceName", service.to_owned()), ("armRegionName", region.to_ascii_lowercase()), ("priceType", "Consumption".to_owned())];
+    let terms = terms.into_iter().chain(size.map(|size| ("tolower(armSkuName)", size.to_ascii_lowercase())));
+    let filter = terms.map(|(field, value)| format!("{field} eq '{}'", value.replace('\'', "''"))).join(" and ");
+    let client = Client::hosted(Provider::Azure, "https://prices.azure.com/api/retail")?;
+    let mut first = client.url(["prices"])?;
+    first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
+    Ok(gather(client.follow(first, |page: &mut Page| page.next_page_link.take())).await)
 }

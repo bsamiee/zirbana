@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
 export type Ec2 = {
@@ -45,7 +45,7 @@ export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -74,8 +74,8 @@ function rds(...stated: unknown[]): unknown {
 }
 
 /** Amazon S3 for app object storage. Provisioning is unavailable. */
-function objectStorage(options: import("#/definition").ObjectStorage): {
-    readonly "aws.objectStorage": import("#/definition").ObjectStorage;
+function objectStorage(options: import("#definition").ObjectStorage): {
+    readonly "aws.objectStorage": import("#definition").ObjectStorage;
 };
 function objectStorage(...stated: unknown[]): unknown {
     return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
@@ -90,7 +90,7 @@ function vpc(region: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc","arguments":["region"]}, stated);
+    return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
 }
 
 /** An existing Amazon S3 bucket. */
@@ -98,7 +98,7 @@ function s3(bucket: string, options?: Pick<S3, "credential" | "region">): {
     readonly "aws.s3": S3;
 };
 function s3(...stated: unknown[]): unknown {
-    return build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
 }
 
 /**
@@ -117,7 +117,7 @@ function route53(domain: string, options?: Pick<Zone,
     readonly "aws.route53": Zone;
 };
 function route53(...stated: unknown[]): unknown {
-    return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
 }
 
 export const aws = { ec2, rds, objectStorage, vpc, s3, route53 };
