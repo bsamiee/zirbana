@@ -1,4 +1,4 @@
-use core::num::{NonZero, ParseIntError};
+use core::num::ParseIntError;
 use core::time::Duration;
 use std::io;
 
@@ -8,14 +8,13 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time;
 use tokio::time::error::Elapsed;
-use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, DockerError, Project};
 use zirbana_docker_tests::Object;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{JobsError, Lease, ScheduleError};
+use zirbana_jobs::{JobsError, ScheduleError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::server::PORT;
 use zirbana_registry::PinnedImage;
@@ -61,7 +60,6 @@ pub(super) enum Failed {
 pub(super) const PASSWORD: &str = "zirbana-trial";
 
 pub(super) struct Served {
-    pub(super) container: String,
     pub(super) port: u16,
 }
 
@@ -112,26 +110,8 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
         .and_then(|bindings| bindings.into_iter().find_map(|bound| bound.host_port))
         .ok_or_else(|| io::Error::other(format!("Docker published no port for {binding}")))?
         .parse()?;
-    let server = Served { container: name, port };
+    let server = Served { port };
     time::timeout(Duration::from_secs(120), run(&server)).await?
-}
-
-pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(Uuid, Uuid), sqlx::Error> {
-    sqlx::query_as("SELECT id, delivery FROM jobs.lease($1, ARRAY[uuidv7()], 5, $2::interval, NULL)").bind(queue).bind(lease).fetch_one(pool).await
-}
-
-pub(super) const fn lease(id: Uuid, delivery: Uuid) -> Lease { Lease { id, delivery, attempt: NonZero::<u32>::MIN } }
-
-pub(super) async fn relay(source: &PgPool, target: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    let receipts = accepted(source, target).await?;
-    sqlx::query("SELECT jobs.acknowledge($1::json)").bind(&receipts).execute(source).await?;
-    sqlx::query_scalar("SELECT value->>'outcome' FROM json_array_elements($1::json)").bind(receipts).fetch_all(source).await
-}
-
-async fn accepted(source: &PgPool, target: &PgPool) -> Result<String, sqlx::Error> {
-    let queues = sqlx::query_scalar::<_, String>("SELECT jobs.local_queues()::text").fetch_one(target).await?;
-    let batch = sqlx::query_scalar::<_, String>("SELECT jobs.read_outbox($1::json)::text").bind(queues).fetch_one(source).await?;
-    sqlx::query_scalar("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(target).await
 }
 
 pub(super) async fn stored<T>(server: &Served, case: &str, run: impl AsyncFnOnce(&PgPool) -> Result<T, Failed>) -> Result<T, Failed> {
