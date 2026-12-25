@@ -26,7 +26,7 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
     let carts = ServerConfig { engine: Engine::Valkey, storage: Storage::Durable, max_memory: NonZero::new(1 << 30), administrator };
     let observed = docker.observe_project(&project, bound).await.map_err(|failures| failures.first().to_string())?;
     let plan = Plan::new(&project, &[carts.container(&project, "carts", image.reference(), port)], &[], &observed)?;
-    docker.apply_plan(&project, plan, Vec::new(), &Default::default(), bound).await.map_err(|failures| failures.first().to_string())?;
+    docker.apply_plan(&project, plan, bound).await.map_err(|failures| failures.first().to_string())?;
 
     let server = Server::connect(port, administrator, Duration::from_secs(5)).await?;
     server.reconcile(&BTreeMap::from([("cart", vec![former, next])])).await.map_err(|failures| failures.first().to_string())?;
@@ -51,12 +51,15 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 - Rotate a password by passing the former and the next one, restarting the clients, then passing the next one alone
 - Dropping a password ends the user's sessions
 - Rotate `default`, which keeps every command, the same way. Start the container again with the next password before dropping the former
+- Passwords a container starts with always sign in
+- `Server::clear` removes a user, its sessions and every key under its name
 - Changes the server accepts stay. Each refused one names its user and command, `ACL SAVE` included
 
 ## [03]-[COPIES]
 
 - `copy_dataset` streams an RDB snapshot over any connection to the server, expirations included. Writes continue during the copy
 - Upload the file as `container::SNAPSHOT` before the first start of a durable server to restore it. A server with data ignores the file
+- Servers of this package hold database 0 alone, and refuse to start from a copy with keys in another one
 - Snapshots hold no users. Reconcile them again on the restored server
 
 ## [04]-[STATISTICS]
@@ -64,4 +67,5 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 - `Server::statistics` reads every field of `INFO` with the key counts of each database
 - `ServerSample::from_info` reads the same from text
 - `ServerSample::get` parses one field by its native name
+- `ServerSample::troubles` lists the fields that report a failed write or rewrite, a lost primary, loading or memory over its limit
 - `opentelemetry` maps the sample to metrics

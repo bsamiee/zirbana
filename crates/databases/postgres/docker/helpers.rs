@@ -17,12 +17,12 @@ use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
-use super::containers::{self, SERVER_PORT, SETTINGS_FILE};
+use super::containers::{self, SETTINGS_FILE};
 use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
 use crate::errors::PostgresError;
 use crate::replica::Replica;
 use crate::schema::changes::Catalog;
-use crate::server::Server;
+use crate::server::{PORT, Server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -77,7 +77,7 @@ impl Session<'_> {
         let Self { helper: Helper { docker, id }, host, database, user, password, settings } = self;
         let environment = [
             format!("PGHOST={host}"),
-            format!("PGPORT={SERVER_PORT}"),
+            format!("PGPORT={PORT}"),
             format!("PGDATABASE={database}"),
             format!("PGUSER={user}"),
             format!("PGPASSWORD={}", password.expose_secret()),

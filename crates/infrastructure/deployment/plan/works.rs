@@ -1,13 +1,10 @@
 use std::collections::BTreeMap;
 
-use futures::TryStreamExt;
 use futures::future::{OptionFuture, join_all};
-use hmac_sha256::Hash;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use tokio_util::io::ReaderStream;
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
 use zirbana::app::{App, Setting};
@@ -29,6 +26,7 @@ use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::changes::{self, above, joined};
 use crate::containers::pinned;
+use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner};
@@ -77,7 +75,7 @@ pub(super) async fn read(
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,
-            Binary::File(file) => Some(digest(&host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?),
+            Binary::File(file) => Some(hex::encode(digest(host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?)),
         };
         Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? })))
     });
@@ -92,29 +90,23 @@ pub(super) async fn read(
         [relayed, archiving].into_iter().flatten().map(|(duty, stated)| (machine, duty, stated)).collect::<Vec<_>>()
     });
     let duties = duties.collect::<Vec<_>>();
-    let engine = OptionFuture::from((!duties.is_empty()).then(|| host.engine.digest())).await.transpose()?.map(hex::encode);
+    let engine = OptionFuture::from((!duties.is_empty()).then(|| host.engine.digest()));
+    let schemas = schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest })));
+    let apps = apps.collect::<Result<Vec<_>, serde_json::Error>>()?.into_iter().flatten();
+    let containers = containers.collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let (daemons, engine) = tokio::join!(join_all(daemons), engine);
+    let daemons = daemons.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
+    let engine = engine.transpose()?.map(hex::encode);
     let duties = duties.into_iter().filter_map(|(machine, duty, stated)| {
         let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
         Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
     });
-    let schemas = schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest })));
-    let apps = apps.collect::<Result<Vec<_>, serde_json::Error>>()?.into_iter().flatten();
-    let containers = containers.collect::<Result<Vec<_>, serde_json::Error>>()?;
-    let daemons = join_all(daemons).await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
     Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
 }
 
 fn held<'held>(app: &App, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
     let named = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| app_variable(&app.id, key));
     named.map(|name| (name.to_string(), secrets.get(name.as_ref()).map(ExposeSecret::expose_secret))).collect()
-}
-
-async fn digest(file: &std::path::Path) -> std::io::Result<String> {
-    let hash = ReaderStream::new(fs_err::tokio::File::open(file).await?).try_fold(Hash::new(), async |mut hash, bytes| {
-        hash.update(bytes);
-        Ok(hash)
-    });
-    Ok(hex::encode(hash.await?.finalize()))
 }
 
 pub(crate) fn service_image(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Option<ImageDigest> {

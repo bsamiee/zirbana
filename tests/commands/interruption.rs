@@ -1,0 +1,82 @@
+use std::io;
+use std::os::unix::net::UnixListener;
+use std::process::{Child, Stdio};
+
+use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
+
+use super::{Answer, Lifeline, Project, released};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const HOLDING: &str = r#"apps: [
+    { id: "app:web", source: { node: { path: "./web" } }, resources: { db: { postgres: {} } } },
+    { id: "app:site", source: { node: { path: "./site" } } },
+]"#;
+
+fn send(engine: &Child, signal: Signal) -> io::Result<()> { Ok(kill_process(Pid::from_child(engine), signal)?) }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
+    #[values(
+        &["up"],
+        &["plan"],
+        &["apply"],
+        &["exec", "app:web", "--", "true"],
+        &["connect", "app:web/database:db"],
+        &["logs", "app:web"],
+        &["metrics"]
+    )]
+    command: &[&str],
+    #[values(Signal::INT, Signal::TERM)] signal: Signal,
+) -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let docker = UnixListener::bind(project.docker())?;
+    let engine = project.engine(command).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (_asking, _) = docker.accept()?;
+    send(&engine, signal)?;
+    let answer = Answer::from(engine.wait_with_output()?);
+    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?} at {signal:?}: {}", answer.stderr);
+    Ok(())
+}
+
+#[rstest]
+fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"])] command: &[&str]) -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let _docker = UnixListener::bind(project.docker())?;
+    let answer = Answer::of(project.engine(&["--timeout", "2s"]).args(command))?;
+    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?}: {}", answer.stderr);
+    Ok(())
+}
+
+#[rstest]
+fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
+    let source = format!(r#"import {{ spawnSync }} from "node:child_process"; spawnSync("sh", ["-c", "{}"]); export default {{ schema: "<version>", backend: "tools" }};"#, Lifeline::HOLDING);
+    let project = Project::new(&[("backend.ts", &source)])?;
+    let scratch = tempfile::TempDir::new()?;
+    let lifeline = Lifeline::new(project.folder.path())?;
+    let engine = project.engine(&["config"]).env("TMPDIR", scratch.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let holders = lifeline.held()?;
+    send(&engine, signal)?;
+    let answer = Answer::from(engine.wait_with_output()?);
+    released(holders)?;
+    let left = fs_err::read_dir(scratch.path())?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((answer.status, answer.stdout.as_str(), left.len()), (Some(75), "", 0), "{signal:?}: {}, left {left:?}", answer.stderr);
+    Ok(())
+}
+
+#[rstest]
+#[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
+fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> io::Result<()> {
+    let project = Project::declaring(definition)?;
+    project.claim(environment)?;
+    let refused = Answer::of(&mut project.engine(claiming))?;
+    let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).unwrap_or_default().split_whitespace().collect::<Vec<_>>();
+    assert_eq!((refused.status, next.is_empty()), (Some(75), false), "{}", refused.stderr);
+    let advised = Answer::of(&mut project.engine(&next))?;
+    let again = Answer::of(&mut project.engine(claiming))?;
+    assert_ne!(again.status, Some(75), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
+    Ok(())
+}
