@@ -74,7 +74,11 @@ impl ZoneClient {
     pub async fn progress(&self, operations: &[Operation]) -> Result<Progress, DnsError> {
         let standing = join_all(operations.iter().map(async |operation| self.managed()?.status(operation).await.map_err(|source| DnsError::from(source.unconfirmed())))).await;
         let standing = standing.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(standing.into_iter().filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired)).min_by_key(Progress::is_pending).unwrap_or(Progress::Finished))
+        Ok(standing
+            .into_iter()
+            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired))
+            .min_by_key(|progress| matches!(progress, Progress::Pending { .. }))
+            .unwrap_or(Progress::Finished))
     }
 
     pub async fn confirm(&self, publication: &Publication, operations: &[Operation], within: Duration) -> Result<Publication, DnsError> {

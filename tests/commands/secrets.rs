@@ -1,12 +1,10 @@
 use core::error::Error;
 use core::iter;
 use core::net::SocketAddr;
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::io;
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
-use std::thread;
+use std::{env, io, thread};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -153,7 +151,11 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
     let account = json!({ "type": "service_account", "project_id": "trial", "client_email": "trial@example.com", "private_key_id": "trial", "private_key": format!("{MARK}google") });
     let documents = [("DOCKER_AUTH_CONFIG", json!({ "auths": { peer.to_string(): { "auth": login() } } })), ("GOOGLE_SERVICE_ACCOUNT_JSON", account)];
     let documents = documents.map(|(name, document)| (name, document.to_string()));
-    plain.into_iter().chain(secrets).chain(documents).chain([("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{peer}")), ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())])
+    plain.into_iter().chain(secrets).chain(documents).chain([
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{peer}")),
+        ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")),
+        ("ZIRBANA_ROOT_KEY", root_key().to_owned()),
+    ])
 }
 
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
@@ -169,24 +171,25 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::files_of_this_computer(false)]
-#[case::shared_store(true)]
-fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+#[case::text(false, None)]
+#[case::json(false, Some("--json"))]
+#[case::shared_store(true, None)]
+fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool, #[case] form: Option<&str>) -> Result<(), Box<dyn Error>> {
     let peer = answering("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
-    let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
-    let asked = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
+    let is_offered = |name: &str| form.is_none() || !["config", "connect", "exec", "logs"].contains(&name);
+    let asked = REQUESTS.into_iter().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
             project.record("production", recorded)?;
             project.record(LOCAL, recorded)?;
         }
-        let written = NamedTempFile::new()?;
-        let output = written.reopen()?;
+        let streams = [NamedTempFile::new()?, NamedTempFile::new()?];
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
-        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).stdout(output.try_clone()?).stderr(output);
-        Ok::<_, Box<dyn Error>>(((name, project, written), Command::from(command)))
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer));
+        command.stdout(streams[0].reopen()?).stderr(streams[1].reopen()?);
+        Ok::<_, Box<dyn Error>>(((name, project, streams), Command::from(command)))
     });
     let (asked, commands): (Vec<_>, Vec<_>) = asked.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let mut statuses = Vec::new();
@@ -197,26 +200,31 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         Ok(())
     })?;
     let stated = marked(document.to_string().as_bytes());
-    let mut leaks = BTreeMap::new();
-    for ((name, project, written), ended) in iter::zip(asked, statuses) {
-        assert_ne!(ended.code(), Some(64), "`{name}` was asked as nobody can ask it: {}", fs_err::read_to_string(written.path())?);
-        let shown = match name {
+    let (mut leaks, mut unfinished) = (Vec::new(), Vec::new());
+    for ((name, project, streams), ended) in iter::zip(asked, statuses) {
+        let [stdout, stderr] = streams.each_ref().map(|stream| fs_err::read(stream.path()));
+        let (stdout, stderr) = (stdout?, stderr?);
+        let requested = match name {
             "config" => stated.clone(),
             "exec" => BTreeSet::from(["stripe".to_owned()]),
             _ => BTreeSet::new(),
         };
-        let printed = marked(&fs_err::read(written.path())?).symmetric_difference(&shown).cloned().collect::<BTreeSet<_>>();
+        let is_whole = if requested.is_empty() { ended.code().is_some_and(|code| code != 64) } else { ended.success() };
+        if !is_whole || !marked(&stdout).is_superset(&requested) {
+            unfinished.push((name, ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
+        }
         let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let path = entry?.into_path();
             let is_private = fs_err::metadata(&path)?.permissions().mode() % 0o100 == 0;
             let is_kept = (is_private && path.starts_with(&project.home)) || ["backend.ts", "readers.txt"].iter().any(|file| path.ends_with(file));
-            Ok::<_, Box<dyn Error>>((path.clone(), if is_kept { BTreeSet::new() } else { marked(&fs_err::read(&path)?) }))
+            Ok::<_, Box<dyn Error>>((path.display().to_string(), if is_kept { BTreeSet::new() } else { marked(&fs_err::read(&path)?) }))
         });
-        let exposed = files.collect::<Result<BTreeMap<_, _>, _>>()?.into_values().flatten();
-        leaks.entry(name).or_insert_with(BTreeSet::new).extend(printed.into_iter().chain(exposed));
+        let printed = [("standard output".to_owned(), &marked(&stdout) - &requested), ("standard error".to_owned(), marked(&stderr))];
+        let places = printed.into_iter().chain(files.collect::<Result<Vec<_>, _>>()?);
+        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{name}` let `{secret}` out in {place}")));
     }
-    leaks.retain(|_, places| !places.is_empty());
-    assert_eq!(leaks, BTreeMap::new(), "each request with the places whose secret it printed or saved");
+    assert_eq!(leaks, Vec::<String>::new(), "secrets that left the engine");
+    assert_eq!(unfinished, [], "requests that did not end, or did not show the secret they are asked for, with their status and the end of both streams");
     Ok(())
 }
 

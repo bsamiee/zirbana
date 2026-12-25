@@ -197,7 +197,7 @@ async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &s
     let FixtureDatabase { extensions, settings, schema, reserved_connections, temp_file_percent, .. } = *declared;
     let (roles, owner) = (RoleNames::derived(name), draw());
     let credentials = iter::zip([&roles.writer, &roles.reader, &roles.owner], [writer, reader, &owner]).map(|(role, password)| (role.clone(), password)).collect();
-    let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema, replicas: 1, reserved_connections, temp_file_percent, .. };
+    let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema: schema.map(Into::into), replicas: 1, reserved_connections, temp_file_percent, .. };
     let spec = ServerSpec { databases: &[database], logins: &[], recorded: const { &BTreeMap::new() } };
     server.reconcile(&spec, &credentials).await.map(drop)
 }

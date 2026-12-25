@@ -16,7 +16,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_costs::prices::{Measure, Period, Price};
+use zirbana_costs::prices::{self, Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -172,7 +172,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
 }
 
 fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
-    let price = prices.iter().filter(|price| price.measure == Measure::Item).exactly_one().ok()?;
+    let price = prices.iter().filter(|price| price.measure == Measure::Item && price.charge != prices::Charge::Cap).exactly_one().ok()?;
     let per = match (price.period, price.count) {
         (Period::Once, _) => None,
         (period, 1) => Some(period.to_string()),

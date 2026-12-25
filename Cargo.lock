@@ -9381,6 +9381,7 @@ dependencies = [
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-filesystem",
+ "zirbana-jobs",
  "zirbana-registry",
 ]
 
@@ -9538,7 +9539,6 @@ dependencies = [
  "gix-validate",
  "heck",
  "hex",
- "hmac-sha256",
  "http",
  "ipnet",
  "itertools 0.16.0",
@@ -9554,6 +9554,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sha2",
  "strum 0.28.0",
  "thiserror 2.0.24",
  "url",
@@ -9757,7 +9758,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bollard",
- "bollard-stubs",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
@@ -9770,7 +9770,6 @@ dependencies = [
  "idna_adapter",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "microlp",
  "nonempty-collections",
  "object_store",
  "oci-spec",
@@ -9834,6 +9833,7 @@ dependencies = [
  "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-state",
+ "zirbana-state-tests",
  "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-valkey",
@@ -9990,7 +9990,6 @@ dependencies = [
  "futures",
  "heck",
  "hex",
- "hmac-sha256",
  "http",
  "ipnet",
  "itertools 0.16.0",
@@ -10016,6 +10015,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sha2",
  "shlex",
  "sqlx",
  "strum 0.28.0",
@@ -10252,6 +10252,7 @@ dependencies = [
  "opentelemetry_sdk",
  "proptest",
  "rstest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10326,7 +10327,6 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
- "hmac-sha256",
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10343,6 +10343,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sha2",
  "shlex",
  "strum 0.28.0",
  "sysctl",
@@ -10367,7 +10368,6 @@ dependencies = [
  "aws-sdk-rds",
  "aws-sdk-secretsmanager",
  "aws-smithy-types-convert",
- "axum",
  "azure_core",
  "base64 0.23.1",
  "bytesize",
@@ -10385,10 +10385,11 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-costs",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10425,7 +10426,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "tokio",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
@@ -10510,6 +10510,7 @@ dependencies = [
  "serde",
  "strum 0.28.0",
  "thiserror 2.0.24",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
  "validated",
@@ -10615,6 +10616,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-provisioning-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "derive_more",
+ "futures",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "proptest",
+ "rstest",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-faults",
+ "zirbana-provisioning",
+ "zirbana-state",
+ "zirbana-state-tests",
+]
+
+[[package]]
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
@@ -10663,7 +10690,6 @@ dependencies = [
  "async-trait",
  "backon",
  "hex",
- "hmac-sha256",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
@@ -10674,6 +10700,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "thiserror 2.0.24",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
@@ -10703,7 +10730,6 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
- "hmac-sha256",
  "http",
  "http-body-util",
  "hyper",
@@ -10720,6 +10746,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2",
  "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
@@ -10789,7 +10816,6 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
  "http",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10801,15 +10827,34 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "sha2",
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
  "walkdir 3.1.1",
  "zirbana-filesystem",
+]
+
+[[package]]
+name = "zirbana-state-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "derive_more",
+ "futures",
+ "jiff 1.1.1",
+ "object_store",
+ "proptest",
+ "rstest",
+ "secrecy",
+ "tempfile",
+ "tokio",
+ "zirbana-faults",
+ "zirbana-state",
 ]
 
 [[package]]
@@ -10887,7 +10932,6 @@ name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
  "bollard",
- "bytesize",
  "derive_more",
  "futures",
  "hex",
@@ -10920,16 +10964,20 @@ dependencies = [
  "google-cloud-compute-v1",
  "ipnet",
  "itertools 0.16.0",
+ "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
  "serde_with",
  "strum 0.28.0",
  "tokio",
+ "tokio-util",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
  "zirbana-docker-tests",
+ "zirbana-faults",
+ "zirbana-provisioning",
 ]
 
 [[package]]

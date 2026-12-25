@@ -1,11 +1,11 @@
-import { fixtures, type RelationalDatabase } from '#/database';
-import type { Request } from '#/definition';
-import { Engine } from '#/engine';
-import { exchange } from '#/exchange';
+import { fixtures, type RelationalDatabase } from '#database';
+import type { Request } from '#definition';
+import { Engine } from '#engine';
+import { exchange } from '#exchange';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export type { RelationalDatabase } from '#/database';
+export type { RelationalDatabase } from '#database';
 
 export type DatabaseRequest = Extract<Request, { readonly postgres: unknown }>;
 
@@ -51,6 +51,7 @@ const attach = (engine: Engine) => {
         const refer = waiting.size > 0 ? process.ref : process.unref;
         for (const handle of [child, child.stdout]) refer(handle);
     };
+    attend();
     let asked = 0;
     const answer = async (): Promise<never> => {
         for await (const reply of messages) {
@@ -68,9 +69,9 @@ const attach = (engine: Engine) => {
     return async (method: 'fixture' | 'release', params: object): Promise<unknown> => {
         const { promise, resolve } = Promise.withResolvers<Reply>();
         const id = ++asked;
+        send({ jsonrpc: '2.0', id, method, params });
         waiting.set(id, resolve);
         attend();
-        send({ jsonrpc: '2.0', id, method, params });
         const reply = await Promise.race([promise, ended]);
         if ('error' in reply) throw new FixtureError(reply.error);
         return reply.result;

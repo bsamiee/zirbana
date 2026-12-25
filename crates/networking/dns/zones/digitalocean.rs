@@ -73,7 +73,7 @@ impl Kind<Team> for Zone {
 
     async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
-    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { team.post::<Self>(&["domains"], json!({ "name": bare_name(PROVIDER, domain)? })).await }
+    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { team.post(&["domains"], json!({ "name": bare_name(PROVIDER, domain)? })).await }
 
     async fn check_removal(team: &Team, found: &Observation<Self>) -> Result<(), ProviderError> { unused(team, found).await }
 }

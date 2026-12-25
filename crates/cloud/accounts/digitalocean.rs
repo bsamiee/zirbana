@@ -40,10 +40,12 @@ impl Client {
     where
         Item: DeserializeOwned + Send + 'static,
     {
-        let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
-        let first = self.request(Method::GET, path).and_then(|request| request.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request")));
+        let first = self.url(path).map(|mut url| {
+            url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
+            url
+        });
         stream::iter([first])
-            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
+            .map_ok(|first| self.follow(first, |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
             .try_flatten()
             .map_ok(|page| stream::iter(page.item.into_iter().flatten().map(Ok)))
             .try_flatten()
@@ -65,19 +67,6 @@ impl Client {
         match ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect::<Vec<_>>().as_slice() {
             [] => Ok(()),
             resources => self.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": resources }))).await,
-        }
-    }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
-        match self.find::<Answer<Action>>(["actions", &id.to_string()]).await?.map(|found| found.item) {
-            None => Ok(Progress::Expired),
-            Some(action) if action.id != id => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", action.id))),
-            Some(action) => match action.status.as_deref() {
-                Some("in-progress") => Ok(Progress::Pending { after: None }),
-                Some("completed") => Ok(Progress::Finished),
-                status => Ok(Progress::Failed { reason: format!("action {id} is {}", status.unwrap_or("without a status")) }),
-            },
         }
     }
 }
@@ -142,10 +131,14 @@ impl Team {
     #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
-    pub async fn post<T: Kind<Self, Native = Value>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
-        let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
-        let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
+    pub async fn post(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &stated(body)).await?;
+        let id = ["id", "ip", "name"].into_iter().find_map(|field| match item.get(field)? {
+            Value::String(id) => Some(id.clone()),
+            Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        });
+        Ok(Submission { id, operation: links.actions.into_iter().next().map(Operation::from) })
     }
 
     pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
@@ -161,7 +154,17 @@ impl Scope for Team {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
+        let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
+        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", found.item.id)))?;
+        match found.item.status.as_deref() {
+            Some("in-progress") => Ok(Progress::Pending { after: None }),
+            Some("completed") => Ok(Progress::Finished),
+            Some("errored") => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
+            status => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("the status of {id} is {status:?}"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

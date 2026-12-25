@@ -36,6 +36,14 @@ async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Resu
 }
 ```
 
+Jobs run at least once. Write each handler so that it can run again for the same job, because an attempt can take effect and end before that is recorded.
+
+- Causes are a retry, a timeout, a worker or machine that dies, an outage in which another worker took the job, and a restored database
+- Upgrading the schema repeats the jobs that workers of the former version are running, once for each of their slots at most
+- `complete_in_transaction` and `step_in_transaction` commit your rows in the same database with the record, so those are written once
+- Recorded steps are read back on a later attempt. Steps that ended before their result was recorded run again
+- `idempotency_key` gives an outside service the same key on every attempt
+
 Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends streams, removes finished work past its retention and stops when its pool closes. The program runs nothing else.
 
 ## [01]-[QUEUES_AND_WORKERS]
@@ -188,7 +196,7 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 
 | [INDEX] | [LINE]                                                               | [FROM] | [EFFECT]                                                |
 | :-----: | :------------------------------------------------------------------- | :----- | :------------------------------------------------------ |
-|  [01]   | `{"source":{"url":…,"pool_url":…,"name":…},"slots":8,"worker":{…}}`  | Client | Opens the worker with `WorkerConfig` under `worker`     |
+|  [01]   | `{"protocol":…,"source":{"url":…,"name":…},"slots":8,"worker":{…}}`  | Client | Opens the worker with `WorkerConfig` under `worker`     |
 |  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}` | Worker | Starts a handler                                        |
 |  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`    | Worker | Cancels that handler, for `timeout`, `shutdown`, `lost` |
 |  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Settles the delivery, cancelled ones included           |
@@ -201,6 +209,8 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 |  [11]   | `"shutdown"`                                                         | Client | Stops leasing and starts the grace period               |
 |  [12]   | `"shutdown"`                                                         | Worker | Ends the exchange                                       |
 
+- `protocol` is the fingerprint of all these lines. `bindings::protocol` returns it, and `cargo xtask generate` writes it into each SDK
+- Clients with another fingerprint are refused before the worker connects. The reason names both and the path of the engine
 - Match every line to a handler by `delivery`. Lines of different deliveries mix in any order. A line for a delivery that has ended is ignored
 - Send as `outcome` `"completed"`, `{"retry":{"delay":…,"reason":…}}` or `{"failed":{"reason":…}}`. Dead letters keep the reason
 - `recorded` without `result` lets a step run its effect
