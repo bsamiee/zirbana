@@ -84,7 +84,7 @@ No second copy runs beside the old one, so a service is away until its new proce
 
 When `systemctl edit`, `systemctl mask` or a package put another file over a unit, that service is left as it is. `apply` changes the others and returns `ServiceError::Overridden` with the paths, at each run until that file is gone.
 
-`apply` does what the plan says. Of the host it looks again for such files alone. If time passed since `observe`, observe and plan again.
+`apply` does what the plan says. It looks at the host again for such files alone. If time passed since `observe`, observe and plan again.
 
 ## [03]-[FAILURE_AND_INTERRUPTION]
 
@@ -146,7 +146,7 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Missed calendar times are made up by one run: under systemd at the next boot, under launchd after sleep alone
 - Times that come during a run start no second one. Runs have no time limit
 - `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
-- launchd knows whole minutes, and patterns it cannot follow exactly are refused, such as every day of February. So are more than 1,000 calendar entries for one service
+- launchd knows whole minutes. Patterns it cannot follow exactly are refused, such as every day of February, and so are more than 1,000 entries
 
 ## [07]-[CONTROL_AND_LOGS]
 
