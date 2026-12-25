@@ -186,6 +186,7 @@ Mount the folder of `directory` at `routes`, here `/srv/traefik` at `/routes`, a
 - Write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename. Deleting an absent file succeeds
 - `get` asks from inside the network of the proxy, as its administration listens on `127.0.0.1` there and has no password
 - `peers` returns every TCP connection of the proxy that stands or is being opened. An address you leave out counts as drained
+- Each answer has 30 seconds, however short your wait is, so a wait can end that much later. The library asks again after a lost answer while time is left
 
 ## [06]-[CERTIFICATES]
 

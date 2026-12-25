@@ -15,6 +15,10 @@ use super::runtime::{Fault, LoadedConfiguration, document, marked};
 use super::{Administration, FILE_PROVIDER, Routes};
 use crate::routes::RouteError;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[async_trait]
@@ -172,11 +176,10 @@ impl<H: Host> Proxy<H> {
 
 pub(super) async fn until<T, E: From<RouteError>>(within: Duration, look: impl AsyncFn() -> Result<T, E>, is_settled: impl Fn(&T) -> bool) -> Result<T, E> {
     let started = Instant::now();
-    let answers_within = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
     let longest = (within / 100).clamp(Duration::from_secs(1), Duration::from_secs(5));
     let mut waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(longest).without_max_times().build();
     loop {
-        let last = timeout(answers_within, look()).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: answers_within }.into()));
+        let last = timeout(ANSWERS_WITHIN, look()).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: ANSWERS_WITHIN }.into()));
         let left = within.saturating_sub(started.elapsed());
         if left.is_zero() || last.as_ref().is_ok_and(&is_settled) {
             return last;
