@@ -55,7 +55,7 @@ impl<C> Lease<C> {
 
 pub(super) struct SharedLeases<C> {
     pub(super) connections: usize,
-    pub(super) draining: bool,
+    draining: bool,
     grace: Duration,
     leases: BTreeMap<LeaseKey, Lease<C>>,
 }
@@ -157,6 +157,19 @@ impl<C: Error> SharedLeases<C> {
     }
 
     pub(super) fn is_unused(&self) -> bool { self.connections == 0 && self.leases.values().all(|lease| !matches!(lease, Lease::Unused(_)) && lease.due().is_none()) }
+
+    pub(super) fn drain(&mut self, cleans: bool) {
+        let now = Instant::now();
+        self.draining = true;
+        self.leases.values_mut().filter(|_| cleans).for_each(|lease| {
+            let due = lease.due().map_or(now, |due| due.min(now));
+            match lease {
+                Lease::Used(held) => *held = Use { grace: Some(due), ..Use::default() },
+                Lease::Failed { attempts, .. } => *lease = Lease::Unused(Cleanup { queued: Some(now), attempts: *attempts, ..Cleanup::default() }),
+                Lease::Unused(_) => (),
+            }
+        });
+    }
 
     pub(super) fn finish(&mut self) -> (BTreeMap<LeaseKey, C>, BTreeMap<LeaseKey, LeaseState>) {
         let remaining = self.snapshot();

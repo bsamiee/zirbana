@@ -45,7 +45,8 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
         removed => removed,
     };
     let policy = Policy { grace: Duration::from_secs(10), idle: Some(Duration::from_mins(1)), .. };
-    listener.serve(policy, clean, pending()).await;
+    let (outcome, _claim) = listener.serve(policy, clean, pending()).await;
+    outcome.stop?;
     Ok(())
 }
 ```
@@ -92,7 +93,7 @@ A key that failed does not keep an idle server alive. When the server ends, `Out
 | [INDEX] | [SERVER_ENDS]                   | [LEASES]                                              |
 | :-----: | :------------------------------ | :---------------------------------------------------- |
 |  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup               |
-|  [02]   | Its `shutdown` future completes | Due cleanups run. The rest is in `Outcome::remaining` |
+|  [02]   | Its `shutdown` future completes | Due cleanups run, and all others with `clean_on_shutdown`. `Outcome::remaining` has the rest |
 |  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                     |
 
 After a kill, `Client::closed` returns to each holder. The next caller starts a new server, which knows none of the earlier leases. Remove what is left between `Endpoint::claim` and `report_ready`: no other server of the endpoint runs then, and no caller has a lease. The same work belongs after `serve` while you keep the returned `Claim`, which holds back the next server. When resources must not wait for a next caller, give them a second owner that outlives the server.

@@ -39,6 +39,8 @@ pub struct Policy {
     pub max_pending: NonZero<usize> = protocol::PENDING,
     pub connection_timeout: Option<Duration> = None,
     pub write_timeout: Option<Duration> = None,
+    pub shutdown_drain: Option<Duration> = None,
+    pub clean_on_shutdown: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +52,7 @@ pub enum Stop {
 
 #[derive(Debug)]
 pub struct Outcome<C> {
-    pub stop: Stop,
+    pub stop: Result<Stop, LeaseError>,
     pub failed_cleanups: BTreeMap<LeaseKey, C>,
     pub remaining: BTreeMap<LeaseKey, LeaseState>,
 }
@@ -126,9 +128,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
             }
         }
     };
-    leases.lock().draining = true;
+    leases.lock().drain(policy.clean_on_shutdown);
     changed.notify_one();
-    cleanups.for_each(ready).await;
+    let limit = policy.shutdown_drain.unwrap_or(Duration::MAX);
+    let drained = timeout(limit, cleanups.for_each(ready)).await.map_err(|_| LeaseError::Timeout { operation: "cleanup before shutdown", limit });
     let (failed_cleanups, remaining) = leases.lock().finish();
-    Outcome { stop, failed_cleanups, remaining }
+    Outcome { stop: drained.map(|()| stop), failed_cleanups, remaining }
 }
