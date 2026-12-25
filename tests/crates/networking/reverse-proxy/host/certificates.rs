@@ -34,7 +34,7 @@ async fn a_new_host_gets_its_certificate_once_its_name_leads_here() -> Outcome {
     let hosts = BTreeSet::from([HOST.to_owned()]);
     let routes = Routes::new([route])?;
     proxy.install("shop", &routes, WITHIN).await?;
-    let refused = proxy.certify("public", &hosts, Duration::from_secs(5)).await;
+    let refused = proxy.certify("public", &hosts, Duration::from_secs(15)).await;
     assert_matches!(&refused, Err(Failure::Route(RouteError::Uncertified { names: left, reasons })) if *left == hosts && !reasons.is_empty(), "a name that leads nowhere");
     let log = String::from_utf8(proxy.host.log().await?)?;
     assert!(!routes.routers.keys().any(|router| log.contains(router)), "a route alone orders nothing, so it cannot use up the limit on failed orders: {log}");

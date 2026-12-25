@@ -39,9 +39,7 @@ pub(super) enum Fault {
 
 pub(super) fn document(file: &str) -> String { format!("{file}.toml") }
 
-fn revision(routes: &Routes) -> Result<Option<String>, RouteError> {
-    (*routes != Routes::default()).then(|| Ok(hex::encode(Sha256::digest(&routes.render()?)))).transpose()
-}
+fn revision(routes: &Routes) -> Result<Option<String>, RouteError> { (*routes != Routes::default()).then(|| Ok(hex::encode(Sha256::digest(&routes.render()?)))).transpose() }
 
 pub(super) fn marked(file: &str, routes: &Routes) -> Result<Option<Vec<u8>>, RouteError> {
     let contents = revision(routes)?.map(|url| {
