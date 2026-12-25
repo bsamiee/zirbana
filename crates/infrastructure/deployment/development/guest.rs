@@ -22,7 +22,7 @@ use zirbana_docker::containers::names;
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host, Label};
 use zirbana_filesystem::locks::{Access, Lock};
-use zirbana_lima::configuration::{DEBIAN_13, DEFAULT_CPUS, DEFAULT_MEMORY, Provision, SocketForward};
+use zirbana_lima::configuration::{DEFAULT_CPUS, DEFAULT_MEMORY, Image, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
@@ -177,7 +177,7 @@ pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
 pub fn configuration(settings: &zirbana::local::Docker) -> Configuration {
     let zirbana::local::Docker { cpus, memory, start: _ } = *settings;
     Configuration {
-        images: DEBIAN_13.to_vec(),
+        images: Image::debian_13(),
         cpus,
         memory: memory.map(|Size(bytes)| bytes),
         disk: None,
@@ -240,14 +240,11 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
 async fn missing(settings: &zirbana::local::Docker, client: &crate::host::Host) -> Result<Needed, DeploymentError> {
     let home = EngineHome::User(&client.home);
     let lima = lima(client).await?;
-    lima.require_socket_room(LIMA_INSTANCE)?;
-    let reading = async || match lima.instance(LIMA_INSTANCE).await? {
-        None => Ok(Change::Create),
-        Some(held) => provisioned(settings, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held)),
-    };
-    let change = match reading.retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
+    let change = match (|| lima.instance(LIMA_INSTANCE)).retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
         Err(LimaError::NotInstalled { .. }) => None,
-        found => Some(found?).filter(|change| !matches!(change, Change::Unchanged)),
+        Ok(None) => Some(Change::Create),
+        Ok(held) => Some(provisioned(settings, held.as_ref()).await?.change(held.as_ref())).filter(|change| !matches!(change, Change::Unchanged)),
+        Err(unread) => return Err(unread.into()),
     };
     Ok(Needed { needs_tools: !fs_err::tokio::try_exists(home.path(Location::Limactl)).await?, change })
 }
@@ -310,15 +307,15 @@ pub(crate) async fn agent(document: &Document, client: &crate::host::Host, needs
 async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
     let canonical = fs_err::tokio::canonicalize(&services.home).await?;
     let (home, name) = (EngineHome::User(&canonical), service_name("lima"));
-    let folders = home.path(Location::Directory(Directory::Lima));
-    let lima = Lima::new(home.path(Location::Limactl), folders.clone(), OsStr::new(Manager::Launchd.default_path()))?;
+    let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(Manager::Launchd.default_path()))?;
+    let (command, lock) = (lima.command(&Lima::start_arguments(LIMA_INSTANCE)), home.path(Location::GuestLock));
+    let runner = command.as_std();
     let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
-    let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
     let agent = Service {
         id: ServiceId::new(name.clone(), Scope::User),
         program: "/usr/bin/lockf".to_owned(),
-        arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
-        environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
+        arguments: iter::chain([OsStr::new("-k"), lock.as_os_str(), runner.get_program()], runner.get_args()).map(text).collect::<Result<_, _>>()?,
+        environment: runner.get_envs().map(|(key, value)| Ok((text(key)?, text(value.unwrap_or_default())?))).collect::<Result<_, DeploymentError>>()?,
         restart: Restart::OnFailure,
         ..
     };
