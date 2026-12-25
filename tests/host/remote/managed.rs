@@ -27,21 +27,19 @@ const PASSWORD: &str = "managed-trial";
 
 #[derive(Debug, Default)]
 struct Digitalocean {
-    connection: Arc<OnceLock<(Value, String)>>,
+    reached: Arc<OnceLock<(u16, String)>>,
     pools: Mutex<BTreeMap<String, Value>>,
 }
 
 #[async_trait]
 impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let stated = serde_json::from_slice::<Value>(request.body()).unwrap_or_default();
-        let (Some((connection, authority)), mut pools) = (self.connection.get(), self.pools.lock()) else { return reply(StatusCode::SERVICE_UNAVAILABLE, "{}") };
-        let pooled = |name: &str, stated: &Value| {
-            let mut reached = connection.clone();
-            reached["database"] = stated["db"].clone();
-            json!({ "name": name, "mode": "transaction", "db": stated["db"], "user": stated["user"], "size": stated["size"], "connection": reached })
-        };
-        let cluster = json!({ "id": CLUSTER, "name": "ledgers", "engine": "pg", "version": "19", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": [], "connection": connection });
+        let stated = zirbana::decoding::read::<Value>(request.body()).unwrap_or_default();
+        let field = |name: &str| stated.get(name).cloned().unwrap_or_default();
+        let (Some((port, authority)), mut pools) = (self.reached.get(), self.pools.lock()) else { return reply(StatusCode::SERVICE_UNAVAILABLE, "{}") };
+        let connection = |database: &Value| json!({ "host": "127.0.0.1", "port": port, "user": "doadmin", "password": PASSWORD, "database": database, "ssl": true });
+        let pooled = |name: &str| json!({ "name": name, "mode": "transaction", "db": field("db"), "user": field("user"), "size": field("size"), "connection": connection(&field("db")) });
+        let cluster = json!({ "id": CLUSTER, "name": "ledgers", "engine": "pg", "version": "19", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": [], "connection": connection(&json!("defaultdb")) });
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
         let answer = match (request.method().as_str(), path.as_slice()) {
             ("GET", ["account"]) => Some(json!({ "account": { "team": { "uuid": "team" } } })),
@@ -51,10 +49,11 @@ impl Cloud for Digitalocean {
             ("GET", ["databases", CLUSTER, "pools"]) => Some(json!({ "pools": pools.values().collect::<Vec<_>>() })),
             ("GET", ["databases", CLUSTER, "pools", name]) => pools.get(*name).map(|pool| json!({ "pool": pool })),
             ("POST", ["databases", CLUSTER, "pools"]) => {
-                let name = stated["name"].as_str().unwrap_or_default();
-                Some(json!({ "pool": pools.entry(name.to_owned()).insert_entry(pooled(name, &stated)).get() }))
+                let named = field("name");
+                let name = named.as_str().unwrap_or_default();
+                Some(json!({ "pool": pools.entry(name.to_owned()).insert_entry(pooled(name)).get() }))
             }
-            ("PUT", ["databases", CLUSTER, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name, &stated)).get() })),
+            ("PUT", ["databases", CLUSTER, "pools", name]) => Some(json!({ "pool": pools.entry((*name).to_owned()).insert_entry(pooled(name)).get() })),
             ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
@@ -64,7 +63,7 @@ impl Cloud for Digitalocean {
     fn is_near(&self) -> bool { false }
 }
 
-async fn served_over_tls(own: &Own) -> Result<(Value, String), Box<dyn Error>> {
+async fn served_over_tls(own: &Own) -> Result<(u16, String), Box<dyn Error>> {
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["127.0.0.1".to_owned()])?;
     let [port, _] = own.ports;
     let mut administrator = own.login(port, "postgres").await?;
@@ -82,7 +81,7 @@ async fn served_over_tls(own: &Own) -> Result<(Value, String), Box<dyn Error>> {
     ] {
         sqlx::raw_sql(statement).execute(&mut administrator).await?;
     }
-    Ok((json!({ "host": "127.0.0.1", "port": port, "user": "doadmin", "password": PASSWORD, "database": "defaultdb", "ssl": true }), cert.pem()))
+    Ok((port, cert.pem()))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -90,10 +89,10 @@ async fn served_over_tls(own: &Own) -> Result<(Value, String), Box<dyn Error>> {
 #[test]
 fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_read() -> Outcome {
     let cloud = Digitalocean::default();
-    let connection = Arc::clone(&cloud.connection);
+    let reached = Arc::clone(&cloud.reached);
     online(cloud, async move |_| {
         let own = Own::start("host-managed", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
-        connection.set(served_over_tls(&own).await?).map_err(|_| "the cluster is stated twice")?;
+        reached.set(served_over_tls(&own).await?).map_err(|_| "the cluster is stated twice")?;
         let [port, _] = own.ports;
         for statement in ["SET ROLE doadmin; CREATE ROLE ledger LOGIN", "CREATE DATABASE ledger", "REVOKE CONNECT ON DATABASE ledger FROM PUBLIC"] {
             sqlx::raw_sql(statement).execute(&mut own.login(port, "postgres").await?).await?;
