@@ -268,7 +268,8 @@ impl<'run> Starting<'run> {
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
             let image = image((docker, daemon), host, (&self.project, app), capture, *bound).await?;
-            Ok(Acquired { source: source.unwrap_or_else(|| image.reference.digest.clone()), image })
+            let source = source.unwrap_or_else(|| image.reference.digest.clone());
+            Ok(Acquired { image, source })
         };
         let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
         let (acquired, ()) = both(acquired, settled)?;

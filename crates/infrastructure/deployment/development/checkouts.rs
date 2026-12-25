@@ -159,7 +159,7 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
 pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
     let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
     let recorded = recorded.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
-    let reached = docker.map(async |docker| Ok::<_, DeploymentError>((docker, docker.api().info().await?.id)));
+    let reached = docker.map(async |engine| Ok::<_, DeploymentError>((engine, engine.api().info().await?.id)));
     let reached = OptionFuture::from(reached).await.transpose()?;
     let removing = stream::iter(recorded).map(async |records| match records.file_name().and_then(OsStr::to_str) {
         Some(unfinished) if unfinished.starts_with('.') => fs_err::tokio::remove_dir_all(&records).await.map(|()| None).map_err(DeploymentError::from),

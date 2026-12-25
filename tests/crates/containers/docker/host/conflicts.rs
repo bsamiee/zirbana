@@ -46,7 +46,7 @@ async fn what_a_session_of_the_same_project_holds_names_that_session() -> Outcom
         "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } },
         "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] }
     });
-    let web = |project: &Project| stated(echoing(project, "web"), &joining);
+    let web = |owned: &Project| stated(echoing(owned, "web"), &joining);
     engine.converge(&web(&project.clone().owned_by(owner.clone()))?).await.map_err(shown)?;
     for next in [project.clone(), project.clone().owned_by(Owner { engine: "1.5.0".to_owned(), ..owner.clone() })] {
         let refused = refusal(engine.converge(&web(&next)?).await)?;
