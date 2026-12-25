@@ -54,8 +54,8 @@ pub(crate) fn line(second: u64, text: &str) -> LogRecord {
 }
 
 pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
-    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}" };
-    metrics(described, series.reading(number(3), Instrument::Gauge).into_iter().collect())
+    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}", instrument: Instrument::Gauge };
+    metrics(described, zirbana_telemetry::metrics::metrics([series.point(number(3), [])]))
 }
 
 pub(crate) async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
