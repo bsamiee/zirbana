@@ -3,6 +3,7 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::types::{Filter, ResourceType, Tag, TagSpecification};
 use aws_types::SdkConfig;
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use uuid::Uuid;
 
@@ -23,12 +24,19 @@ impl Account {
     #[must_use]
     pub fn writer(&self, location: &Location) -> Client { Client::from_conf(Builder::from(&self.at(location)).retry_classifier(ThrottledAlone).build()) }
 
-    pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
-        let regional = move |region: String| {
+    pub fn regional<'scope, Row: Send + 'scope>(
+        &'scope self,
+        list: impl Fn(SdkConfig) -> BoxStream<'scope, Result<Row, ProviderError>> + Send + 'scope,
+    ) -> BoxStream<'scope, Result<(String, Row), ProviderError>> {
+        let within = move |region: String| {
             let rows = list(self.at(&Location { region: Some(region.clone()), zone: None })).map_err(ProviderError::unread(region.clone()));
-            rows.map_ok(move |found| Observation { location: Location { region: Some(region.clone()), ..found.location }, ..found })
+            rows.map_ok(move |row| (region.clone(), row))
         };
-        self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(regional).try_flatten_unordered(None).boxed()
+        self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(within).try_flatten_unordered(None).boxed()
+    }
+
+    pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
+        self.regional(list).map_ok(|(region, found)| Observation { location: Location { region: Some(region), ..found.location }, ..found }).boxed()
     }
 
     pub async fn tag<T: Sync>(&self, found: &Observation<T>, owner: Uuid) -> Result<(), ProviderError> {

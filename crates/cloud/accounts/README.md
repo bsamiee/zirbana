@@ -82,6 +82,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects
 - `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
 - `rest::Kind::delete` erases the object at `ENDPOINT`. Implement `Supplier` directly for a resource that is a part of another object
+- `aws::Account::regional` reads any rows from every region the account covers, each with its region
 - `aws::Account::writer` builds an EC2 client that repeats a write only when it was throttled or never connected. Send every change through it
 - `Subscription` accepts a name in place of an ID within its resource group
 - `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names

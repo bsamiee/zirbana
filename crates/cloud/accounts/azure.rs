@@ -37,7 +37,7 @@ mod subscription;
 
 pub use operations::is_pending;
 use resources::Page;
-pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, Revision, Sku, identified_url, resource_url};
+pub use resources::{COMPUTE_API, DISK_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, Revision, Sku, SystemData, identified_url, resource_url};
 pub use subscription::{ResourceType, Subscription, failure};
 
 // --- [VALUES] --------------------------------------------------------------------------

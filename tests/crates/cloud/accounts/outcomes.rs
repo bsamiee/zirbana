@@ -177,6 +177,30 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
     Ok(())
 }
 
+#[derive(Debug)]
+struct Office(Client);
+
+#[async_trait]
+impl Issuer for Office {
+    async fn issue(&self) -> Result<Grant, ProviderError> { Grant::new(Provider::Tailscale, "Bearer", &self.0.get::<String>(["token"], &[]).await?, None) }
+}
+
+#[rstest]
+#[case::gone("404 Not Found", None)]
+#[case::broken("501 Not Implemented", None)]
+#[case::refusing_the_login("401 Unauthorized", Some(401))]
+#[tokio::test(start_paused = true)]
+async fn a_token_endpoint_says_nothing_about_the_resource(#[case] reply: &str, #[case] status: Option<u16>) -> Result<(), Box<dyn Error>> {
+    let (office, issued) = serve(vec![answer(reply, "{}"), answer(reply, "{}")])?;
+    let (client, served) = serve(Vec::new())?;
+    let signed = client.issued(Arc::new(Office(office)));
+    let removed = signed.delete(["devices", "1"]).await.err().ok_or("the device counts as removed")?;
+    let found = signed.find::<Value>(["devices", "1"]).await.err().ok_or("the device counts as absent")?;
+    assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.rejected())), [(status, true); 2], "nothing was sent to the device");
+    assert_eq!((issued.join().map_err(|_| "the server stopped")??, served.join().map_err(|_| "the server stopped")??), (2, 0));
+    Ok(())
+}
+
 #[rstest]
 #[case::region_of_the_zone(Provider::Google, "europe-west1", true)]
 #[case::another_region(Provider::Google, "us-central1", false)]

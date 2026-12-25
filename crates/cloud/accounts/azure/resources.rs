@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use azure_core::http::Url;
 use itertools::{EitherOrBoth, Itertools};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -53,12 +54,21 @@ pub struct Resource<P> {
     pub zones: Option<Vec<String>>,
     pub managed_by: Option<String>,
     pub managed_by_extended: Option<Vec<String>>,
+    pub system_data: Option<SystemData>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
 
 impl<P> Resource<P> {
     pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemData {
+    pub created_at: Option<Timestamp>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
