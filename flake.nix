@@ -80,6 +80,113 @@
               };
             };
           };
+
+          # --- [SANDBOX]
+
+          devSandbox = {
+            drivers = isLinux;
+            programs = [
+              "oxlint"
+              "pytest"
+              "tsc"
+              pkgs.local.docker-client
+              pkgs.local.ruff
+              pkgs.local.ty
+            ];
+            definition = {
+              project.name = "zirbana";
+              sandbox = {
+                machine = "large";
+                environment = "rasm";
+              };
+              build.output_dirs = [
+                ".cache/.build"
+                "target"
+              ];
+              run = {
+                script = "flakenv exec --";
+                github_token = true;
+                env = {
+                  IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv";
+                  OTEL_EXPORTER_OTLP_TIMEOUT = "2000";
+                  OTEL_RESOURCE_ATTRIBUTES = "host.name=boat,boat.sandbox.name=$BOATPARTY_MEMBER";
+                  UV_LINK_MODE = "copy";
+                  UV_NO_CACHE = "1";
+                  pnpm_config_store_dir = "$HOME/.local/share/pnpm/store";
+                };
+              };
+              setup = [
+                {
+                  name = "images";
+                  check = ''find "$HOME/.local/images" -name '*.sqsh' 2>/dev/null | xargs -r -d '\n' -n1 basename -s .sqsh | xargs -r -d '\n' -n1 systemd-escape -u -p | xargs -r -d '\n' -n1 mountpoint -q'';
+                  run = ''
+                    set -eu
+                    attach() {
+                        target="$(systemd-escape -u -p "$(basename -s .sqsh "$1")")"
+                        lower="/run/images$target"
+                        upper="/var/tmp/images$target"
+                        sudo mkdir -p "$lower" "$upper/upper" "$upper/work"
+                        mkdir -p "$target" 2>/dev/null || sudo mkdir -p "$target"
+                        mountpoint -q "$lower" || sudo mount -t squashfs -o loop,ro "$1" "$lower"
+                        sudo chown --reference="$lower" "$upper/upper"
+                        sudo chmod --reference="$lower" "$upper/upper"
+                        mountpoint -q "$target" || sudo mount -t overlay overlay -o "lowerdir=$lower,upperdir=$upper/upper,workdir=$upper/work" "$target"
+                    }
+                    find "$HOME/.local/images" -name '*.sqsh' | while read -r image; do attach "$image"; done
+                  '';
+                }
+                {
+                  name = "docker";
+                  check = "docker info >/dev/null 2>&1";
+                  run = "timeout 180 sh -c 'until docker info >/dev/null 2>&1; do sleep 1; done'";
+                }
+              ];
+              ensure = [
+                {
+                  name = "snapshot-scope";
+                  check = ''test -f "$HOME/.boatignore" && printf "%s\n" $IMAGE_ROOTS | grep -v "^$HOME/" | xargs -r -I{} test -f {}/.boatignore'';
+                  run = ''
+                    set -eu
+                    {
+                        printf '%s\n' $IMAGE_ROOTS | grep "^$HOME/" | sed "s|^$HOME||; s|\$|/|"
+                        printf '/%s/.cache/.build/**/incremental/\n' "''${PWD#"$HOME"/}"
+                    } > "$HOME/.boatignore"
+                    printf '%s\n' $IMAGE_ROOTS | grep -v "^$HOME/" | while read -r root; do
+                        sudo install -d -o "$(id -u)" -g "$(id -g)" "$root"
+                        printf '%s\n' '*' '!.boatignore' > "$root/.boatignore"
+                    done
+                  '';
+                }
+                {
+                  name = "workspace";
+                  key_files = [
+                    "flake.lock"
+                    "pnpm-lock.yaml"
+                    "uv.lock"
+                  ];
+                  timeout_seconds = 3600;
+                  check = "test -x .venv/bin/python && test -e node_modules/zirbana/package.json && test -e node_modules/typescript/package.json";
+                  run = "flakenv exec -- dev-setup";
+                }
+              ];
+              base = {
+                max_age_hours = 24;
+                warm = ''
+                  set -eu
+                  flakenv exec -- cargo fetch --locked
+                  mkdir -p "$HOME/.local/images"
+                  pack() {
+                      image="$HOME/.local/images/$(systemd-escape -p "$1")"
+                      sudo mksquashfs "$1" "$image.new" -comp zstd -Xcompression-level 3 -b 1M -noappend -no-progress -quiet
+                      sudo chown "$(id -u):$(id -g)" "$image.new"
+                      mv "$image.new" "$image.sqsh"
+                      mountpoint -q "$1" || sudo find "$1" -mindepth 1 ! -name .boatignore -delete
+                  }
+                  for root in $IMAGE_ROOTS; do pack "$root"; done
+                '';
+              };
+            };
+          };
         };
     };
 }

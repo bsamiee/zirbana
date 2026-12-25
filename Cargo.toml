@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/faults", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -60,7 +60,7 @@ zirbana-ssh-tests = { path = "tests/crates/hosts/ssh" }
 # --- [ERRORS]
 
 sysexits = { version = "0.13.0", default-features = false, features = ["std"] }
-thiserror = { version = "2.0.21", default-features = false }
+thiserror = { version = "2.0.24", default-features = false }
 
 # --- [COMMAND_LINE]
 
@@ -319,8 +319,8 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 # --- [TESTING]
 
-insta = { version = "1.49.0", default-features = false, features = ["glob", "json"] }
-proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+insta = { version = "1.49.0", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
@@ -525,6 +525,9 @@ trim-paths = "all"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.hmac-sha256]
+opt-level = 3
 
 [profile.dev.package.zirbana-cli]
 incremental = true

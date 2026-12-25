@@ -1,0 +1,87 @@
+use core::error::Error;
+use core::num::NonZero;
+use std::io;
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, NetworkingConfig, PortBinding};
+use nonempty_collections::NonEmptyArrayExt;
+use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use tokio::net::UnixStream;
+use zirbana::app::process::Ready;
+use zirbana_deployment::host::Engine;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::ownership::{NAMESPACE, session};
+use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::ports::published;
+use zirbana_docker::{ContainerSpec, Project};
+use zirbana_leases::endpoint::Endpoint;
+use zirbana_leases::{Client, LeaseKey};
+use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::postgres::PORT;
+use zirbana_registry::PinnedImage;
+
+use super::endpoint::local_docker;
+use super::{ENGINE, leases, unique};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const PASSWORD: &str = "zirbana-trial";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct Shared {
+    pub(crate) port: NonZero<u16>,
+    _held: Client<UnixStream>,
+}
+
+impl Shared {
+    async fn start(name: &str, image: PinnedImage, port: NonZero<u16>, body: ContainerCreateBody, check: Check) -> Result<Self, Box<dyn Error>> {
+        let (docker, engine, key) = (local_docker().await?, Engine::read(ENGINE.into())?, LeaseKey::try_new(name)?);
+        let folder = PathBuf::from(format!("/tmp/zirbana-host-{}", rustix::process::getuid().as_raw()));
+        let (home, version) = (EngineHome::User(&folder), engine.version.as_str());
+        let endpoint =
+            Endpoint { socket: home.path(Location::Socket { version }), socket_lock: home.path(Location::SocketLock { version }), session_lock: home.path(Location::SessionLock { version }) };
+        let held = endpoint.hold_or_start(&key, Ready::within().into(), async |report| leases(&folder)?.stdout(report).stderr(Stdio::null()).spawn()).await?;
+
+        let project = Project::new(NAMESPACE, format!("host-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
+        let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
+        let host_config = Some(HostConfig { port_bindings: Some([(format!("{port}/tcp"), Some(vec![binding]))].into()), ..HostConfig::default() });
+        let networking_config = Some(NetworkingConfig { endpoints_config: Some([(project.network().name, EndpointSettings::default())].into()) });
+        let body = ContainerCreateBody { host_config, networking_config, ..body };
+        let spec = ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project, image, body, probe: Probe { check: Some(check), .. }, .. };
+        let starting = fs_err::File::create(folder.join(format!("{name}.lock")))?;
+        starting.lock()?;
+        let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
+        drop(starting);
+        let bound = published(docker.container(&id).await?.as_slice()).into_iter().next();
+        Ok(Self { port: bound.ok_or_else(|| io::Error::other(format!("Docker published no port of {}", spec.name)))?, _held: held })
+    }
+
+    pub(crate) fn login(&self, database: &str) -> PgConnectOptions {
+        PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(self.port.get()).username("postgres").password(PASSWORD).database(database).ssl_mode(PgSslMode::Disable)
+    }
+
+    pub(crate) async fn with_database<T, E: From<sqlx::Error>>(&self, purpose: &str, run: impl AsyncFnOnce(&str) -> Result<T, E>) -> Result<T, E> {
+        let name = unique(purpose).replace('-', "_");
+        let mut administrator = PgConnection::connect_with(&self.login("postgres")).await?;
+        sqlx::raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&mut administrator).await?;
+        let outcome = run(&name).await;
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))).execute(&mut administrator).await?;
+        outcome
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn postgres() -> Result<Shared, Box<dyn Error>> {
+    let image = ServiceEngine::Postgres.image();
+    let body = ContainerCreateBody {
+        cmd: Some(["postgres", "-c", "listen_addresses=*", "-c", "max_connections=1000", "-c", "fsync=off"].map(str::to_owned).into()),
+        env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
+        ..ContainerCreateBody::default()
+    };
+    let ready = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
+    Shared::start("postgres", PinnedImage::new(&image.reference, image.digest.clone(), None), PORT, body, Check::Command(ready)).await
+}
