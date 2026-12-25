@@ -112,9 +112,9 @@ pub(super) async fn serve<T>(
     let writer = SinkWriter::new(CopyToBytes::new(sink));
     let (_, health) = tonic_health::server::health_reporter();
     let routes = Routes::new(health).add_service(FileSyncServer::new(files)).add_service(AuthServer::new(served.clone())).add_service(SecretsServer::new(served));
-    let mut server = http2::Builder::new(TokioExecutor::new());
-    server.initial_connection_window_size(WINDOW);
-    let session = server.serve_connection(TokioIo::new(tokio::io::join(reader, writer)), TowerToHyperService::new(routes));
+    let mut http = http2::Builder::new(TokioExecutor::new());
+    http.initial_connection_window_size(WINDOW);
+    let session = http.serve_connection(TokioIo::new(tokio::io::join(reader, writer)), TowerToHyperService::new(routes));
     match future::select(pin!(solve), pin!(session)).await {
         future::Either::Left((result, _)) => result,
         future::Either::Right((ended, solving)) => {
