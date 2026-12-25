@@ -33,7 +33,6 @@ manager = [
     "dep:croner",
     "dep:fs-err",
     "dep:futures",
-    "dep:hmac-sha256",
     "dep:http",
     "dep:http-body-util",
     "dep:hyper",
@@ -44,6 +43,7 @@ manager = [
     "dep:rustix",
     "dep:serde_json",
     "dep:serde_with",
+    "dep:sha2",
     "dep:strum",
     "dep:thiserror",
     "dep:tokio",
@@ -53,7 +53,6 @@ manager = [
     "dep:zbus_systemd",
     "dep:zirbana-filesystem",
     "dep:zirbana-machine",
-    "dep:zirbana-ssh",
     "dep:zirbana-terminal",
 ]
 schema = ["dep:schemars"]
@@ -65,7 +64,6 @@ croner = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
-hmac-sha256 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["client", "http1"], optional = true }
@@ -75,29 +73,30 @@ jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
 plist = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"], optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"], optional = true }
 tokio-util = { workspace = true, features = ["io"], optional = true }
 validated = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 zbus_systemd = { workspace = true, features = ["systemd1"], optional = true }
 zirbana-filesystem = { workspace = true, optional = true }
 zirbana-machine = { workspace = true, optional = true }
-zirbana-ssh = { workspace = true, optional = true }
 zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]
 fs-err = { workspace = true, features = ["tokio"] }
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tempfile.workspace = true
 zirbana-faults.workspace = true
+zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true
 
 [lints]

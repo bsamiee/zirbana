@@ -185,7 +185,6 @@ pub enum DeploymentError {
 pub enum Recovery {
     Unlock,
     Replan,
-    ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
@@ -219,13 +218,12 @@ impl DeploymentError {
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
-                RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
                 RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
-                _ => None,
+                RemovalError::Refused(_) => None,
             },
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
-            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         }
     }
@@ -248,14 +246,8 @@ impl DeploymentError {
             Self::Postgres(error) => class::postgres(error),
             Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
-            Self::IncompleteBackup
-            | Self::PartialPlan(_)
-            | Self::Regroup
-            | Self::Reported(_)
-            | Self::Repository(_)
-            | Self::Session { .. }
-            | Self::Unreleased { .. }
-            | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Regroup | Self::Reported(_) | Self::Repository(_) | Self::Session { .. } | Self::Unreleased { .. } | Self::Unresolved(_) =>
+                FailureClass::Unavailable,
             _ => FailureClass::Refused,
         }
     }

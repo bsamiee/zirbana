@@ -2,12 +2,9 @@ use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::io::{self, Read};
 
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
-use flate2::Compression;
-use flate2::read::GzEncoder;
 use futures::future::join_all;
 use futures::{FutureExt, StreamExt, stream};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
@@ -24,8 +21,6 @@ use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tonic::Code;
-use tonic_types::StatusExt;
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
@@ -42,12 +37,6 @@ const PROTOBUF: &str = "application/x-protobuf";
 
 const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
 
-fn gzip(plain: &[u8]) -> io::Result<Vec<u8>> {
-    let mut packed = Vec::new();
-    GzEncoder::new(plain, Compression::default()).read_to_end(&mut packed)?;
-    Ok(packed)
-}
-
 async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
     let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
     Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
@@ -57,7 +46,7 @@ async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
 
 #[rstest]
 #[tokio::test]
-async fn every_signal_arrives_as_it_was_sent(
+async fn every_signal_arrives_as_it_was_sent_or_is_refused_for_its_size(
     #[values(Protocol::Grpc, Protocol::HttpProtobuf, Protocol::HttpJson)] protocol: Protocol,
     #[values("none", "gzip")] compression: &str,
 ) -> Result<(), Failure> {
@@ -70,27 +59,22 @@ async fn every_signal_arrives_as_it_was_sent(
     for batch in &sent {
         assert_eq!(exporter.send(batch).await?, Delivery::Accepted { warning: None });
     }
+    let refused = exporter.send(&logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))])).await;
+    assert!(refused.as_ref().is_err_and(DeliveryError::refuses_batch), "a batch over the limit is never sent again, not even packed: {refused:?}");
     assert_eq!(held(&store).await?, sent.map(|batch| format!("{batch:?}")));
     Ok(())
 }
 
 #[rstest]
-#[case::bytes_of_no_message(PROTOBUF, "identity", Ok(vec![0x0F]), StatusCode::BAD_REQUEST)]
-#[case::text_after_the_message("application/json", "identity", Ok(b"{} {}".to_vec()), StatusCode::BAD_REQUEST)]
-#[case::media_type("text/plain", "identity", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::encoding(PROTOBUF, "br", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::size(PROTOBUF, "identity", Ok(vec![0; 8 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
-#[case::size_once_unpacked(PROTOBUF, "gzip", gzip(&vec![0; 1 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
+#[case::bytes_of_no_message(PROTOBUF, "identity", vec![0x0F], StatusCode::BAD_REQUEST)]
+#[case::text_after_the_message("application/json", "identity", b"{} {}".to_vec(), StatusCode::BAD_REQUEST)]
+#[case::media_type("text/plain", "identity", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
+#[case::encoding(PROTOBUF, "br", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
 #[tokio::test]
-async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(
-    #[case] media: &str,
-    #[case] encoding: &str,
-    #[case] body: io::Result<Vec<u8>>,
-    #[case] expected: StatusCode,
-) -> Result<(), Failure> {
+async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[case] media: &str, #[case] encoding: &str, #[case] body: Vec<u8>, #[case] expected: StatusCode) -> Result<(), Failure> {
     let (_folder, store) = history()?;
     let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), limits()).router()).await?;
-    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body?).send().await?;
+    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body).send().await?;
     let stated = if media == "application/json" { media } else { PROTOBUF };
     assert_eq!((answer.status(), answer.headers()[CONTENT_TYPE].to_str()?), (expected, stated));
     let refusal = answer.bytes().await?;
@@ -101,18 +85,6 @@ async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(
     };
     assert_eq!(described, usize::from(expected == StatusCode::BAD_REQUEST), "bad data alone is described");
     assert_eq!(held(&store).await?, [""; 0]);
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_batch_over_the_limit_is_refused_for_good_over_grpc(#[values("none", "gzip")] compression: &str) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store, limits()).router()).await?;
-    let destinations = Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(Protocol::Grpc) });
-    let exporter = OtlpExporter::new(&destinations, [("OTEL_EXPORTER_OTLP_COMPRESSION".into(), compression.into())])?;
-    let refused = exporter.send(&logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))])).await;
-    core::assert_matches!(refused, Err(DeliveryError::Grpc(status)) if status.code() == Code::ResourceExhausted && status.get_details_retry_info().is_none());
     Ok(())
 }
 

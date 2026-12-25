@@ -1,27 +1,26 @@
-use core::iter;
 use core::num::NonZero;
-use core::pin::pin;
+use std::io;
 
+use backon::{ExponentialBuilder, Retryable};
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{ImageConfig, ImageInspect};
+use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use secrecy::ExposeSecret;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio_util::io::ReaderStream;
+use tokio::fs::File;
+use tokio::io::{BufWriter, copy_buf};
+use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_registry::{Credential, Layout, PinnedImage, platforms};
 #[cfg(feature = "ssh")]
 use {
     core::net::{Ipv4Addr, SocketAddr},
     std::error::Report,
-    std::io,
     tokio::net::TcpListener,
 };
 
@@ -29,6 +28,7 @@ use crate::client::Docker;
 #[cfg(feature = "ssh")]
 use crate::client::Host;
 use crate::errors::{DockerError, all, found};
+use crate::projects::filters;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,10 +38,29 @@ pub struct Image {
     pub manifest: Option<Digest>,
     pub config: Option<ImageConfig>,
     pub names: Vec<String>,
-    pub tagged: Option<Timestamp>,
+    pub digests: Vec<String>,
 }
 
 impl Image {
+    fn listed(ImageSummary { id, repo_tags, repo_digests, labels, .. }: ImageSummary) -> Result<Self, DockerError> {
+        let id = id.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {id}"), source))?;
+        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests })
+    }
+
+    fn read(name: &str, platform: Option<&Platform>, held: ImageInspect) -> Result<Self, DockerError> {
+        let digest = |text: &str| text.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
+        let digests = held.repo_digests.unwrap_or_default();
+        let selected = digest(held.id.as_deref().unwrap_or_default())?;
+        let (id, manifest) = match platform {
+            None => (selected, None),
+            Some(_) => {
+                let pinned = digests.first().map_or(name, String::as_str);
+                (digest(pinned.rsplit('@').next().unwrap_or(pinned))?, Some(selected))
+            }
+        };
+        Ok(Self { id, manifest, config: held.config, names: held.repo_tags.unwrap_or_default(), digests })
+    }
+
     #[must_use]
     pub fn has_digest(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) }
 
@@ -58,27 +77,14 @@ impl Image {
 
 impl Docker {
     pub async fn image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<Image>, DockerError> {
-        let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
-        let Some(held) = self.inspected(name, None).await? else { return Ok(None) };
-        let id = digest(&held)?;
-        let tagged = held.metadata.as_ref().and_then(|metadata| metadata.last_tag_time.as_deref()?.parse().ok()).filter(|at| *at > Timestamp::UNIX_EPOCH);
-        let names = held.repo_tags.clone().unwrap_or_default();
-        let (manifest, config) = match platform.map(serde_json::to_string).transpose()? {
-            None => (None, held.config),
-            wanted => match self.inspected(id.as_ref(), Some(InspectImageOptions { manifests: false, platform: wanted })).await? {
-                Some(selected) => (Some(digest(&selected)?), selected.config),
-                None => return Ok(None),
-            },
-        };
-        Ok(Some(Image { id, manifest, config, names, tagged }))
-    }
-
-    async fn inspected(&self, name: &str, options: Option<InspectImageOptions>) -> Result<Option<ImageInspect>, DockerError> {
         const WITHOUT_CONTENT: &str = "missing field `Type`";
-        match self.api().inspect_image(name, options).await {
-            Err(Error::JsonDataError { message, .. }) if message.starts_with(WITHOUT_CONTENT) => Ok(None),
-            answer => found(answer),
-        }
+        let wanted = platform.map(serde_json::to_string).transpose()?;
+        let options = wanted.map(|wanted| InspectImageOptions { platform: Some(wanted), ..InspectImageOptions::default() });
+        let held = match self.api().inspect_image(name, options).await {
+            Err(Error::JsonDataError { message, .. }) if message.starts_with(WITHOUT_CONTENT) => None,
+            answer => found(answer)?,
+        };
+        held.map(|held| Image::read(name, platform, held)).transpose()
     }
 }
 
@@ -97,11 +103,22 @@ impl Docker {
     }
 
     async fn pull(&self, reference: &str, platform: Option<&Platform>, credential: Option<&Credential>) -> Result<(), DockerError> {
-        let options =
-            CreateImageOptions { from_image: Some(reference.to_owned()), platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateImageOptions::default() };
-        let pulling = self.api().create_image(Some(options), None, credential.map(credentials));
-        pulling.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("pull", reference))
+        let platform = platform.map_or_default(|platform| platforms::display(platform).to_string());
+        let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform, ..CreateImageOptions::default() };
+        let credential = credential.map(credentials);
+        let pulling = || self.api().create_image(Some(options.clone()), None, credential.clone()).try_for_each(async |_| Ok(()));
+        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter()).when(is_passing);
+        let reported = repeated.notify(|refusal, pause| tracing::debug!(image = reference, error = %refusal, seconds = pause.as_secs_f64(), "pulling again after a pause"));
+        reported.await.map_err(DockerError::operation("pull", reference))
     }
+}
+
+fn is_passing(refusal: &Error) -> bool {
+    const CUT: &str = "connection reset by peer";
+    let (Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }) = refusal else { return false };
+    let cause = message.rsplit(": ").next().unwrap_or(message);
+    let status = cause.split(' ').next().and_then(|code| code.parse::<u16>().ok());
+    cause == CUT || matches!(status, Some(500 | 502..=504))
 }
 
 fn credentials(credential: &Credential) -> DockerCredentials {
@@ -119,20 +136,15 @@ const TRANSFER_BUFFER: usize = 256 * 1024;
 
 impl Docker {
     pub async fn export_image(&self, name: &str, platforms: &NEVec<Platform>) -> Result<Layout, DockerError> {
-        let missing = || DockerError::ImageMissing { image: name.to_owned() };
-        let held = stream::iter(platforms).then(async |platform| self.image(name, Some(platform)).await?.ok_or_else(missing)).try_collect::<Vec<_>>().await?;
-        let file = NamedTempFile::new()?;
-        let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, tokio::fs::File::from_std(file.reopen()?));
         let options = ExportImageOptions { platform: Some(platforms.iter().map(serde_json::to_string).collect::<Result<_, _>>()?) };
-        let mut chunks = pin!(self.api().export_image(name, Some(options)));
-        while let Some(bytes) = chunks.try_next().await.map_err(DockerError::operation("export image", name))? {
-            output.write_all(&bytes).await?;
-        }
-        output.flush().await?;
-        drop(output);
+        let exporting = self.api().export_image(name, Some(options));
+        let mut archive = StreamReader::new(exporting.map_err(|source| io::Error::other(DockerError::operation("export image", name)(source))));
+        let file = NamedTempFile::new()?;
+        let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, File::from_std(file.reopen()?));
+        copy_buf(&mut archive, &mut output).await?;
         let layout = Layout::read(file).await?;
-        let changed = iter::zip(platforms, &held).find(|(platform, held)| !layout.variant(platform).is_ok_and(|found| held.manifest.as_ref() == Some(&found.manifest)));
-        changed.map_or(Ok(layout), |(_, image)| Err(DockerError::ImageChanged { image: name.to_owned(), digest: image.id.clone() }))
+        platforms.iter().try_for_each(|platform| layout.variant(platform).map(drop))?;
+        Ok(layout)
     }
 
     pub async fn import_image(&self, layout: &Layout, platform: &Platform) -> Result<Image, DockerError> {
@@ -142,13 +154,19 @@ impl Docker {
             Some(_) => None,
             None => self.send(layout, platform).await?,
         };
-        for name in layout.names() {
-            self.tag_image(digest, name).await?;
-        }
-        if let Some(served) = served.filter(|_| !layout.names().is_empty()) {
-            found(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await)?;
+        if !layout.names().is_empty() {
+            let naming = self.clone().give_names(digest.to_owned(), layout.names().to_vec(), served);
+            self.finishing(Box::pin(naming)).await?;
         }
         self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { image: digest.to_owned() })
+    }
+
+    async fn give_names(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
+        let tagged = future::join_all(names.iter().map(|name| self.tag_image(&digest, name))).await.into_iter().collect();
+        match served {
+            None => tagged,
+            Some(served) => DockerError::cleaned(tagged, found(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await).map(drop)),
+        }
     }
 
     #[cfg_attr(not(feature = "ssh"), expect(unused_variables, reason = "The `ssh` feature pulls the layers of one platform"))]
@@ -156,17 +174,14 @@ impl Docker {
         #[cfg(feature = "ssh")]
         if let Host::Ssh(client) = self.host() {
             match self.pull_layout(client, layout, platform).await {
+                Ok(served) => return Ok(Some(served)),
                 Err(unreachable) => tracing::debug!(error = %Report::new(unreachable), "sending the whole image"),
-                served => return served.map(Some),
             }
         }
-        self.load(layout).await.map(|()| None)
-    }
-
-    async fn load(&self, layout: &Layout) -> Result<(), DockerError> {
-        let input = tokio::fs::File::from_std(layout.archive()?);
-        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, ReaderStream::with_capacity(input, TRANSFER_BUFFER), None);
-        importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))
+        let archive = ReaderStream::with_capacity(File::from_std(layout.archive()?), TRANSFER_BUFFER);
+        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, archive, None);
+        importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
+        Ok(None)
     }
 
     #[cfg(feature = "ssh")]
@@ -176,14 +191,11 @@ impl Docker {
         let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
         let serving = async { layout.serve(listener).await.and(Err(io::ErrorKind::ConnectionAborted.into())).map_err(DockerError::from) };
-        let pulled = async {
-            tokio::select! {
-                stopped = serving => stopped,
-                pulled = self.pull(&served, Some(platform), None) => pulled,
-            }
-        }
-        .await;
-        DockerError::cleaned(pulled, forward.close().await.map_err(DockerError::from)).map(|()| served)
+        let pulled = tokio::select! {
+            stopped = serving => stopped,
+            pulled = self.pull(&served, Some(platform), None) => pulled,
+        };
+        pulled.map(|()| served)
     }
 }
 
@@ -193,22 +205,31 @@ impl Docker {
     pub async fn tag_image(&self, held: &str, name: &str) -> Result<(), DockerError> {
         let name = name.parse::<Reference>().map_err(|source| DockerError::malformed(format!("image name `{name}`"), source))?;
         let target = TagImageOptions { repo: Some(format!("{}/{}", name.registry(), name.repository())), tag: name.tag().map(str::to_owned) };
-        Ok(self.api().tag_image(held, Some(target)).await?)
+        self.api().tag_image(held, Some(target)).await.map_err(DockerError::operation("tag image", held))
     }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
-        let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
-        let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
-            let held = self.image(&listed, None).await?.filter(|held| !keep(held));
-            let Some(Image { id, names, .. }) = held else { return Ok(None) };
-            let names = if names.is_empty() { vec![id.to_string()] } else { names };
-            for name in names {
-                match found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
-                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => return Ok(None),
-                    removed => removed.map(drop)?,
-                }
+    pub async fn prune_images(&self, pattern: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
+        let chosen = ListImagesOptions { filters: pattern.map(|pattern| filters("reference", vec![pattern.to_owned()])), ..ListImagesOptions::default() };
+        let summaries = self.api().list_images(Some(chosen)).await.map_err(DockerError::from)?;
+        let unneeded = |held: &Image| {
+            let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
+            names.into_iter().partition::<Vec<_>, _>(|name| !keep(held, name))
+        };
+        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !unneeded(listed).0.is_empty());
+        let unused = unused.collect::<Result<Vec<_>, _>>()?;
+        let removing = stream::iter(unused).map(async |listed| {
+            let Some(held) = self.image(listed.id.as_ref(), None).await? else { return Ok(Vec::new()) };
+            let (removed, kept) = unneeded(&held);
+            let references = match (kept.as_slice(), held.digests.as_slice()) {
+                ([], []) => vec![format!("moby-dangling@{}", held.id)],
+                ([], digests) => digests.to_vec(),
+                _ => removed.clone(),
+            };
+            let discarding = stream::iter(references).then(async |name| found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
+            match discarding.try_collect::<Vec<_>>().await {
+                Err(used) if used.status() == Some(409) => Ok(Vec::new()),
+                gone => gone.map(|gone| if gone.iter().flatten().next().is_some() { removed } else { Vec::new() }),
             }
-            Ok::<_, DockerError>(Some(id))
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         all(failed).map(|()| removed.into_iter().flatten().collect())

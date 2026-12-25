@@ -25,19 +25,22 @@ path = "../tests/host/main.rs"
 test = false
 
 [dependencies]
-clap = { workspace = true, features = ["env", "suggestions"] }
+clap = { workspace = true, features = ["derive", "env", "error-context", "help", "suggestions", "usage"] }
 clap-verbosity-flag.workspace = true
+derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
-futures = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["alloc"] }
 idna_adapter.workspace = true
 jiff = { workspace = true, features = ["std"] }
 secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sysexits.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "net", "rt", "signal"] }
+tokio = { workspace = true, features = ["io-util", "net", "signal"] }
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 zirbana.workspace = true
 zirbana-deployment.workspace = true
 zirbana-jobs = { workspace = true, features = ["bindings"] }
@@ -49,48 +52,47 @@ zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
 [dev-dependencies]
-aws-sdk-iam.workspace = true
-aws-sdk-s3.workspace = true
+async-trait.workspace = true
+aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
+aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
-bollard-stubs.workspace = true
-derive_more.workspace = true
 flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 hyper.workspace = true
-microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 object_store = { workspace = true, features = ["aws", "azure"] }
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["distribution", "image"] }
 plist.workspace = true
 proptest.workspace = true
-rand = { workspace = true, features = ["std_rng", "sys_rng"] }
+rand.workspace = true
 redis.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true
 rstest.workspace = true
 russh.workspace = true
-rustix.workspace = true
-serde.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 serde_path_to_error.workspace = true
-sqlx = { workspace = true, features = ["postgres"] }
+sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
-tempfile.workspace = true
+temp-env.workspace = true
 tiny_http.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
 url.workspace = true
-uuid = { workspace = true, features = ["std"] }
+uuid = { workspace = true, features = ["v4"] }
 walkdir.workspace = true
 zirbana-accounts.workspace = true
+zirbana-accounts-tests.workspace = true
 zirbana-backup.workspace = true
 zirbana-build.workspace = true
+zirbana-code-hosts-tests.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
 zirbana-backup-tests.workspace = true
@@ -111,7 +113,8 @@ zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
-zirbana-valkey.workspace = true
+zirbana-state-tests.workspace = true
+zirbana-valkey = { workspace = true, features = ["docker"] }
 
 [lints]
 workspace = true

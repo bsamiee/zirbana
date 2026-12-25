@@ -2,10 +2,12 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@types/node": "26.6.12",
+    "@opentelemetry/api": "catalog:",
+    "@types/node": "catalog:",
     "oxlint": "1.99.0",
     "oxlint-tsgolint": "7.1.2000",
-    "typescript": "7.2.0-dev.20261217.1",
+    "postgres": "catalog:",
+    "typescript": "catalog:",
     "zirbana": "workspace:*"
   },
   "devEngines": {

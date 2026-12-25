@@ -8,6 +8,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 
 use russh::client::{self, AuthResult, ChannelOpenHandle, DisconnectReason, Handle, Msg, Session};
+use russh::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_SUPPORT_AS_CLIENT};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, Disconnect, Preferred};
 use rustix::net::sockopt;
@@ -96,6 +97,9 @@ impl Client {
     pub fn host_key(&self) -> &PublicKey { &self.0.key }
 
     #[must_use]
+    pub fn max_sessions(&self) -> Option<NonZero<usize>> { self.0.options.max_sessions }
+
+    #[must_use]
     pub fn is_closed(&self) -> bool { self.0.state.ended.is_cancelled() || self.0.handle.is_closed() }
 
     pub async fn ping(&self) -> Result<(), SshError> {
@@ -142,7 +146,7 @@ impl Client {
         let state = Arc::new(SessionState::new(options.host.clone()));
         let remote = Handler { host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
         let mut config = client::Config::default();
-        config.preferred = options.host_keys.preferred(options.preferred.clone());
+        config.preferred = with_extensions(options.host_keys.preferred(options.preferred.clone()));
         let mut stream = TimeoutStream::new(stream);
         if let Some((interval, retries)) = options.keepalive {
             config.keepalive_interval = Some(interval);
@@ -270,6 +274,11 @@ impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn with_extensions(preferred: Preferred) -> Preferred {
+    let extensions = [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT].into_iter().filter(|name| !preferred.kex.contains(name));
+    Preferred { kex: preferred.kex.iter().copied().chain(extensions).collect(), ..preferred }
+}
 
 pub(crate) async fn complete_or_release<T, F>(operation: impl Future<Output = T> + Send + 'static, abandoned: impl FnOnce(T) -> F + Send + 'static) -> T
 where

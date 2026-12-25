@@ -1,5 +1,6 @@
 use core::fmt::{self, Debug};
 use core::ops::Range;
+use std::error::Report;
 
 use async_trait::async_trait;
 use itertools::Itertools;
@@ -52,55 +53,32 @@ impl fmt::Display for Statement {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}", self.provider)?;
         self.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
-        self.project_billing.iter().try_for_each(|billing| {
-            let status = if billing.billing_enabled { "billing enabled" } else { "billing disabled" };
-            write!(out, " · project {} · {status}", billing.project_id)
-        })?;
+        self.project_billing.iter().try_for_each(|billing| write!(out, " · {billing}"))?;
         writeln!(out)?;
-        self.balances.iter().try_for_each(|balance| {
-            write!(out, "    balance · {} {}", balance.name, balance.amount)?;
-            balance.reported.iter().try_for_each(|at| write!(out, " · reported {at}"))?;
-            writeln!(out)
-        })?;
+        self.balances.iter().try_for_each(|balance| writeln!(out, "    {balance}"))?;
         #[cfg(feature = "hostinger")]
         self.subscriptions.iter().try_for_each(|subscription| {
+            let currency = subscription.currency_code.as_ref().map_or_default(|code| format!(" {code}"));
             write!(out, "    subscription · {}", subscription.id)?;
-            [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
-            [("total", subscription.total_price), ("renewal", subscription.renewal_price)].into_iter().filter_map(|(kind, amount)| Some((kind, amount?))).try_for_each(|(kind, amount)| {
-                write!(out, " · {kind} {amount}")?;
-                subscription.currency_code.iter().try_for_each(|currency| write!(out, " {currency}"))
-            })?;
+            [&subscription.name, &subscription.status].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
+            subscription.total_price.iter().try_for_each(|amount| write!(out, " · total {amount}{currency}"))?;
+            subscription.renewal_price.iter().try_for_each(|amount| write!(out, " · renewal {amount}{currency}"))?;
             subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
             subscription.expires_at.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
             subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
             writeln!(out)
         })?;
-        self.charges.iter().try_for_each(|charge| {
-            write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
-            [
-                charge.region_id.as_deref(),
-                charge.service_name.as_deref(),
-                charge.sku_id.as_deref(),
-                charge.resource_id.as_deref(),
-                charge.resource_group.as_deref(),
-                charge.sub_account_id.as_deref(),
-                charge.description.as_deref(),
-                charge.owner.as_ref().map(ToString::to_string).as_deref(),
-                charge.estimated.then_some("estimated"),
-            ]
-            .into_iter()
-            .flatten()
-            .try_for_each(|part| write!(out, " · {part}"))?;
-            writeln!(out)
-        })?;
+        self.charges.iter().try_for_each(|charge| writeln!(out, "    {charge}"))?;
         self.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
     }
 }
 
 impl Statement {
     pub fn new(provider: Provider, billing_account_id: Option<String>, billing_period: Range<Date>, charges: impl IntoIterator<Item = Result<Charge, ProviderError>>) -> Self {
-        let (charges, failures): (Vec<_>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
-        Self { provider, billing_account_id, billing_period, charges, warnings: failures.iter().map(ToString::to_string).collect(), .. }
+        let (charges, failures): (Vec<Charge>, Vec<_>) = charges.into_iter().filter_ok(|charge| billing_period.contains(&charge.period_start)).partition_result();
+        let charges = charges.into_iter().sorted_by_key(|charge| charge.period_start).collect();
+        let warnings = failures.into_iter().map(|failure| Report::new(failure).to_string()).collect();
+        Self { provider, billing_account_id, billing_period, charges, warnings, .. }
     }
 }
 
@@ -121,11 +99,8 @@ pub struct Charge {
     pub region_id: Option<String> = None,
     pub sku_id: Option<String> = None,
     pub resource_id: Option<String> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<Owner> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_group: Option<String> = None,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sub_account_id: Option<String> = None,
     #[serde(rename = "chargeDescription")]
     pub description: Option<String> = None,
@@ -133,7 +108,17 @@ pub struct Charge {
     pub estimated: bool = false,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Display for Charge {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let owner = self.owner.as_ref().map(ToString::to_string);
+        write!(out, "{} · {} {} · {}", self.period_start, self.billed_cost, self.billing_currency, self.category)?;
+        let named = [&self.region_id, &self.service_name, &self.sku_id, &self.resource_id, &self.resource_group, &self.sub_account_id, &self.description, &owner];
+        named.into_iter().flatten().try_for_each(|part| write!(out, " · {part}"))?;
+        if self.estimated { out.write_str(" · estimated") } else { Ok(()) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 pub enum ChargeCategory {
     Usage,
     Purchase,
@@ -142,15 +127,19 @@ pub enum ChargeCategory {
     Adjustment,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display("balance · {name} {amount} {billing_currency} · reported {reported}")]
 pub struct Balance {
     pub name: &'static str,
     pub amount: Decimal,
-    pub reported: Option<Timestamp>,
+    pub billing_currency: &'static str,
+    pub reported: Timestamp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
+#[display("project {project_id} · billing {}", if *billing_enabled { "enabled" } else { "disabled" })]
 pub struct ProjectBilling {
     pub project_id: String,
     pub billing_enabled: bool,

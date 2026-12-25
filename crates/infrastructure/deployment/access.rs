@@ -16,6 +16,7 @@ use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
+use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
@@ -34,7 +35,7 @@ use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
 use crate::record::Record;
 use crate::requests::access::{Connect, Logs};
-use crate::requests::{Command, Effect, Moment, Streams, defined};
+use crate::requests::{Command, Moment, Streams, defined};
 use crate::state::Snapshot;
 use crate::{Cancel, DeploymentError};
 
@@ -151,7 +152,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
                     containers
                         .into_iter()
                         .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
-                        .filter_map(|container| candidate(address, subject, project, container, service_matches, task.as_deref()))
+                        .filter_map(|container| candidate(address, subject, project, &container, service_matches, task.as_deref()))
                         .map(|(found, id, service)| Destination::Container(Box::new(Container { machine: machine.clone(), target: found, docker: docker.clone(), id, service })))
                         .collect::<Vec<_>>(),
                 )
@@ -219,14 +220,14 @@ fn candidate(
     address: &Address,
     subject: &[Segment],
     project: &Project,
-    container: ContainerSummary,
+    container: &ContainerSummary,
     services: &BTreeMap<Name, Service>,
     task: Option<&str>,
 ) -> Option<(Address, String, Option<Service>)> {
     let labels = container.labels.as_ref();
-    let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
+    let actual = names(container).next()?;
     let stored = labelled(labels, Label::Name)?;
-    let id = container.id?;
+    let id = container.id.clone()?;
     match labelled(labels, WorkloadLabel::Application) {
         Some(label) => {
             let ProcessReference { app, process } = ProcessReference::from_hostname(label).ok()?;
@@ -293,13 +294,10 @@ impl Connect {
 
 #[async_trait(?Send)]
 impl Command for Connect {
-    const NAME: &'static str = "connect";
-    const ABOUT: &'static str = "Open a machine shell, a service client, or a command inside a deployed container";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (destination, record) = self.destination(run, definition.document(), host).await?;
-            lifetime.bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
+            lifetime.unlimited().bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
         })
         .await
     }
@@ -328,10 +326,6 @@ impl Command for Connect {
 
 #[async_trait(?Send)]
 impl Command for Logs {
-    const NAME: &'static str = "logs";
-    const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
-    const EFFECT: Effect = Effect::Read;
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
     }

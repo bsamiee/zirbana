@@ -6,7 +6,7 @@ use crate::{docker, named};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLOUD: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
+const CLOUD: &str = "ghcr.io/getmoto/motoserver@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
 const REGISTRY: &str = "public.ecr.aws/docker/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,17 +22,11 @@ pub enum Store {
 pub fn cloud() -> io::Result<String> { Ok(format!("http://{}", serving("zirbana-cloud", 5000, &[CLOUD], "Running on")?)) }
 
 pub fn registry(users: Option<&str>) -> io::Result<String> {
-    const LISTENING: &str = "listening on";
     const SERVE: &str = r#"printf '%s\n' "$USERS" > /users && exec registry serve /etc/distribution/config.yml"#;
-    match users {
-        None => serving("zirbana-registry", 5000, &[REGISTRY], LISTENING),
-        Some(users) => {
-            let stated = format!("USERS={users}");
-            let options =
-                ["--env", &stated, "--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=apps", "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", "--entrypoint=sh", REGISTRY, "-c", SERVE];
-            serving("zirbana-registry", 5000, &options, LISTENING)
-        }
-    }
+    const PASSWORDS: [&str; 4] = ["--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=apps", "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", "--entrypoint=sh"];
+    let stated = users.map(|users| format!("--env=USERS={users}"));
+    let options = stated.as_ref().map_or_else(|| vec![REGISTRY], |stated| [&[stated.as_str()], &PASSWORDS[..], &[REGISTRY, "-c", SERVE]].concat());
+    serving("zirbana-registry", 5000, &options, "listening on")
 }
 
 pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
@@ -42,7 +36,8 @@ pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
     let address = match kind {
         Store::Seaweedfs => {
             let [key, value] = stated(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]);
-            let options = [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
+            let options =
+                [&key, &value, &image("seaweedfs")?, "mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-master.volumeSizeLimitMB=64", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"];
             serving("zirbana-seaweedfs", 8333, &options, "components are running and ready")
         }
         Store::Rustfs => {
