@@ -83,7 +83,10 @@ pub(super) fn read(project: Project<'_>) -> Result<BuildInputs, EcosystemError> 
     let shared = named.filter_map(|(name, _)| member(packages.get(name)?)).collect::<Result<Vec<_>, _>>()?;
     let above = Node::Folder(root.clone());
     let shared = [links.get(&above).cloned().unwrap_or_default(), shared].concat();
-    let local = workspaces.iter().flat_map(|(at, stated)| stated.stated().map(move |(_, range)| (at, range))).filter_map(|(at, range)| Some((at, range.strip_prefix("file:").or_else(|| range.starts_with('.').then_some(range.as_str()))?)));
+    let local = workspaces
+        .iter()
+        .flat_map(|(at, stated)| stated.stated().map(move |(_, range)| (at, range)))
+        .filter_map(|(at, range)| Some((at, range.strip_prefix("file:").or_else(|| range.starts_with('.').then_some(range.as_str()))?)));
     let local = local.map(|(at, path)| join_within(&join_within(root, at)?, path)).collect::<Result<_, EcosystemError>>()?;
     let files = patched_dependencies.into_values().map(|path| join_within(root, path)).collect::<Result<_, _>>()?;
     let graph = Graph { links: links.into_iter().chain([(above, shared)]).collect(), local, files };

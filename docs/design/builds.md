@@ -2,7 +2,7 @@
 
 BuildKit turns application source into OCI images. File bundles and prebuilt images follow the same release contract. Definitions supply build and packaging choices.
 
-[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on the machines of the environment and puts the image in the declared `registry`, or in the engine of each machine. Package managers other than pnpm and uv, app LLB generation and hosted builders belong to the target contract below.
+[Build package](../../crates/containers/build/README.md) operations capture a working tree, build each platform on a BuildKit that runs it and publish one index by digest with its provenance and capture. [Registry package](../../crates/containers/registry/README.md) operations copy, join, attach and serve images. Deployment builds on the machines of the environment and puts the image in the declared `registry`, or in the engine of each machine. Python package managers other than uv, app LLB generation and hosted builders belong to the target contract below.
 
 ## [01]-[SOURCES]
 

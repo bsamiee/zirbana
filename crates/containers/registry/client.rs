@@ -162,7 +162,8 @@ impl Client {
         self.root(reference, None, async |source, root| {
             let variants = variants(&source, &root, None).await?;
             Ok(InspectedImage { image: source.pinned(root.digest), variants })
-        }).await
+        })
+        .await
     }
 
     pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {

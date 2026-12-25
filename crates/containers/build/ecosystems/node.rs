@@ -3,6 +3,7 @@ mod npm;
 mod pnpm;
 mod yarn;
 
+use core::convert::Infallible;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -77,16 +78,16 @@ struct Graph {
 }
 
 impl Graph {
-    fn reached(&self, start: impl IntoIterator<Item = Node>) -> Result<BTreeSet<String>, EcosystemError> {
-        let reached = reachable_from(start, |node| Ok::<_, EcosystemError>(self.links.get(node).cloned().unwrap_or_default()))?;
-        Ok(reached.into_iter().filter_map(Node::folder).collect())
+    fn reached(&self, start: impl IntoIterator<Item = Node>) -> BTreeSet<String> {
+        let Ok(reached) = reachable_from(start, |node| Ok::<_, Infallible>(self.links.get(node).cloned().unwrap_or_default()));
+        reached.into_iter().filter_map(Node::folder).collect()
     }
 
     fn sources(&self, workspace: &Workspace<'_>) -> Result<BTreeSet<String>, EcosystemError> {
         let [folder, root] = [&workspace.folder, &workspace.root].map(|at| Node::Folder(at.clone()));
         let shared = self.links.get(&root).cloned().unwrap_or_default();
         self.links.contains_key(&folder).ok_or_else(|| workspace.unlisted())?;
-        self.reached(iter::chain([folder], shared))
+        Ok(self.reached(iter::chain([folder], shared)))
     }
 }
 
@@ -157,9 +158,7 @@ impl<'read> Project<'read> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn is_source(path: &Path) -> bool {
-    matches!(path.extension().and_then(OsStr::to_str), Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx"))
-}
+pub(super) fn is_source(path: &Path) -> bool { matches!(path.extension().and_then(OsStr::to_str), Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")) }
 
 fn is_yaml(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "yaml" || extension == "yml") }
 

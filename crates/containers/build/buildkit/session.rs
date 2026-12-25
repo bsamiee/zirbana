@@ -92,7 +92,13 @@ impl Secrets for Session {
 
 fn registry(host: &str) -> Result<Host, Status> { host.parse().map_err(|error: InvalidHost| Status::invalid_argument(error.to_string())) }
 
-pub(super) async fn serve<T>(mut client: ControlClient<Connection>, (name, id): (&str, &str), files: FileTree, served: Session, solve: impl Future<Output = Result<T, BuildError>>) -> Result<T, BuildError> {
+pub(super) async fn serve<T>(
+    mut client: ControlClient<Connection>,
+    (name, id): (&str, &str),
+    files: FileTree,
+    served: Session,
+    solve: impl Future<Output = Result<T, BuildError>>,
+) -> Result<T, BuildError> {
     let (sender, outgoing) = mpsc::channel(1);
     let mut request = Request::new(outgoing);
     let metadata = request.metadata_mut();

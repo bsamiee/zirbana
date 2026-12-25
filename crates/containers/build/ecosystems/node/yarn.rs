@@ -73,16 +73,26 @@ pub(super) fn read(project: Project<'_>) -> Result<BuildInputs, EcosystemError> 
     let refused = || EcosystemError::malformed(&*project.lockfile)("Yarn 1 wrote it, which is out of support. Run `yarn set version stable` and `yarn install`");
     (!project.locked.contains_str("# yarn lockfile v1")).ok_or_else(refused)?;
     let lock = serde_saphyr::from_slice_with_options::<BTreeMap<String, Entry>>(project.locked, serde_saphyr::options! { budget: None }).map_err(EcosystemError::malformed(&*project.lockfile))?;
-    let descriptors = lock.iter().flat_map(|(keys, entry)| keys.split(", ").map(move |key| (key.split_once("::").map_or(key, |(descriptor, _)| descriptor), entry.resolution.as_str()))).collect::<BTreeMap<_, _>>();
+    let descriptors =
+        lock.iter().flat_map(|(keys, entry)| keys.split(", ").map(move |key| (key.split_once("::").map_or(key, |(descriptor, _)| descriptor), entry.resolution.as_str()))).collect::<BTreeMap<_, _>>();
     let locators = lock.values().filter_map(|entry| Locator::parse(&entry.resolution)).collect::<Vec<_>>();
-    let members = locators.iter().filter(|locator| locator.protocol == "workspace").map(|locator| Ok((locator.at(root, locator.source)?, locator.name))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
+    let members =
+        locators.iter().filter(|locator| locator.protocol == "workspace").map(|locator| Ok((locator.at(root, locator.source)?, locator.name))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
     let named = members.iter().map(|(at, name)| (*name, at)).collect::<BTreeMap<_, _>>();
     let node = |resolution: &str| Locator::parse(resolution).and_then(|locator| locator.folder(root)).map_or_else(|| Ok(Node::Package(resolution.to_owned())), |at| at.map(Node::Folder));
-    let linked = |(name, range): (&String, &String)| {
-        let locked = [format!("{name}@{range}"), format!("{name}@npm:{range}")].iter().find_map(|descriptor| descriptors.get(descriptor.as_str()).copied());
-        locked.map_or_else(|| named.get(name.as_str()).map(|&at| Ok(Node::Folder(at.clone()))), |resolution| Some(node(resolution)))
+    let linked = |from: &Node, name: &str, range: &str| match (range.split_once(':'), from) {
+        (Some(("portal" | "link", path)), Node::Folder(at)) => Some(join_within(at, path).map(Node::Folder)),
+        _ => {
+            let locked = [format!("{name}@{range}"), format!("{name}@npm:{range}")].iter().find_map(|descriptor| descriptors.get(descriptor.as_str()).copied());
+            locked.map_or_else(|| named.get(name).map(|&at| Ok(Node::Folder(at.clone()))), |resolution| Some(node(resolution)))
+        }
     };
-    let links = lock.values().map(|entry| Ok((node(&entry.resolution)?, entry.dependencies.iter().filter_map(linked).collect::<Result<_, _>>()?))).collect::<Result<_, EcosystemError>>()?;
+    let links = lock.values().map(|entry| {
+        let from = node(&entry.resolution)?;
+        let to = entry.dependencies.iter().filter_map(|(name, range)| linked(&from, name, range)).collect::<Result<_, _>>()?;
+        Ok((from, to))
+    });
+    let links = links.collect::<Result<_, EcosystemError>>()?;
     let local = locators.iter().filter(|locator| matches!(locator.protocol, "file" | "exec")).map(|locator| locator.at(root, locator.source)).collect::<Result<_, _>>()?;
     let configuration = join(root, ".yarnrc.yml");
     let settings = held.get(&configuration).map(|bytes| serde_saphyr::from_slice::<Option<Settings>>(bytes).map_err(EcosystemError::malformed(configuration))).transpose()?.flatten();

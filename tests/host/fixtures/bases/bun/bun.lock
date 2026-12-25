@@ -1,0 +1,31 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "studio",
+    },
+    "apps/portfolio": {
+      "name": "portfolio",
+      "version": "1.0.0",
+      "dependencies": {
+        "@studio/ui": "workspace:*",
+      },
+    },
+    "packages/ui": {
+      "name": "@studio/ui",
+      "version": "1.0.0",
+    },
+    "packages/unrelated": {
+      "name": "@studio/unrelated",
+      "version": "1.0.0",
+    },
+  },
+  "packages": {
+    "@studio/ui": ["@studio/ui@workspace:packages/ui"],
+
+    "@studio/unrelated": ["@studio/unrelated@workspace:packages/unrelated"],
+
+    "portfolio": ["portfolio@workspace:apps/portfolio"],
+  }
+}

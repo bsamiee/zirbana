@@ -211,9 +211,7 @@ pub(crate) fn join_within(from: &str, relative: impl AsRef<Path>) -> Result<Stri
 
 pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { REPOSITORY.to_owned() } else { format!("{REPOSITORY}/{path}") } }
 
-fn from_repository(path: &Path) -> Result<String, EcosystemError> {
-    join_within("", path.strip_prefix(REPOSITORY).map_err(|_| EcosystemError::Outside { path: path.to_owned() })?)
-}
+fn from_repository(path: &Path) -> Result<String, EcosystemError> { join_within("", path.strip_prefix(REPOSITORY).map_err(|_| EcosystemError::Outside { path: path.to_owned() })?) }
 
 // --- [IMAGES]
 
@@ -226,9 +224,7 @@ fn releases<V: FromStr + Ord>(pinned: &'static [PinnedImage]) -> impl DoubleEnde
 
 fn text(bytes: &[u8]) -> &[u8] { bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes) }
 
-fn decode<'de, T: Deserialize<'de>>(input: &str, bytes: &'de [u8]) -> Result<T, EcosystemError> {
-    zirbana_registry::decode(text(bytes)).map_err(EcosystemError::malformed(input))
-}
+fn decode<'de, T: Deserialize<'de>>(input: &str, bytes: &'de [u8]) -> Result<T, EcosystemError> { zirbana_registry::decode(text(bytes)).map_err(EcosystemError::malformed(input)) }
 
 fn reachable_from<N: Ord + Clone, E>(start: impl IntoIterator<Item = N>, mut edges: impl FnMut(&N) -> Result<Vec<N>, E>) -> Result<BTreeSet<N>, E> {
     let mut pending = start.into_iter().collect::<Vec<_>>();

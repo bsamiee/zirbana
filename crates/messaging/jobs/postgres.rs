@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
+use zirbana_postgres::errors::Cause;
 
 use self::queue::QueueConsumer;
 pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayGroup};
@@ -60,11 +61,9 @@ impl From<sqlx::Error> for JobsError {
                 Some(b"JB004") => ErrorCode::NonDeterministic,
                 Some(b"JB005") => ErrorCode::WrongQueueKind,
                 Some(b"JB006") => ErrorCode::QueueRetired,
-                Some(b"25P03" | b"25P04" | b"3D000" | [b'0', b'8', ..] | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7' | b'8', ..]) => ErrorCode::Unavailable,
-                Some(_) | None => ErrorCode::Refused,
+                _ => cause(&source),
             },
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed => ErrorCode::Unavailable,
-            _ => ErrorCode::Refused,
+            _ => cause(&source),
         };
         Self::Store { code, source: Arc::new(source) }
     }
@@ -137,6 +136,13 @@ impl Postgres {
     }
 
     fn hears(&self, queue: &str) -> bool { self.0.subscriptions.heard.borrow().contains(queue) }
+}
+
+fn cause(source: &sqlx::Error) -> ErrorCode {
+    match source.into() {
+        Cause::Unreachable | Cause::Busy => ErrorCode::Unavailable,
+        _ => ErrorCode::Refused,
+    }
 }
 
 const fn is_unanswered(source: &sqlx::Error) -> bool { matches!(source, sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed) }

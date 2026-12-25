@@ -72,7 +72,7 @@ pub(super) fn read(project: Project<'_>) -> Result<BuildInputs, EcosystemError> 
 
 fn steps(project: &Project<'_>, graph: &Graph, sources: &BTreeSet<String>) -> Result<Steps, EcosystemError> {
     let member = &project.workspace.member;
-    let ordered = sources.iter().map(|at| Ok((graph.reached([Node::Folder(at.clone())])?.len(), at))).collect::<Result<BTreeSet<_>, EcosystemError>>()?;
+    let ordered = sources.iter().map(|at| (graph.reached([Node::Folder(at.clone())]).len(), at)).collect::<BTreeSet<_>>();
     let folders = ordered.into_iter().filter_map(|(_, at)| project.within(at)).map(|at| shlex::try_quote(if at.is_empty() { "." } else { at })).collect::<Result<Vec<_>, _>>()?;
     let selected = if member.is_empty() { String::new() } else { folders.iter().format_with("", |folder, out| out(&format_args!(" --workspace {folder}"))).to_string() };
     let build = folders.iter().map(|folder| format!("npm --prefix {folder} run --if-present build")).join(" && ");

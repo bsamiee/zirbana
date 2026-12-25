@@ -165,7 +165,8 @@ fn working_tree(repository: &Repository, index: &IndexPersistedOrInMemory, prefi
 
 fn changes(repository: &Repository, index: &IndexPersistedOrInMemory, prefix: &Path) -> Result<BTreeMap<BString, OnDisk>, SourceError> {
     let patterns = (!prefix.as_os_str().is_empty()).then(|| BString::from([b":(top,literal)".as_slice(), prefix.as_os_str().as_bytes()].concat()));
-    let status = repository.status(Discard)?.index(index.clone()).untracked_files(UntrackedFiles::Files).index_worktree_submodules(None).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
+    let status =
+        repository.status(Discard)?.index(index.clone()).untracked_files(UntrackedFiles::Files).index_worktree_submodules(None).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
     Ok(status.filter_map(|item| item.map(change).transpose()).collect::<Result<_, gix::Error>>()?)
 }
 
