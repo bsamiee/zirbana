@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 function tailnet(tailnet: string, options?: {
     readonly credential?: string;

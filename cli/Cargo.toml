@@ -49,6 +49,7 @@ zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
@@ -114,6 +115,7 @@ zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
+zirbana-state-tests.workspace = true
 zirbana-valkey.workspace = true
 
 [lints]
