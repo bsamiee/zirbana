@@ -1,6 +1,6 @@
 # [SECRET_STORES]
 
-`zirbana-secret-stores` reads the secrets of an environment from a hosted secret store. Values are `SecretString`, and the response body is erased after decoding.
+`zirbana-secret-stores` reads the secrets of an environment from a hosted secret store. Values are `SecretString`, which prints nothing and is erased when dropped.
 
 Stores are features. `doppler` covers Doppler. No feature is on by default.
 

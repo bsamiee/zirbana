@@ -1,16 +1,16 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::io;
+use std::{env, io};
 
+use backon::{Backoff, BackoffBuilder, ExponentialBuilder};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
-use tokio::time::timeout;
-use validated::Validated;
+use tokio::time::{Instant, timeout};
 
 #[cfg(feature = "docker")]
 use crate::docker::Container;
@@ -33,6 +33,7 @@ pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("tcp_keepalives_count", "3"),
     ("default_transaction_read_only", "off"),
     ("local_preload_libraries", ""),
+    ("role", "none"),
     ("search_path", "public,pg_temp"),
 ];
 
@@ -43,12 +44,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
+pub enum Tls<'record> {
+    Mode(PgSslMode),
+    Verified { authority: &'record str },
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Endpoints<'record> {
     pub host: &'record str = "127.0.0.1",
     pub server: NonZero<u16>,
     pub pooler: Option<NonZero<u16>> = None,
-    pub ssl_mode: PgSslMode = PgSslMode::Disable,
-    pub authority: Option<&'record str> = None,
+    pub tls: Tls<'record> = Tls::Mode(PgSslMode::Disable),
     pub administrator: &'record str = ADMINISTRATOR,
     pub superuser: bool = true,
     pub password: &'record SecretString,
@@ -64,62 +70,70 @@ impl Endpoints<'_> {
     }
 
     pub async fn with_session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        self.opened((self.server, self.options(database)?), (self.administrator, database), run).await
+        self.opened(self.options(database)?, run).await
     }
 
-    pub async fn verify_login(self, role: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> {
-        self.opened((self.server, self.login(role, password, database)?), (role, database), async |_| Ok(())).await
-    }
+    pub async fn verify_login(self, role: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> { self.opened(self.login(role, password, database)?, async |_| Ok(())).await }
 
     pub(crate) fn maintaining(self, role: &str, password: &SecretString, (database, lock_timeout): (&str, Duration)) -> Result<PgConnectOptions, PostgresError> {
         let options = self.login(role, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied());
-        Ok(options.options([("lock_timeout", format_args!("{}ms", milliseconds(lock_timeout)))]))
+        let lock_timeout = format!("{}ms", milliseconds(lock_timeout));
+        Ok(options.options([("default_transaction_isolation", "read committed"), ("lock_timeout", lock_timeout.as_str())]))
     }
 
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let options = PgConnectOptions::new_without_pgpass().host(self.host).port(self.server.get());
-        let options = match self.authority {
-            Some(authority) => options.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(authority.into()),
-            None => options.ssl_mode(self.ssl_mode),
-        };
         let options = options.username(role).password(password.expose_secret()).database(database).application_name(env!("CARGO_PKG_NAME"));
-        let options = match self.host.parse::<IpAddr>() {
-            Ok(address) => options.hostaddr(address),
-            Err(_) => options,
+        let options = match self.tls {
+            Tls::Mode(mode) => options.ssl_mode(mode),
+            Tls::Verified { authority } => options.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(authority.into()),
         };
-        options.get_options().is_none().then_some(options).ok_or_else(|| PostgresError::refused("client", "has `PGOPTIONS` set, whose settings would reach every administration session"))
+        let (options, is_resolved) = match self.host.parse::<IpAddr>() {
+            Ok(address) => (options.hostaddr(address), false),
+            Err(_) => (options, !self.host.starts_with('/')),
+        };
+        let inherited = [
+            (options.get_options().is_some_and(|held| !held.is_empty()), "has `PGOPTIONS` set, whose settings would reach every administration session"),
+            (is_resolved && env::var("PGHOSTADDR").is_ok_and(|held| held.parse::<IpAddr>().is_ok()), "has `PGHOSTADDR` set, which would lead every administration session to that address"),
+        ];
+        inherited.into_iter().find(|(is_set, _)| *is_set).map_or(Ok(options), |(_, reason)| Err(PostgresError::refused("client", reason)))
     }
 
-    pub(crate) async fn opened<T>(
-        self,
-        (port, options): (NonZero<u16>, PgConnectOptions),
-        (role, database): (&str, &str),
-        run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>,
-    ) -> Result<T, PostgresError> {
+    pub(crate) async fn opened<T>(self, options: PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let session = async |reached: NonZero<u16>| {
-            let mut connection = connect(options.port(reached.get())).await?;
-            let outcome = run(&mut connection).await;
-            let closed = close(connection).await.map_err(PostgresError::from);
-            Validated::from(outcome).map2(Validated::from(closed), |value, ()| value).ok().map_err(PostgresError::independent)
+            let options = options.port(reached.get());
+            let settled = async {
+                let mut connection = connect(&options).await?;
+                let outcome = run(&mut connection).await;
+                drop(close(connection).await);
+                outcome
+            };
+            settled.await.map_err(|failure: PostgresError| failure.within(options.get_username(), options.get_database().unwrap_or_default()))
         };
-        #[cfg(feature = "docker")]
-        let settled = match self.container {
-            Some(Container { docker, .. }) => docker.with_loopback(port, session).await,
-            None => session(port).await,
-        };
-        #[cfg(not(feature = "docker"))]
-        let settled = session(port).await;
-        settled.map_err(|failure| failure.within(role, database))
+        cfg_select! {
+            feature = "docker" => match self.container {
+                Some(Container { docker, .. }) => docker.with_loopback(self.server, session).await,
+                None => session(self.server).await,
+            },
+            _ => session(self.server).await,
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn connect(options: PgConnectOptions) -> BoxFuture<'static, Result<PgConnection, sqlx::Error>> {
-    async move { timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options)).await.unwrap_or_else(|elapsed| Err(io::Error::from(elapsed).into())) }.boxed()
+fn connect(options: &PgConnectOptions) -> BoxFuture<'_, Result<PgConnection, sqlx::Error>> {
+    let connecting = timeout(CONNECT_TIMEOUT, PgConnection::connect_with(options));
+    connecting.map(|opened| opened.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("no session opened within {CONNECT_TIMEOUT:?}")).into()))).boxed()
 }
 
 fn close(connection: PgConnection) -> BoxFuture<'static, Result<(), sqlx::Error>> { connection.close().boxed() }
+
+pub(crate) fn pauses(within: Duration) -> impl Backoff {
+    let started = Instant::now();
+    let pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_secs(1)).with_jitter().without_max_times().build();
+    pauses.map_while(move |pause| Some(pause.min(within.saturating_sub(started.elapsed()))).filter(|pause| !pause.is_zero()))
+}
 
 pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
 

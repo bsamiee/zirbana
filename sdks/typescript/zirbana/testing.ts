@@ -1,11 +1,11 @@
-import { fixtures, type RelationalDatabase } from '#/database';
-import type { Request } from '#/definition';
-import { Engine } from '#/engine';
-import { exchange } from '#/exchange';
+import { fixtures, type RelationalDatabase } from '#database';
+import type { Request } from '#definition';
+import { Engine } from '#engine';
+import { exchange } from '#exchange';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export type { RelationalDatabase } from '#/database';
+export type { RelationalDatabase } from '#database';
 
 export type DatabaseRequest = Extract<Request, { readonly postgres: unknown }>;
 

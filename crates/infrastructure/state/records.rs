@@ -127,9 +127,9 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         Ok(Self { values, releases: releases.collect::<Result<_, serde_json::Error>>()?, version: self.version })
     }
 
-    pub(crate) fn replay(changes: impl IntoIterator<Item = Change<A, V>>) -> Self {
+    pub(crate) fn replay<'log>(changes: impl IntoIterator<Item = &'log Change<A, V>>) -> Self {
         changes.into_iter().fold(Self::default(), |mut state, change| {
-            state.apply(&change);
+            state.apply(change);
             state
         })
     }

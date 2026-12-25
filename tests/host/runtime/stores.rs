@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -6,7 +5,6 @@ use std::process::Output;
 use std::sync::Arc;
 
 use bollard::models::ContainerCreateBody;
-use jiff::Timestamp;
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential, S3ConditionalPut};
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
@@ -28,7 +26,8 @@ use zirbana_docker::containers::health::Check;
 use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
-use zirbana_state::{Claim, Environment, Files, Holder, Postgres, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
+use zirbana_state_tests::{holder, keeps};
 
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
@@ -74,33 +73,11 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     Ok(Arc::new(builder.with_access_key_id(id).with_secret_access_key(secret).with_conditional_put(S3ConditionalPut::ETagMatch).build()?))
 }
 
-fn holder(user: &str) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "trial".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
-
 // --- [LAWS] ----------------------------------------------------------------------------
 
 async fn keeps_state(store: Arc<dyn Store>) -> Result<(), Box<dyn Error>> {
     let key = StateKey::generate().expose_secret().parse::<StateKey>()?;
-    let root = Path::from("shop/production");
-    let environment = Environment { store: Arc::clone(&store), root: root.clone(), key: Some(Arc::new(key)), .. };
-    let (ann, bob) = (holder("ann"), holder("bob"));
-    let claim = async |user| environment.claim::<String, String>(Scope::everything(), user).await;
-    let first: Claim<String, String> = match tokio::join!(claim(&ann), claim(&bob)) {
-        (Ok(held), Err(StateFailure::Held { .. })) | (Err(StateFailure::Held { .. }), Ok(held)) => held,
-        both => return Err(format!("two runs that claim at once end with one claim: {both:?}").into()),
-    };
-    first.set("web".to_owned(), Some("in the clear".to_owned())).await?;
-    environment.take_over(&Scope::everything()).await?;
-    assert_matches!(first.set("web".to_owned(), Some("late".to_owned())).await, Err(StateFailure::Ended { .. }), "a claim taken over writes nothing");
-    let second = claim(&bob).await?;
-    second.set("api".to_owned(), Some("a1".to_owned())).await?;
-    second.release().await?;
-    let held = environment.inspect::<String, String>().await?.state;
-    assert_eq!(held.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect::<Vec<_>>(), [("api", "a1"), ("web", "in the clear")], "both holders' values remain");
-    for entry in store.list(&root).await? {
-        let stored = store.read(&entry).await?.map_or_default(|stored| stored.bytes);
-        assert!(!stored.windows(12).any(|window| window == b"in the clear"), "{entry} is not encrypted");
-    }
-    Ok(())
+    Ok(keeps(&Environment { store, root: Path::from("shop/production"), key: Some(Arc::new(key)), .. }).await?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

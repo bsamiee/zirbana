@@ -1,9 +1,8 @@
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
+use sqlx::{Connection, PgConnection};
 
 use super::changes::Catalog;
 use super::digest;
@@ -22,9 +21,7 @@ pub enum SchemaChange {
 #[derive(Debug, Clone, Copy)]
 pub struct SchemaObjects<'sql> {
     pub name: &'sql str,
-    pub objects: &'sql str,
-    pub indexes: &'sql str,
-    pub routines: &'sql str,
+    pub declaration: &'sql str,
     pub rows: &'sql str,
     pub private_functions: bool = false,
     pub identity_column: Option<(&'sql str, &'sql str, &'sql str)> = None,
@@ -114,18 +111,13 @@ impl SchemaObjects<'_> {
         Ok(Some(Observed { receipt, live, is_current }))
     }
 
-    fn signature(&self, live: &Catalog) -> String { digest([self.objects, self.indexes, self.routines].map(str::to_owned).into_iter().chain(live.stated())) }
+    fn signature(&self, live: &Catalog) -> String { digest(core::iter::once(self.declaration.to_owned()).chain(live.stated())) }
 
-    async fn create(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
-        execute(connection, format!("CREATE SCHEMA {}", identifier(self.name))).await?;
-        let objects = sqlx::query(AssertSqlSafe(self.objects)).fetch_all(&mut *connection).await?;
-        let objects = objects.iter().map(|row| row.try_get::<String, _>("sql")).collect::<Result<Vec<_>, _>>()?;
-        Ok(execute(connection, objects.iter().map(String::as_str).chain([self.indexes, self.routines]).join("\n;\n")).await?)
-    }
+    async fn create(&self, connection: &mut PgConnection) -> Result<(), PostgresError> { Ok(execute(connection, format!("CREATE SCHEMA {};\n{}", identifier(self.name), self.declaration)).await?) }
 
     async fn define(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
         self.create(connection).await?;
-        self.record(connection).await?;
+        self.record(connection, None).await?;
         Ok(execute(connection, self.rows.to_owned()).await?)
     }
 
@@ -139,15 +131,22 @@ impl SchemaObjects<'_> {
         revoke.bind(self.name).fetch_one(connection).await
     }
 
-    async fn record(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
+    async fn record(&self, connection: &mut PgConnection, declared: Option<&BTreeSet<String>>) -> Result<Catalog, PostgresError> {
         if let Some(revoke) = self.exposed(connection).await?.filter(|_| self.private_functions) {
             execute(connection, revoke).await?;
         }
         let live = self.catalog(connection).await?;
+        let live = match declared {
+            Some(names) => live.installed(names).map_err(Self::replaced)?,
+            None => live,
+        };
         let receipt = Receipt { schema: self.name.to_owned(), signature: self.signature(&live), objects: live.names().map(str::to_owned).collect() };
         let receipt = serde_json::to_string(&receipt).map_err(|source| sqlx::Error::Encode(source.into()))?;
-        Ok(execute(connection, format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))).await?)
+        execute(connection, format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))).await?;
+        Ok(live)
     }
+
+    fn replaced(object: impl core::fmt::Display) -> PostgresError { PostgresError::refused(object, "cannot change to its declaration without being replaced") }
 
     async fn repair(&self, connection: &mut PgConnection, receipt: &Receipt, live: Catalog) -> Result<(), PostgresError> {
         let mut scratch = connection.begin().await?;
@@ -155,17 +154,18 @@ impl SchemaObjects<'_> {
         self.create(&mut scratch).await?;
         let wanted = self.catalog(&mut scratch).await?;
         scratch.rollback().await?;
-        let replaced = |object: &str| PostgresError::refused(object, "cannot change to its declaration without being replaced");
-        if let Some(foreign) = live.names().find(|name| !receipt.objects.contains(*name) && !wanted.names().contains(name)) {
-            return Err(replaced(foreign));
+        let declared = wanted.names().map(str::to_owned).collect::<BTreeSet<_>>();
+        if let Some(foreign) = live.names().find(|name| !receipt.objects.contains(*name) && !declared.contains(*name)) {
+            return Err(Self::replaced(foreign));
         }
         let changes = live.changes(&wanted, self.name, &BTreeSet::new()).map_err(|failure| match failure {
-            PostgresError::Hazards { hazards, .. } => replaced(&hazards.first().path),
+            PostgresError::Hazards { hazards, .. } => Self::replaced(&hazards.first().path),
             other => other,
         })?;
-        execute(connection, changes.together.join(";\n")).await?;
-        self.record(connection).await?;
-        let repaired = self.catalog(connection).await?.installed(&wanted.names().map(str::to_owned).collect()).map_err(|foreign| replaced(&foreign))?;
-        repaired.stated().eq(wanted.stated()).ok_or_else(|| replaced(self.name))
+        execute(connection, [changes.before, changes.together].concat().join(";\n")).await?;
+        let repaired = self.record(connection, Some(&declared)).await?;
+        let [held, stated] = [&repaired, &wanted].map(|catalog| catalog.stated().collect::<BTreeSet<_>>());
+        let differing = held.symmetric_difference(&stated).next().and_then(|object| object.split('\0').next());
+        differing.map_or(Ok(()), |object| Err(Self::replaced(object)))
     }
 }

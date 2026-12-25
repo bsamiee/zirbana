@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::thread;
 
 use async_trait::async_trait;
@@ -116,7 +117,7 @@ impl Moto {
     #[must_use]
     pub fn route53(address: String) -> Self { Self { is_rest: true, ..Self::ec2(address) } }
 
-    fn tokens(&self) -> MutexGuard<'_, BTreeMap<String, Bytes>> { self.tokens.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn tokens(&self) -> MutexGuard<'_, BTreeMap<String, Bytes>> { self.tokens.lock() }
 }
 
 #[async_trait]
@@ -238,7 +239,7 @@ impl Internet {
         Ok(())
     }
 
-    fn cut(&self) -> MutexGuard<'_, Option<Cut>> { self.cut.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn cut(&self) -> MutexGuard<'_, Option<Cut>> { self.cut.lock() }
 
     fn serve(self: Arc<Self>, stream: impl Read + Write + Send + Unpin + 'static) -> BoxFuture<'static, ()> {
         let service = service_fn(move |request| Arc::clone(&self).respond(request));

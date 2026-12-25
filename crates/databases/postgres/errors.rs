@@ -67,7 +67,7 @@ impl From<&sqlx::Error> for Cause {
     fn from(failure: &sqlx::Error) -> Self {
         match failure {
             sqlx::Error::Database(answer) => match answer.code().as_deref().map(str::as_bytes) {
-                Some(b"3D000" | b"57P01" | b"57P02" | b"57P03" | [b'0' | b'5', b'8', ..]) => Self::Unreachable,
+                Some(b"3D000" | b"53100" | b"57P01" | b"57P02" | b"57P03" | [b'0' | b'5', b'8', ..]) => Self::Unreachable,
                 Some(b"25P03" | b"25P04" | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7', ..]) => Self::Busy,
                 Some(b"42501" | [b'2', b'8', ..]) => Self::Forbidden,
                 Some(_) | None => Self::Refused,

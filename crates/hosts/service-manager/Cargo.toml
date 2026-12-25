@@ -75,14 +75,14 @@ jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
 plist = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["process"], optional = true }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "time"], optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"], optional = true }
 tokio-util = { workspace = true, features = ["io"], optional = true }
 validated = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
@@ -94,7 +94,7 @@ zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]
 fs-err = { workspace = true, features = ["tokio"] }
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 tempfile.workspace = true
 zirbana-faults.workspace = true
