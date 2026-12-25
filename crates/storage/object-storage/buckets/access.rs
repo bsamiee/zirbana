@@ -46,7 +46,7 @@ pub fn public_read(held: Option<&Value>, bucket: &str, public: bool, provider: P
     let is_contested = public && others.iter().any(|statement| is_anonymous(statement));
     (!is_contested).ok_or_else(|| refused(CONTESTED))?;
     let wanted = public.then(|| json!({ "Sid": STATEMENT, "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{bucket}/*") }));
-    let merged = (!owned.into_iter().map(expanded).eq(wanted.as_ref().map(expanded))).then(|| {
+    let merged = (!owned.into_iter().eq(&wanted)).then(|| {
         let fields = held.and_then(Value::as_object).cloned().unwrap_or_else(|| Map::from_iter([("Version".to_owned(), "2012-10-17".into())]));
         iter::chain(fields, [("Statement".to_owned(), others.into_iter().cloned().chain(wanted).collect())]).collect()
     });
@@ -76,14 +76,6 @@ fn is_denial(statement: &Value) -> bool { statement.get("Effect").and_then(Value
 fn is_anonymous(statement: &Value) -> bool {
     let is_wildcard = |value: &Value| value.as_str() == Some("*") || value.as_array().is_some_and(|values| values.iter().any(|item| item.as_str() == Some("*")));
     statement.get("NotPrincipal").is_some() || statement.get("Principal").is_some_and(|principal| is_wildcard(principal) || principal.as_object().is_some_and(|types| types.values().any(is_wildcard)))
-}
-
-fn expanded(statement: &Value) -> Value {
-    match statement {
-        Value::Object(fields) => fields.iter().map(|(field, value)| (field.clone(), if field == "Principal" && value == "*" { json!({ "AWS": ["*"] }) } else { expanded(value) })).collect(),
-        Value::String(text) => json!([text]),
-        value => value.clone(),
-    }
 }
 
 // --- [REQUESTS]
