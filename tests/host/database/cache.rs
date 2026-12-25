@@ -3,6 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Seek, Write};
 
 use bollard::models::RestartPolicyNameEnum;
 use itertools::{Itertools, izip};
@@ -11,12 +12,13 @@ use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, RedisConnectionInfo, RedisError, RedisResult, Value, cmd, pipe};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
+use tokio::fs::File;
 use tokio::net::TcpStream;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
-use zirbana_docker::{ContainerSpec, Project};
-use zirbana_valkey::container::{Engine, SNAPSHOT, ServerConfig, Storage};
+use zirbana_docker::{ContainerSpec, DockerError, Project};
+use zirbana_valkey::container::{Dataset, Engine, SNAPSHOT, ServerConfig, Storage};
 use zirbana_valkey::{Server, ValkeyError, copy_dataset, key_prefix};
 
 use crate::support::endpoint::local_docker;
@@ -280,6 +282,7 @@ async fn a_durable_server_starts_from_a_copy_once_and_rotates_its_administrator(
 
     let restored = login(port().await?, "default", &password).await?;
     assert_eq!(dataset(&restored, &base).await?, held, "keys, contents and expirations of the copy");
+    let (loaded, image) = (answer::<u64>(&restored, "DBSIZE").await?, docker.container(&id).await?.and_then(|server| server.image).ok_or("the restored server names no image")?);
     let later = format!("{base}:later");
     assert_eq!(answer::<String>(&restored, &format!("SET {later} written")).await?, "OK");
     docker.upload(&id, &[snapshot()]).await?;
@@ -287,13 +290,27 @@ async fn a_durable_server_starts_from_a_copy_once_and_rotates_its_administrator(
     Box::pin(docker.wait_ready(&spec, &id)).await.map_err(|failures| format!("{failures:?}"))?;
     let restarted = login(port().await?, "default", &password).await?;
     let mut kept = dataset(&restarted, &base).await?;
-    assert_eq!((kept.remove(&later).is_some(), kept), (true, held), "a server with data ignores the copy");
+    assert_eq!((kept.remove(&later).is_some(), &kept), (true, &held), "a server with data ignores the copy");
 
-    reconciled(&restarted, &[("default", &[&password, &next])]).await?;
-    reconciled(&restarted, &[("default", &[&next])]).await?;
+    let opened = |content: &[u8]| {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(content)?;
+        file.rewind()?;
+        Ok::<_, io::Error>(File::from_std(file))
+    };
+    let described = Dataset { engine, captured: Timestamp::now(), image: image.clone() };
+    assert_eq!(described.rehearse(&docker, &NAMESPACE, &image, opened(&copy)?).await?, loaded, "keys an isolated server loads from the copy");
+    let damaged = copy.split_last().map(|(last, whole)| [whole, &[!last]].concat()).ok_or("the copy is empty")?;
+    assert_matches!(described.rehearse(&docker, &NAMESPACE, &image, opened(&damaged)?).await, Err(DockerError::Exited { .. }), "a copy whose checksum is wrong");
+    engine.recover(&docker, &NAMESPACE, &id, opened(&copy)?).await?;
+    let recovered = login(port().await?, "default", &password).await?;
+    assert_eq!(dataset(&recovered, &base).await?, held, "the copy replaces what the server held");
+
+    reconciled(&recovered, &[("default", &[&password, &next])]).await?;
+    reconciled(&recovered, &[("default", &[&next])]).await?;
     assert_matches!(Server::connect(port().await?, &password, LIMIT).await, Err(ValkeyError::Command { user, command: "AUTH", .. }) if user == "default", "the dropped password");
     let statistics = Server::connect(port().await?, &next, LIMIT).await?.statistics().await?;
-    assert_eq!(statistics.databases.get(&0).and_then(|space| space.get("keys")), Some(&answer::<u64>(&restarted, "DBSIZE").await?), "keys of the database, read under the next password");
-    assert_eq!(answer::<String>(&restarted, "ACL DRYRUN default flushall").await?, "OK", "a rotated administrator keeps every command");
+    assert_eq!(statistics.databases.get(&0).and_then(|space| space.get("keys")), Some(&answer::<u64>(&recovered, "DBSIZE").await?), "keys of the database, read under the next password");
+    assert_eq!(answer::<String>(&recovered, "ACL DRYRUN default flushall").await?, "OK", "a rotated administrator keeps every command");
     Ok(())
 }

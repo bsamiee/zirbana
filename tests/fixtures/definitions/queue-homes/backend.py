@@ -26,7 +26,7 @@ primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-
 production = environment(
     "production",
     primary,
-    instance("postgres", "accounts", serves=[billing, letters], hosted=azure.flexible_server(subscription="data-team", region="westus2", tier="GeneralPurpose", size="Standard_D2s_v3")),
+    instance("postgres", "accounts", serves=[billing, letters], hosted=azure.flexible_server(subscription="data-team", region="westus2", resource_group="accounts", tier="GeneralPurpose", size="Standard_D2s_v3")),
     place(billing, on=primary),
     route(shop.processes["web"]),
     ingress(primary),

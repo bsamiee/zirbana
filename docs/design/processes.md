@@ -100,11 +100,13 @@ Tasks that run longer than their `timeout` are killed and count as failed. Witho
 |  [02]   | Failed            | Reports the same failure and runs nothing. A newer release runs its own task   |
 |  [03]   | Container is gone | Refuses, as nobody knows what the task did                                     |
 
-`apply` does not repeat a failed task, which can have done half of its work. Its container stays with its output until the app's next release. After a success, both are removed at once. To run the same task again from its beginning, or after its container is gone, look at what it did and [settle its open request](../../cli/README.md#041-apply_stopped).
+`apply` does not repeat a failed task, which can have done half of its work. Its container stays with its output until the app's next release. After a success, both are removed at once. [`repeat`](../../cli/README.md#041-apply_stopped) shows when the failed task started, on which machine, how it ended and the last 100 lines it printed. With `--apply` it runs the task again from its beginning, as the definition states it now, and releases the app. It takes a task that failed or lost its container. One that is due, runs or ended with success is refused, as a second run could do the same work twice.
 
-Failed seeds hold back every release of their app, also after you corrected them. Settle the request, and the next `apply` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, settle its request first.
+`repeat --out` saves that decision for `apply --plan`, without the output, which can hold credentials. The file is refused once the task ran again.
 
-When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` refuses. Settle a task only after its container has ended, because the next one does not wait for it.
+Failed seeds hold back every release of their app, also after you corrected them. `repeat` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, [settle its request](../../cli/README.md#043-order_without_answer) first.
+
+When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` and `repeat` refuse, as it can still run. Once that machine is gone for good, [settle the request](../../cli/README.md#043-order_without_answer) with `--absent`. The next `apply` then runs the task and waits for no earlier one.
 
 ## [05]-[HOST_SUPERVISORS]
 
@@ -143,7 +145,7 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. When the container leaves the definition, it stays on the machine, where a container you declare later under that name finds it again, unless another one uses it. After a rename, that is the first name. `plan` names each volume that a container finds this way. With a `lifetime`, it goes with the container.
+Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. The state records each volume under the container that owns it, and the record follows the rename. When the container leaves the definition, its volumes stay on the machine, and each `plan` names them with their owner. They return to that container when you declare it again, and to no other: a container under a name that a renamed one had before starts with empty volumes. `plan` refuses to move a container that keeps volumes to another machine, as its files stay behind. To start empty there, declare it under another name. The record of a volume goes once the volume is gone from its machine. With a `lifetime`, the volumes go with the container, and a rename keeps the time that is left.
 
 ## [07]-[NOT_BUILT]
 

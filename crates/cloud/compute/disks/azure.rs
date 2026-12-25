@@ -16,6 +16,7 @@ use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Pro
 
 use super::{Attachment, Change, Disk, DiskKind, Placement, Request, Snapshot, bytes, check_source};
 use crate::machines::azure::{PROVIDER, VirtualMachine, command, joined, read};
+use crate::offers::azure::STANDARD_DISK;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,7 +87,7 @@ impl Kind<Subscription> for Disk {
         let is_zonal = kind.and_then(|kind| kind.name.rsplit_once('_')).is_none_or(|(_, redundancy)| !is_same(PROVIDER, redundancy, "ZRS"));
         let body = json!({
             "zones": subscription.zones().filter(|_| is_zonal),
-            "sku": kind.map(|kind| json!({ "name": kind.name })),
+            "sku": { "name": kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()) },
             "properties": {
                 "diskSizeGB": PROVIDER.gibibytes::<u32>(request.bytes)?,
                 "creationData": { "createOption": if request.snapshot.is_some() { "Copy" } else { "Empty" }, "sourceResourceId": request.snapshot.map(|source| &source.id) },

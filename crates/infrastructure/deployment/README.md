@@ -61,12 +61,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [05]   | `rollback::plan`, then `Rollback::restore`   | Returns to an earlier release                                    |
 |  [06]   | `retirement::plan`, then `Retirement::apply` | Removes apps, data or an environment                             |
 |  [07]   | `development::Session::start`, then `hold`   | Runs the backend on this computer                                |
-|  [08]   | `continuity::backup`                         | Archives PostgreSQL on your machines, drops archives past `keep` |
+|  [08]   | `continuity::backup`                         | Archives databases and key-value stores on your machines         |
 |  [09]   | `continuity::removal::plan`, then `apply`    | Removes one archive                                              |
 |  [10]   | `continuity::verify`, `continuity::recover`  | Restores a copy into a temporary server, to test it              |
 |  [11]   | `inspection::repair`                         | Completes or undoes what a killed run left                       |
 
-No call puts an archive back into service, which you do [with the PostgreSQL package](../../../docs/design/backup-and-movement.md#05-recovery).
+The request `requests::backups::BackupRestore` returns a hosted database to a backup or a time on a new server. No call puts an archive back into service, which you do [with the package of its engine](../../../docs/design/backup-and-movement.md#05-recovery).
 
 `Ok` of an `apply` does not mean that everything was done. It returns `Err` only when it was refused before its first change. Otherwise read the `outcome` of `Applied`:
 - `released` and `removed` name the apps that changed or are gone

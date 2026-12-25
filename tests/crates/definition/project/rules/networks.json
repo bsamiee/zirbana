@@ -9,6 +9,7 @@
             "machines": [
                 { "id": "machine:gateway", "existing": "i-1", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } }, "connection": { "private": true } },
                 { "id": "machine:worker", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } } },
+                { "id": "machine:hop", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } } },
                 { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "instanceType": "t3.small" } } },
                 { "id": "machine:azure", "capacity": { "azure.virtualMachine": { "subscription": "ABC", "region": "WestUS2", "size": "B1s" } } },
                 { "id": "machine:google", "capacity": { "google.compute": { "project": "studio", "zone": "us-east1-b", "machineType": "e2-small" } } },
@@ -36,10 +37,10 @@
                                 { "to": "172.16.0.0/16", "via": { "refused": "machine:worker" } }
                             ]
                         },
-                        { "cidr": "10.0.2.0/24", "location": "use1-az1", "machines": ["machine:gateway"] },
+                        { "cidr": "10.0.2.0/24", "location": "use1-az1", "ipv6": { "refused": true }, "machines": ["machine:gateway"] },
                         { "cidr": { "refused": "10.0.1.128/25" }, "location": "us-east-1a" },
                         { "cidr": { "refused": { "refused": "10.2.0.7/24" } }, "location": "us-east-1a" },
-                        { "cidr": "fd00:0:0:1::/64", "location": "us-east-1a", "nat": { "refused": { "size": 1 } } }
+                        { "cidr": "fd00:0:0:1::/64", "location": "us-east-1a", "ipv6": { "refused": true }, "nat": { "refused": { "refused": { "size": { "refused": 1 } } } } }
                     ]
                 },
                 {
@@ -48,7 +49,18 @@
                     "blocks": ["10.3.0.0/16"],
                     "peers": [{ "refused": "network:main" }]
                 },
-                { "id": "network:copy", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.64.0/20"], "subnets": [{ "cidr": "10.0.64.0/24", "location": { "refused": "us-west-2a" } }, { "refused": { "cidr": "10.0.65.0/24" } }] },
+                {
+                    "id": "network:copy",
+                    "provider": { "aws.vpc": { "region": "us-east-1" } },
+                    "blocks": ["10.0.64.0/20"],
+                    "ipv6": true,
+                    "subnets": [
+                        { "cidr": "10.0.64.0/24", "location": { "refused": "us-west-2a" }, "machines": ["machine:hop"] },
+                        { "refused": { "cidr": "10.0.65.0/24" } },
+                        { "cidr": "10.0.66.0/24", "location": "us-east-1a", "ipv6": true, "routes": [{ "to": "fd01::/48", "via": "machine:hop" }], "nat": { "uplink": "10.0.64.0/24", "addresses": ["203.0.113.4", "203.0.113.5"] } },
+                        { "cidr": "10.0.67.0/24", "location": "us-east-1a", "nat": { "uplink": { "refused": "10.0.66.0/24" } } }
+                    ]
+                },
                 {
                     "id": "network:hosted",
                     "provider": { "digitalocean.vpc": { "region": "fra1" } },
@@ -63,13 +75,17 @@
                     "id": "network:azure",
                     "provider": { "azure.virtualNetwork": { "subscription": "abc", "resourceGroup": "g", "region": "westus2" } },
                     "blocks": ["10.6.0.0/16"],
-                    "subnets": [{ "cidr": "10.6.0.0/24", "machines": ["machine:azure", { "refused": "machine:google" }] }, { "cidr": { "refused": "10.6.1.0/30" } }]
+                    "ipv6": { "refused": true },
+                    "subnets": [
+                        { "cidr": "10.6.0.0/24", "machines": ["machine:azure", { "refused": "machine:google" }], "nat": { "addresses": ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "203.0.113.5", "203.0.113.6", "203.0.113.7", "203.0.113.8", "203.0.113.9", "203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13", "203.0.113.14", "203.0.113.15", "203.0.113.16"] } },
+                        { "cidr": { "refused": "10.6.1.0/30" }, "nat": { "uplink": { "refused": "10.6.0.0/24" }, "addresses": { "refused": ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "203.0.113.5", "203.0.113.6", "203.0.113.7", "203.0.113.8", "203.0.113.9", "203.0.113.10", "203.0.113.11", "203.0.113.12", "203.0.113.13", "203.0.113.14", "203.0.113.15", "203.0.113.16", "203.0.113.17"] } } }
+                    ]
                 },
                 {
                     "id": "network:google",
                     "provider": { "google.vpc": { "project": "shop" } },
                     "blocks": ["10.7.0.0/16"],
-                    "subnets": [{ "cidr": "10.7.0.0/24", "location": "us-east1", "machines": [{ "refused": "machine:google" }] }]
+                    "subnets": [{ "cidr": "10.7.0.0/24", "location": "us-east1", "machines": [{ "refused": "machine:google" }], "nat": { "addresses": [{ "related": "203.0.113.6" }, { "refused": "203.0.113.6" }] } }]
                 },
                 {
                     "id": "network:cloud",
@@ -97,7 +113,7 @@
                     "subnets": [
                         { "cidr": { "refused": "10.4.1.0/25" } },
                         { "cidr": { "refused": "10.4.3.0/29" } },
-                        { "cidr": "10.4.4.0/24", "location": { "refused": "nyc3" } },
+                        { "cidr": "10.4.4.0/24", "location": { "refused": "nyc3" }, "nat": { "size": 1, "addresses": { "refused": ["203.0.113.7", "203.0.113.8"] } } },
                         { "cidr": { "refused": "10.244.1.0/24" } }
                     ]
                 },
@@ -113,7 +129,7 @@
                     "id": "network:own",
                     "blocks": ["10.10.0.0/16"],
                     "peers": [{ "refused": "network:account" }],
-                    "subnets": [{ "cidr": "10.10.0.0/24", "machines": ["machine:west"] }]
+                    "subnets": [{ "cidr": "10.10.0.0/24", "machines": ["machine:west"], "nat": { "refused": {} } }]
                 },
                 { "refused": { "id": "network:found", "existing": "vpc-1", "blocks": ["10.5.0.0/16"] } }
             ]

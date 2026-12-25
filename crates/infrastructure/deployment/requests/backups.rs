@@ -8,8 +8,9 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
 use super::releases::{Review, SavedFile, reviewed};
-use super::{Reply, declared};
+use super::{Moment, Reply, declared};
 use crate::DeploymentError;
+use crate::continuity::restoration::{self, Point};
 use crate::continuity::{self, Backups, Database, removal};
 use crate::host::{Host, Run};
 use crate::plan::Target;
@@ -40,13 +41,13 @@ pub struct BackupTest {
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
     pub environment: Target,
-    #[arg(help = "The PostgreSQL service the archive came from")]
+    #[arg(help = "The service the archive came from")]
     pub instance: Option<Name>,
-    #[arg(help = "The database the archive holds")]
+    #[arg(help = "The database the archive holds, 0 for a key-value store")]
     pub database: Option<String>,
     #[arg(help = "Archive UUID. Use latest or omit it for the newest retained archive")]
     pub archive: Option<ArchiveId>,
-    #[arg(long, value_name = "ADDRESS", help = "Capture this live database, such as app:shop/database:db, instead of reading an archive")]
+    #[arg(long, value_name = "ADDRESS", help = "Capture this live database, such as app:shop/database:db or app:shop/kv:cart, instead of reading an archive")]
     pub live: Option<Address>,
     #[arg(long, help = "Use the Docker engine of this machine, such as machine:web-1, instead of the local engine")]
     pub machine: Option<Id<{ Kind::Machine }>>,
@@ -76,12 +77,28 @@ impl FromStr for ArchiveId {
 pub struct BackupRemove {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(help = "The PostgreSQL service the archive came from")]
+    #[arg(help = "The service the archive came from")]
     pub instance: Name,
-    #[arg(help = "The database the archive holds")]
+    #[arg(help = "The database the archive holds, 0 for a key-value store")]
     pub database: String,
     #[arg(help = "Archive UUID, as `backup list` prints it")]
     pub archive: Uuid,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub review: Review,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRestore {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(help = "The hosted PostgreSQL service")]
+    pub instance: Name,
+    #[arg(help = "Backup ID of the supplier. Omit it to list the backups the supplier holds")]
+    pub backup: Option<String>,
+    #[arg(long, value_name = "TIME", conflicts_with = "backup", help = "Return to this time instead, as an RFC 3339 timestamp or Unix seconds")]
+    pub at: Option<Moment>,
     #[command(flatten)]
     #[serde(flatten)]
     pub review: Review,
@@ -113,7 +130,7 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
             .await,
         _ => Err(DeploymentError::Destination {
             name: "backup source".to_owned(),
-            reason: "state the address of a live database alone, or a named environment with the PostgreSQL service and database of an archive".to_owned(),
+            reason: "state the address of a live database alone, or a named environment with the service and database of an archive".to_owned(),
         }),
     }
 }
@@ -128,6 +145,30 @@ pub(super) async fn remove(
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = removal::plan(run, document, &environment, host, &Database { instance, name: database }, archive).await?;
         Box::pin(reviewed((apply, out), plan, None, run, document, host, reply)).await
+    })
+    .await
+}
+
+pub(super) async fn restore(
+    BackupRestore { environment, instance, backup, at, review: Review { apply, out } }: BackupRestore,
+    lifetime: &Run,
+    host: &Host,
+    reply: &mut dyn Reply,
+) -> Result<(), DeploymentError> {
+    let point = match (backup, at) {
+        (None, None) if !apply && out.is_none() => Ok(None),
+        (Some(id), None) => Ok(Some(Point::Backup(id))),
+        (None, Some(Moment(at))) => Ok(Some(Point::Time(at))),
+        (None, None) | (Some(_), Some(_)) =>
+            Err(DeploymentError::Destination { name: instance.to_string(), reason: "state either the ID of a backup its supplier holds, or a time with `at`".to_owned() }),
+    }?;
+    let out = SavedFile::vacant(host, out).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| match point {
+        None => reply.send(&Box::pin(restoration::backups(run, document, &environment, host, &instance)).await?),
+        Some(point) => {
+            let plan = Box::pin(restoration::plan(run, document, &environment, host, &instance, point)).await?;
+            Box::pin(reviewed((apply, out), plan, None, run, document, host, reply)).await
+        }
     })
     .await
 }

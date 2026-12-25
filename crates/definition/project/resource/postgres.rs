@@ -6,14 +6,15 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
-use zirbana_postgres::installation::{KEPT_SETTINGS, LOCK_TIMEOUT};
+use zirbana_postgres::hazards::HazardKind;
+use zirbana_postgres::installation::{ADMINISTRATOR, KEPT_SETTINGS, LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH};
 
 use crate::decoding::Either;
 use crate::errors::{InvalidValue, Refusal, Site, grouped};
 use crate::names::{Folder, VariableName, text};
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
-use crate::schema::{record, words};
+use crate::schema::record;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -77,7 +78,7 @@ impl TryFrom<u8> for Percent {
 }
 
 text! {
-    ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, 63);
+    ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, MAX_IDENTIFIER_LENGTH);
     ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
 }
 
@@ -129,7 +130,7 @@ pub struct Structure {
     #[schemars(description = "SQL directory relative to the application source.")]
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
-    pub allow: BTreeSet<SchemaRisk> = BTreeSet::new(),
+    pub allow: BTreeSet<HazardKind> = BTreeSet::new(),
     #[schemars(description = "Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds.")]
     #[serde(default = "lock_timeout")]
     pub lock_timeout: Duration,
@@ -152,19 +153,9 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
     }
 }
 
-#[words]
-pub enum SchemaRisk {
-    DropSchema,
-    DropTable,
-    DropColumn,
-    DropSequence,
-    DropType,
-    AlterColumnType,
-    RestartSequence,
-    ExposeRows,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn reserves_login(login: &str) -> bool { login == ADMINISTRATOR || login.starts_with("pg_") }
 
 pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = (&str, String)> {
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));

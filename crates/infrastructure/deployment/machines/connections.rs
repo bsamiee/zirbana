@@ -85,6 +85,11 @@ impl<'environment> Connections<'environment> {
         let (reference, observed) = (&instance.identity.id, &instance.observed);
         (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
         let policy = login(machine)?;
+        let account = self.accounts.compute(&machine.capacity, None).await?;
+        let policy = match account.stock().user(instance, &self.public_key(machine).await?).await? {
+            Some(user) => ServerConnection { user: user.parse()?, ..policy },
+            None => policy,
+        };
         let family = match policy.private {
             Some(true) => "private ",
             Some(false) => "public ",
@@ -160,7 +165,16 @@ impl<'environment> Connections<'environment> {
         shared.get_or_init(async || self.open(machine, identities).await.map_err(Arc::new)).await.clone()
     }
 
-    pub(crate) async fn login(&self, machine: &Machine) -> Result<Auth, DeploymentError> {
+    pub(crate) async fn public_key(&self, machine: &Machine) -> Result<String, DeploymentError> {
+        let login = self.login(machine).await?;
+        let key = match &login {
+            Auth::Key(key) | Auth::Certificate { key, .. } => Cow::Borrowed(key.public_key()),
+            Auth::Agent { identity, .. } => identity.public_key(),
+        };
+        key.to_openssh().map_err(|error| unsupported(machine, error.to_string()))
+    }
+
+    async fn login(&self, machine: &Machine) -> Result<Auth, DeploymentError> {
         let key = || {
             let name = machine_variable(&machine.id);
             let value = self.names.get(name.as_ref()).ok_or_else(|| unsupported(machine, format!("{name} is unavailable")))?;
@@ -190,13 +204,6 @@ impl<'environment> Connections<'environment> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
-    match login {
-        Auth::Key(key) | Auth::Certificate { key, .. } => Cow::Borrowed(key.public_key()),
-        Auth::Agent { identity, .. } => identity.public_key(),
-    }
-}
 
 pub(crate) fn login(machine: &Machine) -> Result<ServerConnection, DeploymentError> {
     match machine.reach() {

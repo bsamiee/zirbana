@@ -27,8 +27,9 @@ impl Ec2 {
             launches: self.launch.is_some(),
             login: Login::Stated,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.subnet.is_none()),
+            subnet: self.launch.as_ref().and_then(|launch| launch.subnet.as_deref()),
             private: self.launch.as_ref().is_some_and(|launch| launch.public_ip == Some(false)),
-            options: &[AssetOption::Device, AssetOption::Interface],
+            options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface],
             ..
         }
     }
@@ -39,7 +40,7 @@ impl Ec2 {
 pub struct Launch {
     #[schemars(description = "The Amazon Machine Image to launch.")]
     pub ami: ProviderName,
-    #[schemars(description = "An existing subnet ID. Omit when a declared subnet assigns this machine.")]
+    #[schemars(description = "An existing subnet ID. Leave it out when a declared subnet lists this machine.")]
     pub subnet: Option<ProviderName> = None,
     #[schemars(description = "IDs of existing security groups. Omit to use the default group of the network.")]
     pub security_groups: Vec<ProviderName> = Vec::new(),
@@ -50,12 +51,16 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.")]
+#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams.")]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: ProviderName,
     #[schemars(description = "The RDS database instance class.")]
     pub class: ProviderName,
+    #[schemars(description = "IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. \
+        Omit to use the default group of the VPC, which admits its own members alone.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub security_groups: Vec<ProviderName> = Vec::new(),
     pub credential: Option<VariableName> = None,
 }
 

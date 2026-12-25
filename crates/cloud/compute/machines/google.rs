@@ -2,25 +2,31 @@ use core::net::IpAddr;
 use core::num::NonZero;
 
 use async_trait::async_trait;
+use futures::future::OptionFuture;
+use google_cloud_compute_v1::client::Projects;
 use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::machine_type::Accelerators;
 use google_cloud_compute_v1::model::scheduling::OnHostMaintenance;
 use google_cloud_compute_v1::model::{
     self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
 };
+use google_cloud_oslogin_common::model::SshPublicKey;
+use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path, last, marks, zone_of};
-use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Observation, Operation, Owner, Provider, ProviderError, Submission};
+use zirbana_accounts::compute_engine::{Mutation, Native, current, last, marks, zone_of};
+use zirbana_accounts::google::{Project, optional};
+use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
-use crate::disks::check_exclusive;
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
 use crate::disks::google::{performance, placed_id};
+use crate::disks::{Disk, check_exclusive, launched};
 use crate::hardware::Hardware;
 use crate::offers;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const OS_LOGIN: &str = "enable-oslogin";
 
 pub(crate) const PROVIDER: Provider = Provider::Google;
 
@@ -61,10 +67,15 @@ impl Kind<Project> for Machine {
             .set_or_clear_disk_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
-        let login = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned()), ("enable-oslogin", "FALSE".to_owned())];
         let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
         let once = request.listens().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
         let is_pinned = offers::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
+        let login = if uses_os_login(project, None).await? {
+            register(project, request.public_key).await?;
+            vec![(OS_LOGIN, "TRUE".to_owned())]
+        } else {
+            vec![("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned())]
+        };
         let instance = model::Instance::new()
             .set_description(request.name)
             .set_machine_type(format!("zones/{zone}/machineTypes/{size}"))
@@ -77,24 +88,35 @@ impl Kind<Project> for Machine {
         project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), instance).await
     }
 
+    async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (disks, supplier) = (launched(project, found).await?, project as &dyn Supplier<Disk>);
+        for (place, disk) in disks.iter().enumerate() {
+            let sent = supplier.mark(disk, owner).await.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
+            OptionFuture::from(sent.as_ref().map(|sent| project.finish(sent, "mark the disk of the instance"))).await.transpose()?;
+        }
+        let marked = Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, found, owner).await;
+        if disks.is_empty() { marked } else { marked.map_err(ProviderError::unconfirmed) }
+    }
+
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let Path { place, name } = model::Instance::at(project, found)?;
+        let path = model::Instance::at(project, found)?;
+        let (zone, name) = (path.place.name(), path.name);
         match change {
-            Change::Power(_) if found.observed.power == PowerState::Suspended => instances::ResumeRequest::new().set_zone(place).set_instance(name).submit(project).await,
-            Change::Power(Power::On) => instances::StartRequest::new().set_zone(place).set_instance(name).submit(project).await,
+            Change::Power(_) if found.observed.power == PowerState::Suspended => instances::ResumeRequest::new().set_zone(zone).set_instance(name).submit(project).await,
+            Change::Power(Power::On) => instances::StartRequest::new().set_zone(zone).set_instance(name).submit(project).await,
             Change::Power(stop) => {
-                let call = instances::StopRequest::new().set_zone(place).set_instance(name).set_discard_local_ssd(true);
+                let call = instances::StopRequest::new().set_zone(zone).set_instance(name).set_discard_local_ssd(true);
                 call.set_no_graceful_shutdown(*stop == Power::Cut).submit(project).await
             }
             Change::Resize(size) => {
-                let body = InstancesSetMachineTypeRequest::new().set_machine_type(format!("zones/{place}/machineTypes/{}", size.name(PROVIDER)?));
-                instances::SetMachineTypeRequest::new().set_zone(place).set_instance(name).set_body(body).submit(project).await
+                let body = InstancesSetMachineTypeRequest::new().set_machine_type(format!("zones/{zone}/machineTypes/{}", size.name(PROVIDER)?));
+                instances::SetMachineTypeRequest::new().set_zone(zone).set_instance(name).set_body(body).submit(project).await
             }
             Change::Retain(disposition) => {
                 check_exclusive(project, found, Some(*disposition)).await?;
                 let disk = found.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk));
                 let (device, wanted) = disk.and_then(|disk| Some((disk.interface.as_deref()?, disposition.for_disk(disk)))).ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
-                let call = instances::SetDiskAutoDeleteRequest::new().set_zone(place).set_instance(name).set_device_name(device).set_auto_delete(wanted == DiskRetention::Delete);
+                let call = instances::SetDiskAutoDeleteRequest::new().set_zone(zone).set_instance(name).set_device_name(device).set_auto_delete(wanted == DiskRetention::Delete);
                 call.submit(project).await
             }
         }
@@ -122,7 +144,7 @@ impl Kind<Project> for Machine {
             Some((cores, threads)) => cores.zip(threads).and_then(|(cores, threads)| u32::try_from(cores.checked_mul(threads)?).ok()).and_then(NonZero::new).map(NonZero::get),
         };
         let disks = native.disks.iter().filter(|disk| disk.r#type != Some(attached_disk::Type::Scratch)).map(|disk| MachineDisk {
-            id: placed_id(disk.source.as_deref(), "zones"),
+            id: placed_id(disk.source.as_deref()),
             interface: disk.device_name.clone(),
             retention: if disk.auto_delete == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
             boot: disk.boot == Some(true),
@@ -147,12 +169,50 @@ impl Kind<Project> for Machine {
             interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
             public: addresses(public)?,
             private: addresses(private)?,
-            is_removed_running: false,
+            removal: Removal::Stopped,
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })
     }
 }
+
+// --- [LOGIN]
+
+pub(crate) async fn user(project: &Project, machine: &Observation<Machine>, public_key: &str) -> Result<Option<String>, ProviderError> {
+    let (_, instance) = current::<model::Instance, _>(project, machine).await?;
+    let is_governed = uses_os_login(project, instance.metadata.as_ref()).await?;
+    let Some(account) = OptionFuture::from(is_governed.then(|| project.client.account())).await.transpose()?.flatten() else { return Ok(None) };
+    let found = project.client.open(OsLoginService::builder()).await?.get_login_profile().set_name(format!("users/{account}")).set_project_id(&project.id).send().await;
+    let is_this = |held: &SshPublicKey| held.key.split_whitespace().take(2).eq(public_key.split_whitespace().take(2));
+    let profile = optional(found, "read the OS Login profile")?.filter(|profile| profile.ssh_public_keys.values().any(is_this));
+    let logins = profile.into_iter().flat_map(|profile| profile.posix_accounts).filter(|login| login.system_id.is_empty());
+    Ok(logins.max_by_key(|login| login.primary).map(|login| login.username))
+}
+
+async fn register(project: &Project, public_key: &str) -> Result<(), ProviderError> {
+    let unnamed = || PROVIDER.refuse(&project.id, Refusal::Unsupported("the project uses OS Login, which takes the SSH key of a Google or service account alone"));
+    let account = project.client.account().await?.ok_or_else(unnamed)?;
+    let import = project.client.open(OsLoginService::builder()).await?.import_ssh_public_key().set_parent(format!("users/{account}")).set_project_id(&project.id);
+    import.set_ssh_public_key(SshPublicKey::new().set_key(public_key)).send().await.map(drop).map_err(ProviderError::sdk(PROVIDER, "register the SSH key with OS Login"))
+}
+
+async fn uses_os_login(project: &Project, instance: Option<&Metadata>) -> Result<bool, ProviderError> {
+    let stated = |metadata: Option<&Metadata>| {
+        let item = metadata?.items.iter().find(|item| item.key.as_deref() == Some(OS_LOGIN))?;
+        Some(item.value.as_deref().is_some_and(|value| value.eq_ignore_ascii_case("true")))
+    };
+    let everywhere = async || {
+        let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await;
+        let found = optional(found, "read the metadata of the project")?;
+        Ok(stated(found.as_ref().and_then(|found| found.common_instance_metadata.as_ref())) == Some(true))
+    };
+    match stated(instance) {
+        Some(is_on) => Ok(is_on),
+        None => project.client.cached(&format!("{}/{OS_LOGIN}", project.id), everywhere).await,
+    }
+}
+
+// --- [HARDWARE]
 
 fn stops_for_maintenance(kind: &MachineType) -> bool {
     let name = kind.name.as_deref().unwrap_or_default();

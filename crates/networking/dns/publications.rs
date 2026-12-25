@@ -1,5 +1,6 @@
 use core::time::Duration;
-use core::{fmt, slice};
+use core::{fmt, iter, slice};
+use std::collections::BTreeSet;
 
 use futures::future::join_all;
 use hickory_resolver::TokioResolver;
@@ -42,6 +43,12 @@ impl Publication {
     pub fn next(self, desired: Vec<RecordSet>) -> Self { Self { previous: self.desired, desired, ..self } }
 
     #[must_use]
+    pub fn withdrawn(self) -> Self {
+        let standing = iter::chain(self.previous, self.desired).collect::<BTreeSet<_>>();
+        Self { previous: standing.into_iter().collect(), desired: Vec::new(), ..self }
+    }
+
+    #[must_use]
     pub fn settled(self, at: Timestamp) -> Self {
         let replaced = self.previous.iter().filter(|set| !self.desired.contains(set));
         let expiring = replaced.map(|records| Cached { records: records.clone(), until: at + records.ttl().lifetime() });
@@ -62,7 +69,10 @@ impl Publication {
     }
 
     fn provable(&self) -> impl Iterator<Item = Expectation> {
-        let answers = |new: &RecordSet, old: &RecordSet| new.key().name == old.key().name && (new.key().kind == RecordType::CNAME || answered(new).iter().any(|kind| answered(old).contains(kind)));
+        let answers = |new: &RecordSet, old: &RecordSet| {
+            let is_hidden = new.is_proxied() && !old.is_proxied() && old.key().kind != RecordType::CNAME;
+            new.key().name == old.key().name && !is_hidden && (new.key().kind == RecordType::CNAME || answered(new).iter().any(|kind| answered(old).contains(kind)))
+        };
         let withdrawn = self.previous.iter().filter(move |old| !self.desired.iter().any(|new| answers(new, old)));
         self.desired.iter().cloned().map(Expectation::Published).chain(withdrawn.cloned().map(Expectation::Withdrawn))
     }
@@ -82,7 +92,7 @@ impl ZoneClient {
         let standing = standing.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(standing
             .into_iter()
-            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired))
+            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired | Progress::Ending { .. }))
             .min_by_key(|progress| matches!(progress, Progress::Pending { .. }))
             .unwrap_or(Progress::Finished))
     }
@@ -116,7 +126,7 @@ impl ZoneClient {
 
     async fn look(&self, resolver: &TokioResolver, publication: &Publication, operations: &mut Vec<Operation>) -> Result<Publication, DnsError> {
         match self.progress(operations).await? {
-            Progress::Finished | Progress::Expired => {
+            Progress::Finished | Progress::Expired | Progress::Ending { .. } => {
                 operations.clear();
                 let seen = propagation(resolver, &self.zone.observed, publication.provable().collect()).await?;
                 let unproven = seen.into_iter().filter(|seen| !seen.is_proven()).collect::<Vec<_>>();

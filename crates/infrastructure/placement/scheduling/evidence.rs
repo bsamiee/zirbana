@@ -1,5 +1,5 @@
 use core::fmt;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,6 +23,7 @@ use crate::errors::PlacementConflict;
 pub struct Evidence {
     pub machines: BTreeMap<Name, Limits>,
     pub running: BTreeMap<Address, BTreeMap<Name, usize>>,
+    pub reviewed: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>,
     pub present: BTreeSet<Address>,
     pub retained: BTreeMap<Address, Name>,
     pub servers: BTreeMap<Address, (ServiceKind, ServiceEngine)>,
@@ -56,13 +57,14 @@ pub struct Quota {
     pub scope: String,
     pub name: String,
     pub remaining: u64,
-    pub by_machine: BTreeMap<Name, u64>,
+    pub orders: BTreeMap<Address, u64>,
 }
 
 impl Quota {
     pub(super) fn required<'machine>(&self, evidence: &'machine Evidence, used: impl IntoIterator<Item = &'machine Name>) -> u128 {
-        let machines = used.into_iter().filter(|machine| !evidence.allocating.contains(*machine)).chain(&evidence.allocating);
-        machines.filter_map(|machine| self.by_machine.get(machine)).copied().map(u128::from).sum()
+        let used = used.into_iter().chain(&evidence.allocating).collect::<BTreeSet<_>>();
+        let is_ordered = |order: &Address| if let [Segment::Machine(machine)] = order.segments() { used.contains(machine) } else { true };
+        self.orders.iter().filter(|(order, _)| is_ordered(order)).map(|(_, &required)| u128::from(required)).sum()
     }
 
     pub(super) fn conflict(&self, required: u128) -> Option<PlacementConflict> {
@@ -75,8 +77,10 @@ pub struct Limits {
     pub available: bool,
     pub cpus: Option<u32>,
     pub memory_bytes: Option<u64>,
+    pub reserved_bytes: u64,
     pub gpus: Option<u32>,
     pub disk_bytes: Option<u64>,
+    pub listeners: BTreeSet<SocketAddr>,
     pub incompatible: BTreeSet<Address>,
     pub failure_domain: Option<FailureDomain>,
     pub cost: Option<Price>,
@@ -86,11 +90,13 @@ impl Limits {
     pub(super) fn capacity(&self, resource: Resource) -> Option<u64> {
         match resource {
             Resource::Cpu => self.cpus.map(|count| u64::from(count) * 1000),
-            Resource::Memory => self.memory_bytes,
+            Resource::Memory => self.memory_bytes.map(|bytes| bytes.saturating_sub(self.reserved_bytes)),
             Resource::Gpu => self.gpus.map(u64::from),
             Resource::Disk => self.disk_bytes,
         }
     }
+
+    pub(super) fn is_taken(&self, port: NonZero<u16>, blocks: impl Fn(IpAddr) -> bool) -> bool { self.listeners.iter().any(|held| held.port() == port.get() && blocks(held.ip())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

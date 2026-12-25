@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::ProviderError;
-use crate::provider::Provider;
+use crate::provider::{Company, Provider};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -165,6 +165,7 @@ pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
             let [left, right] = [left, right].map(|text| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()));
             left.eq(right)
         }
+        Provider::Other(Company { ignores_case: true, .. }) => left.eq_ignore_ascii_case(right),
         _ => left == right,
     }
 }

@@ -73,6 +73,7 @@ Each check is one attempt over a new connection, without a retry. It passes when
 |  [02]   | `tcp://host:port`     | Connection                                                                       |
 |  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another        |
 
+- Names with IPv6 and IPv4 addresses are tried in turn over `tcp://` and `tls://`, 250 ms apart or once one fails, and the first to connect wins
 - Redirects are not followed and fail. Event streams pass on their status alone
 - Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY`, so the check fails when the proxy does. Loopback addresses skip it
 - No alert warns of a certificate that expires soon. `Check` holds the date
@@ -92,7 +93,22 @@ Alerts start and end only when you call `record_alerts`. When checks or measurem
 - `record_alerts` ends the alerts of rules you left out
 - Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers
 - Programs that share one definition name and state different rules end each other's alerts
-- When you stop evaluating a probe, its alert keeps firing. Call `record_alerts` once without its rule to end it
+- When you stop evaluating a probe or a series, its alert keeps firing until `end_subject` ends it
+
+`end_subject` takes the attributes of the subject that is gone, such as `name` and `location` of a probe. It ends each alert of the definition whose subject holds all of them, whatever the rule, and queues the recovery. An empty subject ends them all. The number it returns also counts alerts that did not fire, so 0 means that no subject matched.
+
+```rust
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+use zirbana_monitoring::MonitoringStore;
+use zirbana_monitoring::storage::{Definition, StoreError};
+
+pub async fn forget_location(store: &MonitoringStore, stated: &Definition<'_>, location: &str) -> Result<u64, StoreError> {
+    let subject = BTreeMap::from([("location".to_owned(), location.to_owned())]);
+    store.end_subject(stated, &subject, Timestamp::now()).await
+}
+```
 
 ### [03.1]-[THRESHOLDS]
 
@@ -101,22 +117,20 @@ Alerts start and end only when you call `record_alerts`. When checks or measurem
 ```rust
 use std::error::Error;
 use std::path::Path;
-use std::time::Duration;
 
 use jiff::Timestamp;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Bound, ThresholdRule};
+use zirbana_monitoring::alerts::ThresholdRule;
 use zirbana_monitoring::storage::Definition;
 use zirbana_telemetry::TelemetryStore;
 use zirbana_telemetry::storage::Query;
 
 pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
     let now = Timestamp::now();
-    let query = Query { metric: Some("queue.depth".to_owned()), step: Some("1m".parse()?), ..Query::default() };
+    let rule = "queue-depth=above:1000:10m:3m".parse::<ThresholdRule>()?;
+    let query = Query { metric: Some("queue.depth".to_owned()), since: Some(now.checked_sub(rule.period())?), step: Some("1m".parse()?), ..Query::default() };
     let measured = TelemetryStore::new(file).series(&query, now).await?;
-    let bound = Bound::Above { limit: 1000.0, fresh_for: Duration::from_secs(180) };
-    let rule = ThresholdRule { name: "queue-depth".to_owned(), bound, held: Duration::from_secs(600) };
-    let stated = Definition { name: "queue", rules: &["queue-depth"], destinations: &["oncall"] };
+    let stated = Definition { name: "queue", rules: &[&rule.name], destinations: &["oncall"] };
     let store = MonitoringStore::new(file);
     let alerts = store.evaluate_series(&stated, &rule, &measured.records, |sample| sample.value, now).await?;
     store.record_alerts(&stated, alerts, now).await?;
@@ -124,11 +138,20 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
 }
 ```
 
+Rules have a text form, which `Display` writes and `FromStr` reads:
+
+| [INDEX] | [TEXT]                                  | [FIRES_WHEN]                                                           |
+| :-----: | :-------------------------------------- | :--------------------------------------------------------------------- |
+|  [01]   | `name=above:<limit>:<held>:<fresh-for>` | Samples exceeded the limit for `held`, the last one within `fresh-for` |
+|  [02]   | `name=below:<limit>:<held>:<fresh-for>` | Samples were under the limit for `held`, in the same way               |
+|  [03]   | `name=absent:<held>`                    | Series had no sample for `held`                                        |
+
 Some settings leave a rule silent or an alert without end:
-- Read samples over more time than `held`, which is how long the limit must be exceeded, and with a `step`
+- Read samples over `ThresholdRule::period`, which is `held` and `fresh_for` together, and with a `step`
 - State a `fresh_for` longer than the time between measurements
 - Set `Query::limit` above the number of series, since the others are not judged, and `Bound::Absent` fires for them
 - `Bound::Absent` knows only series that `record_alerts` stored before, so one that never reported raises nothing
+- Call `end_subject` for a series that is gone for good, once its samples left the time you query. `Bound::Absent` otherwise fires for it without end
 - Attributes identify a series, except `deployment.id`, `service.version` and `container.id`, so a new release continues its alert
 
 ### [03.2]-[DELIVERY]

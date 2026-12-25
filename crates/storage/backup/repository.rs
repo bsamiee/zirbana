@@ -1,13 +1,14 @@
 use core::cmp::Reverse;
 use core::convert::identity;
 use core::num::NonZero;
+use core::time::Duration;
 use std::fs::File;
 use std::io::{self, Seek};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use serde::Serialize;
 use tokio::task::spawn_blocking;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_object_storage::transfers::Uploaded;
 
-use crate::archives::{Archive, ArchiveFormat, Capture, Subject, Unread, encode};
+use crate::archives::{Archive, ArchiveFormat, Capture, Defect, Subject, Unread, encode};
 use crate::errors::RepositoryError;
 use crate::stores::{Contents, Hold, Store};
 
@@ -42,8 +43,12 @@ impl Repository {
     // --- [ARCHIVES]
 
     pub async fn list(&self, subject: Option<&Subject>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
-        let read = async |(source, id, _): (Subject, Uuid, _)| Ok::<_, ProviderError>(self.store.find(&self.key(&source, id)).await?.map(|object| self.format.read(&source, id, object)));
-        let found = stream::iter(self.listed(subject).await?).map(read).buffered(concurrency.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await?;
+        self.describe(self.listed(subject).await?, concurrency).await
+    }
+
+    async fn describe(&self, listed: Vec<(Subject, Uuid, Timestamp)>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
+        let reading = stream::iter(listed).map(async |(subject, id, _)| self.read(&subject, id).await).buffered(concurrency.get());
+        let found = reading.try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await?;
         let (mut archives, unread): (Vec<_>, _) = found.into_iter().partition_map(identity);
         archives.sort_by_key(|archive| Reverse(archive.order()));
         Ok((archives, unread))
@@ -65,17 +70,24 @@ impl Repository {
     }
 
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> {
-        let found = self.store.find(&self.key(subject, id)).await?.map(|object| self.format.read(subject, id, object));
-        found.map(|read| read.either(Ok, |unread| Err(RepositoryError::Unread(Box::new(unread))))).transpose()
+        self.read(subject, id).await?.map(|read| read.either(Ok, |unread| Err(RepositoryError::Unread(Box::new(unread))))).transpose()
     }
 
-    pub async fn save<Description>(&self, Capture { subject, id, captured, description, file, retain_until }: Capture<'_, Description>) -> Result<Archive, RepositoryError>
+    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<Either<Archive, Unread>>, ProviderError> {
+        match self.store.find(&self.key(subject, id)).await {
+            Err(refusal) if refusal.status().is_some_and(|status| matches!(status.as_u16(), 400..=407 | 409..=428 | 430..=499)) || matches!(refusal, ProviderError::Unusable { .. }) =>
+                Ok(Some(Either::Right(Unread { subject: subject.clone(), id, defect: Defect::Undescribed { refusal: Arc::new(refusal) } }))),
+            found => Ok(found?.map(|object| self.format.read(subject, id, object))),
+        }
+    }
+
+    pub async fn save<Description>(&self, Capture { subject, id, captured, is_scheduled, description, file, retain_until }: Capture<'_, Description>) -> Result<Archive, RepositoryError>
     where Description: Serialize + ?Sized {
         let (text, stated) = encode(description).map_err(|source| RepositoryError::Description { subject: subject.clone(), id, source })?;
         let archived = fs_err::tokio::File::open(file).await?;
         let bytes = archived.metadata().await?.len();
         let sha256 = digest(archived.into_parts().0.into_std().await).await?;
-        let sent = Archive { subject: subject.clone(), id, captured, version: None, bytes, sha256, hold: retain_until.map(Hold::Until), description: stated };
+        let sent = Archive { subject: subject.clone(), id, captured, is_scheduled, version: None, bytes, sha256, hold: retain_until.map(Hold::Until), description: stated };
         let (key, fields) = (self.key(subject, id), self.format.fields(&sent, text));
         match self.store.create(&key, Contents { file, content_type: self.format.content_type, metadata: &fields, retain_until }).await {
             Ok(Uploaded::Stored { version }) => Ok(Archive { version, ..sent }),
@@ -106,10 +118,15 @@ impl Repository {
 
     pub async fn remove(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<(), ProviderError> { self.store.remove(&self.key(subject, id), version).await }
 
-    pub async fn retain(&self, subject: &Subject, keep: NonZero<usize>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
-        let ((archives, unread), now) = (self.list(Some(subject), concurrency).await?, Timestamp::now());
-        let expired = archives.into_iter().skip(keep.get()).filter(|archive| !archive.hold.is_some_and(|hold| hold.is_active(now)));
-        let removals = stream::iter(expired).map(async |archive| match self.remove(subject, archive.id, archive.version.as_deref()).await {
+    pub async fn retain(&self, saved: &Archive, keep: Duration, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
+        let (own, others) = self.listed(Some(&saved.subject)).await?.into_iter().partition::<Vec<_>, _>(|(_, id, _)| *id == saved.id);
+        let received = own.first().map(|(.., received)| *received).ok_or_else(|| RepositoryError::Missing { subject: saved.subject.clone(), id: saved.id })?;
+        let ((archives, unread), now) = (self.describe(others, concurrency).await?, Timestamp::now());
+        let is_expired = |archive: &Archive| {
+            let age = Duration::try_from(received.min(saved.captured).duration_since(archive.captured));
+            archive.is_scheduled && age.is_ok_and(|age| age > keep) && !archive.hold.is_some_and(|hold| hold.is_active(now))
+        };
+        let removals = stream::iter(archives.into_iter().filter(is_expired)).map(async |archive| match self.remove(&archive.subject, archive.id, archive.version.as_deref()).await {
             Ok(()) => Ok(archive),
             Err(source) => Err((archive.subject, archive.id, source)),
         });

@@ -76,10 +76,10 @@ Reading charges is tested with answers written from the API references. Compare 
 | [INDEX] | [FEATURE]      | [FUNCTION]                   | [READS]                                               | [RIGHTS]                  |
 | :-----: | :------------- | :--------------------------- | :---------------------------------------------------- | :------------------------ |
 |  [01]   | `aws-prices`   | `prices::aws::on_demand`     | On-demand products of a service that match your terms | `pricing:GetProducts`     |
-|  [02]   | `azure`        | `prices::azure::hourly`      | Hourly meters of a service, valid at a time           | No account                |
+|  [02]   | `azure`        | `prices::azure::on_demand`   | Meters of a service, valid at a time                  | No account                |
 |  [03]   | `digitalocean` | `prices::digitalocean::skus` | Products of the groups you name                       | Any token                 |
 |  [04]   | `google`       | `prices::google::skus`       | Every SKU of a service. `covers` selects a region     | Cloud Billing API enabled |
 
 AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the prices of the products you select, with a warning for each rate it could not read. `Listing::prices` returns all of them or fails. For Google Cloud, `prices::google::price` reads one SKU.
 
-Prices are public rates without the discounts of your account. Rates that depend on the amount used are not supported, and are named as errors. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.
+Prices are public rates without the discounts of your account. Rates that depend on the amount used are not supported, and are named as errors. `Price::of_bytes` turns a rate per GiB or GB into the price of a size. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.

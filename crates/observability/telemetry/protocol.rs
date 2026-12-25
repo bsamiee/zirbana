@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 use strum::VariantArray;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -20,7 +20,7 @@ pub enum Protocol {
     HttpJson,
 }
 
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 impl Protocol {
     pub(crate) const fn content_type(self) -> &'static str {
         match self {

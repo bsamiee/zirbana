@@ -8,7 +8,7 @@ from typing import TypedDict
 from zirbana._values import Declaration, build
 import zirbana
 
-lazy from typing import NotRequired
+lazy from typing import Literal, NotRequired
 lazy from zirbana._lists import ListOf
 
 __all__ = [
@@ -20,6 +20,7 @@ __all__ = [
     "ImageMarketplace",
     "ImageMarketplaceMarketplace",
     "Launch",
+    "Security",
     "VirtualMachine",
     "VirtualNetwork",
     "blob",
@@ -56,6 +57,12 @@ class Launch(TypedDict):
     image: Image
     networkInterface: NotRequired[str]
     """The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine."""
+    security: NotRequired[Security]
+    """Security type. Omit to let Azure choose Trusted Launch where image and size allow it."""
+
+
+type Security = Literal["standard", "trusted-launch"]
+"""`trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images."""
 
 
 class VirtualMachine(Declaration):
@@ -101,7 +108,7 @@ def virtual_machine(
 
 
 class FlexibleServer(Declaration):
-    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
+    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
 
@@ -109,22 +116,34 @@ class FlexibleServer(Declaration):
 def flexible_server(
     *,
     region: str,
+    resource_group: str,
     size: str,
     subscription: str,
     tier: str,
+    admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
 ) -> FlexibleServer:
-    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.
+    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams.
 
     Args:
         region: The Azure location name.
+        resource_group: Resource group of the server.
         size: The Flexible Server SKU name.
         subscription: The Azure subscription ID.
         tier: The Flexible Server SKU tier.
+        admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         FlexibleServer,
-        {"region": region, "size": size, "subscription": subscription, "tier": tier, "credential": credential},
+        {
+            "region": region,
+            "resourceGroup": resource_group,
+            "size": size,
+            "subscription": subscription,
+            "tier": tier,
+            "admits": admits,
+            "credential": credential,
+        },
         tag="azure.flexibleServer",
     )
 
@@ -183,6 +202,7 @@ def dns(
     aliases: ListOf[zirbana.Address] | None = None,
     credential: str | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> Dns:
     """A public Azure DNS zone in its subscription and resource group.
@@ -192,6 +212,7 @@ def dns(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -204,6 +225,7 @@ def dns(
             "aliases": aliases,
             "credential": credential,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
         tag="azure.dns",

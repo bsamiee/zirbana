@@ -40,11 +40,12 @@ impl<'schema> Sampler<'schema> {
         let required = |key: &str| node.get("required").and_then(Value::as_array).is_some_and(|required| required.iter().any(|field| field == key));
         let columns = fields.iter().map(|(key, field)| (key.as_str(), self.samples(field, key))).collect::<Vec<_>>();
         let least = columns.iter().filter(|(key, _)| required(key)).filter_map(|(key, samples)| Some(((*key).to_owned(), samples.first()?.clone()))).collect::<Map<_, _>>();
-        let stating = |key: &str, sample: &Value| Value::from_iter(least.clone().into_iter().chain([(key.to_owned(), sample.clone())]));
+        let beside = |key: &str| (key == "mark").then(|| ("adopt".to_owned(), json!("adopt")));
+        let stating = |key: &str, sample: &Value| Value::from_iter(least.clone().into_iter().chain(beside(key)).chain([(key.to_owned(), sample.clone())]));
         let alone = columns.iter().flat_map(|(key, samples)| samples.iter().map(|sample| stating(key, sample)));
         let row = |index: usize| {
-            let unchosen = if index.is_multiple_of(2) { "existing" } else { "adopt" };
-            let cells = columns.iter().filter(|(key, _)| *key != unchosen).filter_map(|(key, samples)| Some(((*key).to_owned(), samples.get(index % samples.len())?.clone())));
+            let unchosen: &[&str] = if index.is_multiple_of(2) { &["existing"] } else { &["adopt", "mark"] };
+            let cells = columns.iter().filter(|(key, _)| !unchosen.contains(key)).filter_map(|(key, samples)| Some(((*key).to_owned(), samples.get(index % samples.len())?.clone())));
             Value::from_iter(cells)
         };
         let rows = columns.iter().map(|(_, samples)| samples.len()).max().unwrap_or_default().max(2);
@@ -98,6 +99,7 @@ fn text(node: &Value, name: &str) -> String {
         "native" => "com.example.shop:/callback",
         "cwd" => "/srv/shop",
         "endpoint" => "https://endpoint.example.com/v1",
+        "billingExports" => "shop.billing.gcp_billing_export_v1_0A1B2C",
         "unix" => "/run/incus.socket",
         "key" | "hostKey" | "hostAuthority" if node.get("pattern").is_some_and(|pattern| pattern.as_str().is_some_and(|pattern| pattern.contains("AAAA"))) =>
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@example.com",
@@ -110,6 +112,7 @@ fn text(node: &Value, name: &str) -> String {
         _ => match node.get("format").and_then(Value::as_str) {
             Some("uri") => return format!("https://{word}.example.com/v1"),
             Some("ip" | "ipv4") => "192.0.2.7",
+            Some("uuid") => "0198c0de-0000-7000-8000-000000000001",
             _ => node.get("examples").and_then(|examples| examples.as_array()?.last()?.as_str()).unwrap_or(&word),
         },
     };

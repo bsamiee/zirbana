@@ -1,5 +1,5 @@
 use core::future::pending;
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::time::Duration;
 use std::io;
 use std::sync::Arc;
@@ -16,8 +16,9 @@ use rcgen::{CertificateParams, KeyPair};
 use reqwest::Url;
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -85,6 +86,20 @@ async fn a_check_accepts_the_stated_statuses_and_shows_no_credentials() -> Resul
     let request = HttpRequest { expected: StatusCode::NOT_FOUND..=StatusCode::NOT_FOUND, ..endpoint.into() };
     let check = Probe::new(PROBE, Target::Http(request), &[], PATIENCE)?.check().await;
     assert_eq!((check.failure, check.endpoint), (None, format!("{served}/missing")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_check_passes_over_the_address_that_answers_while_the_other_is_dead() -> Result<(), Failure> {
+    let answering = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = answering.local_addr()?.port();
+    let dead = TcpSocket::new_v6()?;
+    dead.bind((Ipv6Addr::LOCALHOST, port).into())?;
+    let _dead = dead.listen(1)?;
+    let queued = async |()| Some((timeout(Duration::from_millis(300), TcpStream::connect((Ipv6Addr::LOCALHOST, port))).await.ok()?.ok()?, ()));
+    let _filling = stream::unfold((), queued).collect::<Vec<_>>().await;
+    let check = Probe::new(PROBE, Target::try_from(format!("tcp://localhost:{port}").parse::<Url>()?)?, &[], PATIENCE)?.check().await;
+    assert_eq!((check.peer, check.failure), (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None));
     Ok(())
 }
 

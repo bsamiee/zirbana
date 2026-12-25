@@ -217,17 +217,21 @@ fn a_database_is_reached_where_its_server_answers() -> Result<(), Failure> {
     let pool = PostgresPool::Named(BTreeMap::from([("shop_db".to_owned(), BTreeMap::from([("shop_db".to_owned(), named)]))]));
     let encrypted = HostedEndpoint { pool: Some(pool), reader: Some(listening("read.example", 25_062)), ..hosted("write.example", 25_060) };
     let verified = HostedEndpoint { tls: Tls::Verified { authority: "its certificate".to_owned() }, ..encrypted.clone() };
+    let (address, (_, plain)) = (Host::<String>::Ipv4([203, 0, 113, 5].into()), listening("sql.example", 5_432));
+    let addressed = HostedEndpoint { host: address.clone(), port: plain, pool: Some(PostgresPool::Shared { host: address, port: plain }), reader: None, ..verified.clone() };
     let trusted = BTreeMap::from([("/etc/ssl/main-app-shop-db.pem".to_owned(), "its certificate".to_owned())]);
     let hosts = BTreeMap::from([(server.clone(), Ipv6Addr::new(0xFD00, 0x30, 0, 0, 0, 0, 0, 8).into())]);
     let bridge = ["main-app-shop-db", "5432", "main-app-shop-db:5432/shop_db", "main-app-shop-db-pgbouncer:6432/shop_db", "main-app-shop-db:5432/shop_db", "disable", "false"];
     let private = ["fd00:30::8", "40001", "[fd00:30::8]:40001/shop_db", "[fd00:30::8]:40002/shop_db", "[fd00:30::8]:40001/shop_db", "disable", "false"];
     let supplier = ["write.example", "25060", "write.example:25060/shop_db", "pool.example:25061/shop-pool", "read.example:25062/shop_db"];
     let supplier = |sslmode| supplier.into_iter().chain([sslmode, "true"]).collect_array().ok_or(Failure::Missing("supplier"));
+    let unnamed = ["203.0.113.5", "5432", "203.0.113.5:5432/shop_db", "203.0.113.5:5432/shop_db", "203.0.113.5:5432/shop_db", "verify-ca&sslrootcert=/etc/ssl/main-app-shop-db.pem", "true"];
     let cases = [
         (None, Access::Bridge { proxy: Some(&proxy) }, bridge, BTreeMap::new()),
         (None, Access::Private { proxy: Some(&proxy), hosts: &hosts }, private, BTreeMap::new()),
         (Some(&encrypted), Access::Loopback, supplier("require")?, BTreeMap::new()),
-        (Some(&verified), Access::Loopback, supplier("verify-full&sslrootcert=/etc/ssl/main-app-shop-db.pem")?, trusted),
+        (Some(&verified), Access::Loopback, supplier("verify-full&sslrootcert=/etc/ssl/main-app-shop-db.pem")?, trusted.clone()),
+        (Some(&addressed), Access::Loopback, unnamed, trusted),
     ];
     for (managed, access, [at, listens, direct, pooled, reading, sslmode, tls], files) in cases {
         let mut serving = kept.serving(&instances);

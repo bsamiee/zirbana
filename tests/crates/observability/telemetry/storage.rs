@@ -24,13 +24,12 @@ use zirbana_telemetry::export::Destination;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, emptied, history, line, logs};
+use crate::fixtures::{Failure, RECEIVERS, at, attributes, emptied, history, line, logs};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const AGE: u64 = 60;
 const NOW: u64 = 1_000;
-const RECEIVERS: [&str; 2] = ["collector", "archive"];
 
 fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside it")]) }
 
@@ -48,6 +47,7 @@ enum Step {
     Record { identity: Option<u128>, text: &'static str, receivers: Vec<&'static str> },
     Wait(u64),
     Deliver(&'static str),
+    Abandon(&'static str),
 }
 
 #[derive(Debug)]
@@ -61,12 +61,12 @@ struct Held {
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let record = (option::of(0..2_u128), select(vec!["first", "second"]), subsequence(RECEIVERS.to_vec(), 0..=2)).prop_map(|(identity, text, receivers)| Step::Record { identity, text, receivers });
-    vec(prop_oneof![4 => record, 2 => select(vec![1, AGE / 2, AGE, AGE + 1]).prop_map(Step::Wait), 1 => select(RECEIVERS.to_vec()).prop_map(Step::Deliver)], 1..12)
+    let wait = select(vec![1, AGE / 2, AGE, AGE + 1]).prop_map(Step::Wait);
+    let [deliver, abandon] = [Step::Deliver, Step::Abandon].map(|step| select(RECEIVERS.to_vec()).prop_map(step));
+    vec(prop_oneof![4 => record, 2 => wait, 2 => deliver, 1 => abandon], 1..12)
 }
 
-fn expire(held: &mut Vec<Held>, named: &BTreeMap<&str, u64>, now: u64) {
-    held.retain(|batch| batch.received + AGE >= now || batch.owed.keys().any(|receiver| named.get(receiver).is_some_and(|at| at + AGE >= now)));
-}
+fn expire(held: &mut Vec<Held>, now: u64) { held.retain(|batch| batch.received + AGE >= now || !batch.owed.is_empty()); }
 
 #[property_test]
 fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps()] steps: Vec<Step>) {
@@ -79,17 +79,15 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
         let store = emptied().await?;
         store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
-        let (mut now, mut held, mut named) = (NOW, Vec::<Held>::new(), BTreeMap::new());
+        let (mut now, mut held) = (NOW, Vec::<Held>::new());
         for (turn, step) in steps.iter().enumerate() {
             match step {
                 Step::Wait(seconds) => {
                     now += seconds;
                     store.expire(at(now)).await?;
-                    expire(&mut held, &named, now);
                 }
                 Step::Record { identity, text, receivers } => {
                     let sequence = store.record(&note(text), at(now), identity.map(Uuid::from_u128), receivers).await?;
-                    named.extend(receivers.iter().map(|receiver| (*receiver, now)));
                     let repeated = held.iter_mut().find(|batch| identity.is_some() && (batch.identity, batch.text) == (*identity, *text));
                     assert_eq!(sequence.is_none(), repeated.is_some(), "{step:?}");
                     if let Some(batch) = repeated {
@@ -101,15 +99,19 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
                         let (asked, owed) = (receivers.iter().copied().collect(), receivers.iter().map(|receiver| (*receiver, turn)).collect());
                         held.push(Held { identity: *identity, text, received: now, asked, owed });
                     }
-                    expire(&mut held, &named, now);
                 }
                 Step::Deliver(receiver) => {
-                    let export = store.deliver(&exporter, receiver).await?;
+                    let export = store.deliver(&exporter, receiver, at(now)).await?;
                     let owed = held.iter_mut().filter_map(|batch| Some((batch.owed.remove(receiver)?, texts(&note(batch.text))))).collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
                     let sent = arrived.lock().drain(..).map(|batch| texts(&batch)).collect::<Vec<_>>();
                     assert_eq!((export.accepted, sent), (owed.len() as u64, owed), "{receiver} is sent what it is owed, oldest first");
                 }
+                Step::Abandon(receiver) => {
+                    store.abandon(receiver, at(now)).await?;
+                    held.iter_mut().for_each(|batch| _ = batch.owed.remove(receiver));
+                }
             }
+            expire(&mut held, now);
             assert_eq!(stored(&store).await?, held.iter().map(|batch| texts(&note(batch.text))).collect::<Vec<_>>(), "after {step:?}");
         }
         Ok(())
@@ -180,7 +182,7 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
     sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut file).await?;
     let changes = sqlx::query_as::<_, (String, Option<String>)>(
         "
-        WITH evidence (name) AS (VALUES ('delivery'), ('retention'), ('telemetry_batch'), ('telemetry_destination'), ('telemetry_exception'))
+        WITH evidence (name) AS (VALUES ('delivery'), ('retention'), ('telemetry_batch'), ('telemetry_exception'))
         SELECT format('DROP %s %s', type, name), NULL FROM sqlite_schema
         WHERE sql IS NOT NULL AND name NOT IN (SELECT 'sqlite_sequence' UNION ALL SELECT name FROM evidence UNION ALL SELECT name FROM pragma_table_list WHERE type = 'shadow')
         UNION ALL

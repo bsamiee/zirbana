@@ -13,6 +13,7 @@ use strum::VariantArray;
 use url::{Position, Url};
 
 use crate::errors::InvalidValue;
+use crate::quantities::Duration;
 use crate::reference::Kind;
 use crate::resource::connection::{Interface, Property};
 
@@ -27,7 +28,7 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 macro_rules! text {
     (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
     (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
-    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
+    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(where $held:expr)?;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
         #[as_ref(str)]
         pub struct $name(String);
@@ -83,6 +84,12 @@ text! {
     Platform(named "a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
     VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
+    HeaderName(named "an HTTP header name such as `x-api-key`: ASCII letters, digits, `-` and `_`", "[A-Za-z0-9_-]+");
+    Threshold(
+        named "a rule such as `disk=above:0.9:10m:3m` or `heartbeat=absent:5m`: a name, then `above` or `below` with a limit, a duration and a freshness, or `absent` with a duration",
+        r"[^=:\s]+=(?:(?:above|below):-?[0-9]+(?:\.[0-9]+)?(?::[^:]+){2}|absent:[^:]+)"
+    )
+        where |rule: &str| rule.split(':').skip(1 + usize::from(!rule.contains("=absent:"))).all(|length| length.parse::<Duration>().is_ok());
     ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
     Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")
         where |path: &str| !path.contains('\0') && !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));

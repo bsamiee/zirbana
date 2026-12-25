@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use bollard::models::Volume;
 use futures::future::join_all;
@@ -9,7 +10,7 @@ use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, TryFromInto, serde_as, skip_serializing_none};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -175,6 +176,17 @@ impl Instance {
     }
 }
 
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("{} on {machine}", paths.iter().format_with(", ", |(path, volume), out| out(&format_args!("`{}` in volume {volume}", path.display()))))]
+pub struct Volumes {
+    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
+    pub(crate) machine: Name,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    pub(crate) paths: BTreeMap<PathBuf, String>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InstanceRecord<'record> {
     pub(crate) name: &'record Name,
@@ -182,6 +194,8 @@ pub(crate) struct InstanceRecord<'record> {
 }
 
 impl<'record> InstanceRecord<'record> {
+    pub(crate) fn ownership(self) -> Result<&'record Ownership, PlanError> { self.instance.ownership.as_deref().ok_or_else(|| PlanError::unrecorded(self.name)) }
+
     pub(crate) fn port(self, port: NonZero<u16>) -> Result<NonZero<u16>, RecordError> { self.instance.ports.get(&port).copied().ok_or_else(|| self.missing(format!("loopback port for port {port}"))) }
 
     pub(crate) fn secret(self, word: Generated) -> Result<&'record SecretString, RecordError> { self.instance.secrets.get(&word).ok_or_else(|| self.missing(word.to_string())) }

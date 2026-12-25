@@ -3,6 +3,8 @@ use core::num::NonZero;
 use bytesize::GIB;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 use futures::future::join_all;
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
@@ -47,6 +49,10 @@ pub struct DiskKind {
     pub iops: Option<NonZero<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throughput: Option<NonZero<u32>>,
+}
+
+impl DiskKind {
+    pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +161,13 @@ async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identi
     let found = snapshots.require(&Recorded { identity: source.clone(), owner: None, account: None }).await?;
     let reason = if is_busy(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
     found.ready.ok_or_else(|| snapshots.provider().refuse(&source.id, Refusal::State(reason)))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+pub(crate) async fn launched(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>) -> Result<Vec<Observation<Disk>>, ProviderError> {
+    let ids = machine.observed.disks.iter().filter(|_| machine.owner.is_some()).filter_map(|disk| disk.id.as_deref());
+    let found = join_all(ids.map(|id| disks.read(Lookup::Id(id)))).await.into_iter().filter_map(Result::transpose);
+    found.filter_ok(|disk| disk.owner == machine.owner).collect()
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]

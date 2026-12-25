@@ -3,21 +3,25 @@ use std::collections::BTreeMap;
 
 use bollard::models::ContainerCreateBody;
 use futures::future::join_all;
+use itertools::Itertools;
 use reqwest::Url;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 use zirbana::environment::Environment;
+use zirbana::errors::Subject;
 use zirbana::names::Domain;
 use zirbana::provider::{DnsZone, cloudflare};
 use zirbana::reference::{Address, Segment};
 use zirbana::route::Edge;
-use zirbana_accounts::{Recorded, Refusal};
+use zirbana_accounts::{Observation, Recorded, Refusal};
 use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::zones::Zone;
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::{Docker, Project, projects};
 use zirbana_edge::Connector;
-use zirbana_edge::cloudflare::{CacheRules, Tunnels};
+use zirbana_edge::cloudflare::{CacheRules, Tunnels, check_certificate};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::placement::{Addressed, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::gateway::{Entry, Gateway, proxy_name};
@@ -54,6 +58,22 @@ pub(crate) fn tunnels(named: &Environment) -> BTreeMap<Address, (&DnsZone, &clou
         _ => None,
     });
     routes.collect()
+}
+
+pub(crate) async fn uncertified(accounts: &Accounts, zones: &[Observation<Zone>], placement: &Placement) -> Vec<(Subject, DeploymentError)> {
+    let tunnelled = placement.routes.iter().filter(|stated| matches!(stated.route.edge, Some(Edge::Tunnel(_)))).unique_by(|stated| &stated.address.fqdn);
+    let checking = tunnelled.filter_map(|Addressed { address, .. }| {
+        let (zone, domain) = (&address.zone, address.zone.id().domain().as_ref());
+        let serving = zones.iter().find(|found| found.observed.serves(domain))?;
+        Some(async move {
+            let checked = async {
+                let client = accounts.scope(zone.credential_scope()).cloudflare(zone.id())?;
+                Ok::<_, DeploymentError>(check_certificate(&client, (&serving.identity.id, domain), address.fqdn.as_ref()).await?)
+            };
+            Some((Segment::Route(address.fqdn.clone()).into(), checked.await.err()?))
+        })
+    });
+    join_all(checking).await.into_iter().flatten().collect()
 }
 
 pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {

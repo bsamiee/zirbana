@@ -13,11 +13,15 @@ export type Blob = {
     readonly credential?: string;
 };
 
-/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
 export type FlexibleServer = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
     readonly credential?: string;
     /** The Azure location name. */
     readonly region: string;
+    /** Resource group of the server. */
+    readonly resourceGroup: string;
     /** The Flexible Server SKU name. */
     readonly size: string;
     /** The Azure subscription ID. */
@@ -43,7 +47,12 @@ export type Launch = {
     readonly image: Image;
     /** The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine. */
     readonly networkInterface?: string;
+    /** Security type. Omit to let Azure choose Trusted Launch where image and size allow it. */
+    readonly security?: Security;
 };
+
+/** `trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images. */
+export type Security = "standard" | "trusted-launch";
 
 /** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
 export type VirtualMachine = {
@@ -73,6 +82,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     readonly resourceGroup: string;
@@ -87,7 +98,7 @@ function virtualMachine(...stated: unknown[]): unknown {
     return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
-/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
 function flexibleServer(options: FlexibleServer): {
     readonly "azure.flexibleServer": FlexibleServer;
 };
@@ -132,6 +143,7 @@ function dns(domain: string, options: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "protect"
     | "resourceGroup"
     | "subscription"

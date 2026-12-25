@@ -12,12 +12,14 @@ use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::InvalidValue;
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
-use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, UserName, VariableName};
+use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, Threshold, UserName, VariableName};
 use zirbana::provider::github::{Branch, Repository};
+use zirbana::provider::google::BillingExport;
 use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
-use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, RecordedAddress, ZoneId};
+use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::Email;
 use zirbana_project_tests::project;
@@ -56,6 +58,11 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
     &["0 3 * *", "0 3 * * 5-7", "0 3 * SUN *", "*/0 * * * *", "0 /4 * * *", "0 3 * */FEB *", "0 0 30 2 *", "0 3 L * *", "0 3 * * 5#1"]
 )]
 #[case::binary(kept::<BinaryName>, &["worker", "my-app_2"], &["", "-worker", "bin/worker", "my app"])]
+#[case::billing_export(
+    kept::<BillingExport>,
+    &["shop.billing.gcp_billing_export_resource_v1_0A1B2C_3D4E5F", "example.com:shop.billing.charges-view"],
+    &["", "gcp_billing_export_v1_1", "billing.gcp_billing_export_v1_1", "shop.billing.", "shop.billing.a` WHERE TRUE"]
+)]
 #[case::provider_name(kept::<ProviderName>, &["KVM 2", "projects/debian-cloud/global/images/family/debian-13"], &["", " ", "eu-west-1 ", "eu-\nwest-1"])]
 #[case::public_key(
     kept::<PublicKey>,
@@ -104,11 +111,32 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
     &["mysql://state.internal/studio", "postgresql://state.internal/", "postgresql:/studio", "postgresql://state.internal//"]
 )]
 #[case::https_endpoint(kept::<HttpsEndpoint>, &["https://a.example/v1"], &["http://a.example/v1"])]
+#[case::web_origin(
+    kept::<WebOrigin>,
+    &["https://shop.example.com", "http://localhost:5173", "http://[::1]:8080"],
+    &["*", "https://*.example.com", "https://shop.example.com/", "https://shop.example.com:443", "https://Shop.example.com", "shop.example.com", "ftp://shop.example.com", "null"]
+)]
+#[case::threshold(
+    kept::<Threshold>,
+    &["disk=above:0.9:10m:3m", "load=below:-1:1h 30m:3m", "heartbeat=absent:5m"],
+    &["=absent:5m", "disk=near:0.9:10m:3m", "disk=above:0.9:10m", "disk=above:0.9:10:3m", "disk=above:0.9:10x:3m", "heartbeat=absent:0.9:5m", "heartbeat=absent:0s"]
+)]
 #[case::zone(kept::<ZoneId>, &["zone:2.0.192.in-addr.arpa", "zone:7box"], &["example.com", "zone:192.0.2.1", "zone:7"])]
 #[case::environment(kept::<Id<{ Kind::Environment }>>, &["environment:pg"], &["environment:local", "production", "machine:web"])]
 #[case::app(kept::<Id<{ Kind::App }>>, &["app:local", "app:pg"], &["app:shop/process:web"])]
 #[case::process(kept::<ProcessReference>, &["app:shop/process:web"], &["app:shop", "app:shop/process:web/replica:1"])]
 #[case::address(kept::<Address>, &["app:shop/runtime"], &["app", "shop", "release:x", "/app:shop", "app:shop/web", "app:shop/databse:db", "app:shop/24", "bucket:a-b_c"])]
+#[case::recorded_address(
+    kept::<RecordedAddress>,
+    &["studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8", "studio/production/network:main/subnet:10.0.1.0/24@67e55044-10b1-426f-9247-bb680e5fe0c8"],
+    &[
+        "app:shop/database:db",
+        "studio/production/app:shop",
+        "studio/production@67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "studio/local/app:shop@67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "studio/production/app:shop@latest"
+    ]
+)]
 #[case::duration(kept::<Duration>, &["1h 30m", "175307616h"], &["0s", "-5s", "1mo", "1s 1ns", "175307616h 1s"])]
 #[case::days(kept::<Days>, &["7d", "65535d"], &["0d", "36h", "1d 1ms", "3000000000d"])]
 #[case::interval(kept::<Interval>, &["1m", "45m", "7h", "84h", "168h"], &["36h", "48h", "7m", "61m", "90s", "14d", "1h 1ms"])]

@@ -7,7 +7,7 @@ use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana_postgres::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH};
+use zirbana_postgres::installation::MAX_IDENTIFIER_LENGTH;
 use zirbana_postgres::pgbouncer;
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
@@ -66,8 +66,6 @@ fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl 
         (_, ShareKind::Database { .. }) if matches!(object, "." | "..") || object.contains(['/', '?', '#', '\t', '\n', '\r']) =>
             Some(format!("connection URLs cannot name the database {object:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways")),
         (None, ShareKind::Database { .. }) if object == pgbouncer::NAME => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
-        (_, ShareKind::Database { .. }) if own == ADMINISTRATOR || own.starts_with("pg_") =>
-            Some(format!("PostgreSQL reserves the login `{own}`, which `adopt` takes over with the database. `existing` gives the app a login of its own")),
         _ => None,
     };
     let senders = share.kind.received().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender), 1..=MAX_IDENTIFIER_LENGTH));

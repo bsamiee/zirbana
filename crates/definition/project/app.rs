@@ -14,6 +14,7 @@ use crate::app::process::{IMPLIED, Process, Trigger};
 use crate::app::source::{Base, Crate, Source};
 use crate::environment::Environment;
 use crate::errors::{Refusal, Site, Subject, repeated};
+use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, Name, VariableName};
 use crate::project::{Declaration, cycles};
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
@@ -188,7 +189,7 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
     let own = apps.iter().flat_map(|app| {
         let source = app.source.check(&Site::from(&app.id).key("source"));
         let processes = app.processes.iter().flat_map(move |(name, process)| check_process(app, name, process));
-        source.into_iter().chain(check_keys(app)).chain(check_requests(app)).chain(processes).chain(check_settings(app))
+        source.into_iter().chain(check_logins(app)).chain(check_keys(app)).chain(check_requests(app)).chain(processes).chain(check_settings(app))
     });
     own.chain(check_sharing(apps, &Subject::Backend)).chain(check_folders(apps)).collect()
 }
@@ -208,6 +209,12 @@ fn check_folders(apps: &[App]) -> Vec<Refusal> {
             folder.display()
         )
     })
+}
+
+fn check_logins(app: &App) -> Option<Refusal> {
+    let login = format!("{}_", app.id.name());
+    let is_held = postgres::reserves_login(&login) && app.resources.values().any(|request| ServiceKind::from(request).server() == ServiceKind::Resource(ResourceKind::Postgres));
+    is_held.then(|| Site::from(&app.id).key("id").refuse(format!("PostgreSQL reserves logins that begin with `{login}`, as each login of this app does. Choose another name")))
 }
 
 fn check_keys(app: &App) -> Vec<Refusal> {

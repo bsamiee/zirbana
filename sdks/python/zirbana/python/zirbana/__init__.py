@@ -17,6 +17,8 @@ __all__ = [
     "Acme",
     "Address",
     "AddressFamily",
+    "Alert",
+    "Admission",
     "App",
     "Attempts",
     "Backend",
@@ -35,6 +37,7 @@ __all__ = [
     "Days",
     "Delivery",
     "Disk",
+    "DiskKind",
     "DiskPlacement",
     "DiskPlacementResourceGroup",
     "DiskPlacementStoragePool",
@@ -142,6 +145,7 @@ __all__ = [
     "Vpc",
     "Zone",
     "acme",
+    "alert",
     "app",
     "aws",
     "azure",
@@ -156,6 +160,7 @@ __all__ = [
     "daemon",
     "digitalocean",
     "disk",
+    "disk_kind",
     "disk_snapshot",
     "doppler",
     "dotnet",
@@ -211,6 +216,10 @@ type Address = str
 
 
 type AddressFamily = Literal["ipv4", "ipv6"]
+
+
+type Admission = Literal["runner"] | IpNet
+"""An IPv4 range, or `runner` for the public address of the computer that applies."""
 
 
 type Attempts = Literal["unlimited"] | int
@@ -421,6 +430,24 @@ def acme(email: str, /, *, directory: str | None = None) -> Acme:
     return build(Acme, {"email": email, "directory": directory})
 
 
+class Alert(Declaration):
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric."""
+
+    __slots__ = ()
+
+
+def alert(rule: str, metric: str, /, *, rate: bool | None = None, service: str | None = None) -> Alert:
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+
+    Args:
+        rule: Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+        metric: Name of the metric whose series the rule judges.
+        rate: Judge the growth of a counter per second in place of its value.
+        service: Service whose series the rule judges. Defaults to every service of the environment.
+    """
+    return build(Alert, {"rule": rule, "metric": metric, "rate": rate, "service": service})
+
+
 class App(Declaration):
     """Deployable application with a source, processes, resource requests, and settings."""
 
@@ -520,13 +547,13 @@ def backend(
 
 
 class Backups(Declaration):
-    """Bucket and schedule for database recovery copies."""
+    """Bucket and schedule for recovery copies of databases and key-value stores."""
 
     __slots__ = ()
 
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
-    """Bucket and schedule for database recovery copies.
+    """Bucket and schedule for recovery copies of databases and key-value stores.
 
     Args:
         store: Existing bucket, separate from the backend's state.
@@ -717,6 +744,7 @@ def container(
     keep: Lifecycle | None = None,
     lifetime: Lifetime | None = None,
     logs: Logs | None = None,
+    mark: str | None = None,
     port: int | None = None,
     protect: bool | None = None,
 ) -> Container:
@@ -733,6 +761,7 @@ def container(
         keep: Readiness and shutdown settings.
         lifetime: Container removal policy. Defaults to `stable`.
         logs: Rotation policy for Docker's `json-file` logging driver.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         port: Listening port used by routes and readiness.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
@@ -749,6 +778,7 @@ def container(
             "keep": keep,
             "lifetime": lifetime,
             "logs": logs,
+            "mark": mark,
             "port": port,
             "protect": protect,
         },
@@ -776,6 +806,7 @@ def daemon(
     keep: Supervision | None = None,
     limits: Limits | None = None,
     logs: Logs | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
     scope: Scope | None = None,
     user: str | None = None,
@@ -795,6 +826,7 @@ def daemon(
         keep: Startup, restart, readiness, and shutdown settings.
         limits: Resource limits for the daemon.
         logs: File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         scope: Service manager scope. Defaults to the user scope locally and system scope in named environments.
         user: Username for a system service. Defaults to `root`.
@@ -814,6 +846,7 @@ def daemon(
             "keep": keep,
             "limits": limits,
             "logs": logs,
+            "mark": mark,
             "protect": protect,
             "scope": scope,
             "user": user,
@@ -830,13 +863,14 @@ class Disk(Declaration):
 def disk(
     name: str,
     /,
-    *,
+    *declarations: DiskKind,
     on: Machine,
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     credential: str | None = None,
     detached: bool | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     placement: DiskPlacement | None = None,
     protect: bool | None = None,
     size: Size | None = None,
@@ -853,6 +887,7 @@ def disk(
         credential: Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.
         detached: Keep the disk in the machine's location without attaching it.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         size: Capacity. Required for a new disk. A larger size grows the disk.
         snapshot: Snapshot whose contents a new disk starts with.
@@ -867,13 +902,33 @@ def disk(
             "credential": credential,
             "detached": detached,
             "existing": existing,
+            "mark": mark,
             "placement": placement,
             "protect": protect,
             "size": size,
             "slot": slot,
             "snapshot": snapshot,
         },
+        declarations,
+        one={DiskKind: "kind"},
     )
+
+
+class DiskKind(Declaration):
+    """Type and speed of a disk at AWS, Azure or Google Cloud."""
+
+    __slots__ = ()
+
+
+def disk_kind(name: str, /, *, iops: int | None = None, throughput: int | None = None) -> DiskKind:
+    """Type and speed of a disk at AWS, Azure or Google Cloud.
+
+    Args:
+        name: Name of the type at the provider, such as `io2`, `Premium_LRS` or `pd-ssd`.
+        iops: Provisioned IOPS, for a type that takes them.
+        throughput: Provisioned throughput in MiB per second, or MB per second at Azure, for a type that takes it.
+    """
+    return build(DiskKind, {"name": name, "iops": iops, "throughput": throughput})
 
 
 class DiskSnapshot(Declaration):
@@ -891,6 +946,7 @@ def disk_snapshot(
     aliases: ListOf[Address] | None = None,
     credential: str | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> DiskSnapshot:
     """Point-in-time copy of a disk.
@@ -901,6 +957,7 @@ def disk_snapshot(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         credential: Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -912,6 +969,7 @@ def disk_snapshot(
             "aliases": aliases,
             "credential": credential,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
     )
@@ -926,8 +984,9 @@ class Environment(Declaration):
 def environment(
     name: str,
     /,
-    *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
+    *declarations: ReservedAddress | Alert | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
     apps: ListOf[App] | None = None,
+    billing_exports: Mapping[str, str] | None = None,
     hosted: ListOf[HostedService] | None = None,
     label: str | None = None,
     postgres: Mapping[str, SettingValue] | None = None,
@@ -941,6 +1000,7 @@ def environment(
     Args:
         name: Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`.
         apps: Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.
+        billing_exports: BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there.
         hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         label: Label added to route subdomains so environments can share a DNS zone.
         postgres: Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.
@@ -954,6 +1014,7 @@ def environment(
         {
             "id": f"environment:{name}",
             "apps": apps,
+            "billingExports": billing_exports,
             "hosted": hosted,
             "label": label,
             "postgres": postgres,
@@ -966,6 +1027,7 @@ def environment(
         one={Backups: "backup", Ingress: "ingress", Telemetry: "telemetry"},
         many={
             ReservedAddress: "addresses",
+            Alert: "alerts",
             Container: "containers",
             Daemon: "daemons",
             Disk: "disks",
@@ -1027,6 +1089,7 @@ def instance(
     existing: str | None = None,
     hosted: HostedService | None = None,
     major: int | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
     serves: ListOf[App | Queue] | None = None,
 ) -> Instance:
@@ -1040,6 +1103,7 @@ def instance(
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         hosted: Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.
         major: Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database.
     """
@@ -1053,6 +1117,7 @@ def instance(
             "existing": existing,
             "hosted": hosted,
             "major": major,
+            "mark": mark,
             "protect": protect,
             "serves": serves,
         },
@@ -1117,6 +1182,7 @@ def machine(
     aliases: ListOf[Address] | None = None,
     connection: MachineConnection | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> Machine:
     """Machine available for deployment in an environment.
@@ -1128,6 +1194,7 @@ def machine(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         connection: SSH login, authentication, host verification, routing, and connection settings.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -1139,6 +1206,7 @@ def machine(
             "aliases": aliases,
             "connection": connection,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
     )
@@ -1158,6 +1226,7 @@ def machine_image(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> MachineImage:
     """Machine image captured from a boot disk.
@@ -1168,6 +1237,7 @@ def machine_image(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -1178,45 +1248,52 @@ def machine_image(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
         },
     )
 
 
 class Nat(Declaration):
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet."""
+    """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
 
 
 def nat(
     *,
-    address: str | None = None,
+    addresses: ListOf[str] | None = None,
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
     size: int | None = None,
+    uplink: IpNet | None = None,
 ) -> Nat:
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet.
+    """Gateway through which machines without a public address reach the internet.
 
     Args:
-        address: An allocated, unassigned public IPv4 address from the provider account.
+        addresses: Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        size: DigitalOcean NAT gateway size. Required when creating a gateway.
+        size: Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes.
+        uplink: Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone.
     """
     return build(
         Nat,
         {
-            "address": address,
+            "addresses": addresses,
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
             "size": size,
+            "uplink": uplink,
         },
     )
 
@@ -1347,6 +1424,7 @@ def bucket(
     aliases: ListOf[Address] | None = None,
     expire: Days | None = None,
     lock: bool | None = None,
+    origins: ListOf[str] | None = None,
     protect: bool | None = None,
     public: bool | None = None,
 ) -> Bucket:
@@ -1357,12 +1435,21 @@ def bucket(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
+        origins: Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         public: Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `False`.
     """
     return build(
         Bucket,
-        {"name": name, "aliases": aliases, "expire": expire, "lock": lock, "protect": protect, "public": public},
+        {
+            "name": name,
+            "aliases": aliases,
+            "expire": expire,
+            "lock": lock,
+            "origins": origins,
+            "protect": protect,
+            "public": public,
+        },
         tag="bucket",
     )
 
@@ -1519,6 +1606,7 @@ def reserved_address(
     existing: str | None = None,
     family: AddressFamily | None = None,
     interface: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
     resource_group: str | None = None,
 ) -> ReservedAddress:
@@ -1534,6 +1622,7 @@ def reserved_address(
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         family: Address family of a new address. Defaults to IPv4.
         interface: Provider network interface ID. Specify it when the machine has no unique primary interface.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         resource_group: Azure resource group for the public address. Omit elsewhere.
     """
@@ -1549,6 +1638,7 @@ def reserved_address(
             "existing": existing,
             "family": family,
             "interface": interface,
+            "mark": mark,
             "protect": protect,
             "resourceGroup": resource_group,
         },
@@ -1572,9 +1662,9 @@ def retire_machine(
     """Server to remove from its provider account, declared where its machine was.
 
     Args:
-        capacity: Account and location of the server to retire.
+        capacity: Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.
         provider_id: Provider-assigned ID of the server to retire. The environment must already manage it.
-        storage: What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there.
+        storage: What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state `delete` there.
     """
     return build(
         RetireMachine,
@@ -1785,8 +1875,10 @@ def subnet(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    ipv6: bool | None = None,
     location: str | None = None,
     machines: ListOf[Machine] | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
 ) -> Subnet:
     """Address range of a network, with the machines and routes in it.
@@ -1796,8 +1888,10 @@ def subnet(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        ipv6: Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`.
         location: AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers.
         machines: Machines with an address in the subnet. A provider's machine joins one subnet.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -1807,8 +1901,10 @@ def subnet(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "ipv6": ipv6,
             "location": location,
             "machines": machines,
+            "mark": mark,
             "protect": protect,
         },
         declarations,
@@ -1827,6 +1923,7 @@ def telemetry(
     endpoint: str,
     /,
     *,
+    headers: Mapping[str, str] | None = None,
     logs: Otlp | None = None,
     metrics: Otlp | None = None,
     protocol: OtlpProtocol | None = None,
@@ -1838,6 +1935,7 @@ def telemetry(
 
     Args:
         endpoint: Collector base URL. HTTP exporters append the path for each signal.
+        headers: Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value.
         logs: Destination of logs. Defaults to the collector.
         metrics: Destination of metrics. Defaults to the collector.
         protocol: Export transport. Defaults to OTLP over HTTP with binary protobuf.
@@ -1849,6 +1947,7 @@ def telemetry(
         Telemetry,
         {
             "endpoint": endpoint,
+            "headers": headers,
             "logs": logs,
             "metrics": metrics,
             "protocol": protocol,
@@ -1873,6 +1972,8 @@ def vpc(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    mark: str | None = None,
+    ipv6: bool | None = None,
     operators: ListOf[IpNet] | None = None,
     peers: ListOf[Vpc] | None = None,
     protect: bool | None = None,
@@ -1886,6 +1987,8 @@ def vpc(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        ipv6: Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
         operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -1899,6 +2002,8 @@ def vpc(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "mark": mark,
+            "ipv6": ipv6,
             "operators": operators,
             "peers": peers,
             "protect": protect,

@@ -65,6 +65,7 @@ Without `processes`, an app runs one process named `web` with that command and, 
 
 - `postgres()`, `cache()`, `kv()` and `stream()` belong to the app that states them. The same request in another app is another database
 - `bucket('media')` and `queue('orders')` are shared by all apps that state the name, with the same options. Without a name they belong to the app
+- `bucket({ origins: ['https://shop.example.com'] })` answers uploads and reads from pages of that [origin](design/object-storage.md#01-options)
 - Exactly one app states `receive(orders)`. The others send, and [messages](design/jobs-and-streams.md) are stored in the database of the receiver
 - Another app, such as `shop` above, gives its address as `getShop().url`. Both run on one machine, and the plan refuses placement that parts them
 
@@ -76,7 +77,7 @@ Without `processes`, an app runs one process named `web` with that command and, 
 
 ### [01.2]-[ENVIRONMENTS]
 
-Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
+Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry, alerts and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
 
 Each PostgreSQL, cache, key-value and object storage request gets a server of its own, and the plan counts 512 MiB of memory for each PostgreSQL server. `instance('postgres', 'primary', { serves: [shop, mail] })` puts the databases of both apps on one server, where each keeps its own login and data. An instance without `serves` takes every request of its kind that no other instance names. Decide this before the first `apply`, as the engine refuses a definition that moves recorded data to another server.
 
@@ -118,15 +119,14 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                          | Apps that use it |
 |  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
 |  [09]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
-|  [10]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                     | Apps that use it |
-|  [11]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
-|  [12]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                            | Apps that use it |
-|  [13]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order     | Apps that use it |
-|  [14]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
-|  [15]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
-|  [16]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
-|  [17]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them               | Nothing          |
-|  [18]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
+|  [10]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
+|  [11]   | Hosted PostgreSQL with `structure`, queue or stream          | Plain databases only                            | Apps that use it |
+|  [12]   | New hosted PostgreSQL server with extensions                 | Its extensions are unknown before the order     | Apps that use it |
+|  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
+|  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
+|  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
+|  [16]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
+|  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
 
 On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
 

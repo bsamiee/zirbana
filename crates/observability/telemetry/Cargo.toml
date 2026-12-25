@@ -21,13 +21,13 @@ bench = false
 [[test]]
 name = "telemetry"
 path = "../../../tests/crates/observability/telemetry/main.rs"
-required-features = ["export", "prometheus", "receive"]
+required-features = ["prometheus", "receive"]
 
 [[test]]
 name = "host"
 path = "../../../tests/crates/observability/telemetry/host/servers.rs"
 test = false
-required-features = ["export", "prometheus", "receive"]
+required-features = ["prometheus", "receive"]
 
 # --- [FEATURES] -------------------------------------------------------------------------
 
@@ -49,21 +49,7 @@ export = [
     "tokio/time",
 ]
 prometheus = ["signals", "dep:hex", "dep:http-body-util", "dep:itertools", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
-receive = [
-    "storage",
-    "dep:axum",
-    "dep:futures",
-    "dep:http-body-util",
-    "dep:prometheus-client",
-    "dep:regex",
-    "dep:tonic",
-    "dep:tonic-types",
-    "dep:tracing",
-    "tokio/net",
-    "tokio/time",
-    "tonic/router",
-    "tonic/server",
-]
+receive = ["export", "storage", "dep:axum", "dep:prometheus-client", "dep:regex", "dep:tracing", "tokio/net", "tonic/router", "tonic/server"]
 schema = ["dep:schemars"]
 signals = [
     "dep:jiff",

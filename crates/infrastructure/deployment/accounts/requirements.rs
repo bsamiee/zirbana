@@ -104,7 +104,9 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
             let builds = builds.flat_map(|(app, package)| package.secrets.iter().map(move |name| (Secret::Named(name.clone()), Subject::from(&app.id))));
             let settings = apps.flat_map(|app| app.secrets().map(move |key| (app, key)));
             let settings = settings.map(|(app, key)| (Secret::Named(app_variable(&app.id, key)), Subject::from(Address::from(&app.id).child(Segment::Setting(key.clone())))));
-            services.chain(scheduled).chain(mesh).chain(networks).chain(builds).chain(settings).collect()
+            let headers = crate::observation::settings(document, Some(environment)).into_iter().flat_map(|telemetry| telemetry.headers.values());
+            let headers = headers.map(|held| (Secret::Named(held.clone()), Subject::Backend));
+            services.chain(scheduled).chain(mesh).chain(networks).chain(builds).chain(settings).chain(headers).collect()
         }
     };
     logins.chain(capacities).chain(assets).chain(backing(document)).chain(zones).chain(tunnels).chain(operated).collect()

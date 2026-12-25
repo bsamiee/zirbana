@@ -172,7 +172,7 @@ pub enum DeploymentError {
     Queues { database: String, source: JobsError },
     #[error("no retained archive for {0}")]
     NoArchive(Database),
-    #[error("the report lists PostgreSQL backups that failed")]
+    #[error("the report lists backups that failed")]
     IncompleteBackup,
     #[error(transparent)]
     Terminal(#[from] TerminalError),
@@ -225,7 +225,7 @@ impl DeploymentError {
             Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
             Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
-            Self::Retirement(RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. }) => advised(Advice::of::<Destroy>),
+            Self::Retirement(RemovalError::Stale { selection, .. }) => outer.map(|environment| Advice { selection: Some(selection.clone()), ..Advice::of::<Destroy>(environment.clone()) }),
             Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
             | Self::Unread(_)
             | Self::NoArchive(_)

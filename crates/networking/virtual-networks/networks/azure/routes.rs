@@ -13,7 +13,8 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource as Native, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, is_same};
 
-use super::{NETWORKS, PROVIDER, attached, observed, owner_of, parent, refer, rewrite, sibling};
+use super::nat_gateway::NAT_GATEWAYS;
+use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, attached, observed, owner_of, parent, refer, rewrite, sibling};
 use crate::networks::{named, part_name};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
@@ -54,12 +55,18 @@ impl Kind<Subscription> for RouteTable {
 
     fn id(account: &Subscription, _: &Routing<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, TABLES, owner).map(Some) }
 
-    async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
+    async fn observe(account: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let Table { routes, subnets } = native.decode()?;
         let subnets = subnets.iter().filter_map(|subnet| attached(Some(subnet))).collect::<BTreeSet<_>>();
         let network = subnets.first().map_or_default(|subnet| parent(subnet));
-        let routes = routes.iter().map(route).filter_map(Result::transpose).collect::<Result<_, _>>()?;
-        observed(native, Self { network, subnets, routes, inherited: BTreeSet::new() })
+        let routes = routes.iter().map(route).filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
+        let is_translated = routes.iter().any(|route| route.owned && route.next_hop.is_none());
+        let found = observed(native, Self { network, subnets, routes, inherited: BTreeSet::new() })?;
+        let Some(owner) = found.owning_request().filter(|_| is_translated) else { return Ok(found) };
+        let served = join_all(found.observed.subnets.iter().map(|subnet| account.fetch(SUBNETS, subnet))).await;
+        let gateways = served.into_iter().filter_map(Result::transpose).map(|subnet| Ok(attached(subnet?.decode::<NativeSubnet>()?.nat_gateway.as_ref())));
+        let gateways = gateways.filter_map(Result::transpose).collect::<Result<Vec<_>, ProviderError>>()?;
+        Ok(found.map(|table| Self { routes: table.routes.into_iter().map(|route| led(route, owner, &gateways)).collect(), ..table }))
     }
 
     async fn create(account: &Subscription, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -69,19 +76,30 @@ impl Kind<Subscription> for RouteTable {
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Routing<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(id, "its routes need an owner"))?;
-        let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), ..table });
+        let (held, next) = (nat_gateway(&found.observed), wanted.routes.values().flatten().find_map(NextHop::try_as_nat_gateway_ref).map(String::as_str));
+        let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), routes: table.routes.into_iter().map(|route| led(route, owner, next)).collect(), ..table });
+        let (is_replaced, is_joined) = (held.is_some() && held != next, found.observed.subnets.contains(wanted.subnet));
         match Self::compare(&joined, wanted, PROVIDER) {
-            Standing::Settled => refer(account, TABLES, id, wanted.subnet, true, attempt).await,
+            standing if is_replaced || is_joined && standing == Standing::Settled => refer(account, NAT_GATEWAYS, wanted.subnet, (held, next), attempt).await,
+            Standing::Settled => refer(account, TABLES, wanted.subnet, (None, Some(id)), attempt).await,
             _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
         }
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match found.observed.subnets.first() {
-            Some(subnet) => refer(account, TABLES, &found.identity.id, subnet, false, attempt).await,
-            None => account.erase(TABLES, found, attempt).await,
+        match (found.observed.subnets.first(), nat_gateway(&found.observed)) {
+            (Some(subnet), Some(gateway)) => refer(account, NAT_GATEWAYS, subnet, (Some(gateway), None), attempt).await,
+            (Some(subnet), None) => refer(account, TABLES, subnet, (Some(&found.identity.id), None), attempt).await,
+            (None, _) => account.erase(TABLES, found, attempt).await,
         }
     }
+}
+
+fn nat_gateway(table: &RouteTable) -> Option<&str> { table.routes.iter().filter(|route| route.owned).find_map(|route| route.next_hop.as_ref()?.try_as_nat_gateway_ref()).map(String::as_str) }
+
+fn led(route: Route, owner: Uuid, gateways: impl IntoIterator<Item: AsRef<str>>) -> Route {
+    let gateway = gateways.into_iter().find(|gateway| route.id.ends_with(&part_name(owner, gateway.as_ref())));
+    Route { next_hop: gateway.map(|gateway| NextHop::NatGateway(gateway.as_ref().to_owned())).or(route.next_hop), ..route }
 }
 
 fn route(native: &Native<Value>) -> Result<Option<Route>, ProviderError> {
@@ -96,7 +114,11 @@ fn routed(wanted: &Routing<'_>, owner: Uuid, held: Vec<Native<Value>>) -> Result
     let is_foreign = |route: Route| !route.owned && !wanted.routes.contains_key(&route.destination);
     let kept = held.into_iter().map(|native| Ok::<_, ProviderError>(route(&native)?.is_none_or(is_foreign).then(|| json!(native))));
     let stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((destination, hop.as_ref()?))).map(|(destination, hop)| {
-        Ok(json!({ "name": part_name(owner, destination), "properties": { "addressPrefix": destination, "nextHopIpAddress": hop.try_as_address_ref(), "nextHopType": "VirtualAppliance" } }))
+        let (name, kind) = match hop {
+            NextHop::NatGateway(gateway) => (part_name(owner, gateway), "Internet"),
+            _ => (part_name(owner, destination), "VirtualAppliance"),
+        };
+        Ok(json!({ "name": name, "properties": { "addressPrefix": destination, "nextHopIpAddress": hop.try_as_address_ref(), "nextHopType": kind } }))
     });
     kept.filter_map(Result::transpose).chain(stated).collect()
 }

@@ -42,12 +42,12 @@ __all__ = [
 
 
 class BackupSchedule(TypedDict):
-    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
+    """An explicit schedule and retention policy for recovery copies in the selected bucket."""
 
     every: zirbana.Interval
-    """Time between scheduled backup attempts for one database."""
-    keep: int
-    """Number of completed recovery copies kept for each database."""
+    """Time between scheduled backup attempts for one database or key-value store."""
+    keep: zirbana.Duration
+    """Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them."""
     within: NotRequired[zirbana.Duration]
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
@@ -157,6 +157,8 @@ class Origin(TypedDict):
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
+    mark: NotRequired[str]
+    """UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused."""
 
 
 class PostgresLimits(TypedDict):
