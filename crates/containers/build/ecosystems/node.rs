@@ -3,7 +3,6 @@ mod npm;
 mod pnpm;
 mod yarn;
 
-use core::convert::Infallible;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -79,7 +78,7 @@ struct Graph {
 
 impl Graph {
     fn reached(&self, start: impl IntoIterator<Item = Node>) -> BTreeSet<String> {
-        let Ok(reached) = reachable_from(start, |node| Ok::<_, Infallible>(self.links.get(node).cloned().unwrap_or_default()));
+        let Ok(reached) = reachable_from(start, |node| Ok::<_, !>(self.links.get(node).cloned().unwrap_or_default()));
         reached.into_iter().filter_map(Node::folder).collect()
     }
 
