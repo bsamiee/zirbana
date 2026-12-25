@@ -321,7 +321,7 @@ impl<'deployment> Topology<'deployment> {
     // --- [REMOVAL]
 
     pub(crate) async fn find(&self, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
-        let (native, held) = (self.open(state.into(), |_| BTreeSet::new()).await?, state.held(address)?);
+        let (native, held) = (self.open(state.into(), |_| BTreeSet::new()).await?, state.removable(address)?);
         let group = self.group(&native, address, Goal::Absent)?;
         let supplier = &group as &dyn Supplier<Members>;
         let found = match held {
@@ -358,7 +358,7 @@ impl<'deployment> Topology<'deployment> {
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
         let group = self.group(native, address, Goal::Absent)?;
-        step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.held(address)?, step.request.id)).await?;
+        step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.removable(address)?, step.request.id)).await?;
         Ok(Outputs::default())
     }
 

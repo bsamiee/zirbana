@@ -113,7 +113,7 @@ impl<'definition> AssetWork<'definition> {
 
     pub(crate) async fn look(&self) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
         let found = match (&self.held, self.asset.origin().id()) {
-            (Some(held), _) => supplied!(self, supplier => supplier.recorded(held).await?.map(|found| found.map(AssetDetails::from))),
+            (Some(held), _) => self.recorded(held).await?,
             (None, Some(id)) => supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from))),
             (None, None) => None,
         };
@@ -121,6 +121,10 @@ impl<'definition> AssetWork<'definition> {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),
         }
+    }
+
+    pub(crate) async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
+        Ok(supplied!(self, supplier => supplier.recorded(held).await?.map(|found| found.map(AssetDetails::from))))
     }
 
     fn usable(&self, found: Observation<AssetDetails>) -> Result<Observation<AssetDetails>, DeploymentError> {
@@ -253,8 +257,7 @@ impl<'definition> AssetWork<'definition> {
         Ok(())
     }
 
-    pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let held = self.object()?;
+    pub(crate) async fn remove(&self, held: &Recorded, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         supplied!(self, supplier => step.remove(supplier, held).await?);
         Ok(Outputs::default())
     }

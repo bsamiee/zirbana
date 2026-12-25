@@ -193,7 +193,7 @@ async fn a_failed_replacement_stays_on_record_until_removed_and_a_corrected_plan
         ordered(&former, &cloud, wanted(Act::Create(1)), None, false).await?;
         let basis = record(&former).basis();
         former.release().await?;
-        let replacing = |next| Change { action: Action::Replace, basis, ..wanted(next) };
+        let replacing = |with| Change { action: Action::Replace, basis, ..wanted(with) };
         cloud.end_operations(if matches!(act, Act::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
         let cut = async { ordered(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &cloud.behind(line), replacing(act), None, false).await };
         drop(line.until_killed(cut).await);

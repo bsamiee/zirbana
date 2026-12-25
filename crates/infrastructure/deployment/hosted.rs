@@ -313,34 +313,34 @@ pub(crate) fn configuration(state: &Snapshot, address: &Address) -> Result<Optio
     Ok(request.map(|request| serde_path_to_error::deserialize(&request.work)).transpose()?)
 }
 
-async fn opened(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<(Team, Observation<Server>)>, DeploymentError> {
-    let Some((configuration, held)) = configuration(state, address)?.zip(state.held(address)?) else { return Ok(None) };
+async fn opened(accounts: &Accounts, state: &Snapshot, address: &Address, held: Option<Recorded>) -> Result<Option<(Team, Observation<Server>)>, DeploymentError> {
+    let Some((configuration, held)) = configuration(state, address)?.zip(held) else { return Ok(None) };
     let team = configuration.account(accounts)?;
     Ok((&team as &dyn Supplier<Server>).recorded(&held).await?.map(|found| (team, found)))
 }
 
-pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<Observation<Server>>, DeploymentError> {
-    Ok(opened(accounts, state, address).await?.map(|(_, found)| found))
+pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Address, held: Option<Recorded>) -> Result<Option<Observation<Server>>, DeploymentError> {
+    Ok(opened(accounts, state, address, held).await?.map(|(_, found)| found))
 }
 
 pub(crate) async fn others(address: &Address, known: &BTreeSet<&str>, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<BTreeSet<String>, DeploymentError> {
-    let Some((team, found)) = opened(accounts, state, address).await? else { return Ok(BTreeSet::new()) };
+    let Some((team, found)) = opened(accounts, state, address, state.held(address)?).await? else { return Ok(BTreeSet::new()) };
     let access = team.connection(&found, false).await?;
     Ok(postgres::server(administered(address, &access)?, bound).other_databases(known).await?)
 }
 
 pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let address = instance.child(Segment::Runtime);
-    let (team, found) = opened(accounts, state, &address).await?.ok_or_else(|| refused(&address, "has no recorded server at its provider"))?;
+    let (team, found) = opened(accounts, state, &address, state.held(&address)?).await?.ok_or_else(|| refused(&address, "has no recorded server at its provider"))?;
     let (closed, access) = tokio::join!(close_pools(&team, &found.identity.id, [database]), team.connection(&found, false));
     let access = closed.and(access)?;
     Ok(postgres::server(administered(&address, &access)?, bound).drop_database(database, &postgres::role_names(database)).await?)
 }
 
-pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+pub(crate) async fn remove(accounts: &Accounts, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address;
-    let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
-    step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, &held).await?;
+    let configuration = configuration(state, address)?.ok_or_else(|| refused(address, "has no recorded database"))?;
+    step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, held).await?;
     Ok(Outputs::default())
 }
 

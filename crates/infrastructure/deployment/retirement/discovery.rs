@@ -167,7 +167,7 @@ impl<'definition> Inputs<'definition> {
         let known = self.named.machines.iter().map(|machine| Address::from(&machine.id)).chain(self.retiring()).collect::<BTreeSet<_>>();
         let dropped = allocated.iter().chain(&enrolled).chain(holding.keys()).filter(|machine| !known.contains(*machine)).collect::<BTreeSet<_>>();
         let dropped = dropped.into_iter().map(|machine| {
-            let reason = match (state.held(machine)?, holding.get(machine)) {
+            let reason = match (state.removable(machine)?, holding.get(machine)) {
                 (Some(Recorded { identity, owner: Some(_), .. }), _) => Reason::Unretired(identity.id),
                 (None, _) if allocated.contains(machine) => Reason::Ordered,
                 (_, Some(holding)) if holding.iter().all(|held| held.kind() != Kind::Instance && self.declares(held)) => Reason::Moving(holding.clone()),

@@ -103,6 +103,8 @@ Where `apply` waits, it prints the ID of the order. Look for that ID in the supp
 
 At Hostinger, a server whose order lost its reply can wait for setup in hPanel. Set it up there with the host name `vm-<id>.internal`, and the next `apply` continues with it.
 
+Suppliers can also accept an order and fail it later, and the object it left can cost money. `state inspect` prints its ID. The next `apply` uses the object or says why it cannot, and `destroy` deletes it. A server goes once `retireMachines` names it with that ID.
+
 `--absent` is the one way to pay twice. If the first order did succeed, you own both objects, and the engine knows only the second.
 
 ## [05]-[COSTS]

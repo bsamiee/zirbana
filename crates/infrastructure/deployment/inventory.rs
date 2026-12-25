@@ -434,7 +434,7 @@ impl Inventory {
                 each(instances, bound, async |instance| hosted::major(instance, named, accounts, held).await),
                 storage::observe(named, accounts, held, bound),
                 each(edge::tunnels(named).into_keys(), bound, async |tunnel| {
-                    let found = edge::find(named, accounts, held, &tunnel).await;
+                    let found = async { edge::find(named, accounts, &tunnel, held.held(&tunnel)?).await }.await;
                     (tunnel, found)
                 }),
                 async { Surveying { planner, topology, state: held, databases }.read().await },
