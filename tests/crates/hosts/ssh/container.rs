@@ -51,5 +51,10 @@ impl Container {
 
     pub async fn connect(&self) -> Result<Client, SshError> { Client::open(self.options.clone()).await }
 
+    pub fn configure(&self, setting: &str, authority: &str) -> io::Result<()> {
+        const CONFIGURE: &str = r#"printf '%s\n' "$1" > /etc/ssh/sshd_config.d/trial.conf && printf '%s\n' "$2" > /etc/ssh/authority.pub && systemctl restart ssh.service"#;
+        self.exec(&["sh", "-c", CONFIGURE, "sh", setting, authority]).map(drop)
+    }
+
     pub fn exec(&self, command: &[&str]) -> io::Result<String> { docker(&[&["exec", self.name.as_str()], command].concat(), "") }
 }

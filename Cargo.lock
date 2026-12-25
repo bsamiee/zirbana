@@ -10583,6 +10583,7 @@ name = "zirbana-ssh-tests"
 version = "0.0.0"
 dependencies = [
  "fs-err",
+ "futures",
  "jiff 1.1.1",
  "proptest",
  "rand 0.10.5",
@@ -10592,6 +10593,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-ssh",
  "zirbana-terminal",
 ]
