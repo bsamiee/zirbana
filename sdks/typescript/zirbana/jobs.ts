@@ -4,6 +4,7 @@ import { format, inspect } from 'node:util';
 import type { Duration } from '#definition';
 import { Engine } from '#engine';
 import { exchange } from '#exchange';
+import { protocol } from '#protocol';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -315,7 +316,7 @@ const run = async (
 ): Promise<void> => {
     if (stop?.aborted === true) return;
     const { child, closed, messages, send: write } = exchange(engine, 'work');
-    write({ source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
+    write({ protocol, source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
 
     using listeners = new DisposableStack();
     const drain = (): void => {

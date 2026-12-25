@@ -17,6 +17,7 @@ from typing import Any, cast, ClassVar, Final, Literal, LiteralString, overload,
 lazy from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor
 lazy from psycopg.rows import BaseRowFactory, class_row, scalar_row
 lazy from psycopg.types.json import Json, Jsonb
+from zirbana._protocol import PROTOCOL
 from zirbana._termination import termination
 from zirbana.engine import Engine
 
@@ -371,6 +372,7 @@ async def _run(source: _Source, handler: Handler, options: WorkerOptions, /, sch
     shutdown = options.get("shutdown")
     config = {"timeout": options.get("handler_timeout"), "grace_period": options.get("grace"), "retry": options.get("retry"), "version": options.get("version"), "schedules": schedules or None}
     opening = {
+        "protocol": PROTOCOL,
         "source": {"url": source.url, "pool_url": source.pool_url, "name": source.name, **group},
         "slots": options.get("slots", 1),
         "worker": {name: value for name, value in config.items() if value is not None},

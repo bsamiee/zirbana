@@ -5,7 +5,7 @@ mod errors;
 mod repository;
 pub mod stores;
 
-pub use archives::{Archive, ArchiveFormat, Capture, Subject};
+pub use archives::{Archive, ArchiveFormat, Capture, Subject, Unread};
 pub use errors::RepositoryError;
 pub use repository::Repository;
 pub use stores::{Hold, Objects, S3, Store};
