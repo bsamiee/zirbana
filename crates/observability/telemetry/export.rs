@@ -289,15 +289,19 @@ impl<'stated> Settings<'stated> {
             (Some(certificate), Some(key)) => Ok(Some(Identity::from_pem(&[fs_err::read(certificate)?, key].join(&b'\n'))?)),
             (Some(_), None) | (None, Some(_)) => Err("a client certificate and its key are stated together".into()),
         })?;
-        let client = identity.into_iter().fold(Client::builder().redirect(Policy::none()), ClientBuilder::identity);
-        let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
         let is_loopback = |host: &str| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback());
-        let client = match (endpoint.host_str().is_some_and(is_loopback), endpoint.scheme()) {
-            (true, "http") => client.no_proxy().tls_certs_only([]),
-            (true, _) => client.no_proxy().tls_certs_merge(authority),
-            (false, _) => client.tls_certs_merge(authority),
+        let is_near = endpoint.host_str().is_some_and(is_loopback);
+        let client = || {
+            let client = identity.iter().cloned().fold(Client::builder().redirect(Policy::none()), ClientBuilder::identity);
+            let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
+            if is_near { client.no_proxy() } else { client }
         };
-        Ok(client.build()?)
+        let trusting = || client().tls_certs_merge(authority.iter().cloned()).build();
+        Ok(match (is_near, endpoint.scheme()) {
+            (true, "http") => client().tls_certs_only([]).build(),
+            (false, "http") => trusting().or_else(|_| client().tls_certs_only(authority.iter().cloned()).build()),
+            _ => trusting(),
+        }?)
     }
 }
 

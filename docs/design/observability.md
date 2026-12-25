@@ -62,9 +62,9 @@ Container output is not in the history. [`logs`](../../cli/README.md) reads it f
 
 ### [02.1]-[RELEASES]
 
-`telemetry releases production` writes each release as a trace, with a log record for each change and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. `apply` does not write them.
+`telemetry releases production` writes each release as a trace, with a log record when a change began or ended and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. `apply` does not write them.
 
-For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. What the history holds of a finished release stays.
+For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. Later runs add to a release and take nothing away.
 
 ## [03]-[COLLECTOR]
 
@@ -170,7 +170,7 @@ With dates, `cost` also reads the charges of the provider accounts behind these 
 |  [04]   | Google Cloud | Whether billing is enabled. No charges, as a definition cannot name the billing export |
 |  [05]   | Hostinger    | Subscriptions with their price and next charge, without charges of the period          |
 
-When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#01-read_charges) it returns.
+When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#02-charges) it returns.
 
 ## [06]-[NOT_BUILT]
 

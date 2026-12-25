@@ -125,8 +125,8 @@ async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Res
         store.record(&note(text), at(NOW), None, &[]).await?;
     }
     let whole = [stored(&store).await?, vec![texts(&batch)]].concat();
-    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
-    sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut file).await?;
+    let mut kept = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
+    sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut kept).await?;
     let mut stops = pin!(
         stream::iter(0..)
             .map(async |polls| -> Result<bool, Failure> {

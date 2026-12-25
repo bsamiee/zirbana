@@ -8,7 +8,7 @@ use proptest::array::uniform2;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use proptest::sample::{Index, subsequence};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
@@ -76,7 +76,7 @@ impl Recorded {
     pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
-            let revision = Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(number + 1) };
+            let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
             Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
         };
         match step {
@@ -114,19 +114,19 @@ impl Recorded {
         self.state.begin_release(identity, &holders)?;
         for app in backend.document.apps.iter().filter(|app| moved.contains(app.id.name())) {
             let (name, owner) = (app.id.name(), Address::from(&app.id));
-            let (work, receipt, is_finished) = (json!({ "app": app, "revision": identity.revision }), json!({ "for": owner }), !unfinished.contains(name));
-            let mut request = |address: Address| {
+            let (work, is_finished) = (json!({ "app": app, "revision": identity.revision }), !unfinished.contains(name));
+            let mut request = |address: Address, receipt: Value| {
                 let record = self.state.records.entry(address).or_default();
-                let id = record.intend(Action::Update, work.clone(), receipt.clone());
+                let id = record.intend(Action::Update, work.clone(), receipt);
                 if is_finished {
                     record.complete(Outputs::default());
                 }
                 id
             };
             let stored = app.resources.iter().filter(|(_, held)| !matches!(held, Request::Process(_))).map(|(key, held)| held.address(&app.id, key));
-            stored.chain([owner.child(Segment::Process(literal!(Name, "web")))]).for_each(|address| _ = request(address));
+            stored.chain([owner.child(Segment::Process(literal!(Name, "web")))]).for_each(|address| _ = request(address, json!({ "for": owner })));
             if is_finished {
-                self.running.insert(name.clone(), request(owner.child(Segment::Release)));
+                self.running.insert(name.clone(), request(owner.child(Segment::Release), running()));
             }
         }
         if moved.iter().all(|app| !unfinished.contains(app)) {
@@ -176,6 +176,8 @@ impl Checkout {
         claim.release().await.and(changed)
     }
 }
+
+pub(crate) fn running() -> Value { json!({ "images": {}, "containers": {}, "routes": null, "tasks": {} }) }
 
 pub(crate) fn holder() -> Holder {
     Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }
