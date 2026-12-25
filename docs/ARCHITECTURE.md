@@ -1,78 +1,146 @@
 # [ARCHITECTURE]
 
-Projects describe resources by app key. Environments map those keys to services and machines. The Rust engine owns that mapping and the history of effects. Capability libraries also operate independently of a project.
+Zirbana is one executable built from Rust libraries. The executable reads a team's definition and changes the environments it describes. Each library also works in a program that has no definition.
 
-## [01]-[ENTRY_POINTS]
+This page follows a definition to its effect, names the package behind each decision, and gives the rules that every package keeps.
 
-Cargo treats the [root manifest](../Cargo.toml) as a virtual workspace. Each library declares a `[lib]` target at `lib.rs`. Target roots declare modules, features and public exports. Related operations can share one target. For a subject with child modules, keep the parent file beside its directory as in `crates/containers/build/buildkit.rs` and `buildkit/`. [Cargo targets](https://doc.rust-lang.org/cargo/reference/cargo-targets.html)
+## [01]-[FROM_DEFINITION_TO_EFFECT]
 
-- [cli/main.rs](../cli/main.rs) starts the terminal runtime. [Commands](../cli/commands.rs) dispatch requests and deliver exit status
-- [MCP](../crates/infrastructure/mcp/) shares [requests](../crates/infrastructure/deployment/requests.rs) with the CLI
-- [xtask/main.rs](../xtask/main.rs) runs repository tasks. It has no role in the installed engine
-- [Language packages](../sdks/) provide definition builders, app helpers and access to the installed engine
+[CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/README.md) run the same requests of [`deployment`](../crates/infrastructure/deployment/README.md). The TypeScript, Python and .NET SDKs start the `zirbana` executable for commands, queue workers and test databases, so that each behavior exists once.
 
-## [02]-[FROM_DEFINITION_TO_EFFECT]
+`zirbana apply production` takes these steps. `zirbana plan production` ends after the fifth.
 
-For a request such as `api.db`, the declaration identifies a database. An instance selects the server. Databases on one server retain separate data, roles and connection limits.
+1. Evaluate. Node or Python runs `backend.ts` or `backend.py`, which writes a JSON document and the source line of each declaration
+2. Check. `definition/project` decodes the document and reports every broken rule at its line. SDK and engine must have the same version
+3. Resolve. `placement` finds the service that serves each app request, from the definition and recorded names alone
+4. Observe and assign. `deployment` reads state, accounts, registries and machines. `placement` then chooses a machine for each workload
+5. Decide. `deployment` compares the declaration, the record and the live object of each address, and `provisioning` orders the changes in a graph
+6. Claim. `state` claims what the graph writes and reads. If a claimed address changed since it was read, the run stops before the first change
+7. Change. Each change starts once those it needs are done, calls the library of its subject and records the result at its address
+8. Commit. Each app records its release after its processes and routes are in place, whatever happens to other apps
 
-[deployment/definition](../crates/infrastructure/deployment/definition.rs) evaluates the language entry point. [definition/project](../crates/definition/project/) decodes the versioned document and relates errors to the declaration.
+In step 5, an app built from source is known by the digest of its files. The image is built in step 7, so a plan needs no build. When part of an app fails, that app returns to its previous version if it had one, and the others continue.
 
-[deployment/configuration](../crates/infrastructure/deployment/configuration.rs) locates each generated app file and prepares declared queries in a disposable database. [postgres/statements](../crates/databases/postgres/statements.rs) describes SQL through the database protocol. [definition/configuration](../crates/definition/configuration/) renders the same interface for a checkout and a captured build.
+Other commands use the same parts:
 
-[placement/resources](../crates/infrastructure/placement/resources.rs) resolves local services. [placement/placement](../crates/infrastructure/placement/placement.rs) resolves a named environment. [services](../crates/infrastructure/placement/services.rs) assigns requests to instances. [scheduling](../crates/infrastructure/placement/scheduling.rs) accounts for capacity, constraints, quotas and price evidence. [dependencies](../crates/infrastructure/placement/dependencies.rs) links apps to what they use, and [selection](../crates/infrastructure/placement/selection.rs) states what a change to chosen addresses includes, requires and affects.
+| [INDEX] | [COMMAND]                   | [DIFFERENCE]                                                                                 |
+| :-----: | :-------------------------- | :------------------------------------------------------------------------------------------- |
+|  [01]   | `apply --plan <file>`       | Decides again from what is live, and runs only the changes that were reviewed                |
+|  [02]   | `apply` without environment | Runs services and daemons on this computer, `machine:local`. Each checkout has its own state |
+|  [03]   | `up`, `exec`                | Also on `machine:local`. A lease process removes what a session started once nobody holds it |
+|  [04]   | `rollback`                  | Recorded releases replace the declared apps. Machines and networks stay as declared          |
+|  [05]   | `destroy`                   | Decides from records and live objects, as the definition no longer names what has to go      |
+|  [06]   | `delivery`                  | `code-hosts` checks out one exact commit, which is then applied                              |
+|  [07]   | `generate`                  | Ends after step 2. `definition/configuration` writes the file each app imports               |
 
-[deployment/plan](../crates/infrastructure/deployment/plan.rs) combines placement with native observations and stored ownership, and builds the graph of [changes](../crates/infrastructure/deployment/changes.rs) that `apply` runs, for [named environments](../crates/infrastructure/deployment/apply/graph.rs) and for [this computer](../crates/infrastructure/deployment/development/graph.rs). A change is what differs between the declaration, the record of its address and the live object. The report distinguishes these changes from missing evidence. An offer can exist without an implementation that can provision it.
+Zirbana has no server. What continues after a command is a unit of `systemd` or `launchd` that starts a copy of the engine: the relay of messages between databases, the backup timer, and a timer that removes expired containers. The engine copies itself to a machine when one of them, or the readiness probe of a daemon, needs it there.
 
-[deployment/rollout](../crates/infrastructure/deployment/rollout.rs) coordinates application of the definition. [apply](../crates/infrastructure/deployment/apply.rs) runs that graph for a named environment or the apps a team names. [development](../crates/infrastructure/deployment/development.rs) runs it on this computer, for `apply`, `up` and `exec`. [services](../crates/infrastructure/deployment/services.rs) reconciles self-hosted instances. [hosted](../crates/infrastructure/deployment/hosted.rs) coordinates managed database operations.
+[Releases](design/releases.md) describes plans, claims and rollback in detail, and [Development](design/development.md) the local sessions.
 
-[deployment/record](../crates/infrastructure/deployment/record.rs) records what a deployment owns. [release](../crates/infrastructure/deployment/release.rs) records what each app runs. [rollback](../crates/infrastructure/deployment/rollback.rs) applies recorded releases again. [retirement](../crates/infrastructure/deployment/retirement.rs) plans removal from ownership and current observations, and runs it as a graph in the order of recorded dependencies. [continuity](../crates/infrastructure/deployment/continuity.rs) manages database archives separately.
+## [02]-[DECISIONS]
 
-Direct `apply` plans from current inputs. A [saved plan](../crates/infrastructure/deployment/plan/saved.rs) holds the graph with the definition, engine, state and live evidence it was decided on. The executor builds the graph again from live observations. It continues when each address still needs the reviewed change or already received it from this plan, and otherwise names the address that changed. [Releases](design/releases.md#01-plans) describes the evidence.
+Change a decision in the package that owns it. Paths start at [`crates/`](../crates/).
 
-## [03]-[INTERRUPTION_AND_OWNERSHIP]
+| [INDEX] | [DECISION]                                          | [OWNER]                       | [START_READING]                                    |
+| :-----: | :-------------------------------------------------- | :---------------------------- | :------------------------------------------------- |
+|  [01]   | Fields, names, addresses and rules of a definition  | `definition/project`          | `project.rs`, `reference.rs`                       |
+|  [02]   | Builder functions of the TypeScript and Python SDKs | `definition/bindings`         | `builders.rs`                                      |
+|  [03]   | Place and content of the file an app imports        | `definition/configuration`    | `location.rs`, then the file of the language       |
+|  [04]   | Service of a request, machine of a workload         | `infrastructure/placement`    | `placement.rs`, `scheduling.rs`                    |
+|  [05]   | What a change to chosen apps includes and affects   | `infrastructure/placement`    | `selection.rs`                                     |
+|  [06]   | Whether an address changes and what it interrupts   | `infrastructure/deployment`   | `changes.rs`                                       |
+|  [07]   | Which changes a run has, and their order            | `infrastructure/deployment`   | `apply/graph.rs`, `development/graph.rs`           |
+|  [08]   | What a change does at its address                   | `infrastructure/deployment`   | `apply.rs`, `development/start.rs`, `suppliers.rs` |
+|  [09]   | Whether a request is done, resumed or refused       | `infrastructure/provisioning` | `record.rs`, `supplier.rs`                         |
+|  [10]   | Who can write an address                            | `infrastructure/state`        | `environment.rs`                                   |
+|  [11]   | Whether an object of a supplier is ours             | `cloud/accounts`              | `supplier.rs`                                      |
+|  [12]   | Arguments of a command and an MCP tool              | `infrastructure/deployment`   | `requests.rs`                                      |
 
-[State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. `apply` claims the addresses its graph writes and reads, so runs for unrelated apps proceed at the same time. A run for the whole environment claims all of it. Each request is a value of its own, and each release names the apps it covers. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a live resource is unchanged, so the evidence of each change is compared as well.
+After a change to the definition model, run `cargo xtask generate`. It writes the SDK builders and the connection types that Rust and .NET share.
 
-[Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
+## [03]-[RULES]
 
-Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). The release of an app, its tasks and seeds, public host names, previews and backups are records of the same kind. Rollback is a named apply of recorded releases.
+### [03.1]-[BOUNDARIES]
 
-`up`, `exec` and local apply use the same [change builder](../crates/infrastructure/deployment/changes.rs), service, database, task and process steps, and executor as named apply. This computer is `machine:local`. One claimed store per checkout holds its folder, Docker daemon, ports, credentials and records. The claim ends with its process. A second session of a checkout waits for the first to finish starting and then shares what runs.
+Only `bindings`, `configuration`, `placement`, `deployment` and `mcp` know the definition model. Every other library takes plain values, as one that reads a definition cannot serve a program without one. `state` and `provisioning` accept any address type for the same reason.
 
-- Record an object the definition only reads without an owner. No path changes or removes it
-- List what an account holds in the plan before a first adoption there, and refuse an object with another owner
-- Keep a protected object and the data of an app that is gone until the team releases or names it
-- Read the native ID in the recorded account, project and region. A matching display name alone cannot establish ownership
-- Resume from a receipt or recover by request ID. Leave creation pending while a second purchase is possible
-- Recheck the claim before another mutation. A claim cannot cancel a request already accepted by a supplier
-- Keep ownership and partial outcomes through failure. A replacement must distinguish the predecessor from the successor before retiring either
-- Register a checkout for SQL fixtures after publishing app files. Hold its lock during registration and cleanup
-- Take the lease of a session before the lock of its checkout. An ending session holds its lease while it waits for that lock
+One address names a thing in definitions, plans, records, claims and reports, such as `app:shop/database:db`. A claim on an address covers everything below it. Give a part its own address when it can fail, wait or go by itself, because results are kept per address.
+
+### [03.2]-[EFFECTS]
+
+Record a request before you send it, when repeating it can do harm. A supplier can accept an order and lose the reply, and a second order is a second machine on the bill. `Step` of `provisioning` records first. The next run then finds the object by its owner, or sends the order again where `Supplier::replay` says that this is safe. Where neither works, the request stays open until an operator decides with [`state settle`](../cli/README.md#01-state). Containers, schemas and host services need no such record, as their live state can be read and compared.
+
+Prove that an object is ours before you change it. Somebody else can own an object with the same name, so a name proves nothing. The proof is the recorded native ID, together with the owner mark where the supplier has one. Objects read through `existing` are recorded without an owner, and `Supplier` refuses to change or remove them.
+
+Check the claim before an effect that cannot be repeated. Another run can take over after `state unlock`, or when a claim in a shared store was not renewed for a minute. The former holder learns of it at its next write to `state`, or from `require_current`. An order that a supplier accepted goes on, and the new holder finds it open in the records.
+
+### [03.3]-[OUTCOMES]
+
+Keep what you could not read apart from what does not exist. If a failed read counted as absence, the engine would create a second object, and a missing price would look free. What depends on the unread object waits, and the rest continues. `apply` removes undeclared apps, routes and containers only in a run for the whole environment that could read everything.
+
+Return completed, failed and waiting work together. One failure holds back what needs it, and its report says what was done and what waits.
+
+Removing a declaration deletes no data. It can be a mistake, and data does not come back. Databases, buckets and key-value stores go when an operator names them with `destroy --delete`, and [protected objects](design/definition.md#02-identity) stay until the team clears the protection.
+
+Keep a cache entry, an image or an engine copy while something refers to it. A limit on size or count deletes what a rollback needs, or keeps what nothing needs.
+
+### [03.4]-[SECRETS]
+
+State holds the passwords the engine generated, as later runs connect with them. A shared store holds them encrypted, and the files of one computer hold them as text. The plan of a named environment shows a keyed digest, so that a rotated secret appears as a change without its value. Pass a secret as `SecretString` or in `Outputs::secrets`. Everything in the `work` of a change is printed.
 
 ## [04]-[LIBRARIES]
 
-Paths below start at [crates](../crates/). Each category groups packages. The public package name is `zirbana-<package>` except for `definition/project`, published as `zirbana`.
+`crates/` groups the packages by field. A package is published as `zirbana-<name>`, and `definition/project` as `zirbana`. Suppliers are Cargo features that are off by default.
 
-| [INDEX] | [CATEGORY]       | [PACKAGES]                                 | [RESPONSIBILITY]                       |
-| :-----: | :--------------- | :----------------------------------------- | :------------------------------------- |
-|  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
-|  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
-|  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, execution and requests     |
-|  [04]   | `infrastructure` | `provisioning`, `state`, `code-hosts`      | Change graphs, records and checkouts   |
-|  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
-|  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
-|  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |
-|  [08]   | `storage`        | `object-storage`, `backup`                 | Buckets, archives and retention        |
-|  [09]   | `networking`     | `virtual-networks`, `mesh-networks`        | Cloud networks and peers               |
-|  [10]   | `networking`     | `dns`, `reverse-proxy`, `edge`             | Names, routes, tunnels and caching     |
-|  [11]   | `hosts`          | `terminal`, `ssh`, `machine`, `filesystem` | Processes, host operations and files   |
-|  [12]   | `hosts`          | `service-manager`, `leases`, `lima`        | Supervision, holders and local VMs     |
-|  [13]   | `messaging`      | `jobs`                                     | Queues, workflows and streams          |
-|  [14]   | `observability`  | `telemetry`, `monitoring`                  | Signals, probes, objectives and alerts |
-|  [15]   | `security`       | `secret-stores`                            | Doppler secret retrieval               |
+| [INDEX] | [PACKAGE]                                                                        | [RESPONSIBILITY]                                    |
+| :-----: | :------------------------------------------------------------------------------- | :-------------------------------------------------- |
+|  [01]   | [`definition/project`](../crates/definition/project/README.md)                   | Definition as typed values, with rules and schema   |
+|  [02]   | [`definition/bindings`](../crates/definition/bindings/README.md)                 | TypeScript and Python builders from a JSON Schema   |
+|  [03]   | [`definition/configuration`](../crates/definition/configuration/README.md)       | Typed access to variables and SQL queries of an app |
+|  [04]   | [`definition/resources`](../crates/definition/resources/README.md)               | Connection types that Rust libraries can share      |
+|  [05]   | [`infrastructure/placement`](../crates/infrastructure/placement/README.md)       | Services, machines and connections of a definition  |
+|  [06]   | [`infrastructure/provisioning`](../crates/infrastructure/provisioning/README.md) | Resumable changes in one dependency graph           |
+|  [07]   | [`infrastructure/state`](../crates/infrastructure/state/README.md)               | Claimed values in files, buckets or PostgreSQL      |
+|  [08]   | [`infrastructure/deployment`](../crates/infrastructure/deployment/README.md)     | Operations on an environment or this computer       |
+|  [09]   | [`infrastructure/mcp`](../crates/infrastructure/mcp/README.md)                   | Those operations as tools for an agent              |
+|  [10]   | [`infrastructure/code-hosts`](../crates/infrastructure/code-hosts/README.md)     | GitHub branches, pull requests and exact checkouts  |
+|  [11]   | [`cloud/accounts`](../crates/cloud/accounts/README.md)                           | Supplier clients and the `Supplier` contract        |
+|  [12]   | [`cloud/compute`](../crates/cloud/compute/README.md)                             | Machines, disks, images, addresses and offers       |
+|  [13]   | [`cloud/costs`](../crates/cloud/costs/README.md)                                 | Catalog prices and billed charges                   |
+|  [14]   | [`containers/build`](../crates/containers/build/README.md)                       | Images from Node, Python, .NET, Rust and files      |
+|  [15]   | [`containers/registry`](../crates/containers/registry/README.md)                 | Images copied by digest between registries          |
+|  [16]   | [`containers/docker`](../crates/containers/docker/README.md)                     | Containers, networks and volumes of a project       |
+|  [17]   | [`databases/postgres`](../crates/databases/postgres/README.md)                   | PostgreSQL servers, roles, schemas and archives     |
+|  [18]   | [`databases/valkey`](../crates/databases/valkey/README.md)                       | Valkey and Redis servers, users and snapshots       |
+|  [19]   | [`databases/managed-databases`](../crates/databases/managed-databases/README.md) | Database servers and pools that a cloud runs        |
+|  [20]   | [`storage/object-storage`](../crates/storage/object-storage/README.md)           | Buckets, access, lifecycle and transfers            |
+|  [21]   | [`storage/backup`](../crates/storage/backup/README.md)                           | Dated archives in object storage                    |
+|  [22]   | [`networking/virtual-networks`](../crates/networking/virtual-networks/README.md) | Cloud networks, routes, NAT gateways and firewalls  |
+|  [23]   | [`networking/mesh-networks`](../crates/networking/mesh-networks/README.md)       | Tailscale and NetBird peers, keys and routes        |
+|  [24]   | [`networking/dns`](../crates/networking/dns/README.md)                           | Zones, records and proof of their propagation       |
+|  [25]   | [`networking/reverse-proxy`](../crates/networking/reverse-proxy/README.md)       | Traefik routes, traffic switches and certificates   |
+|  [26]   | [`networking/edge`](../crates/networking/edge/README.md)                         | Tunnels and cache rules in front of an origin       |
+|  [27]   | [`hosts/machine`](../crates/hosts/machine/README.md)                             | Commands, files and Docker setup, here or over SSH  |
+|  [28]   | [`hosts/ssh`](../crates/hosts/ssh/README.md)                                     | SSH commands, subsystems and forwarding             |
+|  [29]   | [`hosts/service-manager`](../crates/hosts/service-manager/README.md)             | Services and timers of `systemd` and `launchd`      |
+|  [30]   | [`hosts/leases`](../crates/hosts/leases/README.md)                               | Resources that go after their last holder           |
+|  [31]   | [`hosts/lima`](../crates/hosts/lima/README.md)                                   | Linux virtual machines on a Mac                     |
+|  [32]   | [`hosts/filesystem`](../crates/hosts/filesystem/README.md)                       | Atomic replacement, locks, downloads and caches     |
+|  [33]   | [`hosts/terminal`](../crates/hosts/terminal/README.md)                           | Process groups, terminals and standard streams      |
+|  [34]   | [`messaging/jobs`](../crates/messaging/jobs/README.md)                           | Queues, workflows and streams in PostgreSQL         |
+|  [35]   | [`observability/telemetry`](../crates/observability/telemetry/README.md)         | OpenTelemetry receipt, storage, queries and export  |
+|  [36]   | [`observability/monitoring`](../crates/observability/monitoring/README.md)       | Probes, objectives and alerts                       |
+|  [37]   | [`security/secret-stores`](../crates/security/secret-stores/README.md)           | Secrets of a Doppler config                         |
 
-Application-facing libraries consume plain inputs. The packages that interpret the project model are bindings, configuration, placement, deployment and MCP. Shared provider clients belong in accounts. Each capability owns its provider-specific protocol, native IDs and supported operations. The definition can expose provider choices explicitly without selecting an unrelated service.
+Some libraries do more than a deployment uses:
+- `managed-databases` orders servers at AWS, Azure, DigitalOcean and Google Cloud. Deployments order PostgreSQL at DigitalOcean
+- `object-storage` manages buckets at hosted suppliers. Deployments create app buckets on a SeaweedFS server of their own
+- `mesh-networks` enrolls and removes peers. Deployments read the peers to find private paths between machines
+- `postgres` puts a recovered database into service, and `valkey` copies a dataset. No command does either
 
-## [05]-[PLANNED_EXECUTION]
+[Interface](SHAPE.md#01-definition) lists the choices a definition accepts and a deployment refuses.
 
-Controller responsibilities include schedules, drift, renewal and event delivery. A machine agent observes local workloads and applies host operations. A client can drive a one-off change without either role. A plan that requires continuing work must identify where the work runs after the client exits. [Roadmap](ROADMAP.md) specifies the remaining implementation and [releases](design/releases.md) defines the recovery contract.
+## [05]-[NOT_BUILT]
+
+- Controller for schedules, drift and renewal without a client. Every change must stay possible from a client alone, as a team starts on a laptop
+- Plans that need continuing work must name the machine or host it runs on, as that work ends with its host

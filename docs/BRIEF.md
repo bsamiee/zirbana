@@ -1,44 +1,43 @@
 # [BRIEF]
 
-Zirbana (زیربنا, infrastructure) lets a team describe a company's backend in its own programming language. One Rust engine runs the system from a laptop, a deployment job or the company's machines. A team can use one package on its own, from a worker that delivers receipts to a service managed by systemd or launchd.
+Zirbana (زیربنا, infrastructure) lets a team describe its company's backend in its own programming language. One Rust engine runs that backend on a laptop and deploys it to the company's machines and accounts. A team can also use one library of the engine alone, to deliver receipts from a worker or to install a service under `systemd` or `launchd`.
+
+This brief states what Zirbana is for, built or not. [Interface](SHAPE.md) shows what works, and [Roadmap](ROADMAP.md) what is missing.
 
 ## [01]-[PRODUCT]
 
-Developers request a database by app key. The engine creates it with an application role and a typed connection. Operators choose placement and backups. The [recovery design](design/backup-and-movement.md) adds limits on data loss and a plan to copy, catch up and switch writers when changing suppliers.
-
-[Consumer contract](SHAPE.md) separates working interfaces from planned ones. [Roadmap](ROADMAP.md) names the work to reach the full product.
-
-- Keep app requests independent of accounts, machines, addresses, credentials and release strategy
-- Choose compute, data, DNS, ingress, secrets, state, backups, builds and observation independently
-- Start with isolated resources. Share an instance, a quota or a failure domain by declaring who shares it
-- Give each service a self-hosted choice and hosted choices across providers wherever the interface permits
-- Let developers run local services without a Zirbana account. Calls to outside services use the team's accounts
-- Show the effect of a change on data, availability, access and spend before the operation that commits it
-- Preserve a resource through a rename. Distinguish reading an existing resource, taking over its management and creating one
-- Retain data when a declaration disappears. Require an explicit selection to dispose of retained data
-- Recover a recorded request after interruption. Surface an unknown outcome when the supplier cannot establish it
-- Report unsupported properties, missing prices and unobserved resources as such
-- Support current tools and provider APIs. Keep the installed engine, language packages, protocols and runtime images reproducible
+Developers ask for a database under a key of their app. The engine creates it with a role of its own and gives the app a typed connection. Operators choose where it runs and where its backups go. These principles decide every design:
+- App requests name no account, machine, address, credential or release strategy
+- Teams choose compute, data, DNS, ingress, secrets, state, backups, builds and observation independently of one another
+- Resources start isolated. Sharing an instance, a quota or a failure domain is declared, with who shares it
+- Each service has a self-hosted choice, and hosted choices from more than one supplier wherever its interface permits
+- Local services need no Zirbana account. Calls to outside services use the team's own accounts
+- Plans show the effect of a change on data, availability, access and spend before the operation that commits it
+- Renaming keeps a resource. Reading an existing one, taking over its management and creating one are different requests
+- Data stays when its declaration disappears. Deleting it takes an explicit selection
+- Interrupted requests are recovered. When the supplier cannot tell the outcome, the engine says that it is unknown
+- Unsupported properties, missing prices and unread resources are reported as such
+- Tools and supplier APIs are current. The engine, language packages, protocols and runtime images can be reproduced
 
 ## [02]-[REPLACEMENT]
 
-Judge a replacement by the work a team can stop doing by hand. Native engines, libraries and protocols remain part of the implementation.
+Judge a replacement by the work a team no longer does by hand. Zirbana uses existing database engines, libraries and protocols, and replaces the tools that operate them.
 
-| [INDEX] | [WORK]           | [REFERENCE]                                  | [OUTCOME]                                                        |
+| [INDEX] | [WORK]           | [REFERENCE]                                  | [GOAL]                                                           |
 | :-----: | :--------------- | :------------------------------------------- | :--------------------------------------------------------------- |
 |  [01]   | Infrastructure   | Terraform, OpenTofu, Pulumi, Alchemy         | Discover, import, plan, change and retire native resources       |
 |  [02]   | App composition  | Aspire, SST, Encore                          | Run the app with its actual dependencies and typed access        |
 |  [03]   | Deployment       | Compose, Kamal, Coolify, Dokku               | Build once, deliver, switch traffic, drain and recover a release |
 |  [04]   | Host services    | `systemd`, `launchd`                         | Install and supervise a program or timer from one declaration    |
-|  [05]   | Database changes | Atlas, Alembic                               | Reconcile desired schema and data changes against a live catalog |
+|  [05]   | Database changes | Atlas, Alembic                               | Bring a live database to its declared schema and data            |
 |  [06]   | Background work  | Durable execution systems                    | Commit work with app data and resume after interruption          |
 |  [07]   | Operations       | Provider consoles, collectors and dashboards | Observe, diagnose and act through the same addresses             |
 
-Teams keep the definition in version control. Zirbana derives provider calls, runtime configuration and release actions. Planned native resource support extends beyond the service catalog where providers expose lifecycle operations.
+Teams keep the definition in version control. Zirbana derives supplier calls, runtime configuration and release actions from it.
 
 ## [03]-[COMPANIES]
 
-Supporting all ten companies requires local development, delivery, operation and recovery in each case.
+Ten companies test the product. One is supported when its team can develop, deploy, operate and recover everything in its row.
 
 | [INDEX] | [COMPANY]          | [REQUIRED_WORK]                                                                   |
 | :-----: | :----------------- | :-------------------------------------------------------------------------------- |
@@ -55,6 +54,15 @@ Supporting all ten companies requires local development, delivery, operation and
 
 ## [04]-[SCOPE]
 
-Developers use Linux or Apple silicon Macs. Docker runs containers directly on Linux and through a Linux guest on macOS. Deployments target Linux machines, clusters and hosted services. Teams own their systems. Windows, another local container engine and an application framework fall outside the product.
+Developers work on Linux or an Apple silicon Mac. Docker runs their containers directly on Linux, and in a Linux virtual machine on a Mac. Deployments go to Linux machines and hosted services in accounts the team owns. Windows, another local container engine and an application framework are outside the product.
 
-TypeScript, Python, C# and Rust are the target languages for definitions, app access, workers, fixtures and automation. Any process can read connection values through its environment. A category is complete when a team can create, change, observe, move, recover and remove its resources, with documented differences in guarantees between suppliers.
+Definitions are written in TypeScript or Python. TypeScript, Python, C# and Rust code gets generated connections, runs queue workers and calls the engine. Tests in TypeScript, Python and C# start databases of their own. Any other program reads its connections from environment variables.
+
+Support for a category of resources is complete when a team can create, change, observe, move, recover and remove them, and the documents say where the guarantees of suppliers differ.
+
+## [05]-[NOT_BUILT]
+
+- [Moves](design/backup-and-movement.md) to another supplier copy, catch up and switch writers within a stated data loss, as the app must not change
+- Kubernetes clusters become a target beside machines, for teams that have one. The same app requests apply
+- C# and Rust definitions write the same document as TypeScript and Python, so that one engine serves all four
+- Supplier resources outside the service catalog get the same lifecycle, so that no second tool has to manage them
