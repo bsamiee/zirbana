@@ -90,7 +90,7 @@ Callers that record each step run it through [`zirbana-provisioning`](../../infr
 - AWS writes to the default security group and attaches an internet gateway. Public subnets get a route to it and public addresses
 - AWS subnets with a default route of their own get the rules alone
 - Azure writes to one network security group and attaches it to subnets that have none
-- Google Cloud writes one firewall rule per source
+- Google Cloud writes one firewall rule per protocol and IP family, which lists every source
 - DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from it, or at creation from `zirbana-compute`
 - DigitalOcean firewalls stay while a Droplet would stand without one, and their removal is refused
 
