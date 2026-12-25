@@ -4,6 +4,7 @@ mod daemons;
 mod disposal;
 mod interruption;
 mod journey;
+mod managed;
 mod neighbors;
 mod previews;
 mod release;
