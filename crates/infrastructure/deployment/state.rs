@@ -151,6 +151,8 @@ impl Snapshot {
 
     pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
 
+    pub(crate) fn is_default(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(self.output(address, DEFAULT)?.unwrap_or_default()) }
+
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Result<Origin, DeploymentError> { Ok(sustained(self.output(address, ORIGIN)?, stated)) }
 
     pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }

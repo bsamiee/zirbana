@@ -28,7 +28,7 @@ use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::Topology;
 use crate::release::Running;
-use crate::state::{DEFAULT, Snapshot};
+use crate::state::Snapshot;
 use crate::storage::AssetWork;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -72,7 +72,7 @@ impl Inputs<'_> {
             shares.chain((has_left || !self.declares(&address)).then(|| address.child(Segment::Runtime)))
         });
         let undeclared = undeclared.chain(placed.filter(|named| data.contains(&named.to_string()))).collect::<BTreeSet<_>>();
-        let defaults = undeclared.iter().map(|address| Ok(state.output::<bool>(address, DEFAULT)?.unwrap_or_default().then(|| address.clone()))).filter_map(Result::transpose);
+        let defaults = undeclared.iter().map(|address| Ok(state.is_default(address)?.then(|| address.clone()))).filter_map(Result::transpose);
         let defaults = defaults.collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let judged = (&undeclared - &defaults).into_iter().map(|target| {
             Ok(match self.refusal(state, &target, data.contains(&target.to_string()))? {
@@ -205,7 +205,7 @@ impl Inputs<'_> {
                 let known = shares.filter(|(_, owner)| data.contains(&owner.to_string())).map(|(name, _)| name.as_str()).collect();
                 crate::hosted::others(target, &known, &self.accounts, state, bound).await?
             }
-            [Segment::Network(name)] => self.topology().others(state, target, name).await?,
+            [Segment::Network(name)] => self.topology().others(state, target, name, &self.named.retire_machines).await?,
             [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name, &self.named.retire_machines).await?,
             [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await?,
             _ => BTreeSet::new(),

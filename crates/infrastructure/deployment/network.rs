@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::{OptionFuture, join_all, try_join_all};
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -306,7 +306,7 @@ impl<'deployment> Topology<'deployment> {
         let is_default = match &found {
             _ if *stated != Origin::Create => false,
             Some((_, is_default)) => *is_default,
-            None => state.output(address, DEFAULT)?.unwrap_or_default(),
+            None => state.is_default(address)?,
         };
         let acquisition = if let Some((identity, false)) = found.as_ref().filter(|_| is_new) { &Origin::Adopt(identity.id.clone()) } else { stated };
         let native_identity = match found {
@@ -351,7 +351,7 @@ impl<'deployment> Topology<'deployment> {
         Ok(client.occupants(&outer.identity.id, &subnet.identity.id).await?.into_iter().filter(|occupant| !leaves(occupant)).map(|occupant| occupant.to_string()).collect())
     }
 
-    pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
+    pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
         let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
         let known = state.records.keys().filter(|held| matches!(held.segments(), [Segment::Network(_), ..]));
         let known = known.map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
@@ -359,7 +359,10 @@ impl<'deployment> Topology<'deployment> {
         let peerings = self.open(state.into(), |_| BTreeSet::new()).await?.observe(peerings).await?;
         let known = known.into_iter().chain(peerings.values().map(|found| Some(found.identity.id.clone()))).collect::<BTreeSet<_>>();
         let inside = self.client(state, address, name).await?.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
-        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).collect())
+        let subnets = state.standing().filter(|held| matches!(held.segments(), [Segment::Network(parent), Segment::Subnet(_)] if parent == name));
+        let defaults = subnets.map(|subnet| Ok(state.is_default(subnet)?.then_some(subnet))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let occupants = try_join_all(defaults.into_iter().map(|subnet| self.occupants(state, subnet, name, retiring))).await?;
+        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).chain(occupants.into_iter().flatten()).collect())
     }
 
     pub(crate) async fn retire(&self, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
