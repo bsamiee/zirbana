@@ -10407,6 +10407,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-postgres",
+ "zirbana-valkey",
 ]
 
 [[package]]
@@ -10836,6 +10837,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "percent-encoding",
  "redis",
  "secrecy",
  "serde",
