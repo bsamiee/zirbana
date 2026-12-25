@@ -14,6 +14,7 @@ use zirbana_telemetry::{OtlpReceiver, TelemetryStore};
 use zirbana_terminal::process::wait_for_signal;
 use zirbana_terminal::program::Runtime;
 
+use super::blocked;
 use crate::arguments::{Project, Serve};
 use crate::errors::CliError;
 
@@ -51,6 +52,4 @@ pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
     })
 }
 
-fn serving(work: impl Future<Output = Result<(), CliError>>) -> Result<ExitCode, CliError> {
-    Runtime::Pool { shutdown: <Stop>::GRACE }.block_on(work).map_err(CliError::during("start a runtime"))?.map(|()| ExitCode::SUCCESS)
-}
+fn serving(work: impl Future<Output = Result<(), CliError>>) -> Result<ExitCode, CliError> { blocked(Runtime::Pool { shutdown: <Stop>::GRACE }, work).map(|()| ExitCode::SUCCESS) }

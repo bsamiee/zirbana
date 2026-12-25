@@ -1,6 +1,6 @@
+use core::mem::DropGuard;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::FileType;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{self, Path, PathBuf};
@@ -30,7 +30,7 @@ impl Cache {
             return Ok(held);
         }
         let lock = locks(&self.folder).join(&key);
-        let producing = Lock::acquire_async(&lock, Access::Exclusive).await?;
+        let producing = DropGuard::new(Lock::acquire_async(&lock, Access::Exclusive).await?, move |_held| drop(fs_err::remove_file(lock)));
         if let Some(held) = self.read(&key, &purpose).await? {
             return Ok(held);
         }
@@ -40,8 +40,7 @@ impl Cache {
             let _producing = producing;
             let _open = open(&cache.folder, Access::Shared)?;
             replacement::replace(&cache.folder.join(&key), 0o644, produced.as_slice())?;
-            cache.keep(&key, &purpose)?;
-            existing(fs_err::remove_file(&lock)).map(|_| produced)
+            cache.keep(&key, &purpose).map(|()| produced)
         });
         Ok(storing.await?)
     }
@@ -71,11 +70,10 @@ impl Cache {
     pub async fn retain(&self, purposes: impl IntoIterator<Item: AsRef<str>>) -> io::Result<()> {
         let (cache, stated) = (self.clone(), purposes.into_iter().map(|purpose| name(purpose.as_ref())).collect::<BTreeSet<_>>());
         let retaining = blocking(move || {
-            let _open = open(&cache.folder, Access::Exclusive)?;
+            let _open = open(&cache.folder, Access::Shared)?;
             let needing = cache.needing(&path::absolute(&cache.owner)?);
             let is_left = |link: &Path| link.file_stem() == needing.file_name() && link.extension().and_then(OsStr::to_str).is_some_and(|purpose| !stated.contains(purpose));
-            let (_, failed) = sweep(&links(&cache.folder), |link, _| Ok::<_, io::Error>(is_left(link)))?;
-            failed.into_iter().next().map_or(Ok(()), Err)
+            sweep(&links(&cache.folder), |link| Ok(is_left(link).then_some(()))).map(drop)
         });
         retaining.await
     }
@@ -83,10 +81,9 @@ impl Cache {
     pub async fn prune(folder: PathBuf) -> io::Result<usize> {
         let pruning = blocking(move || {
             let _open = open(&folder, Access::Exclusive)?;
-            let (_, unread) = sweep(&links(&folder), |link, _| existing(fs_err::metadata(link.with_extension(""))).map(|owner| owner.is_none()))?;
-            let (_, unlocked) = sweep(&locks(&folder), |lock, _| Lock::is_held(lock).map(|held| !held))?;
-            let (removed, failed) = sweep(&folder, |stored, kind| fs_err::symlink_metadata(stored).map(|held| kind.is_file() && held.nlink() == 1))?;
-            unread.into_iter().chain(unlocked).chain(failed).next().map_or(Ok(removed), Err)
+            sweep(&links(&folder), |link| existing(fs_err::metadata(link.with_extension(""))).map(|owner| owner.is_none().then_some(())))?;
+            sweep(&locks(&folder), |lock| Lock::try_acquire(lock, Access::Exclusive))?;
+            sweep(&folder, |stored| fs_err::symlink_metadata(stored).map(|held| (held.is_file() && held.nlink() == 1).then_some(())))
         });
         pruning.await
     }
@@ -109,17 +106,12 @@ fn present(made: io::Result<()>) -> io::Result<()> {
     }
 }
 
-pub async fn prune<E>(folder: PathBuf, is_unneeded: impl Fn(&Path, FileType) -> Result<bool, E> + Send + 'static) -> io::Result<(usize, Vec<E>)>
-where E: From<io::Error> + Send + 'static {
-    blocking(move || sweep(&folder, is_unneeded)).await
-}
-
-fn sweep<E: From<io::Error>>(folder: &Path, is_unneeded: impl Fn(&Path, FileType) -> Result<bool, E>) -> io::Result<(usize, Vec<E>)> {
-    let Some(listed) = existing(fs_err::read_dir(folder))? else { return Ok((0, Vec::new())) };
-    let remove = |entry: &fs_err::DirEntry| -> Result<bool, E> {
-        let (path, kind) = (entry.path(), entry.file_type()?);
-        Ok(is_unneeded(&path, kind)? && existing(if kind.is_dir() { fs_err::remove_dir_all(&path) } else { fs_err::remove_file(&path) })?.is_some())
+fn sweep<T>(folder: &Path, unneeded: impl Fn(&Path) -> io::Result<Option<T>>) -> io::Result<usize> {
+    let listed = existing(fs_err::read_dir(folder))?.into_iter().flatten().collect::<io::Result<Vec<_>>>()?;
+    let remove = |entry: &fs_err::DirEntry| {
+        let removing = unneeded(&entry.path())?.map(|_held| existing(fs_err::remove_file(entry.path())));
+        Ok(removing.transpose()?.flatten().is_some())
     };
-    let (removed, failed): (Vec<_>, Vec<_>) = listed.collect::<io::Result<Vec<_>>>()?.iter().map(remove).partition_result();
-    Ok((removed.into_iter().filter(|&gone| gone).count(), failed))
+    let (removed, failed): (Vec<_>, Vec<io::Error>) = listed.iter().map(remove).partition_result();
+    failed.into_iter().next().map_or(Ok(removed.into_iter().filter(|&gone| gone).count()), Err)
 }

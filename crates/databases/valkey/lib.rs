@@ -8,6 +8,6 @@ mod server;
 mod snapshot;
 mod statistics;
 
-pub use server::{Server, ValkeyError};
+pub use server::{Server, ValkeyError, key_prefix};
 pub use snapshot::copy_dataset;
 pub use statistics::ServerSample;

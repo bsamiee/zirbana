@@ -15,7 +15,7 @@ use secrecy::ExposeSecret;
 use tempfile::NamedTempFile;
 use tokio::fs::File;
 use tokio::io::{BufWriter, copy_buf};
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::StreamReader;
 use zirbana_registry::{Credential, Layout, PinnedImage, platforms};
 #[cfg(feature = "ssh")]
 use {
@@ -92,11 +92,14 @@ impl Docker {
 
 impl Docker {
     pub async fn acquire(&self, image: &PinnedImage, platform: Option<&Platform>) -> Result<Image, DockerError> {
-        let observe = async || self.image(&image.reference, platform).await.map(|held| held.filter(|held| held.has_digest(&image.digest)));
+        let observe = async || self.image(image.digest.as_ref(), platform).await;
         match observe().await? {
             Some(held) => Ok(held),
             None => {
-                self.pull(&image.reference, platform, image.credential.as_ref().map(|held| &held.credential)).await?;
+                match (self.pull(&image.reference, platform, image.credential.as_ref()).await, image.mirror()) {
+                    (Err(refused), Some(mirror)) => self.pull(&mirror, platform, None).await.map_err(|_| refused),
+                    (pulled, _) => pulled,
+                }?;
                 observe().await?.ok_or_else(|| DockerError::ImageChanged { image: image.reference.clone(), digest: image.digest.clone() })
             }
         }
@@ -126,7 +129,6 @@ fn credentials(credential: &Credential) -> DockerCredentials {
     match credential {
         Credential::Password(user, password) => DockerCredentials { username: Some(user.clone()), password: text(password), ..DockerCredentials::default() },
         Credential::Identity(token) => DockerCredentials { identitytoken: text(token), ..DockerCredentials::default() },
-        Credential::Bearer(token) => DockerCredentials { registrytoken: text(token), ..DockerCredentials::default() },
     }
 }
 
@@ -178,8 +180,7 @@ impl Docker {
                 Err(unreachable) => tracing::debug!(error = %Report::new(unreachable), "sending the whole image"),
             }
         }
-        let archive = ReaderStream::with_capacity(File::from_std(layout.archive()?), TRANSFER_BUFFER);
-        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, archive, None);
+        let importing = self.api().import_image_stream(ImportImageOptions { quiet: true, platform: None }, layout.archive()?, None);
         importing.try_for_each(async |_| Ok(())).await.map_err(DockerError::operation("import image", layout.digest()))?;
         Ok(None)
     }

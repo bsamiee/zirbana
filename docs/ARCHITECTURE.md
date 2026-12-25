@@ -75,7 +75,7 @@ Prove that an object is ours before you change it. Somebody else can own an obje
 
 Check the claim before an effect that cannot be repeated. Another run can take over after `state unlock`, or when a claim in a shared store was not renewed for a minute. The former holder learns of it at its next write to `state`, or from `require_current`. An order that a supplier accepted goes on, and the new holder finds it open in the records.
 
-Pass what a change makes to the next one as an output of the graph, such as the native identity of a new machine. State from earlier runs is read once, when the run starts. A step that reads it again can meet a value of another change, and the plan cannot show what it waits for.
+Pass what a change makes to the next one as an output of the graph. No change reads a native identity, an address or a host key back from the state within a run, as it could meet a value of another change, and the plan could not show what it waits for. A native identity is an output of the change that made the object. The address of a machine comes from its supplier at the first login, and its host key from the connection that showed it. The state holds them for later runs, which read it once, when they start.
 
 ### [03.3]-[OUTCOMES]
 

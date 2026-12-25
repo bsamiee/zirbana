@@ -19,12 +19,10 @@ use serde::Serialize;
 use serde_with::serde_as;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
-use url::Position;
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::literal;
-use zirbana::names::Name;
-
+use zirbana::names::{Endpoint, Name};
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_machine::{Machine, facts};
@@ -35,6 +33,7 @@ use zirbana_telemetry::{Batch, ServiceIdentity};
 use self::containers::{ContainerSamples, SampleFailure};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
+use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::observation::APPLICATION;
 use crate::operator::Operator;
@@ -85,7 +84,7 @@ impl HostSample {
 #[derive(Debug, Serialize)]
 struct EndpointSample {
     service: Name,
-    endpoint: String,
+    endpoint: Withheld<Endpoint>,
     #[serde_as(serialize_as = "Outcome")]
     outcome: Result<Batch, Arc<ScrapeError>>,
     #[serde_as(serialize_as = "Vec<ErrorReport>")]
@@ -271,8 +270,7 @@ async fn endpoints(document: &Document, environment: &Environment, sampling: &Sa
             scrape(&client, endpoint, remaining, limit, resource).await
         };
         let (outcome, refused) = scraped.await.map_or_else(|error| (Err(Arc::new(error)), Vec::new()), |Scrape { batch, refused }| (Ok(batch), refused));
-        let address = format!("{}://{}", endpoint.scheme(), &endpoint[Position::BeforeHost..Position::AfterQuery]);
-        EndpointSample { service: target.service.clone(), endpoint: address, outcome, refused }
+        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone().into(), outcome, refused }
     });
     scraping.buffered(sampling.parallel.get()).collect().await
 }

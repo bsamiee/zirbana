@@ -1610,6 +1610,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2286,6 +2298,15 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
+]
+
+[[package]]
+name = "digest-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4389,12 +4410,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-range-header"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9da4ef94fe6551507165b22e3685e13c3bb5fbcabb64d38615c80b44c85d2be"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4713,6 +4728,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4961,6 +4985,27 @@ checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
 dependencies = [
  "crypto-common 0.2.2",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "kinded"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21677048d7aa2c4c73e7edac4a9d5aee810a3987ccef2762c8449ffd0b92f8d2"
+dependencies = [
+ "kinded_macros",
+]
+
+[[package]]
+name = "kinded_macros"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6eaa04e7e45e39b21765756cc9544a4eb4a7f41abefbe77e6256a1649789551d"
+dependencies = [
+ "convert_case 0.11.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -5436,6 +5481,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "nutype"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96de733591d3bf4c28f96d8397d0d95ba2e6ee7cc6fffa0e6385100c4dc958ef"
+dependencies = [
+ "nutype_macros",
+]
+
+[[package]]
+name = "nutype_macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e21e868e543cc94353d10f947c4aaefffef4c594e2432f040378cd6cabcc85c3"
+dependencies = [
+ "cfg-if",
+ "kinded",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+ "urlencoding",
 ]
 
 [[package]]
@@ -9541,6 +9610,7 @@ dependencies = [
  "jsonc-parser",
  "nodejs-semver",
  "nonempty-collections",
+ "nutype",
  "oci-spec",
  "prost",
  "rstest",
@@ -9559,7 +9629,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tonic",
  "tonic-health",
- "tower-service",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -9583,6 +9653,7 @@ dependencies = [
  "bollard",
  "clap",
  "clap-verbosity-flag",
+ "clap_complete",
  "derive_more",
  "flate2",
  "fs-err",
@@ -9609,6 +9680,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "shlex",
  "sqlx",
  "sysexits",
  "tar",
@@ -9845,6 +9917,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-build",
  "zirbana-code-hosts",
@@ -10217,11 +10290,13 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -10335,6 +10410,7 @@ dependencies = [
  "zirbana",
  "zirbana-postgres",
  "zirbana-service-manager",
+ "zirbana-valkey",
 ]
 
 [[package]]
@@ -10474,24 +10550,26 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "derive_more",
+ "digest-io",
  "docker_credential",
  "flate2",
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
- "http-range-header",
+ "http",
+ "http-auth",
  "hyper",
- "hyper-util",
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
+ "reqwest",
  "rstest",
  "secrecy",
  "serde",
  "serde_jcs",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
@@ -10500,7 +10578,6 @@ dependencies = [
  "uuid",
  "zirbana-docker-tests",
  "zirbana-faults",
- "zirbana-filesystem",
 ]
 
 [[package]]
@@ -10765,6 +10842,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "percent-encoding",
  "redis",
  "secrecy",
  "serde",

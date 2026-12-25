@@ -33,6 +33,7 @@ url.workspace = true
 zirbana.workspace = true
 zirbana-postgres.workspace = true
 zirbana-service-manager.workspace = true
+zirbana-valkey.workspace = true
 
 [lints]
 workspace = true

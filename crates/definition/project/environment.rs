@@ -343,7 +343,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 (!held.settings.is_empty()).then(|| request.key("settings")),
                 held.limits.temp_file_percent.map(|_| request.keys(&["limits", "tempFilePercent"])),
             ];
-            let reason = format!("`{}` reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", scope.environment.id);
+            let reason = format!("{} reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", at.subject);
             let named = at.keys(&["resources", key.as_ref()]);
             Some(stated.into_iter().flatten().map(move |field| Refusal { related: Box::new([named.clone()]), ..field.refuse(reason.clone()) }))
         }

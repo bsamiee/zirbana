@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 use zirbana_accounts::{Identity, Observation, Provider, Refusal, Standing};
 
 use crate::topology::NetworkSpec;
@@ -137,10 +138,13 @@ impl zirbana_accounts::Resource for Peering {
 
 // --- [FIREWALLS]
 
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firewall {
     pub subnets: Option<BTreeSet<IpNet>>,
     pub ingress: BTreeSet<IngressRule>,
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub blocked: BTreeMap<IngressRule, String>,
     pub unmanaged: BTreeSet<IngressRule>,
     pub undecoded: BTreeSet<String>,
 }
@@ -167,30 +171,53 @@ impl zirbana_accounts::Resource for Firewall {
 
 impl Firewall {
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn new(
-        owner: Option<uuid::Uuid>,
-        subnets: Option<BTreeSet<IpNet>>,
-        natives: impl IntoIterator<Item = (Option<uuid::Uuid>, Result<impl IntoIterator<Item = IngressRule>, String>)>,
-    ) -> Self {
+    pub(crate) fn new(owner: Option<uuid::Uuid>, subnets: Option<BTreeSet<IpNet>>, natives: impl IntoIterator<Item = NativeRule>) -> Self {
+        let is_own = |native: &NativeRule| native.mark.is_some() && native.mark == owner;
+        let (denials, admissions): (Vec<_>, Vec<_>) = natives.into_iter().partition(|native| native.denies);
         let mut firewall = Self { subnets, ..Self::default() };
-        for (mark, native) in natives {
-            match native {
-                Ok(rules) if mark.is_some() && mark == owner => firewall.ingress.extend(rules),
-                Ok(rules) => firewall.unmanaged.extend(rules),
-                Err(text) => firewall.undecoded.extend([text]),
+        for native in admissions {
+            let is_ours = is_own(&native);
+            let mut earlier = denials.iter().filter(|denial| !is_own(denial) && denial.precedence <= native.precedence);
+            match native.traffic {
+                Some(rules) if is_ours => {
+                    let closing = |rule: &IngressRule| earlier.clone().find(|denial| denial.traffic.iter().flatten().any(|closed| closed.covers(rule)));
+                    firewall.blocked.extend(rules.iter().filter_map(|rule| Some((*rule, closing(rule)?.text.clone()))));
+                    firewall.ingress.extend(rules);
+                }
+                Some(rules) if earlier.next().is_none() => firewall.unmanaged.extend(rules),
+                Some(_) | None => firewall.undecoded.extend([native.text]),
             }
         }
+        firewall.undecoded.extend(denials.into_iter().map(|denial| denial.text));
         firewall
     }
 
     #[must_use]
-    pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.contains(rule) || self.unmanaged.iter().any(|held| held.covers(rule)) }
+    pub fn admits(&self, rule: &IngressRule) -> bool { self.is_open(rule) || self.ingress.contains(rule) && self.denial(rule).is_none() }
+
+    fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|held| held.covers(rule)) }
+
+    fn denial(&self, rule: &IngressRule) -> Option<&str> { self.blocked.iter().find(|(held, _)| rule.covers(held)).map(|(_, denial)| denial.as_str()) }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn obstacle(&self, wanted: &BTreeSet<IngressRule>) -> Option<String> {
+        wanted.iter().filter(|rule| !self.is_open(rule)).find_map(|rule| Some(format!("`{}` closes {rule}", self.denial(rule)?)))
+    }
 
     pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool { self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range))) }
 
-    pub(crate) fn opens(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.admits(rule)).copied().collect() }
+    pub(crate) fn opens(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.ingress.contains(rule) && !self.is_open(rule)).copied().collect() }
 
     pub(crate) fn closes(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { if wanted.closes { &self.ingress - &wanted.ingress } else { BTreeSet::new() } }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+pub(crate) struct NativeRule {
+    pub mark: Option<uuid::Uuid>,
+    pub precedence: i32,
+    pub denies: bool,
+    pub traffic: Option<Vec<IngressRule>>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]

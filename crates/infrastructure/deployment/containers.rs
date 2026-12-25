@@ -197,8 +197,8 @@ pub(crate) async fn resolve_images<'read>(
         .map(async |reference| {
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
-                if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, Ok(registry.authorize(pinned).await?))));
+                if docker.image(pinned.digest.as_ref(), Some(platform)).await?.is_some() {
+                    return Ok(Either::Left((reference, Ok(pinned))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))

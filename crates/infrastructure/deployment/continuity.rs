@@ -338,7 +338,7 @@ async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, cre
     let (reference, platform) = (portable(snapshot)?, docker.daemon().await?.platform);
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).inspect(&reference).await?.image, Some(&platform)).await?,
+        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
     };
     Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
 }

@@ -21,7 +21,7 @@ use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_configuration::queries::Query;
 use zirbana_deployment::development::sessions::held;
-use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::host::{Host, Run, processors};
 use zirbana_deployment::requests::defined;
 use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::LeaseKey;
@@ -206,7 +206,7 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
         let run = Run::new("generate", Timestamp::now());
         let writing = defined(&run, host, async |_, definition| {
             let document = definition.document();
-            Box::pin(configuration::write(&document.backend, &document.apps, host)).await
+            Box::pin(configuration::write(&document.backend, &document.apps, host, processors())).await
         });
         Box::pin(writing).await
     };
