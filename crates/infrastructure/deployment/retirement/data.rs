@@ -50,17 +50,19 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
 
 fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.stored_in(owner).or_else(|| volume_of(state, owner)) }
 
-fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
+fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> {
+    state.stored().map(|(name, _)| name).find(|name| state.services.address(name).child(Segment::Runtime) == *address)
+}
 
 impl Inputs<'_> {
     pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
-        let server = state.services.stored_in(owner).or_else(|| state.volumes.keys().find(|name| state.services.address(name).contains(owner)));
-        server.and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
+        let server = state.services.stored_in(owner).or_else(|| state.stored().map(|(name, _)| name).find(|name| state.services.address(name).contains(owner)));
+        server.and_then(|name| state.home(name)).is_some_and(|on| self.has_left(on))
     }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = server_of(state, owner)?;
-        let (address, machine) = (state.services.address(name), state.volumes.get(name));
+        let (address, machine) = (state.services.address(name), state.home(name));
         let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
         let is_abandoned = machine.is_some_and(|on| self.has_left(on));
         Some(Server { address, name, machine, is_abandoned, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
@@ -126,8 +128,9 @@ impl Server<'_> {
         let (occupants, volume) = tokio::join!(target.occupants(), target.docker.volume(&name));
         let (occupants, volume) = (occupants?, volume?);
         (!(is_blocked && occupants.is_running())).ok_or_else(in_use)?;
-        let conflict = volume.as_ref().and_then(|volume| self.stored.volume_conflict(&name, Some(volume)));
-        conflict.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
+        let recorded = self.state.volumes.of(&self.address).find(|(_, held)| held.volume == name);
+        let remade = recorded.zip(volume.as_ref()).and_then(|((point, held), standing)| held.refusal(point, Some(standing)));
+        remade.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
         let kept = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {
             None => None,

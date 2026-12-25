@@ -172,7 +172,7 @@ impl<'definition> Inputs<'definition> {
         let servers = state.services.instances.iter().filter(|(name, held)| {
             let address = held.address(name);
             let mut owners = held.ownership.iter().flat_map(|held| held.shares.values());
-            let is_kept = self.declares(&address) && state.volumes.get(*name).is_none_or(|on| !self.has_left(on));
+            let is_kept = self.declares(&address) && state.home(name).is_none_or(|on| !self.has_left(on));
             !is_kept && (leaving.contains(&address.child(Segment::Runtime)) || held.is_shared() && owners.all(|owner| leaving.contains(owner)))
         });
         servers.map(|(name, _)| self.operator.project.container_name(name)).collect()
@@ -184,7 +184,7 @@ impl<'definition> Inputs<'definition> {
             Ok::<_, DeploymentError>(match address.segments() {
                 [app @ Segment::App(_), Segment::Release] => {
                     let replicas = Running::read(request)?.into_iter().flat_map(|running| running.containers.into_keys());
-                    replicas.map(|replica| (changes::machine(&replica.machine, None), [Address::from(app.clone())])).collect::<Vec<_>>()
+                    replicas.filter_map(|replica| Some((changes::machine(&replica.machine?, None), [Address::from(app.clone())]))).collect::<Vec<_>>()
                 }
                 [Segment::Container(_) | Segment::Daemon(_)] => request.work.get("on").and_then(|on| on.as_str()?.parse().ok()).map(|on| (on, [address.clone()])).into_iter().collect(),
                 _ => Vec::new(),
@@ -192,8 +192,7 @@ impl<'definition> Inputs<'definition> {
         });
         let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
         let stored = state
-            .volumes
-            .iter()
+            .stored()
             .filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance)))
             .map(|(instance, on)| (changes::machine(on, None), [state.services.address(instance)]));
         Ok(grouped(assigned.into_iter().flatten().chain(stored)))

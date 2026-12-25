@@ -132,8 +132,8 @@ impl LocalEnvironment<'_> {
         let prepared = installed.chain(runtime.map(|effect| (here(Some(Segment::Runtime)), effect)));
         let operating = engine.as_ref().filter(|_| is_docker_used).map(async |((docker, daemon), observed)| {
             let mut found = state.clone();
-            found.services.forget_lost(project, observed);
-            let (_, _, operations) = self.operations(&services, (docker, daemon), observed.clone(), &found, &services.reserved_ports()).await?;
+            found.forget_gone(observed, |_| true);
+            let (_, _, operations) = self.operations(&services, (docker, daemon), observed.clone(), &found, None, &services.reserved_ports()).await?;
             Ok::<_, DeploymentError>((docker, observed, operations))
         });
         let operating = OptionFuture::from(operating).await.transpose()?;

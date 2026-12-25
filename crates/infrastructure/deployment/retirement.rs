@@ -10,7 +10,7 @@ use serde_with::serde_as;
 use shlex::Quoter;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
@@ -247,9 +247,19 @@ impl Retirement {
             Effect::Container { owner: Some(owner), .. } => claimed(owner),
             _ => claimed(&changed(target, effect)),
         });
+        let emptied = self.actions.iter().filter_map(|(target, _)| match target {
+            Target::Resource(address) =>
+                if let [Segment::Machine(name)] = address.segments() {
+                    Some(name)
+                } else {
+                    None
+                },
+            Target::Container { .. } | Target::Network { .. } | Target::Volume { .. } => None,
+        });
+        let left = emptied.flat_map(|machine| state.volumes.on(machine)).cloned();
         let servers = self.graph.iter().filter_map(|change| change.part_of.clone());
         let released = state.records.keys().filter(|address| is_released(address)).map(claimed).chain(state.holders().cloned()).chain([environment()]);
-        Scope::write(touched.chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.selection.is_whole()))).reading([environment()])
+        Scope::write(touched.chain(left).chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.selection.is_whole()))).reading([environment()])
     }
 
     fn gone(&self, inputs: &Inputs<'_>, state: &Snapshot) -> BTreeSet<&Address> {
@@ -271,11 +281,13 @@ impl Retirement {
             latest.is_some_and(|request| request.action == Action::Remove && request.basis == change.basis)
         };
         let ours = self.graph.iter().filter(|change| gone.contains(&change.address) || change.recorded && is_begun(change)).collect::<Vec<_>>();
+        let current = state.parts(scope)?;
+        let has_emptied = ours.iter().any(|change| change.address.kind() == Kind::Machine);
         let is_ours = |part: &Address| {
             let is_forgotten = self.selection.is_whole() && is_released(part) && state.record(part).is_none();
-            is_forgotten || ours.iter().any(|change| [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|above| above.contains(part)))
+            let is_left = has_emptied && !current.contains_key(part);
+            is_forgotten || is_left || ours.iter().any(|change| [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|above| above.contains(part)))
         };
-        let current = state.parts(scope)?;
         let changed = current.keys().chain(self.basis.keys()).find(|part| current.get(*part) != self.basis.get(*part) && !is_ours(part));
         changed.map_or(Ok(()), |part| Err(self.stale(Difference::Recorded(Box::new(part.clone()))).into()))
     }

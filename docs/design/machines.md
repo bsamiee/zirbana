@@ -120,7 +120,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
 3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-Take a server you own out of the definition and add `--delete machine:web` to the second step. `destroy` then forgets the server and its named data without a connection, so a volume stays there if the machine still exists.
+Take a server you own out of the definition and add `--delete machine:web` to the second step. `destroy` then forgets the server and its named data without a connection, so a volume stays there if the machine still exists. The volumes that app copies and declared containers kept on that server are forgotten with it.
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
@@ -150,7 +150,7 @@ Run `apply` first, which moves the apps. `destroy production` then shows the rem
 - EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
 - Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
 - End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
-- Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service has data there
+- Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service, app copy or declared container has a volume there
 - Hostinger servers lose their renewal, and run with their disk until the paid term ends. The environment forgets them at once
 - With a token of another Hostinger account, `destroy` says that the server is gone and forgets it, and it renews. Check the token first
 
@@ -174,6 +174,8 @@ Take a server you own out of the definition to end its use, and run `apply`, whi
 
 - Volumes stay until `--delete` names their data, and Docker stays with them
 - Until then the server stays recorded, so that a later `destroy --delete` reaches the data
+- Volumes of app copies and declared containers stay as well, and `docker volume rm` alone deletes them
+- `destroy` names those volumes and forgets them together with the server
 - What daemons wrote to `/var/lib/zirbana` stays, and so do images in `/var/lib/docker` and `/var/lib/containerd`
 - Nothing on the server goes while a declared app, service or route still uses it, or while something protected runs there
 - After a failure, repeat the command. It removes what is left

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Itertools, iproduct};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
@@ -31,13 +31,14 @@ use super::graph::Assignment;
 use super::hosts::{self, Host};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::{Mode, Workload, process_name, volume_name};
+use crate::application::container::{Mode, Workload, process_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
 use crate::application::{AppHost, Runtime, launching};
 use crate::ingress::{self, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
-use crate::release::{Contents, MountPoint, Replica, Running, volumes};
+use crate::record::{Replica, stamp};
+use crate::release::{Contents, Running};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
 use crate::suppliers::Identities;
@@ -84,8 +85,7 @@ impl<'run> AppRelease<'run> {
         };
         let standing = standing.unwrap_or_default();
         let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
-        let stored = standing.volumes.iter().filter(|(point, _)| on.contains(&point.replica.machine)).map(|(point, volume)| (point.clone(), volume.clone())).collect();
-        let running = Mutex::new(running.unwrap_or_else(|| Running { volumes: stored, ..standing.clone() }));
+        let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
         Ok(Self {
             app,
             address,
@@ -148,13 +148,7 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<Replica, String>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let released = Running {
-            images: self.images(),
-            containers,
-            routes: running.routes.clone().filter(|held| !held.is_empty()),
-            last_runs: claim.state().runs_of(&self.name),
-            volumes: running.volumes.clone(),
-        };
+        let released = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) };
         let outputs = released.outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_same = |standing: &Request<Address>| standing.work == self.work && Running::read(standing).is_ok_and(|recorded| recorded.as_ref() == Some(&released));
@@ -257,15 +251,17 @@ impl<'run> Deploying<'run> {
         let (runtime, image, configuration) = (host.ready()?, held.runnable(on.name())?, self.configured(held, host).await?);
         let origin = if self.placement.is_routed(&reference.into()) { self.paths(|paths| origin(paths, on))? } else { None };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
-        let recorded = volumes(&self.claim.state())?;
-        let mounted = iproduct!(&replicas, &image.volumes).map(|(&number, path)| {
-            let point = MountPoint { replica: Replica { machine: on.name().clone(), process: reference.clone(), number }, path: path.clone() };
-            volume_name(&self.operator.project, &point, &recorded).map(|volume| (point, volume))
+        let drawing = (!image.volumes.is_empty()).then(|| {
+            self.claim.update(|next| {
+                let mounted = replicas.iter().map(|&number| {
+                    let replica = Replica { owner: reference.into(), machine: Some(on.name().clone()), number };
+                    (number, next.volumes.mount(&self.operator.project, &replica, image.volumes.iter().cloned()))
+                });
+                Ok::<_, DeploymentError>(mounted.collect::<BTreeMap<_, _>>())
+            })
         });
-        let mounted = mounted.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id && point.replica.machine == *on.name()).chain(mounted.clone());
-        held.advance(self.claim, |next| next.volumes.extend(own)).await?;
-        let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
+        let mounts = OptionFuture::from(drawing).await.transpose()?.unwrap_or_default();
+        let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, mounts: &mounts };
         let mode = Mode::Release(&running);
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
         let process = self.named.sized(reference, process);
@@ -281,6 +277,7 @@ impl<'run> Deploying<'run> {
         });
         held.launched.lock().await.extend(started.into_iter().map(|launch| (on.name().clone(), launch)));
         advancing.await?;
+        stamp(self.claim, &runtime.docker, Some(on.name())).await?;
         DeploymentError::all(failed)
     }
 
@@ -305,7 +302,7 @@ impl<'run> Deploying<'run> {
         let purpose = async {
             let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplanned { name: held.name.clone() })?, self.claim.state());
             let shares = data_shares(&self.placement.dependencies, &self.placement.resources.instances, &app.id);
-            let data = data_identity(&state.services, &self.operator.project, shares, |instance| {
+            let data = data_identity(&state, &self.operator.project, shares, |instance| {
                 let serving = instance.placed.machine().map(|server| self.host(server.name())?.ready()).transpose()?;
                 Ok(serving.map(|serving| &serving.docker))
             });
@@ -488,5 +485,5 @@ pub(super) async fn outlast(step: &mut Step<'_, Address, DeploymentError>, remai
 fn here<'run>(launched: &'run [(Name, Launch)], on: &Name) -> Vec<&'run Launch> { launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect() }
 
 fn replica(machine: &Name, Launch { reference, replica, id, .. }: &Launch) -> Option<(Replica, String)> {
-    Some((Replica { machine: machine.clone(), process: reference.clone(), number: *replica }, id.clone()?))
+    Some((Replica { owner: reference.into(), machine: Some(machine.clone()), number: *replica }, id.clone()?))
 }

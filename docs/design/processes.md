@@ -39,7 +39,15 @@ One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy
 
 With a route, requests from outside come through the proxy alone. Without one, a process that states a `port` is reached at `127.0.0.1:<port>` on its machine, where its first copy answers.
 
-In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The next version of that copy finds the files again, also after a rename of its app through `aliases`, and so does a copy that was taken away and comes back to its machine. A process under another name starts with empty volumes, and the former ones stay. `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy, then declare it on the new machine.
+In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The state records which copy owns which volume on which machine, as it does for [declared containers](#06-restarts_and_reboots) and for the servers of databases, buckets and key-value stores:
+- New versions of that copy find the files again, also after a rename of its app through `aliases`
+- Copies that were taken away and come back to their machine find them too
+- Processes under another name start with empty volumes, also under a name that a renamed app had before
+- Volumes of a copy that is placed nowhere stay, and each `plan` names them with their owner
+- `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy first
+- `plan` refuses a copy whose volume is gone from its machine. After one `apply` without that copy, it starts empty
+- `docker volume rm` on the machine deletes a volume that nothing uses, and the next `apply` forgets it
+- `aliases` cannot rename to an address that still has volumes of its own. Commands refuse that definition and change nothing
 
 ## [02]-[READINESS]
 
@@ -149,10 +157,14 @@ Declared containers are replaced like processes, but their old version is remove
 
 What the image of a declared container keeps under `VOLUME` belongs to that container:
 - New versions find the files again, and so does the container after a rename through `aliases`
-- Without its declaration, the volumes stay on the machine, and each `plan` names them with their owner. Declare it again to get them back
+- Without its declaration, the volumes stay on the machine. Declare it again to get them back
+- In a named environment, each `plan` names volumes that no declaration uses, with their owner
 - Containers under a name that a renamed one had before start with empty volumes
-- `plan` refuses to move a container with volumes to another machine, as its files stay behind. To start empty there, declare it under another name
+- `plan` refuses to move a container with volumes to another machine. To start empty there, `apply` once without it, or give it another name
+- `plan` refuses a container whose volume is gone from its machine. After one `apply` without it, the container starts empty
+- On your computer, `up` and `apply` warn about a volume that is gone, and the container starts empty at once
 - With a `lifetime`, the volumes go with the container, and a rename keeps the time that is left
+- Volumes from before a container had a `lifetime` stay, as they do without its declaration
 
 ## [07]-[NOT_BUILT]
 

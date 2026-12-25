@@ -29,7 +29,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_deployment::continuity::{Database, Recovery, Rehearsal};
-use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Loss, Record, Retained, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_docker::containers::ports;
 use zirbana_placement::catalog::Generated;
@@ -52,6 +52,8 @@ mod retirement;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
+
+const REMADE: Timestamp = Timestamp::constant(1_795_593_018, 0);
 
 const HOLDERS: [Holder; 4] = [Holder::Published, Holder::Refused, Holder::Stranger(IpAddr::V4(Ipv4Addr::LOCALHOST)), Holder::Stranger(IpAddr::V6(Ipv6Addr::LOCALHOST))];
 
@@ -295,15 +297,15 @@ fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Re
 // --- [VOLUMES]
 
 #[rstest]
-#[case::the_recorded_volume(Some(CREATED), Some(7769), Some(volume(Some(CREATED))), false)]
-#[case::one_made_again_under_its_name(Some(CREATED), None, Some(volume(Some(Timestamp::constant(1_795_593_018, 0)))), true)]
-#[case::one_without_a_date(Some(CREATED), None, Some(volume(None)), true)]
-#[case::none_after_its_creation(Some(CREATED), None, None, true)]
-#[case::none_after_its_cluster_was_read(None, Some(7769), None, true)]
-#[case::none_before_the_first_start(None, None, None, false)]
-fn a_server_starts_on_the_volume_it_wrote(#[case] created: Option<Timestamp>, #[case] cluster: Option<u64>, #[case] found: Option<Volume>, #[case] is_refused: bool) {
-    let instance = Instance { volume_created_at: created, system_identifier: cluster, ..Instance::default() };
-    assert_eq!(instance.volume_conflict("studio.postgres", found.as_ref()).is_some(), is_refused, "recorded {created:?} and {cluster:?}, found {found:?}");
+#[case::the_recorded_volume(Some(CREATED), Some(volume(Some(CREATED))), None)]
+#[case::one_made_again_under_its_name(Some(CREATED), Some(volume(Some(REMADE))), Some(Loss::Remade { made: Some(REMADE), expected: CREATED }))]
+#[case::one_without_a_date(Some(CREATED), Some(volume(None)), Some(Loss::Remade { made: None, expected: CREATED }))]
+#[case::none_after_its_creation(Some(CREATED), None, Some(Loss::Gone))]
+#[case::none_before_it_was_made(None, None, None)]
+#[case::one_seen_for_the_first_time(None, Some(volume(Some(CREATED))), None)]
+fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] found: Option<Volume>, #[case] want: Option<Loss>) {
+    let kept = Retained { volume: "studio.postgres".to_owned(), created };
+    assert_eq!(kept.loss(found.as_ref()), want, "recorded {created:?}, found {found:?}");
 }
 
 // --- [FAILURES]

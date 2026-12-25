@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use zirbana::names::Name;
@@ -22,6 +21,7 @@ use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 
 use super::{Inventory, Reached, each};
+use crate::DeploymentError;
 use crate::changes::Live;
 use crate::containers::pinned;
 use crate::plan::Planner;
@@ -30,7 +30,6 @@ use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{self, Review, invalid};
 use crate::state::Snapshot;
-use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,11 +102,6 @@ impl Machine<'_> {
         let unit = self.project.container_name(target);
         let stored = self.state.services.stored(target).ok();
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
-        if let Some(record) = stored
-            && let Some(reason) = record.instance.volume_conflict(&unit, volume)
-        {
-            return Err(RecordError::Retained(NEVec::new(reason)).into());
-        }
         let created = volume.and_then(crate::record::created);
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);

@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, TryFromInto, serde_as, skip_serializing_none};
+use serde_with::{TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
@@ -19,6 +19,7 @@ use zirbana::route::Route;
 use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
+use zirbana_docker::projects::Observation;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
@@ -97,11 +98,10 @@ pub struct Snapshot {
     pub records: BTreeMap<Address, Record<Address>>,
     #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     pub hosts: BTreeMap<Name, String>,
-    #[serde_as(as = "BTreeMap<DisplayFromStr, TryFromInto<Id<{ Kind::Machine }>>>")]
-    pub volumes: BTreeMap<Name, Name>,
+    #[serde(skip_serializing_if = "record::Volumes::is_empty")]
+    pub volumes: record::Volumes,
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
-    pub(crate) kept: BTreeMap<Address, record::Volumes>,
     pub declared: Option<Box<Environment>>,
     pub checkout: Option<Checkout>,
     pending: BTreeMap<Address, DeploymentIdentity>,
@@ -135,6 +135,22 @@ impl Snapshot {
 
     #[must_use]
     pub fn record(&self, address: &Address) -> Option<&Record<Address>> { self.records.get(address) }
+
+    pub(crate) fn home(&self, instance: &Name) -> Option<&Name> { self.volumes.of(&self.services.address(instance)).next()?.0.replica.machine.as_ref() }
+
+    pub(crate) fn stored(&self) -> impl Iterator<Item = (&Name, &Name)> { self.services.instances.keys().filter_map(|name| Some((name, self.home(name)?))) }
+
+    pub(crate) fn forget_machine(&mut self, name: &Name) {
+        self.hosts.remove(name);
+        self.volumes.0.retain(|record::MountPoint { replica, .. }, _| replica.machine.as_ref() != Some(name) || self.services.server(&replica.owner).is_some());
+    }
+
+    pub(crate) fn forget_gone(&mut self, observed: &Observation, is_forgotten: impl Fn(&record::Replica) -> bool) -> Vec<String> {
+        let gone = self.volumes.0.extract_if(.., |point, held| is_forgotten(&point.replica) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
+        let emptied = self.services.instances.iter_mut().filter(|(name, server)| gone.iter().any(|(point, _)| point.replica.owner == server.address(name)));
+        emptied.for_each(|(_, server)| *server = record::Instance { ports: core::mem::take(&mut server.ports), ..record::Instance::default() });
+        gone.into_iter().filter(|(_, held)| held.created.is_some()).map(|(_, held)| held.volume).collect()
+    }
 
     pub(crate) fn standing(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.standing.is_some()).map(|(address, _)| address) }
 
@@ -239,7 +255,7 @@ impl Snapshot {
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
+        fronted.map(|name| reverse_proxy(self.home(name), |engine| engine).name).collect()
     }
 
     pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
@@ -253,17 +269,19 @@ impl Snapshot {
 
     pub(crate) fn vacate(&mut self, address: &Address, record: Record<Address>) {
         self.records.retain(|held, _| !address.contains(held));
-        self.hosts.retain(|machine, _| *address != Segment::Machine(machine.clone()).into());
+        if let [Segment::Machine(name)] = address.segments() {
+            self.forget_machine(name);
+        }
         let share = self.services.home(address).map(|(instance, share)| (instance.clone(), share.to_owned()));
         share.into_iter().for_each(|(instance, share)| self.services.instances.get_mut(&instance).into_iter().for_each(|held| held.release(&share)));
         let volume = record.removed().and_then(|outputs| outputs.values.get(VOLUME)?.as_str());
-        let is_gone = |name: &Name, held: &record::Instance| match self.volumes.get(name) {
+        let is_gone = |name: &Name, held: &record::Instance| match self.home(name) {
             Some(_) => volume == Some(name.as_ref()) && !held.is_shared(),
             None => *address == held.address(name).child(Segment::Runtime),
         };
         let gone = self.services.instances.iter().filter(|(name, held)| is_gone(name, held)).map(|(name, held)| (name.clone(), held.address(name))).collect::<BTreeMap<_, _>>();
         self.records.retain(|held, _| !gone.values().any(|instance| instance.contains(held)));
-        self.volumes.retain(|name, _| !gone.contains_key(name));
+        self.volumes.0.retain(|point, _| gone.values().all(|instance| *instance != point.replica.owner));
         self.services.instances.retain(|name, _| !gone.contains_key(name));
         self.records.insert(address.clone(), record);
     }
@@ -292,7 +310,7 @@ impl Snapshot {
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
         let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
+        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.stored().map(|(_, on)| machine(on, None))).collect::<BTreeSet<_>>();
         let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
         let known = self.hosts.keys().map(|name| machine(name, None)).chain(recorded).unique();
         known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))
@@ -454,11 +472,12 @@ impl Snapshot {
 
     fn changed(&self, base: &Self) -> BTreeSet<Address> {
         let instances = differing(&base.services.instances, &self.services.instances, |one, other| serde_json::to_vec(one).is_ok_and(|one| serde_json::to_vec(other).is_ok_and(|other| one == other)));
-        let services = differing(&base.volumes, &self.volumes, PartialEq::eq).chain(instances).flat_map(|name| [base, self].map(|held| held.services.address(name)));
+        let services =
+            instances.flat_map(|name| [base, self].map(|held| held.services.address(name))).chain(differing(&base.volumes.0, &self.volumes.0, PartialEq::eq).map(|point| point.replica.owner.clone()));
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
         let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret)));
-        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(differing(&base.kept, &self.kept, PartialEq::eq));
+        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq));
         let records = records.chain(releases).cloned();
         records.chain(hosts).chain(services).chain((held != next).then(environment)).collect()
     }
@@ -466,11 +485,10 @@ impl Snapshot {
     fn objects(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
         let records = entries(&self.records, &is_included, |address, _| address.clone(), |records| Self { records, ..Self::default() });
         let hosts = entries(&self.hosts, &is_included, |name, _| Segment::Machine(name.clone()).into(), |hosts| Self { hosts, ..Self::default() });
-        let volumes = entries(&self.volumes, &is_included, |name, _| self.services.address(name), |volumes| Self { volumes, ..Self::default() });
+        let volumes = entries(&self.volumes.0, &is_included, |point, _| point.replica.owner.clone(), |volumes| Self { volumes: record::Volumes(volumes), ..Self::default() });
         let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
         let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
-        let kept = entries(&self.kept, &is_included, |container, _| container.clone(), |kept| Self { kept, ..Self::default() });
-        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).chain(kept).fold(BTreeMap::new(), placed)
+        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
@@ -481,11 +499,10 @@ impl Snapshot {
         pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, kept, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
+    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
         self.records.extend(records);
         self.hosts.extend(hosts);
-        self.volumes.extend(volumes);
-        self.kept.extend(kept);
+        self.volumes.0.extend(volumes.0);
         self.services.instances.extend(services.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());

@@ -327,7 +327,8 @@ impl Deploying<'_> {
                 state.forget(|address| self.includes_placed(address) || !self.claim.writes(address));
                 let is_left = |address: &Address| self.claim.writes(address) && self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
                 state.records.retain(|address, _| !is_left(address));
-                state.hosts.retain(|name, _| !is_left(&machine(name, None)));
+                let departed = state.hosts.keys().filter(|name| is_left(&machine(name, None))).cloned().collect::<Vec<_>>();
+                departed.iter().for_each(|name| state.forget_machine(name));
                 state.declared = Some(Box::new(state.declaration(self.named)));
             }
             if unfinished.is_empty() {

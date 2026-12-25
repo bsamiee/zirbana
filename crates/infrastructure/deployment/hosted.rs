@@ -28,7 +28,7 @@ use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::{self, HostedService};
 use zirbana::machine;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use zirbana_accounts::{Declaration, Identity, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Supplier, Survey, http};
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Capacity, Connection, Endpoint, Engine, Login, Server, Source};
@@ -240,7 +240,7 @@ fn served(placement: &Placement, instance: &Instance<InstancePlacement>, named: 
     let placed = placement.processes.iter().filter(|run| uses(&run.process.app)).flat_map(|run| run.on.keys()).map(Id::name).cloned();
     let released = state.releasing().chain(state.released().map(|(_, request)| request)).filter_map(|request| Running::read(request).transpose());
     let released = released.collect::<Result<Vec<_>, _>>()?.into_iter().flat_map(|running| running.containers.into_keys());
-    let on = released.filter(|replica| uses(&replica.process.app)).map(|replica| replica.machine).chain(placed).collect::<BTreeSet<_>>();
+    let on = released.filter(|replica| ProcessReference::try_from(&replica.owner).is_ok_and(|process| uses(&process.app))).filter_map(|replica| replica.machine).chain(placed).collect::<BTreeSet<_>>();
     Ok(named.machines.iter().map(|machine| &machine.id).filter(|id| on.contains(id.name())).cloned().collect())
 }
 
@@ -413,7 +413,7 @@ pub(crate) async fn major<Machine>(instance: &Instance<InstancePlacement<Machine
     let Some(provider) = managed(instance) else {
         return prior.is_none().then_some(instance.placed.major).ok_or_else(|| unsupported_by(name, "moving the managed database to a machine requires a data transfer"));
     };
-    let retained = state.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
+    let retained = state.home(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
     retained.map_or(Ok(()), |reason| Err(unsupported_by(name, reason)))?;
     let stated = match (instance.placed.major, origin(named, instance).id()) {
         (None, Some(id)) => {

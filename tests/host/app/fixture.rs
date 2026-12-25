@@ -59,7 +59,7 @@ impl Trial {
         let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
         let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
         let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BASE)?, BTreeMap::new());
-        let desired = resources.containers.iter().map(|row| declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines), BTreeMap::new())).collect::<Result<Vec<_>, _>>()?;
+        let desired = resources.containers.iter().map(|row| declared(&self.project, row, gateway, &image, now, (&seen.containers, &deadlines), Vec::new())).collect::<Result<Vec<_>, _>>()?;
         Ok(Plan::new(&self.project, &desired, &[], &seen)?)
     }
 

@@ -43,7 +43,8 @@ use crate::machines::daemons::{located, manager, service, service_prefix, superv
 use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::units;
-use crate::record::assign_ports;
+use crate::plan::works;
+use crate::record::{Replica, assign_ports, stamp};
 use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
@@ -241,17 +242,9 @@ impl<'run> Deploying<'run> {
             let operations = Operations { plan: operations.plan.without_removals(), ..operations };
             Ok(operations.of(|owner| self.includes(owner))?)
         };
-        let (docker, project) = (&host.ready()?.docker, &self.operator.project);
-        let started = start(docker, project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await;
-        let recording = async {
-            let observed = docker.observe_project(project, self.bound).await?;
-            let keeping = self.claim.update(|next| {
-                next.kept = containers::volumes(project, name, &host.target.containers, &observed, &next.kept, |owner| self.claim.writes(owner));
-                Ok::<_, DeploymentError>(())
-            });
-            keeping.await
-        };
-        started.and(recording.await)
+        let docker = &host.ready()?.docker;
+        let started = start(docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await;
+        started.and(stamp(self.claim, docker, Some(name)).await)
     }
 
     async fn drawn(
@@ -272,7 +265,7 @@ impl<'run> Deploying<'run> {
         observed.serving.extend(observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()));
         observed.retain_others = !self.is_complete();
         let state = self.claim.state();
-        let (record, refused) = services.credentials(state.services.clone(), &observed);
+        let (record, refused) = services.credentials(state.services.clone(), &state.volumes, Some(id.name()), &observed);
         let is_drawn = |instance: &Name| {
             let address = services.address(instance);
             self.claim.writes(&address) && owners.is_none_or(|owners| owners.contains(&address)) && refused.iter().all(|(owner, _)| *owner != address)
@@ -286,19 +279,28 @@ impl<'run> Deploying<'run> {
         let closed = join_all(reserved.into_iter().map(Forward::close)).await;
         DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
         let (declared, private) = (host.target.containers.as_slice(), connectivity.publications.get(id));
+        let placed = works::placed(&self.placement);
+        let is_left = |replica: &Replica| {
+            let is_unplaced = self.placement.refused.is_empty() && !placed.contains(replica);
+            is_unplaced && replica.machine.as_ref() == Some(id.name()) && self.claim.writes(&replica.owner) && state.services.server(&replica.owner).is_none()
+        };
         let keeping = self.claim.update(|next| {
-            next.kept = containers::volumes(project, id.name(), declared, &observed, &next.kept, |owner| self.claim.writes(owner));
-            next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
+            next.forget_gone(&observed, is_left);
             next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
             Ok::<_, DeploymentError>(())
         });
         keeping.await?;
         let serving = retained_backends(&state)?.remove(id.name()).unwrap_or_default();
         let routed = Routed { origin: self.paths(|paths| ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
-        let storage = self.claim.state().kept.iter().filter(|(_, held)| held.machine == *id.name()).map(|(owner, held)| (owner.clone(), held.paths.clone())).collect();
-        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, kept: storage, lifetime: ServiceLifetime::Durable };
         let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
-        services.changes(&machine, &record, refused, observed, image).await
+        let mounts = containers::mounts(Some(self.claim), &state.volumes, (docker, project, &observed), Some(id.name()), declared, &image).await?;
+        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, mounts, lifetime: ServiceLifetime::Durable };
+        let operations = services.changes(&machine, &record, refused, observed, image).await?;
+        let recording = self.claim.update(|next| {
+            operations.record(self.claim, Some(id.name()), &mut next.volumes);
+            Ok::<_, DeploymentError>(())
+        });
+        recording.await.map(|()| operations)
     }
 
     async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<bool, DeploymentError> {
