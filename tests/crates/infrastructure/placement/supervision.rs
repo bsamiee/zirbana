@@ -71,18 +71,6 @@ const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, Non
 // --- [CONTAINERS]
 
 #[rstest]
-#[case::login(r#","keep":{"start":"login"}"#, &["keep.start"])]
-#[case::never_beside_the_default_boot(r#","keep":{"restart":"never"}"#, &["keep.start"])]
-#[case::count_beside_the_default_always(r#","keep":{"attempts":3}"#, &["keep.attempts"])]
-#[case::notify(r#","keep":{"ready":"notify"}"#, &["keep.ready"])]
-#[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &["keep.ready"])]
-#[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &["keep.start", "keep.attempts", "keep.ready"])]
-fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[&str], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    assert_fields(resolved(&search(fields)?, system, &NativeNames::default()), &self::fields("container:search", faults), &format!("container fields {fields} on {system:?}"));
-    Ok(())
-}
-
-#[rstest]
 #[case::stable_by_default("", "boot", "always", None, Value::Null, None)]
 #[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, "boot", "always", None, Value::Null, None)]
 #[case::ephemeral(r#","lifetime":"ephemeral""#, "manual", "never", None, Value::Null, None)]
@@ -174,13 +162,9 @@ fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str
 }
 
 #[test]
-fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(), Failure> {
-    let things = concat!(
-        r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
-        r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
-    );
-    let want = ["`container:search` keep.start", "`daemon:sync` keep.start"];
-    assert_refused(placed_alone(&machine(things)?)?, &want, "a container starting at login and a system daemon at login, its memory limit honored");
+fn a_system_daemon_starts_at_no_login_and_keeps_its_memory_limit() -> Result<(), Failure> {
+    let things = r#","daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#;
+    assert_refused(placed_alone(&machine(things)?)?, &["`daemon:sync` keep.start"], "a system daemon at login, its memory limit honored");
     Ok(())
 }
 

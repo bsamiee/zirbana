@@ -139,6 +139,24 @@ pub enum Ready<P = Option<NonZero<u16>>> {
 impl Ready {
     #[must_use]
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
+
+    #[must_use]
+    pub fn at(self, port: Option<NonZero<u16>>) -> Option<Ready<NonZero<u16>>> {
+        let Self::Probe { probe, within } = self else { return Some(Ready::Notify) };
+        let probe = match probe {
+            Probe::Http(Http { port: stated, path }) => Probe::Http(Http { port: stated.or(port)?, path }),
+            Probe::Tcp(accepting) => Probe::Tcp(accepting),
+            Probe::Exec(command) => Probe::Exec(command),
+        };
+        Some(Ready::Probe { probe, within })
+    }
+
+    pub(crate) fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
+        match self {
+            Self::Notify => Some("runs in a container, where nothing reads `notify`. State a probe of `http`, `tcp` or `exec`"),
+            Self::Probe { .. } => self.clone().at(port).is_none().then_some("listens on no stated port to ask. State its `port`, or one before the path as in `:8080/health`"),
+        }
+    }
 }
 
 impl<P: Port> fmt::Display for Ready<P> {
