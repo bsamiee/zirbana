@@ -134,12 +134,11 @@ impl Recovery {
     #[must_use]
     pub const fn request(self) -> &'static str {
         match self {
-            Self::Unlock => Unlock::NAME,
             Self::Replan => Plan::NAME,
             Self::VerifyBackup => BackupList::NAME,
             Self::InspectState => Inspect::NAME,
             Self::RepairState => Repair::NAME,
-            Self::SettleRequest => Settle::NAME,
+            Self::SettleRequest(_) => Settle::NAME,
         }
     }
 }
@@ -185,10 +184,10 @@ operations! {
         "config" Read Config => development::config, "Print the evaluated definition as JSON", Answers::Stated(Document::schema);
         "generate" Change Generate => development::generate, "Write each app's typed interface and list the files";
         "prune" Replace Prune => development::prune, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left";
-        "plan" Read Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
+        "plan" Change Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
         "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
-        "rollback" Read Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";
-        "destroy" Read Destroy => releases::destroy, "Plan the removal of what an environment holds, or remove it";
+        "rollback" Change Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";
+        "destroy" Change Destroy => releases::destroy, "Plan the removal of what an environment holds, or remove it";
         "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, "Read the supervisor's state of an installed daemon";
         "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, "Ask the supervisor to restart an installed daemon";
         "state inspect" Read Inspect => state::inspect, "Read stored release identities, claims, assignments and operation receipts";
@@ -199,7 +198,7 @@ operations! {
         "state unlock" Replace Unlock => state::unlock, "Release the claim on an environment's state after the previous holder has stopped";
         "state move" Replace Move => state::transfer, "Move the state of every environment from the declared store to another one and close the old store";
         "state share" Replace Share => state::share, "Seal the state of every environment, and the plans saved after it, to the readers in a file";
-        "backup create" Create BackupCreate => backups::create, "Capture PostgreSQL databases and publish them to the declared backup bucket";
+        "backup create" Run BackupCreate => backups::create, "Capture PostgreSQL databases, publish them to the declared backup bucket and delete the archives its schedule no longer keeps";
         "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
         "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
         "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", Answers::Each;

@@ -77,17 +77,17 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
         let (identity, docker) = (home_identity(home)?, guest::connect(home).await?);
-        let (emptied, collected, info) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(Some(&docker), home, bound), docker.api().info());
+        let (emptied, collected) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(Some(&docker), home, bound));
         emptied?;
         collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the objects of other engines' ended sessions"));
-        Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity, info?.id))
+        Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity))
     };
     let listening = listening.await;
     let reported = report_ready(report, listening.as_ref().map(|_| ()).map_err(|error| error as &dyn Error));
-    let (listener, docker, identity, daemon) = listening?;
+    let (listener, docker, identity) = listening?;
     reported.map_err(failed)?;
     let clean = async |key: &LeaseKey| {
-        let holding = settled(folder, (&docker, daemon.as_deref()), key.as_ref()).await.unwrap_or_else(|failure| {
+        let holding = settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| {
             tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did");
             None
         });
@@ -124,10 +124,12 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(ended.err()))
 }
 
-async fn settled(home: &Path, (docker, daemon): (&Docker, Option<&str>), checkout: &str) -> Result<Option<Lock>, DeploymentError> {
+async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<Option<Lock>, DeploymentError> {
     let Some((holding, claim)) = reclaimed(home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(None) };
     let settling = async {
-        claim.state().checkout.as_ref().map_or(Ok(()), |held| held.require(daemon))?;
+        if let Some(held) = &claim.state().checkout {
+            held.require(docker.api().info().await?.id.as_deref())?;
+        }
         settle_interrupted(docker, &claim, None, true).await
     };
     let settling = settling.await;

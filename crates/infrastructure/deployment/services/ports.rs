@@ -84,8 +84,11 @@ pub(crate) async fn start(
     step: &provisioning::Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(refused, None).await?;
-    let (drawn, prepare) = (&drawn, &prepare);
-    let started = join_all(planned.separated().into_iter().map(async |(owners, mut operations)| {
+    let (drawn, prepare, groups) = (&drawn, &prepare, planned.separated());
+    if groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
+        claim.require_current().await?;
+    }
+    let started = join_all(groups.into_iter().map(async |(owners, mut operations)| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
         let (changed, progress) = loop {
             let changed = operations.plan.steps.iter().filter(|action| is_changing(action)).flat_map(|action| action.change.resources());

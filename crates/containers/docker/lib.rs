@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter, normalize_lexically)]
+#![feature(default_field_values, error_reporter, nonpoison_mutex, normalize_lexically, sync_nonpoison)]
 
 pub mod client;
 pub mod containers;

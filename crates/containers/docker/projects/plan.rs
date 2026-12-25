@@ -512,6 +512,7 @@ impl Docker {
     }
 
     pub async fn advance_plan(&self, project: &Project, plan: Plan, bound: NonZero<usize>) -> Progress<DockerError> {
+        project.orphans_finished().await;
         plan.execute(bound, async |change| Box::pin(self.apply(project, change)).await).await
     }
 
