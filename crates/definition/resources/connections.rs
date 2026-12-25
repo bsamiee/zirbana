@@ -134,7 +134,7 @@ impl Value for NonZero<u16> {
 }
 
 impl Value for i64 {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a whole number", |text| text.parse().ok()) }
+    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a whole number", |text| text.parse().ok().filter(|integer: &Self| integer.to_string() == text)) }
 }
 
 impl Value for bool {
