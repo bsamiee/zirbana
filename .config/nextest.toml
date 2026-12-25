@@ -14,6 +14,7 @@ slow-timeout = { period = "15s", terminate-after = 2 }
 
 [profile.host]
 default-filter = "binary(host) & not test(/^(account|remote::build|platform)::/)"
+test-threads   = 14
 
 [[profile.host.overrides]]
 filter       = "test(/^(app|database|image|remote::release)::/)"

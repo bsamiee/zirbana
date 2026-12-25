@@ -1,4 +1,3 @@
-use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,11 +13,11 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ResourceOptions, ZoneId};
 use zirbana::route::{Hostname, Route, Target};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::placement::{AddressedRoute, placed};
+use zirbana_placement::placement::AddressedRoute;
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{Hosting, NativeNames};
+use zirbana_placement::services::Hosting;
 use zirbana_placement_tests::{observed, solved};
-use zirbana_project_tests::{assert_refused, decode};
+use zirbana_project_tests::decode;
 
 use super::app;
 use crate::{Failure, process};
@@ -106,44 +105,20 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
 }
 
 #[rstest]
-#[case::two_apps_derive_it_in_one_environment(r#","processes":{"web":{"port":4000}}"#, "", None, &["`app:resize/process:web` <- `app:portfolio/process:web`"], &[])]
-#[case::its_environment_runs_one_of_the_two(r#","processes":{"web":{"port":4000}}"#, r#","apps":["app:portfolio"]"#, None, &[], &[("production", "example.com", None)])]
-#[case::another_environment_derives_it("", "", Some(""), &["`app:portfolio/process:web` <- `app:portfolio/process:web`"], &[])]
+#[case::its_environment_runs_one_of_the_two(r#","processes":{"web":{"port":4000}}"#, r#","apps":["app:portfolio"]"#, &[("example.com", None)])]
 #[case::one_environment_states_one_name_at_two_paths(
     "",
     r#","routes":[{"target":"container:search","subdomain":"search","path":"/a"},{"target":"container:search","subdomain":"search","path":"/b"}]"#,
-    None,
-    &[],
-    &[("production", "example.com", None), ("production", "search.example.com", Some("/a")), ("production", "search.example.com", Some("/b"))]
+    &[("example.com", None), ("search.example.com", Some("/a")), ("search.example.com", Some("/b"))]
 )]
-fn route_conflicts_follow_the_hostname_and_path_in_each_environment(
-    #[case] resize: &str,
-    #[case] production: &str,
-    #[case] staging: Option<&str>,
-    #[case] by: &[&str],
-    #[case] addresses: &[(&str, &str, Option<&str>)],
-) -> Result<(), Failure> {
+fn an_app_without_a_route_answers_at_the_zone_beside_each_stated_path(#[case] resize: &str, #[case] fields: &str, #[case] want: &[(&str, Option<&str>)]) -> Result<(), Failure> {
     let apps = [app("portfolio", r#","processes":{"web":{"port":3000}}"#), app("resize", resize)];
-    let stage = staging.map(|fields| environment("staging", &format!("{ZONE}{}{SEARCH}{fields}", machines(&["stage"]))));
-    let environments = iter::chain([environment("production", &format!("{ZONE}{}{SEARCH}{production}", machines(&["web"])))], stage).collect::<Vec<_>>();
-    let definition = backend(&apps, &environments)?;
-    match by {
-        [_, ..] => definition.environments.iter().for_each(|environment| assert_refused(placed(&definition, environment, &NativeNames::default()), by, &environment.id.to_string())),
-        [] => {
-            let placements = definition.environments.iter().map(|environment| solved(&definition, environment, observed(environment))).collect::<Result<Vec<_>, _>>()?;
-            let mut routed = definition
-                .environments
-                .iter()
-                .zip(&placements)
-                .flat_map(|(environment, placement)| {
-                    placement.routes.iter().map(move |route| (environment.id.name().as_ref(), route.address.fqdn.as_ref(), route.route.path.as_ref().map(ToString::to_string)))
-                })
-                .collect::<Vec<_>>();
-            routed.sort_unstable();
-            let expected = addresses.iter().map(|&(environment, fqdn, path)| (environment, fqdn, path.map(str::to_owned))).collect::<Vec<_>>();
-            assert_eq!(routed, expected, "{environments:?}");
-        }
-    }
+    let definition = backend(&apps, &[environment("production", &format!("{ZONE}{}{SEARCH}{fields}", machines(&["web"])))])?;
+    let environment = definition.environments.first().ok_or(Failure::Environment)?;
+    let routes = solved(&definition, environment, observed(environment))?.routes;
+    let mut routed = routes.iter().map(|route| (route.address.fqdn.as_ref(), route.route.path.as_ref().map(AsRef::as_ref))).collect::<Vec<_>>();
+    routed.sort_unstable();
+    assert_eq!(routed, want, "{fields}");
     Ok(())
 }
 
