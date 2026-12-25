@@ -56,7 +56,7 @@ pub(crate) async fn opened(home: &Path, engine: &Engine, key: &LeaseKey) -> Resu
 
 pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
     let (docker, owner, mut lease) = opened(home, engine, key).await?;
-    let acquire = async |asked: LeaseRequest<Request>, _| fixtures::lease(&docker, home, &owner, asked).await;
+    let acquire = async |asked: LeaseRequest<Request>| fixtures::lease(&docker, home, &owner, asked).await;
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let server = Exclusive { concurrency: processors(), .. };
     let outcome = server.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
@@ -67,7 +67,9 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
         };
         DeploymentError::Session { exchange, source }
     });
-    DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
+    let ended = DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)));
+    docker.finished().await;
+    ended
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {

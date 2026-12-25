@@ -163,9 +163,9 @@ impl ZoneProvider for Subscription {
         });
         let requests = requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |(url, revision, body)| {
             let method = body.as_ref().map_or(Method::Delete, |_| Method::Put);
-            Ok(self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await?)
+            self.client.change(method, &url, Some(revision), Uuid::new_v4(), body.as_ref()).await
         });
-        sequence(requests.collect()).await
+        sequence(vec![requests.collect()]).await
     }
 }
 

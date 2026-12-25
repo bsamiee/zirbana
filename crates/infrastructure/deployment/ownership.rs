@@ -28,6 +28,7 @@ pub enum WorkloadLabel {
     Ingress,
     ServiceEngine,
     Release,
+    Launch,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -108,7 +108,7 @@ Every connection takes a file descriptor of the server. When none is left, new c
 
 - Users get the error of a failed `release` and can return the lease again. The end of the connection tries it once more
 - `ExclusiveOutcome::unreleased` holds each resource that could not be released, with its error
-- Acquisitions the user cancelled are released as soon as they complete
+- Requests end when their user cancels them, ends its input or loses the connection. `serve` then drops their acquisition, so `acquire` has to undo what it began when it is dropped. Wait for such work after `serve`, before the process ends
 - `concurrency` bounds acquisitions, and releases beside them. Further requests wait, and can be cancelled meanwhile
 
 If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources, and pass `Client::closed` of that lease as `lost`. When the other server goes, `serve` then releases everything and ends with `LeaseError::LeaseLost`.
