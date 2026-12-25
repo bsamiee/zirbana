@@ -346,9 +346,12 @@ impl Docker {
         let successors = future::join_all(transaction.candidates().map(|record| self.container(&record.id))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let carried = successors.into_iter().flatten().flat_map(|held| held.mounts.into_iter().flatten()).filter_map(|mount| mount.name).collect::<BTreeSet<_>>();
         for Record { id, .. } in transaction.predecessors().rev() {
-            self.drain_and_stop(project, id).await?;
+            let aliases = self.drain_and_stop(project, id).await?;
             match handover {
-                Handover::Archive => self.retain(project, id).await?,
+                Handover::Archive => {
+                    self.retain(project, id).await?;
+                    self.attach_aliases(id, &aliases).await?;
+                }
                 _ => self.stop_and_retire(id, &carried).await?,
             }
         }

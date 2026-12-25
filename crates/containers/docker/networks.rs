@@ -160,7 +160,7 @@ impl Docker {
 
 fn endpoints(held: &ContainerInspectResponse) -> impl Iterator<Item = (&String, &EndpointSettings)> { held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten()) }
 
-fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, EndpointSettings> {
+pub(crate) fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, EndpointSettings> {
     let named = endpoints(held).filter(|(_, endpoint)| endpoint.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()));
     let stated = named.map(|(network, EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, .. })| {
         let stated = EndpointSettings {
@@ -195,16 +195,16 @@ impl Docker {
         }
     }
 
-    pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
+    pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse, aliases: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
         let container = id_of(held)?;
         let current = endpoints(held).collect::<BTreeMap<_, _>>();
-        for (network, stated) in aliased(held) {
-            let pinned = current.get(&network).map(|endpoint| EndpointIpamConfig {
+        for (network, stated) in aliases {
+            let pinned = current.get(network).map(|endpoint| EndpointIpamConfig {
                 ipv4_address: endpoint.ip_address.clone(),
                 ipv6_address: endpoint.global_ipv6_address.clone(),
                 ..stated.ipam_config.clone().unwrap_or_default()
             });
-            Box::pin(self.rejoin(container, &network, EndpointSettings { aliases: None, ..stated }, pinned)).await?;
+            Box::pin(self.rejoin(container, network, EndpointSettings { aliases: None, ..stated.clone() }, pinned)).await?;
         }
         Ok(())
     }

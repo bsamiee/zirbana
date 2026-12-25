@@ -24,7 +24,7 @@ use zirbana_terminal::capture::Capture;
 
 use crate::client::{Docker, Host, pauses, within};
 use crate::containers::connections::{dial, seconds};
-use crate::containers::exec::{Attached, Exit, ExitCause};
+use crate::containers::exec::{Attached, Exit, ExitCause, Limits};
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::{ContainerPort, PublishedPort, requested, served};
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
@@ -134,7 +134,7 @@ impl Docker {
         closed.unwrap_or_else(|error| tracing::warn!(container = name, error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection"));
         match outcome {
             Err(DockerError::NotReady { reason: NotReady::Failed { command, status, output: None }, .. }) => {
-                let output = self.tail_logs(&id, 8, probe.longest_pause()).await.ok();
+                let output = self.tail_logs(&id, 8, Limits { within: probe.longest_pause(), bytes: 8192 }).await.ok();
                 Err(DockerError::NotReady { name: name.to_owned(), reason: NotReady::Failed { command, status, output } })
             }
             outcome => outcome,

@@ -156,14 +156,14 @@ impl Docker {
         Ok(Exit { status, cause: error.filter(|error| !error.is_empty()).map(ExitCause::Engine) })
     }
 
-    pub async fn tail_logs(&self, container: &str, lines: usize, limit: Duration) -> Result<String, DockerError> {
-        const EACH_END: NonZero<usize> = NonZero::new(4096).unwrap();
+    pub async fn tail_logs(&self, container: &str, lines: usize, limits: Limits) -> Result<String, DockerError> {
+        let each_end = NonZero::new(limits.bytes / 2).unwrap_or(NonZero::<usize>::MIN);
         let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
-        let reading = self.api().logs(container, Some(options)).map_ok(LogOutput::into_bytes).try_fold(Capture::new(EACH_END), |mut printed, bytes| {
+        let reading = self.api().logs(container, Some(options)).map_ok(LogOutput::into_bytes).try_fold(Capture::new(each_end), |mut printed, bytes| {
             printed.push(&bytes);
             ready(Ok(printed))
         });
-        let printed = within(limit, container, reading).await?;
+        let printed = within(limits.within, container, reading).await?;
         Ok(String::from_utf8_lossy(&Vec::from(printed.finish())).trim_end().to_owned())
     }
 }

@@ -93,7 +93,7 @@ impl Host for ProxyContainer<'_> {
         }
     }
 
-    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, 1 << 20, LOADS_WITHIN).await?.into_bytes()) }
+    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, Limits { within: LOADS_WITHIN, bytes: 1 << 20 }).await?.into_bytes()) }
 }
 
 pub(crate) struct Gateway<'deployment> {
