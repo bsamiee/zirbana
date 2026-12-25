@@ -6,7 +6,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 
-use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Server};
@@ -22,10 +21,6 @@ use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{InstalledService, Manager, ServiceId, ServiceManager};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
