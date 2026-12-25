@@ -4,6 +4,8 @@ use core::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 #[cfg(feature = "opentelemetry")]
 use opentelemetry_proto::tonic::common::v1::any_value;
 #[cfg(feature = "opentelemetry")]
@@ -189,15 +191,31 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
 
 fn linux(command: &str) -> (u32, Vec<u8>) {
     let words = shlex::split(command).unwrap_or_default();
-    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["sh", "-c", _, "sh", count, batch @ ..] if let Some((commands, arguments)) = count.parse().ok().and_then(|count| batch.split_at_checked(count)) => {
+            let framed = commands.iter().map(|command| {
+                let (status, output) = answered(command, arguments);
+                let (stdout, stderr) = if status == 0 { (output, "") } else { ("", output) };
+                STANDARD.encode(format!("{stdout}\0{stderr}\0{status}")) + "\0"
+            });
+            (0, framed.collect::<String>().into_bytes())
+        }
+        _ => {
+            let (status, output) = answered(command, &[]);
+            (status, output.as_bytes().to_vec())
+        }
+    }
+}
+
+fn answered<'command>(command: &'command str, arguments: &[&str]) -> (u32, &'command str) {
     let capacity = r#"{"id":"c431","kind":"ext2/ext3","unit":4096,"total":260,"free":91,"available":73,"total_inodes":64,"free_inodes":-1}"#;
     let mounts = concat!(
         "/srv/data\n28 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n",
         "90 28 253:17 / /srv/data rw,relatime shared:2 - xfs /dev/vdb1 rw\n",
         "96 90 253:18 / /srv/data rw,nosuid - ext4 /dev/vdb2 ro,errors=remount-ro"
     );
-    let (status, output) = match command {
-        "ip -json -details address show" => (
+    match (command, arguments) {
+        ("ip -json -details address show", _) => (
             0,
             r#"[
             {"ifindex":4,"ifname":"eth7","mtu":1450,"operstate":"UP","flags":["UP","LOWER_UP"],"addr_info":[
@@ -209,42 +227,36 @@ fn linux(command: &str) -> (u32, Vec<u8>) {
             {"ifindex":9,"ifname":"tun8","flags":["UP"],"operstate":"OTHER","linkinfo":{"info_kind":"tun"}}
         ]"#,
         ),
-        _ => match words.as_slice() {
-            ["sh", "-c", script, "sh", "/srv/data"] if script.contains("\nexec stat -f ") => (0, capacity),
-            ["sh", "-c", script, "sh", "/srv/data"] if script.contains("\nreadlink ") => (0, mounts),
-            ["sh", "-c", script, "sh"] => match script.split_once('\n').map_or(*script, |(_, script)| script) {
-                "uname -srm" => (0, "Linux 6.19.12-edge aarch64\n"),
-                "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release" => (0, "ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n"),
-                "cat /proc/sys/kernel/random/boot_id" => (0, "unknown-boot\n"),
-                "cat /proc/stat" => (0, "cpu  180 1 2 900 30\ncpu0 30 0 1 300 10\ncpu3 50 1 1 300 10\ncpu19 100 0 0 300 10\nintr 8290\nctxt 77\nbtime 1797740000\nprocesses 91\n"),
-                "cat /proc/meminfo" => (0, "MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\nSwapTotal:         4 kB\nSwapFree:          1 kB\n"),
-                "cat /proc/loadavg" => (0, "0.50 1.25 0.75 1/83 3969\n"),
-                "cat /proc/pressure/cpu" => (0, "some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
-                "cat /proc/pressure/memory" => (0, "some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n"),
-                "cat /proc/uptime" => (0, "4210.57 9000.12\n"),
-                "cat /proc/diskstats" => (0, " 253 0 vda 120 0 2000 40 7 0 16 3 0 9 12 0 0 0 0\n   7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n"),
-                "cat /proc/net/dev" => (
-                    0,
-                    concat!(
-                        "Inter-|   Receive                                                |  Transmit\n",
-                        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
-                        "  eth7: 9001 12 2 0 0 0 0 0 512 4 1 0 0 0 0 0\n"
-                    ),
-                ),
-                table if table.contains("/proc/self/mountinfo") => (
-                    0,
-                    concat!(
-                        "squashfs\x1f/dev/loop0\x1f/snap/core/1\x1fro\x1f131072 1 0 0\x1e",
-                        "ext4\x1f/dev/vda1\x1f/my data\x1frw\x1f1024 1000 400 350\x1e",
-                        "proc\x1fproc\x1f/proc\x1frw\x1f4096 0 0 0\x1e",
-                        "tmpfs\x1ftmpfs\x1f/srv/unreadable\x1frw\x1f\x1e"
-                    ),
-                ),
-                "cat /proc/pressure/io" => (4, "pressure accounting unavailable\n"),
-                _ => (127, command),
-            },
-            _ => (127, command),
-        },
-    };
-    (status, output.as_bytes().to_vec())
+        (script, ["/srv/data"]) if script.starts_with("exec stat -f ") => (0, capacity),
+        (script, ["/srv/data"]) if script.starts_with("readlink ") => (0, mounts),
+        ("uname -srm", _) => (0, "Linux 6.19.12-edge aarch64\n"),
+        ("test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release", _) => (0, "ID=edge\nVERSION_ID=39.2\nPRETTY_NAME=\"Edge Linux\"\n"),
+        ("cat /proc/sys/kernel/random/boot_id", _) => (0, "unknown-boot\n"),
+        ("cat /proc/stat", _) => (0, "cpu  180 1 2 900 30\ncpu0 30 0 1 300 10\ncpu3 50 1 1 300 10\ncpu19 100 0 0 300 10\nintr 8290\nctxt 77\nbtime 1797740000\nprocesses 91\n"),
+        ("cat /proc/meminfo", _) => (0, "MemTotal:       8193 kB\nMemFree:        1087 kB\nMemAvailable:      0 kB\nSwapTotal:         4 kB\nSwapFree:          1 kB\n"),
+        ("cat /proc/loadavg", _) => (0, "0.50 1.25 0.75 1/83 3969\n"),
+        ("cat /proc/pressure/cpu", _) => (0, "some avg10=4.20 avg60=7.50 avg300=1.20 total=360009\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+        ("cat /proc/pressure/memory", _) => (0, "some avg10=2.70 avg60=1.64 avg300=6.10 total=2242\nfull avg10=0.20 avg60=0.03 avg300=0.41 total=1997\n"),
+        ("cat /proc/uptime", _) => (0, "4210.57 9000.12\n"),
+        ("cat /proc/diskstats", _) => (0, " 253 0 vda 120 0 2000 40 7 0 16 3 0 9 12 0 0 0 0\n   7 0 loop0 0 0 0 0 0 0 0 0 0 0 0\n"),
+        ("cat /proc/net/dev", _) => (
+            0,
+            concat!(
+                "Inter-|   Receive                                                |  Transmit\n",
+                " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
+                "  eth7: 9001 12 2 0 0 0 0 0 512 4 1 0 0 0 0 0\n"
+            ),
+        ),
+        (table, []) if table.contains("/proc/self/mountinfo") => (
+            0,
+            concat!(
+                "squashfs\x1f/dev/loop0\x1f/snap/core/1\x1fro\x1f131072 1 0 0\x1e",
+                "ext4\x1f/dev/vda1\x1f/my data\x1frw\x1f1024 1000 400 350\x1e",
+                "proc\x1fproc\x1f/proc\x1frw\x1f4096 0 0 0\x1e",
+                "tmpfs\x1ftmpfs\x1f/srv/unreadable\x1frw\x1f\x1e"
+            ),
+        ),
+        ("cat /proc/pressure/io", _) => (4, "pressure accounting unavailable\n"),
+        _ => (127, command),
+    }
 }

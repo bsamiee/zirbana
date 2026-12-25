@@ -16,6 +16,7 @@ use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
 use zirbana_machine::files::{Content, Entry, Placement};
 use zirbana_machine::{Machine, sysctl};
+use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -79,6 +80,16 @@ async fn a_dropped_command_ends_there_with_every_process_it_started(#[case] priv
         started = held.next() => assert_eq!(started.transpose()?.as_deref(), Some(b"started".as_slice())),
     }
     assert_matches!(timeout(Duration::from_secs(10), held.next()).await?, None, "a process still holds what it opened");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_host_that_allows_two_sessions_reports_its_facts() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    container.configure("MaxSessions 2", "")?;
+    let client = Client::open(ClientConfig { max_sessions: None, ..container.options.clone() }).await?;
+    let host = Host::observe(&Machine::from(client)).await?;
+    assert!(host.memory.0?.available.is_some());
     Ok(())
 }
 

@@ -26,7 +26,7 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 |  [04]   | `sysctl`     | Live kernel settings kept in a profile under `/etc/sysctl.d`                    |
 |  [05]   | `cloud_init` | First boot across reconnects                                                    |
 
-`Machine::open` starts a command and returns its streams as one `Process`, whichever the machine. `run` collects its output, `exec` requires success, `lines` streams each line as it is written, and `batch` runs independent commands side by side. `commands::shell` turns a script and its arguments into such a command, with the system administration folders at the end of its search path. `Privilege::Root` runs through `sudo` for another user, which asks for a password only where standard input is a terminal.
+`Machine::open` starts a command and returns its streams as one `Process`, whichever the machine. `run` collects its output, `exec` requires success, `lines` streams each line as it is written, and `batch` runs independent commands side by side in one session. `commands::shell` turns a script and its arguments into such a command, with the system administration folders at the end of its search path. `Privilege::Root` runs through `sudo` for another user, which asks for a password only where standard input is a terminal.
 
 Dropping a `Process`, or the future of `run` or `exec`, ends the command with every process it started. Over SSH they receive `TERM`. A `sudo` that hands its command to the service manager, as `run0` does, leaves it running.
 
