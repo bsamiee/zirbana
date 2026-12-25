@@ -26,7 +26,6 @@ zirbana-faults.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-itertools.workspace = true
 jiff.workspace = true
 proptest.workspace = true
 rstest.workspace = true
