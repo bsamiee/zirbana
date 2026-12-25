@@ -320,6 +320,15 @@ async fn an_older_typescript_is_named_with_the_version_that_is_needed() -> Resul
 }
 
 #[tokio::test]
+async fn a_missing_program_is_named_with_the_way_to_get_it() -> Result<(), Failure> {
+    let (_temp, root) = project_tree(&[(CSPROJ, "<Project/>")])?;
+    let toolchain = Toolchain { path: Some(root.as_os_str()), .. };
+    let missing = located(SourceTree { root: &root, toolchain, .. }, &declared(CSPROJ)?).await;
+    assert_matches!(missing, Err(Failure::Placed(ProjectError::Unavailable { reason, .. })) if reason.contains("Install `dotnet`"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[
         ("broken/tsconfig.json", "{}"),
