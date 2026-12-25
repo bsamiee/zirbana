@@ -17,8 +17,8 @@ use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_faults::{Fault, Line};
 use zirbana_state::Holder;
 
-use crate::support::machine::{Machine, WITHIN, answering, app, routed, with};
 use crate::support::BUSYBOX;
+use crate::support::machine::{Machine, WITHIN, answering, app, routed, with};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

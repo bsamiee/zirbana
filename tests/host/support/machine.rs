@@ -172,10 +172,9 @@ impl Machine {
 
     pub(crate) async fn replayed(&self) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).output()).await??) }
 
-    pub(crate) async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
-        let files = Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store)));
-        Ok(ClaimStore::new(files, &self.backend, None).read(&literal!(Name, "production")).await?)
-    }
+    pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store))), &self.backend, None) }
+
+    pub(crate) async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&literal!(Name, "production")).await?) }
 
     pub(crate) async fn running(&self) -> Result<BTreeMap<String, String>, Box<dyn Error>> { running(&self.docker, &self.project).await }
 

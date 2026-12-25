@@ -1,20 +1,25 @@
 use core::error::Error;
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::Arc;
 
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::CreateContainerOptions;
+use jiff::Timestamp;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use sysexits::ExitCode;
 use zirbana::decoding::read;
+use zirbana::literal;
 use zirbana::reference::Address;
+use zirbana_faults::{Fault, Line};
 use zirbana_provisioning::graph::{Change, DataEffect};
+use zirbana_state::{Holder, Scope, StateFailure};
 
 use crate::support::machine::{Machine, app};
-use crate::support::{BUSYBOX, succeeded};
+use crate::support::{BUSYBOX, Report, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,6 +71,39 @@ async fn a_saved_plan_applies_from_another_checkout_and_its_replay_changes_nothi
     let (_, changed) = machine.changes(async { succeeded(machine.replayed().await?) }).await?;
     assert_eq!((changed, machine.running().await?), (Vec::new(), running));
     assert_eq!(machine.state().await?.basis()?, basis, "the replay records no release of its own");
+    Ok(())
+}
+
+#[rstest]
+#[case::recorded(true)]
+#[case::not_yet_recorded(false)]
+#[tokio::test]
+async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
+    let (machine, line) = (Machine::start("saved-resume").await?, Arc::new(Line::new(Fault::KilledBefore, 0)));
+    define(&machine, &json!({}))?;
+    machine.saved(&["plan", "production"]).await?;
+    machine.through(&line, |_, uri| uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".app.")))?;
+    let ended = line.until_killed(machine.engine(&["apply", "--plan"]).arg(machine.path("plan.json")).output()).await;
+    assert!(ended.is_none(), "the run ends before it creates the app: {ended:?}");
+    machine.reconnect()?;
+    sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
+    let (state, services) = (machine.state().await?, machine.running().await?);
+    assert_eq!((state.applied(), services.keys().map(String::as_str).collect::<Vec<_>>()), (None, vec!["rows", "rows-pgbouncer"]));
+    if !is_recorded {
+        let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
+        let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
+        let created = "app:web/database:db".parse::<Address>()?;
+        let forgotten = claim.update(|held| Ok::<_, StateFailure>(held.records.remove(&created))).await;
+        claim.release().await?;
+        assert!(forgotten?.is_some(), "the killed run had recorded its database");
+    }
+
+    let resumed = Report::read(&machine.replayed().await?)?;
+    assert_eq!((resumed.release.as_ref(), resumed.failures), (state.pending(), Vec::new()), "the same plan completes the pending release");
+    let mut running = machine.running().await?;
+    let replicas = ["app.web.serve.1", "app.web.serve.2"].map(|name| running.remove(name).is_some());
+    let kept: String = sqlx::query_scalar("SELECT word FROM kept").fetch_one(&mut machine.postgres("web_db").await?).await?;
+    assert_eq!((replicas, running, kept.as_str()), ([true; 2], services, "kept"), "each replica runs once beside the original services and rows");
     Ok(())
 }
 

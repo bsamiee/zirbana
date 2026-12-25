@@ -16,14 +16,14 @@ slow-timeout = { period = "10s", terminate-after = 2 }
 # --- [HOST]
 
 [profile.host]
-default-filter = "binary(host) & not test(/^remote::build::/)"
+default-filter = "binary(host)"
 test-threads   = 14
 
 [[profile.host.overrides]]
-filter       = "test(/^(app|database|image|remote::(release|disposal|repair|builds|renames|rollback|saved|tasks|neighbors))::/)"
+filter       = "test(/^(app|database|image|remote)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.host.overrides]]
-filter           = "test(/^(runtime|remote)::interruption::|^remote::(repair::a_release_left|disposal::a_removal)/)"
+filter           = "test(/^(runtime|remote)::interruption::|^remote::disposal::a_removal_killed/)"
 slow-timeout     = { period = "120s", terminate-after = 5 }
 threads-required = 4
