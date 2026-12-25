@@ -9624,6 +9624,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_path_to_error",

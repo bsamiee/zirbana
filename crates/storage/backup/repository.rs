@@ -1,23 +1,24 @@
 use core::cmp::Reverse;
-use core::convert::identity;
+use core::future::ready;
 use core::num::NonZero;
 use core::time::Duration;
+use std::error::Report;
 use std::fs::File;
 use std::io::{self, Seek};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
+use zirbana_accounts::http::parse;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_object_storage::transfers::Uploaded;
 
-use crate::archives::{Archive, ArchiveFormat, Capture, Defect, Subject, Unread, encode};
-use crate::errors::RepositoryError;
+use crate::archives::{Archive, ArchiveFormat, Capture, Defect, Subject, Unread};
 use crate::stores::{Contents, Hold, Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,6 +28,29 @@ pub struct Repository {
     store: Arc<dyn Store>,
     prefix: String,
     format: ArchiveFormat,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RepositoryError {
+    #[error("the archive for `{subject}` ({id}) is missing")]
+    Missing { subject: Subject, id: Uuid },
+    #[error("the archive for `{subject}` ({id}) already holds other contents, another capture time or another description")]
+    Conflict { subject: Subject, id: Uuid },
+    #[error("the archive for `{subject}` ({id}) is damaged. Its contents have SHA-256 {found}, and {expected} was saved")]
+    Damaged { subject: Subject, id: Uuid, expected: String, found: String },
+    #[error("cannot read or write the description of the archive for `{subject}` ({id})")]
+    Description { subject: Subject, id: Uuid, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error(
+        "{}",
+        .left.iter().format_with("; ", |(subject, id, source), entry| entry(&format_args!("cannot remove the archive or upload for `{subject}` ({id}): {}", Report::new(source)))))]
+    Unremoved { removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>, unread: Vec<Unread> },
+    #[error(transparent)]
+    Unread(Box<Unread>),
+    #[error(transparent)]
+    Source(#[from] io::Error),
+    #[error(transparent)]
+    Storage(#[from] ProviderError),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -47,9 +71,12 @@ impl Repository {
     }
 
     async fn describe(&self, listed: Vec<(Subject, Uuid, Timestamp)>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
-        let reading = stream::iter(listed).map(async |(subject, id, _)| self.read(&subject, id).await).buffered(concurrency.get());
-        let found = reading.try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await?;
-        let (mut archives, unread): (Vec<_>, _) = found.into_iter().partition_map(identity);
+        let reading = stream::iter(listed).map(async |(subject, id, _)| match self.find(&subject, id).await {
+            Err(RepositoryError::Unread(unread)) => Ok(Some(Err(*unread))),
+            found => found.map(|found| found.map(Ok)),
+        });
+        let found = reading.buffered(concurrency.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await?;
+        let (mut archives, unread): (Vec<_>, _) = found.into_iter().partition_result();
         archives.sort_by_key(|archive| Reverse(archive.order()));
         Ok((archives, unread))
     }
@@ -70,30 +97,28 @@ impl Repository {
     }
 
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> {
-        self.read(subject, id).await?.map(|read| read.either(Ok, |unread| Err(RepositoryError::Unread(Box::new(unread))))).transpose()
-    }
-
-    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<Either<Archive, Unread>>, ProviderError> {
         match self.store.find(&self.key(subject, id)).await {
             Err(refusal) if refusal.status().is_some_and(|status| matches!(status.as_u16(), 400..=407 | 409..=428 | 430..=499)) || matches!(refusal, ProviderError::Unusable { .. }) =>
-                Ok(Some(Either::Right(Unread { subject: subject.clone(), id, defect: Defect::Undescribed { refusal: Arc::new(refusal) } }))),
-            found => Ok(found?.map(|object| self.format.read(subject, id, object))),
+                Err(RepositoryError::Unread(Box::new(Unread { subject: subject.clone(), id, defect: Defect::Undescribed { refusal: Arc::new(refusal) } }))),
+            found => found?.map(|object| self.format.read(subject, id, object)).transpose(),
         }
     }
 
     pub async fn save<Description>(&self, Capture { subject, id, captured, is_scheduled, description, file, retain_until }: Capture<'_, Description>) -> Result<Archive, RepositoryError>
     where Description: Serialize + ?Sized {
-        let (text, stated) = encode(description).map_err(|source| RepositoryError::Description { subject: subject.clone(), id, source })?;
+        let undescribed = |source| RepositoryError::Description { subject: subject.clone(), id, source };
+        let json = serde_path_to_error::serialize(description, serde_json::value::Serializer).map_err(undescribed)?.to_string();
+        let stated = parse(json.as_bytes()).map_err(undescribed)?;
         let archived = fs_err::tokio::File::open(file).await?;
         let bytes = archived.metadata().await?.len();
         let sha256 = digest(archived.into_parts().0.into_std().await).await?;
         let sent = Archive { subject: subject.clone(), id, captured, is_scheduled, version: None, bytes, sha256, hold: retain_until.map(Hold::Until), description: stated };
-        let (key, fields) = (self.key(subject, id), self.format.fields(&sent, text));
-        match self.store.create(&key, Contents { file, content_type: self.format.content_type, metadata: &fields, retain_until }).await {
+        let (key, metadata) = (self.key(subject, id), self.format.metadata(&sent, &json));
+        match self.store.create(&key, Contents { file, content_type: self.format.content_type, metadata: &metadata, retain_until }).await {
             Ok(Uploaded::Stored { version }) => Ok(Archive { version, ..sent }),
             undecided => match (self.store.find(&key).await, undecided) {
                 (Ok(Some(object)), _) => {
-                    let held = self.format.read(subject, id, object).left().filter(|held| *held == Archive { version: held.version.clone(), hold: held.hold, ..sent.clone() });
+                    let held = self.format.read(subject, id, object).ok().filter(|held| *held == Archive { version: held.version.clone(), hold: held.hold, ..sent.clone() });
                     let held = held.ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id })?;
                     let extended = retain_until.filter(|_| held.hold < sent.hold);
                     OptionFuture::from(extended.map(|until| self.store.retain_until(&key, held.version.as_deref(), until))).await.transpose()?;
@@ -127,24 +152,20 @@ impl Repository {
             archive.is_scheduled && age.is_ok_and(|age| age > keep) && !archive.hold.is_some_and(|hold| hold.is_active(now))
         };
         let removals = stream::iter(archives.into_iter().filter(is_expired)).map(async |archive| match self.remove(&archive.subject, archive.id, archive.version.as_deref()).await {
-            Ok(()) => Ok(archive),
-            Err(source) => Err((archive.subject, archive.id, source)),
+            Ok(()) => Some(Ok(archive)),
+            Err(source) if matches!(source.refusal(), Some(Refusal::State(_))) => None,
+            Err(source) => Some(Err((archive.subject, archive.id, source))),
         });
-        let (removed, left): (_, Vec<_>) = removals.buffered(concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        let left = left.into_iter().filter(|(.., source)| !matches!(source.refusal(), Some(Refusal::State(_)))).collect();
-        unless_left(removed, left, unread)
+        let (removed, left): (_, Vec<_>) = removals.buffered(concurrency.get()).filter_map(ready).collect::<Vec<_>>().await.into_iter().partition_result();
+        if left.is_empty() { Ok((removed, unread)) } else { Err(RepositoryError::Unremoved { removed, left, unread }) }
     }
 
     pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool + Sync, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
         let is_selected = |key: &str, received| self.source(key).is_some_and(|(_, id)| select(id, received));
         let failed = self.store.discard_unfinished(&format!("{}{}", self.prefix, subject.path()), &is_selected, concurrency).await?;
-        let left = failed.into_iter().filter_map(|(key, failure)| self.source(&key).map(|(source, id)| (source, id, failure)));
-        unless_left(Vec::new(), left.collect(), Vec::new()).map(drop)
+        let left = failed.into_iter().filter_map(|(key, failure)| self.source(&key).map(|(source, id)| (source, id, failure))).collect::<Vec<_>>();
+        left.is_empty().ok_or_else(|| RepositoryError::Unremoved { removed: Vec::new(), left, unread: Vec::new() })
     }
-}
-
-fn unless_left(removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>, unread: Vec<Unread>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
-    if left.is_empty() { Ok((removed, unread)) } else { Err(RepositoryError::Unremoved { removed, left, unread }) }
 }
 
 async fn digest(mut file: File) -> io::Result<String> {

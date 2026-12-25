@@ -91,6 +91,10 @@ impl PostgresError {
         }
     }
 
+    pub(crate) fn all(failures: impl IntoIterator<Item = Self>) -> Result<(), Self> {
+        NEVec::try_from_vec(failures.into_iter().collect()).map_or(Ok(()), |failures| Err(Self::independent(failures)))
+    }
+
     pub(crate) fn within(self, role: &str, database: &str) -> Self {
         match self {
             Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.within(role, database)).collect()),

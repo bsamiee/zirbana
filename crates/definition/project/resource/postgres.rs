@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 use zirbana_postgres::hazards::HazardKind;
-use zirbana_postgres::installation::{ADMINISTRATOR, KEPT_SETTINGS, LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH};
+use zirbana_postgres::installation::{ADMINISTRATOR, LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH, is_reserved};
 
 use crate::decoding::Either;
 use crate::errors::{InvalidValue, Refusal, Site, grouped};
@@ -161,7 +161,7 @@ pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Ite
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));
     spellings.into_iter().flat_map(|(setting, names)| {
         let reason = match names.as_slice() {
-            _ if KEPT_SETTINGS.contains(&setting.as_str()) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
+            _ if is_reserved(&setting) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
             _ if setting.split('.').any(|part| part.parse::<VariableName>().is_err()) => Some("is not the name of a setting, such as `work_mem` or `auto_explain.log_min_duration`".to_owned()),
             [_, _, ..] => Some(format!("is stated in more than one spelling. PostgreSQL ignores case, so state `{setting}` once")),
             _ => None,

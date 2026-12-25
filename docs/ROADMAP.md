@@ -469,7 +469,7 @@ Within reach: `Proxy::restore` returns the earlier routes. `observability/teleme
 
 Missing:
 - Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections. Plans count the copies without a direct connection (`ServerSpec::unserved_copies`), and `deployment/apply/releases.rs` still starts all at once. It has to start as many as are served, and stop as many old ones before the next
+- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections. Plans count the copies without a direct connection (`ConnectionLimits::unserved`), and `deployment/apply/releases.rs` still starts all at once. It has to start as many as are served, and stop as many old ones before the next
 - Time to drain connections apart from the time to stop
 - Release of one environment as the input of another, with that environment's settings, routes and approval
 

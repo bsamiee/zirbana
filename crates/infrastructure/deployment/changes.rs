@@ -123,7 +123,7 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
         [Segment::Instance(_), Segment::Runtime] =>
             Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
-        [Segment::Instance(_)] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
+        [Segment::Instance(_)] | [Segment::Instance(_), Segment::Backup] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
         [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Connections), .. },

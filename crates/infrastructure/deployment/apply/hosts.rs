@@ -34,7 +34,7 @@ use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{self, ContainerHost, Routed};
 use crate::errors::both;
-use crate::hosted::{Shared, release_pools, share, unclaimed};
+use crate::hosted::{Shared, share, unclaimed};
 use crate::ingress::{Exposure, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
@@ -338,8 +338,7 @@ impl<'run> Deploying<'run> {
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
                 let Shared { reconciled: Reconciled { failures, .. }, .. } =
                     Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
-                both(DeploymentError::all(failures), released).map(drop)
+                DeploymentError::all(failures)
             }
             (Hosting::Provider(_) | Hosting::Unserved(_), _) => Ok(()),
         }

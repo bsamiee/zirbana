@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use strum::VariantArray;
 use zirbana::app::source::ImageDigest;
-use zirbana::resource::postgres::{Extension, Setting};
+use zirbana::resource::postgres::Extension;
 use zirbana_postgres::installation::{Installation, InvalidSettings, MAX_IDENTIFIER_LENGTH, RoleNames};
 
 use crate::catalog::{IMAGES, ServiceEngine};
@@ -20,10 +20,6 @@ pub enum EngineRole {
 
 pub fn installation<'request>(requests: impl IntoIterator<Item = (&'request str, &'request BTreeSet<Extension>)>) -> Result<Installation, InvalidSettings> {
     Installation::requested(requests.into_iter().map(|(database, extensions)| (database, extensions.iter().map(Extension::name))))
-}
-
-pub fn parameters(installation: &Installation, settings: &BTreeMap<String, Setting>) -> Result<BTreeMap<String, String>, InvalidSettings> {
-    installation.parameters(&settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect())
 }
 
 #[must_use]

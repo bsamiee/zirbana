@@ -9,7 +9,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, ServerPlan};
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, Refusal, DeclaredSchema, ServerPlan};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::Declaration;
@@ -53,7 +53,9 @@ impl<'held> Declared<'held> {
         let (plan, failures) = self.server.plan(&spec, &observed, unread).await;
         let is_limited = observed.databases.get(&self.name).is_some_and(|held| !held.temp_file_limits.is_empty() && held.temp_file_limits.iter().all(Option::is_some));
         let follows_the_disk = |change: &DatabaseChange| is_limited && matches!(change, DatabaseChange::SetTempFileLimit { kibibytes: Some(_), .. });
-        let plan = ServerPlan { changes: plan.changes.into_iter().filter(|change| !follows_the_disk(change)).collect(), ..plan };
+        let kept = |(database, changes): (String, Vec<_>)| (database, changes.into_iter().filter(|change| !follows_the_disk(change)).collect::<Vec<_>>());
+        let databases = plan.databases.into_iter().map(kept).filter(|(_, changes)| !changes.is_empty()).collect();
+        let plan = ServerPlan { databases, ..plan };
         failures.into_values().next().map_or(Ok(plan), Err)
     }
 
@@ -178,7 +180,7 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     let plan = declared.plan(second.spec(&declared)).await?;
     cut_at_each_statement(&pool, async || declared.apply(&plan).await, &stands).await?;
     stands("the whole change").await?;
-    assert_eq!(declared.plan(second.spec(&declared)).await?.changes, [], "a second plan");
+    assert_eq!(declared.plan(second.spec(&declared)).await?, ServerPlan::default(), "a second plan");
     alone.reconcile(folder(&alone, change.edits, BTreeSet::new()).spec(&alone)).await?;
     let (held, wanted) = (described(&shared, &declared.name, SCHEMAS).await?, described(&shared, &alone.name, SCHEMAS).await?);
     assert_eq!(held.symmetric_difference(&wanted).collect::<Vec<_>>(), [""; 0], "what pg_dump reads after the change or of the second folder alone");
@@ -206,7 +208,7 @@ async fn outlasts([first, second]: [&str; 2], holder: &'static str, refused: Opt
     let (finished, freed) = tokio::join!(finishing, released);
     finished?;
     freed?;
-    assert_eq!(declared.plan(patient.spec(&declared)).await?.changes, [], "a plan once {holder} has ended");
+    assert_eq!(declared.plan(patient.spec(&declared)).await?, ServerPlan::default(), "a plan once {holder} has ended");
     Ok(declared.dropped().await?)
 }
 
@@ -224,7 +226,7 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
     let held = Declared::new(&shared, "tests", &password);
     let compared = async |sql: &str| {
         let plan = held.plan(Folder::new(sql, [HazardKind::AlterColumnType].into()).spec(&held)).await?;
-        let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+        let compared = plan.databases.into_values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared } else { None });
         Ok::<_, Box<dyn Error>>(compared.transpose()?)
     };
     held.reconcile(Folder::new(ORDERS, BTreeSet::new()).spec(&held)).await?;
@@ -403,9 +405,9 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     declared.reconcile(first.spec(&declared)).await?;
     let pool = shared.connected(&declared.name);
     sqlx::raw_sql("CREATE SEQUENCE counted; DROP SEQUENCE counted; INSERT INTO event DEFAULT VALUES").execute(&pool).await?;
-    assert_eq!(declared.plan(first.spec(&declared)).await?.changes, [], "a plan after new rows");
+    assert_eq!(declared.plan(first.spec(&declared)).await?, ServerPlan::default(), "a plan after new rows");
     let plan = declared.plan(reworded.spec(&declared)).await?;
-    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+    let compared = plan.databases.into_values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared } else { None });
     let differences = compared.ok_or("the reworded folder was not compared")??.changes;
     assert!(differences.is_empty(), "{differences}");
     sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
@@ -421,11 +423,11 @@ async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(),
     let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
     declared.reconcile(declared.spec()).await?;
     let changes = |plan: &ServerPlan| {
-        let compared = plan.changes.iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared.clone() } else { None });
+        let compared = plan.databases.values().flatten().find_map(|change| if let DatabaseChange::ApplySchema(DeclaredSchema { compared, .. }) = change { compared.clone() } else { None });
         Ok::<_, Box<dyn Error>>(compared.ok_or("the folder was not compared")??.changes)
     };
     let first_plan = declared.plan(first.spec(&declared)).await?;
-    let largest = changes(&first_plan)?.transactions.iter().map(Vec::len).max();
+    let largest = changes(&first_plan)?.steps.iter().map(|step| step.statements().len()).max();
     assert_eq!(largest, Some(64), "statements of the largest transaction");
     declared.apply(&first_plan).await?;
     let statements = changes(&declared.plan(second.spec(&declared)).await?)?.statements().cloned().collect::<Vec<_>>();
@@ -451,10 +453,10 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
     let spec = |databases| ServerSpec { databases, logins: &[], recorded: &[] };
     let changes = async || {
         let (observed, unread) = declared.server.observe(&spec(both), &credentials).await?;
-        Ok::<_, PostgresError>(declared.server.plan(&spec(both), &observed, unread).await.0.changes)
+        Ok::<_, PostgresError>(declared.server.plan(&spec(both), &observed, unread).await.0)
     };
     declared.server.reconcile(&spec(first), &credentials).await?;
-    let granting = changes().await?.into_iter().filter_map(|change| if let DatabaseChange::GrantAccess { roles, .. } = change { Some(roles) } else { None }).collect::<Vec<_>>();
+    let granting = changes().await?.databases.into_values().flatten().filter_map(|change| if let DatabaseChange::GrantAccess { roles, .. } = change { Some(roles) } else { None }).collect::<Vec<_>>();
     assert_eq!(granting.iter().collect::<Vec<_>>(), [blog], "the second app alone lacks access");
 
     declared.server.reconcile(&spec(both), &credentials).await?;
@@ -462,7 +464,7 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
         let mut reader = shared.login(&declared.name).username(login).connect().await?;
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT n FROM entry").fetch_one(&mut reader).await?, 1201, "read as {login}");
     }
-    assert_eq!(changes().await?, [], "a second plan");
+    assert_eq!(changes().await?, ServerPlan::default(), "a second plan");
     declared.dropped().await?;
     Ok(shared.administered(format!("DROP ROLE {}", logins().collect::<Vec<_>>().join(", "))).await?)
 }
@@ -515,7 +517,7 @@ async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_databa
     let pool = shared.connected(&declared.name);
     declared.settings = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
     declared.reconcile(first.spec(&declared)).await?;
-    assert_eq!(declared.plan(first.spec(&declared)).await?.changes, [], "a plan of the same folder in its new time zone");
+    assert_eq!(declared.plan(first.spec(&declared)).await?, ServerPlan::default(), "a plan of the same folder in its new time zone");
     sqlx::raw_sql("INSERT INTO visit VALUES ('2026-01-02', '03/02/2026')").execute(&pool).await?;
     declared.reconcile(second.spec(&declared)).await?;
     assert_eq!(sqlx::query_scalar::<_, String>(HELD).fetch_one(&pool).await?, "01-01 20:30 01-01 20:30 02-03 01-02", "the default, the converted columns and the materialized view");
@@ -585,11 +587,9 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
     let files = |stated: &[(&str, &str)]| stated.iter().map(|(path, sql)| (PathBuf::from(path), sql.replace("NAME", &declared.name).into_bytes())).collect();
     let stated = core::iter::once(("00.sql", DECLARING)).chain(EFFECTS.map(|(path, sql, _)| (path, sql))).collect::<Vec<_>>();
     let [whole, plain] = [files(&stated), files(&[("00.sql", DECLARING)])].map(|files| Folder { files, ..Folder::new("", BTreeSet::new()) });
-    let refusal = |path: &str, statement: &str, effect| DatabaseRefusal::SchemaStatement {
+    let refusal = |path: &str, statement: &str, effect| DatabaseRefusal {
         database: declared.name.clone(),
-        path: path.into(),
-        statement: statement.trim_end_matches(';').replace("NAME", &declared.name),
-        effect,
+        reason: Refusal::SchemaStatement { path: path.into(), statement: statement.trim_end_matches(';').replace("NAME", &declared.name), effect },
     };
     let expected = EFFECTS.iter().flat_map(|(path, _, effects)| effects.iter().map(|(statement, effect)| refusal(path, statement, *effect))).collect::<Vec<_>>();
     let refused = async || match declared.reconcile(whole.spec(&declared)).await {
@@ -598,7 +598,7 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
     };
     assert_eq!(refused().await?, expected, "statements of the first schema");
     declared.reconcile(plain.spec(&declared)).await?;
-    assert_eq!(declared.plan(plain.spec(&declared)).await?.changes, [], "a plan of the statements a catalog holds");
+    assert_eq!(declared.plan(plain.spec(&declared)).await?, ServerPlan::default(), "a plan of the statements a catalog holds");
     let before = described(&shared, &declared.name, SCHEMAS).await?;
     assert_eq!(refused().await?, expected, "statements of a later schema");
     assert_eq!(described(&shared, &declared.name, SCHEMAS).await?, before, "the schema after the refusal");

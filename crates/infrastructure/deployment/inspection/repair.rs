@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
@@ -175,7 +175,7 @@ fn holder(state: &Snapshot, project: &Project, machine: &Id<{ Kind::Machine }>, 
     match (labelled(labels, WorkloadLabel::Application), name.parse::<Id<{ Kind::Container }>>()) {
         (Some(process), _) => Some((name.to_owned(), Address::from(&ProcessReference::from_hostname(process).ok()?.app))),
         (None, Ok(slot)) => {
-            let runs = |instance: &&Name| [None, Some(pgbouncer::NAME)].into_iter().any(|part| unit_name(instance, part).is_ok_and(|unit| unit == *slot.name()));
+            let runs = |instance: &&Name| [None, Some(POOLER)].into_iter().any(|part| unit_name(instance, part).is_ok_and(|unit| unit == *slot.name()));
             let instance = state.services.instances.keys().find(runs);
             Some((project.container_name(slot.name()), instance.map_or_else(|| Address::from(&slot), |instance| state.services.address(instance))))
         }

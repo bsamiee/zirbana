@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::AssertSqlSafe;
 use zirbana::errors::InvalidValue;
 use zirbana::resource::postgres::{Extension, Setting};
-use zirbana_placement::postgres::{image, installation, parameters};
+use zirbana_placement::postgres::{image, installation};
 
 use super::settings::Own;
 
@@ -15,7 +15,7 @@ async fn every_extension_the_spatial_image_offers_installs_in_one_database_and_a
     let preloaded = ["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"];
     let preloaded = preloaded.into_iter().map(|name| Ok(Extension::Name(name.parse()?))).collect::<Result<BTreeSet<_>, InvalidValue>>()?;
     let requested = installation([("extensions", &preloaded)])?;
-    let settings = parameters(&requested, &BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]))?;
+    let settings = requested.parameters(&BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]))?;
     let own = Own::start("host-extensions", &image(&requested), &settings).await?;
     let [direct, _] = own.ports;
     sqlx::raw_sql("CREATE DATABASE extensions TEMPLATE template0").execute(&mut own.login(direct, "postgres").await?).await?;

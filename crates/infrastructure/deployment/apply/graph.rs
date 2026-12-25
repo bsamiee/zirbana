@@ -27,7 +27,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason};
 use zirbana_state::Scope;
 
@@ -215,7 +215,7 @@ impl<'plan> Planning<'plan> {
             [Segment::Instance(_), Segment::Runtime] => {
                 let held = self.placement.instance(address).and_then(|held| Some((held, held.placed.machine()?.name())));
                 let units = held.into_iter().flat_map(|(held, on)| {
-                    let pooler = matches!(held.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. }).then_some(Some(pgbouncer::NAME));
+                    let pooler = matches!(held.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. }).then_some(Some(POOLER));
                     iter::once(None).chain(pooler).filter_map(move |role| Some((on, unit(project, held.name(), role).ok()?)))
                 });
                 units.collect()

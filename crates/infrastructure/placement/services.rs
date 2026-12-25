@@ -131,7 +131,7 @@ impl<P: ServicePlacement> Instance<P> {
 
 #[must_use]
 pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope Environment, category: ServiceKind) -> Option<&'scope HostedService> {
-    iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.serves() == category)
+    iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.terms().serves == category)
 }
 
 #[must_use]

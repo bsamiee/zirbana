@@ -43,7 +43,7 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     let is_emptied = |name: &Name| state.services.instances.get(name).is_some_and(|held| !held.is_shared());
     match address.segments() {
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
-        [Segment::Instance(_), Segment::Runtime] if crate::hosted::is_managed(state, address) => true,
+        [Segment::Instance(_), Segment::Runtime] if !matches!(crate::hosted::configuration(state, address), Ok(None)) => true,
         _ => state.services.stored_in(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
     }
 }
