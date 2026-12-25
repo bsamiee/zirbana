@@ -12,7 +12,7 @@ use super::fixtures::{property_list, service, services};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const WEEKLY: Period = Period::from_mins(NonZero::new(7 * 24 * 60).unwrap()).unwrap();
+const WEEKLY: Period = Period::from_mins(7 * 24 * 60).unwrap();
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

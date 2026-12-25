@@ -13,7 +13,7 @@ use zirbana_service_manager::{Folders, Schedule, Service, ServiceError, ServiceI
 
 pub(super) const PREFIX: &str = "example.";
 
-pub(super) const HOURLY: Schedule = Schedule { timing: Timing::Interval(Period::from_mins(NonZero::new(60).unwrap()).unwrap()), within: Duration::from_mins(5) };
+pub(super) const HOURLY: Schedule = Schedule { timing: Timing::Interval(Period::from_mins(60).unwrap()), within: Duration::from_mins(5) };
 
 pub(super) const PARALLEL: NonZero<usize> = NonZero::new(4).unwrap();
 

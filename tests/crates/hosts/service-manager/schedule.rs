@@ -1,6 +1,5 @@
 use core::assert_matches;
 use core::error::Error;
-use core::num::NonZero;
 use core::time::Duration;
 use std::path::Path;
 
@@ -82,8 +81,7 @@ fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()]
 
 #[test]
 fn an_interval_passes_between_any_two_starts_across_the_end_of_a_week() -> Result<(), Box<dyn Error>> {
-    let periods = (1..=NonZero::<u16>::MAX.get()).filter_map(|minutes| Period::from_mins(NonZero::new(minutes)?)).collect::<Vec<_>>();
-    for period in periods {
+    for period in (0..=u16::MAX).filter_map(Period::from_mins) {
         let started = starts(&job(Timing::Interval(period))?, date(2024, 2, 25).at(0, 0, 0, 0))?;
         let gaps = started.into_iter().tuple_windows().map(|(start, next)| next.duration_since(start)).dedup().collect::<Vec<_>>();
         assert_eq!(gaps, [SignedDuration::try_from(Duration::from(period))?]);

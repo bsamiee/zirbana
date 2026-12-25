@@ -48,7 +48,7 @@ impl ClientConfig {
 
 #[derive(Clone, derive_more::Debug)]
 #[debug("Client({}@{}:{})", _0.options.user, _0.options.host, _0.options.port)]
-pub struct Client(pub(crate) Arc<Inner>);
+pub struct Client(pub(crate) Arc<Inner>, #[expect(dead_code, reason = "A reserved session keeps its place until the last handle to it goes")] Option<Arc<OwnedSemaphorePermit>>);
 
 impl Client {
     pub async fn open(options: ClientConfig) -> Result<Self, SshError> { Self::establish(options, None::<TcpStream>).await }
@@ -60,6 +60,14 @@ impl Client {
     pub async fn reconnect(&self) -> Result<Self, SshError> {
         (!self.0.caller_stream).then_some(()).ok_or_else(|| SshError::CallerStream { host: self.host().to_owned() })?;
         Self::open(self.0.options.clone()).await
+    }
+
+    pub async fn reserve_session(&self) -> Result<Self, SshError> {
+        match self.0.reservable.clone().map(Semaphore::try_acquire_owned) {
+            None => Ok(self.clone()),
+            Some(Ok(place)) => Ok(Self(self.0.clone(), Some(Arc::new(place)))),
+            Some(Err(_)) => self.reconnect().await,
+        }
     }
 
     async fn establish(mut options: ClientConfig, caller: Option<impl AsyncRead + AsyncWrite + Send + 'static>) -> Result<Self, SshError> {
@@ -95,9 +103,6 @@ impl Client {
 
     #[must_use]
     pub fn host_key(&self) -> &PublicKey { &self.0.key }
-
-    #[must_use]
-    pub fn max_sessions(&self) -> Option<NonZero<usize>> { self.0.options.max_sessions }
 
     #[must_use]
     pub fn is_closed(&self) -> bool { self.0.state.ended.is_cancelled() || self.0.handle.is_closed() }
@@ -173,9 +178,10 @@ impl Client {
             }
         }
         options.host_keys = options.host_keys.learned(&key);
-        let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
+        let limit = options.max_sessions.map(|limit| limit.get().min(Semaphore::MAX_PERMITS));
+        let (sessions, reservable) = (limit.map(|all| Arc::new(Semaphore::new(all))), limit.map(|all| Arc::new(Semaphore::new(all - 1))));
         drop(initializing.disarm());
-        Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, transport, caller_stream })))
+        Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, reservable, transport, caller_stream }), None))
     }
 }
 
@@ -185,6 +191,7 @@ pub(crate) struct Inner {
     pub(crate) handle: Handle<Handler>,
     pub(crate) state: Arc<SessionState>,
     pub(crate) sessions: Option<Arc<Semaphore>>,
+    reservable: Option<Arc<Semaphore>>,
     transport: CancellationToken,
     caller_stream: bool,
 }

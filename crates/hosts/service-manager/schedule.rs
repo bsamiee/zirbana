@@ -1,5 +1,4 @@
 use core::iter;
-use core::num::NonZero;
 use core::ops::{Range, RangeInclusive};
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -104,19 +103,16 @@ impl Recurrence {
     }
 
     fn every(name: &str, period: Period) -> Vec<Self> {
-        const HOUR: u16 = 60;
-        const DAY: u16 = 24 * HOUR;
-        const WEEK: u16 = 7 * DAY;
         let step = period.minutes();
         let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
-        let slots = (u16::from_be_bytes([first, second]) % step..WEEK).step_by(NonZero::<usize>::from(step).get());
-        let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / DAY, slot % DAY / HOUR), [slot % HOUR])));
+        let slots = (u16::from_be_bytes([first, second]) % step..Period::WEEK).step_by(step.into());
+        let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / Period::DAY, slot % Period::DAY / Period::HOUR), [slot % Period::HOUR])));
         let daily = grouped::<_, _, Vec<_>>(clocks.into_iter().map(|((weekday, hour), minutes)| ((weekday, minutes), [hour])));
         let weekly = grouped::<_, _, Vec<_>>(daily.into_iter().map(|((weekday, minutes), hours)| ((hours, minutes), [weekday])));
         let recurrences = weekly.into_iter().map(|((hours, minutes), weekdays)| Self {
             weekdays: restricted(weekdays, WEEKDAYS),
-            hours: restricted(hours, 0..DAY / HOUR),
-            minutes: restricted(minutes, 0..HOUR),
+            hours: restricted(hours, 0..Period::DAY / Period::HOUR),
+            minutes: restricted(minutes, 0..Period::HOUR),
             seconds: vec![0],
             ..Self::default()
         });

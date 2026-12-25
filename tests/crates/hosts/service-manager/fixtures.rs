@@ -1,5 +1,4 @@
 use core::error::Error;
-use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +13,7 @@ use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId
 
 pub(super) const PREFIX: &str = "example.";
 
-pub(super) const HOURLY: Period = Period::from_mins(NonZero::new(60).unwrap()).unwrap();
+pub(super) const HOURLY: Period = Period::from_mins(60).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

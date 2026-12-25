@@ -29,7 +29,7 @@ use crate::suppliers::unsupported_by;
 
 const CURRENT: &str = "current";
 
-pub(crate) const CLEANUP_INTERVAL: Period = Period::from_mins(NonZero::new(15).unwrap()).unwrap();
+pub(crate) const CLEANUP_INTERVAL: Period = Period::from_mins(15).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

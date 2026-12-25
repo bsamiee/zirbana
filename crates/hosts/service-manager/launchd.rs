@@ -188,8 +188,9 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     };
     let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
     let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
-    let limit = schedule.as_ref().map(|Schedule { within, .. }| ["/usr/bin/perl", "-e", LIMITED].map(str::to_owned).into_iter().chain([whole(*within).to_string()]).collect::<Vec<_>>());
-    let words = limit.iter().flatten().chain([&program]).chain(arguments).map(String::as_str).collect::<Vec<_>>();
+    let within = schedule.as_ref().map(|schedule| whole(schedule.within).to_string());
+    let limited = within.as_deref().map(|seconds| ["/usr/bin/perl", "-e", LIMITED, seconds]);
+    let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
     if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
         return refused(Field::Text, text.to_owned());
     }

@@ -98,7 +98,7 @@ async fn a_run_missed_while_the_machine_was_off_starts_with_its_timer_and_ends_a
     const MISSED: &str = r#"systemctl stop "$1" && touch -d '8 days ago' "/var/lib/systemd/timers/stamp-$1" && systemctl start "$1""#;
     let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
-    let weekly = Timing::Interval(const { Period::from_mins(NonZero::new(7 * 24 * 60).unwrap()).unwrap() });
+    let weekly = Timing::Interval(const { Period::from_mins(7 * 24 * 60).unwrap() });
     let export = Service {
         program: "/bin/sh".to_owned(),
         arguments: vec!["-c".to_owned(), "trap : TERM; while :; do sleep 0.1; done".to_owned()],

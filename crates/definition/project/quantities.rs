@@ -71,7 +71,7 @@ impl From<Duration> for core::time::Duration {
 pub struct Interval(pub Period);
 
 impl From<Interval> for Duration {
-    fn from(Interval(period): Interval) -> Self { Self(SignedDuration::from_mins(period.minutes().get().into())) }
+    fn from(Interval(period): Interval) -> Self { Self(SignedDuration::from_mins(period.minutes().into())) }
 }
 
 impl FromStr for Interval {
@@ -79,8 +79,8 @@ impl FromStr for Interval {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let length = length(s, INTERVAL)?;
-        let minutes = u16::try_from(length.as_mins()).ok().filter(|&minutes| SignedDuration::from_mins(minutes.into()) == length);
-        minutes.and_then(NonZero::new).and_then(Period::from_mins).map(Self).ok_or_else(|| InvalidValue::new(INTERVAL, s))
+        let interval = u16::try_from(length.as_mins()).ok().and_then(Period::from_mins).map(Self);
+        interval.filter(|&interval| Duration::from(interval).0 == length).ok_or_else(|| InvalidValue::new(INTERVAL, s))
     }
 }
 

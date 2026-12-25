@@ -5,6 +5,7 @@ use core::pin::pin;
 use core::time::Duration;
 use core::{assert_matches, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use futures::future::join_all;
 use proptest::prelude::*;
@@ -86,6 +87,18 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
     let files = left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>();
     assert_eq!((files, left.services), (Vec::new(), BTreeMap::new()), "withdrawn services leave nothing but the lock of their owner");
     assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_that_fails_in_both_scopes_is_reverted_over_a_client_of_three_sessions() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    let client = Client::open(ClientConfig { max_sessions: NonZero::new(3), ..container.options.clone() }).await?;
+    let services = manager(Machine::from(client)).await?;
+    let absent = Scope::ALL.map(|scope| Service { program: "/usr/bin/absent".to_owned(), restart: Restart::Never, ..sleeper(&scope.to_string(), scope, "600") });
+    assert_matches!(timeout(DEADLINE, services.reconcile(PREFIX, &absent, PARALLEL)).await?.map_err(first), Err(ServiceError::Job { .. }));
+    let left = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!(left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>(), Vec::<PathBuf>::new());
     Ok(())
 }
 

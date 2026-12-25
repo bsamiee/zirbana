@@ -62,11 +62,11 @@ impl Machine {
         }
     }
 
-    pub async fn with_sessions(&self, count: usize) -> Result<Self, MachineError> {
+    pub async fn reserve_session(&self) -> Result<Self, MachineError> {
         match self {
+            Self::Local => Ok(Self::Local),
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) if client.max_sessions().is_some_and(|held| held.get() < count) => self.reconnect().await,
-            _ => Ok(self.clone()),
+            Self::Ssh(client) => Ok(Self::Ssh(client.reserve_session().await?)),
         }
     }
 
