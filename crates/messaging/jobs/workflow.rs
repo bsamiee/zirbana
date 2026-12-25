@@ -37,11 +37,16 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    pub(crate) fn begin(&mut self, name: &str) -> NonZero<u32> {
-        let failed = self.unfinished.iter().find(|((failed, _), is_running)| failed == name && !**is_running).map(|((_, number), _)| *number);
-        let number = failed.unwrap_or_else(|| *self.last.entry(name.to_owned()).and_modify(|last| *last = last.saturating_add(1)).or_insert(NonZero::<u32>::MIN));
-        self.unfinished.insert((name.to_owned(), number), true);
-        number
+    fn begin(&mut self, name: &str) -> Result<NonZero<u32>, String> {
+        let failed = self.unfinished.iter().find_map(|((failed, _), is_running)| (!is_running).then(|| failed.clone()));
+        failed.map_or_else(
+            || {
+                let number = *self.last.entry(name.to_owned()).and_modify(|last| *last = last.saturating_add(1)).or_insert(NonZero::<u32>::MIN);
+                self.unfinished.insert((name.to_owned(), number), true);
+                Ok(number)
+            },
+            Err,
+        )
     }
 
     pub(crate) fn unfinished(&self) -> impl Iterator<Item = &str> { self.unfinished.keys().map(|(name, _)| name.as_str()) }
@@ -129,8 +134,10 @@ impl Delivery<'_> {
         .await
     }
 
+    pub(crate) fn begin_step(&self, name: &str) -> Result<NonZero<u32>, JobsError> { self.steps.lock().begin(name).map_err(|step| JobsError::UnfinishedStep { id: self.envelope.lease.id, step }) }
+
     pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce(NonZero<u32>) -> Result<R, StepError<E>>) -> Result<R, StepError<E>> {
-        let number = self.steps.lock().begin(name);
+        let number = self.begin_step(name)?;
         let step = (name.to_owned(), number);
         let running = mem::DropGuard::new(&step, |step| self.steps.lock().unfinished.get_mut(step).into_iter().for_each(|is_running| *is_running = false));
         let result = match self.worker.step(&self.envelope.lease, name, number, None).await? {

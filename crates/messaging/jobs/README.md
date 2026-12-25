@@ -111,7 +111,7 @@ async fn charge_order(delivery: &Delivery<'_>, charge: impl AsyncFn(Uuid) -> io:
 ```
 
 - `None` from `wait` and `false` from `sleep` mean that the job is suspended. Return any outcome, as the worker ignores it
-- When a step fails, call it again or return a retry. Until it succeeds, sleeps and waits fail with `UnfinishedStep`, and completion retries the job
+- When a step fails, return a retry. Later calls of `step`, `sleep` and `wait` in that attempt fail with `UnfinishedStep`, and completion retries the job
 
 Steps can run side by side through `tokio::join!`, and one step can call another inside its effect. Records are found by name, so you can insert and reorder steps while jobs are open.
 
