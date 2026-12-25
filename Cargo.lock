@@ -6720,7 +6720,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8445,27 +8445,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "async-compression",
- "bitflags 2.13.2",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "percent-encoding",
- "pin-project-lite",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
 name = "tower-layer"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9720,6 +9699,7 @@ dependencies = [
  "rstest",
  "schemars 1.2.3",
  "serde",
+ "serde-untagged",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
@@ -9785,6 +9765,7 @@ dependencies = [
  "aws-smithy-http-client",
  "aws-types",
  "axum",
+ "base64 0.23.1",
  "bollard",
  "bollard-stubs",
  "clap",
@@ -9829,6 +9810,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "walkdir 3.1.1",
  "zirbana",
  "zirbana-accounts",
  "zirbana-backup",
@@ -10061,6 +10043,7 @@ dependencies = [
  "zirbana-monitoring",
  "zirbana-object-storage",
  "zirbana-placement",
+ "zirbana-placement-tests",
  "zirbana-postgres",
  "zirbana-provisioning",
  "zirbana-registry",
@@ -10820,9 +10803,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
- "http",
  "http-body-util",
- "httpdate",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "negotiator",
@@ -10852,8 +10833,6 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-types",
- "tower",
- "tower-http 0.7.1",
  "tracing",
  "uuid",
  "zirbana-faults",
@@ -10897,6 +10876,7 @@ dependencies = [
  "nonempty-collections",
  "opentelemetry",
  "opentelemetry-proto",
+ "opentelemetry-semantic-conventions",
  "redis",
  "secrecy",
  "serde",
