@@ -23,7 +23,7 @@ use crate::workflow::StepRequest;
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<Uuid, JobsError> {
         let NewJob { payload, key, delay, headers } = job;
-        let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2, $3, $4, $5)")).bind(queue).bind(Json(payload));
+        let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5)")).bind(queue).bind(payload.get());
         Ok(send.bind(key.as_deref()).bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?)
     }
 
