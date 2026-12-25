@@ -39,7 +39,7 @@ use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::{exchanges, transfers};
+use crate::worker::transfers;
 use crate::{DeploymentError, FailureClass, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -368,9 +368,7 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await,
             ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await,
             ServiceEngine::Postgres => {
-                let is_exchanging = exchanges(plan.source, record);
-                let consulted = self.instances.iter().filter(|instance| instance.name() == name || is_exchanging && exchanges(*instance, record));
-                let transfers = transfers(name, (docker, self.project), consulted, record, self.bound).await?;
+                let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, &transfers, created, async |_, _| Ok(()), settled).await
