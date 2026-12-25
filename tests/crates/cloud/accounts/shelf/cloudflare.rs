@@ -35,10 +35,12 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let records = format!("zones/{zone}/dns_records");
             let named = |rows: &Value| rows.as_array().cloned().unwrap_or_default();
             let deleted = named(at(&call.body, "/deletes")).iter().map(|row| format!("{records}/{}", row["id"].as_str().unwrap_or_default())).collect_vec();
-            if !deleted.iter().all(|row| objects.held.contains_key(row)) {
+            let patched = named(at(&call.body, "/patches")).into_iter().map(|row| (format!("{records}/{}", at(&row, "/id").as_str().unwrap_or_default()), row)).collect_vec();
+            if !deleted.iter().chain(patched.iter().map(|(row, _)| row)).all(|row| objects.held.contains_key(row)) {
                 return failed(StatusCode::NOT_FOUND, 81_044, "Record does not exist.");
             }
             deleted.iter().for_each(|row| drop(objects.remove(row)));
+            patched.iter().for_each(|(row, stated)| drop(objects.edit(row, stated)));
             for row in named(at(&call.body, "/posts")) {
                 let id = objects.number().to_string();
                 objects.stock("dns_records", &format!("{records}/{id}"), &merged(row, &json!({ "id": id })));
@@ -55,7 +57,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             done(&object)
         }
         ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
-            let is_asked = |held: &&Value| held["deleted_at"].is_null() && call.asks("name").or(call.asks("name.exact")).is_none_or(|name| held["name"] == name);
+            let names = call.every("name").collect_vec();
+            let is_asked = |held: &&Value| held["deleted_at"].is_null() && (names.is_empty() || held["name"].as_str().is_some_and(|name| names.contains(&name)));
             let listed = if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
             let info = json!({ "page": 1, "per_page": 20, "count": listed.len(), "total_count": listed.len(), "total_pages": 1 });
             answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": listed, "result_info": info }))

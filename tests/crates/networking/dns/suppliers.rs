@@ -30,7 +30,7 @@ fn sets(rows: Rows<'_>) -> Result<Vec<RecordSet>, DnsError> {
 }
 
 async fn publish(zone: &ZoneClient, owner: Uuid, [previous, desired]: [Rows<'_>; 2], resumed: bool) -> Result<(), DnsError> {
-    let publication = Publication { zone: zone.zone().clone(), owner, previous: sets(previous)?, desired: sets(desired)? };
+    let publication = Publication { previous: sets(previous)?, ..Publication::new(zone.zone().clone(), owner, sets(desired)?) };
     zone.publish(&publication, resumed).await.map(drop)
 }
 
