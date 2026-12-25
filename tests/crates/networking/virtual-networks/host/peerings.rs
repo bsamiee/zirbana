@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 use uuid::Uuid;
 use zirbana_virtual_networks::resources::{NextHop, Resource, State};
-use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, SubnetSpec};
+use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
 use crate::cloud::started;
@@ -19,7 +19,7 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
     let held = SubnetSpec { location: Some("us-west-2a".to_owned()), machines: BTreeSet::from([format!("machine in {subnet}")]), ..SubnetSpec::default() };
     Ok(NetworkSpec {
         owner: Uuid::new_v5(&Uuid::NAMESPACE_URL, range.as_bytes()),
-        source: Default::default(),
+        source: Source::Create,
         prefixes: BTreeSet::from([range.parse()?]),
         subnets: BTreeMap::from([(subnet.parse()?, held)]),
         peers: peers.iter().map(|peer| (*peer).to_owned()).collect(),

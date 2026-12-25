@@ -1,0 +1,109 @@
+use core::iter;
+
+use serde_json::{Map, Value, json};
+use zirbana::project::{Document, Version};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct Column<'schema> {
+    key: &'schema str,
+    required: bool,
+    samples: Vec<Value>,
+}
+
+struct Sampler<'schema> {
+    schema: &'schema Value,
+    together: bool,
+}
+
+impl<'schema> Sampler<'schema> {
+    fn samples(&self, node: &'schema Value, name: &str) -> Vec<Value> {
+        let each = |item| self.samples(item, name);
+        if let Some((defined, target)) = definition(self.schema, node) {
+            return self.samples(target, defined);
+        }
+        if let Some(forms) = forms(node) {
+            return forms.iter().flat_map(each).collect();
+        }
+        match (node.get("const"), node.get("enum"), node.get("type").and_then(Value::as_str), node.get("properties")) {
+            (Some(word), ..) => vec![word.clone()],
+            (_, Some(Value::Array(words)), ..) => words.clone(),
+            (.., Some("object"), Some(Value::Object(fields))) => self.records(node, fields),
+            (.., Some("object"), _) => {
+                let patterned = node.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next());
+                let rows = patterned.or_else(|| node.get("additionalProperties").filter(|item| item.is_object())).map_or_default(each);
+                let rows = rows.into_iter().enumerate().map(|(index, row)| (format!("k{index}"), row)).collect::<Map<_, _>>();
+                if self.together || rows.is_empty() { vec![Value::Object(rows)] } else { rows.into_iter().map(|row| Value::from_iter([row])).collect() }
+            }
+            (.., Some("array"), _) => node.get("items").into_iter().flat_map(each).map(|item| json!([item])).collect(),
+            (.., Some("integer"), _) => vec![json!(7)],
+            (.., Some("boolean"), _) => vec![json!(true)],
+            _ => vec![json!(text(node, name))],
+        }
+    }
+
+    fn records(&self, node: &'schema Value, fields: &'schema Map<String, Value>) -> Vec<Value> {
+        let required = |key: &str| node.get("required").and_then(Value::as_array).is_some_and(|required| required.iter().any(|field| field == key));
+        let columns = fields.iter().map(|(key, field)| Column { key, required: required(key), samples: self.samples(field, key) }).collect::<Vec<_>>();
+        let least = columns.iter().filter(|column| column.required).filter_map(|column| Some((column.key.to_owned(), column.samples.first()?.clone()))).collect::<Map<_, _>>();
+        let stating = |key: &str, sample: &Value| Value::from_iter(least.clone().into_iter().chain([(key.to_owned(), sample.clone())]));
+        let alone = columns.iter().flat_map(|Column { key, samples, .. }| samples.iter().map(|sample| stating(key, sample)));
+        let row = |index: usize| {
+            let unchosen = if index.is_multiple_of(2) { "existing" } else { "adopt" };
+            let cells = columns.iter().filter(|column| column.key != unchosen).filter_map(|Column { key, samples, .. }| Some(((*key).to_owned(), samples.get(index % samples.len())?.clone())));
+            Value::from_iter(cells)
+        };
+        let rows = columns.iter().map(|column| column.samples.len()).max().unwrap_or_default().max(2);
+        iter::once(Value::Object(least.clone())).chain(if self.together { (0..rows).map(row).collect::<Vec<_>>() } else { alone.collect() }).collect()
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn documents(together: bool) -> Vec<Value> {
+    let schema = Document::schema();
+    Sampler { schema: schema.as_value(), together }.samples(schema.as_value(), "document")
+}
+
+#[must_use]
+pub fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Option<(&'schema str, &'schema Value)> {
+    let name = node.get("$ref")?.as_str()?.strip_prefix("#/$defs/")?;
+    Some((name, schema.get("$defs")?.get(name)?))
+}
+
+#[must_use]
+pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
+
+fn text(node: &Value, name: &str) -> String {
+    let word = name.to_ascii_lowercase();
+    if let Some(kind) = name.strip_prefix("Id_") {
+        return format!("{kind}:{kind}");
+    }
+    let stated = match name {
+        "schema" => Version::VERSION,
+        "ZoneId" => "zone:example.com",
+        "Address" | "target" | "workload" | "ProcessReference" => "app:app/process:web",
+        "Duration" => "1h 30m",
+        "Days" => "30d",
+        "Size" => "50 MB",
+        "HttpProbe" => ":9100/metrics?full=1",
+        "path" | "callback" if node.get("description").is_some_and(|text| text.as_str().is_some_and(|text| text.contains("path prefix") || text.contains("callback path"))) => "/orders",
+        "reference" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "ImageRepository" => "ghcr.io/acme/shop",
+        "github.Cron" => "0 3 * * 1",
+        "github.Repository" => "acme/shop",
+        "email" => "ops@example.com",
+        "DatabaseUrl" => "postgresql://zirbana@state.internal/deployments",
+        "native" => "com.example.shop:/callback",
+        "cwd" => "/srv/shop",
+        "endpoint" => "https://endpoint.example.com/v1",
+        "unix" => "/run/incus.socket",
+        _ => match node.get("format").and_then(Value::as_str) {
+            Some("uri") => return format!("https://{word}.example.com/v1"),
+            Some("ip" | "ipv4") => "192.0.2.7",
+            _ => node.get("examples").and_then(|examples| examples.as_array()?.last()?.as_str()).unwrap_or(&word),
+        },
+    };
+    stated.to_owned()
+}

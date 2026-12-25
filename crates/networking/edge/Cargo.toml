@@ -14,6 +14,11 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "suppliers"
+path = "../../../tests/crates/networking/edge/suppliers.rs"
+required-features = ["cloudflare"]
+
 [features]
 cloudflare = ["dep:async-trait", "dep:backon", "dep:futures", "dep:itertools", "dep:reqwest", "dep:serde_json", "dep:uuid", "zirbana-accounts/cloudflare"]
 
@@ -30,6 +35,11 @@ url.workspace = true
 uuid = { workspace = true, features = ["serde"], optional = true }
 
 zirbana-accounts.workspace = true
+
+[dev-dependencies]
+futures = { workspace = true, features = ["async-await", "std"] }
+proptest.workspace = true
+zirbana-accounts-tests.workspace = true
 
 [lints]
 workspace = true

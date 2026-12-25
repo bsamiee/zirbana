@@ -1,0 +1,24 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "state": { "refused": { "s3Compatible": { "bucket": "studio", "endpoint": "https://s3.us-west-004.backblazeb2.com", "region": "us-west-004" } } },
+    "apps": [
+        {
+            "id": "app:shop",
+            "source": { "node": { "path": "./shop" } },
+            "aliases": ["app:store"],
+            "resources": {
+                "db": { "postgres": { "related": { "aliases": ["app:shop/database:main"] } } },
+                "ledger": { "postgres": { "aliases": [{ "refused": "app:store/database:db" }] } },
+                "cache": { "cache": { "aliases": [{ "refused": "app:shop/kv:sessions" }] } },
+                "own": { "kv": { "aliases": [{ "refused": "app:shop/kv:own" }] } }
+            }
+        },
+        { "related": { "id": "app:docs", "source": { "files": { "folder": "./docs" } } } },
+        { "id": "app:manual", "source": { "files": { "folder": "./manual" } }, "aliases": [{ "refused": "app:docs" }, { "related": "app:guide" }] },
+        { "id": "app:pages", "source": { "files": { "folder": "./pages" } }, "aliases": [{ "refused": "app:guide" }] }
+    ],
+    "environments": [
+        { "id": "environment:production", "zone": { "refused": { "cloudflare.zone": { "id": "zone:example.com", "aliases": ["zone:example.org"] } } } }
+    ]
+}

@@ -2,7 +2,6 @@ use url::{Host, Url};
 
 use crate::app::process::{HttpPath, optional_route_path};
 use crate::names::text;
-use crate::resource::connection::Property;
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -25,22 +24,4 @@ text! {
             Some(Host::Ipv6(address)) if uri.scheme() == "http" => address.is_loopback(),
             _ => true,
         });
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-#[expect(clippy::enum_variant_names, reason = "OAuth's own client types, RFC 6749 2.1, each a client whose word ends in `client`")]
-pub enum ClientType {
-    PublicClient,
-    ConfidentialClient,
-}
-
-impl ClientType {
-    #[must_use]
-    pub const fn properties(self) -> &'static [Property] {
-        match self {
-            Self::PublicClient => &[Property::ClientId, Property::Callback],
-            Self::ConfidentialClient => &[Property::ClientId, Property::ClientSecret, Property::Callback, Property::Scopes],
-        }
-    }
 }
