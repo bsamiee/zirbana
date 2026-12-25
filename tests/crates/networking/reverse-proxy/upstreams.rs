@@ -1,32 +1,41 @@
 use core::assert_matches;
-use std::collections::BTreeMap;
+use core::error::Error;
+use core::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Value, json};
+use rstest::rstest;
+use serde_json::json;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_reverse_proxy::traefik::Routes;
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn routes(urls: [String; 2]) -> Result<Routes, serde_path_to_error::Error<serde_json::Error>> {
+    let [first, second] = urls.map(|url| json!({ "url": url }));
+    serde_path_to_error::deserialize(json!({ "services": { "api": { "loadBalancer": { "servers": [first, second] } }, "files": { "loadBalancer": { "servers": [second] } } } }))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn rebinding_an_https_ipv6_upstream_preserves_its_request_target() -> Result<(), Box<dyn core::error::Error>> {
-    let configuration = br#"
-[http.routers]
-[[http.services.pipeline.loadBalancer.servers]]
-url = "https://[2001:db8::51]/upload/chunk%2Ftwo?part=2"
-[[http.services.pipeline.loadBalancer.servers]]
-url = "http://192.0.2.12:8080"
-"#;
-    let original = ["[2001:db8::51]:443".parse()?, "192.0.2.12:8080".parse()?];
-    let assigned = ["[2001:db8::67]:8443".parse()?, "127.0.0.1:49202".parse()?];
-    let routes = Routes::read(configuration)?;
-    assert_eq!(routes.upstreams().collect::<Vec<_>>(), original);
-    assert_matches!(
-        Routes::read(configuration)?.with_upstreams(&BTreeMap::from([(original[0], assigned[0])])),
-        Err(RouteError::Upstream(url)) if url == "http://192.0.2.12:8080"
-    );
-    let rebound = routes.with_upstreams(&original.into_iter().zip(assigned).collect::<BTreeMap<_, _>>())?;
-    let config: Value = toml::from_slice(&rebound.render()?)?;
-    assert_eq!(config.pointer("/http/services/pipeline/loadBalancer/servers"), Some(&json!([{"url":"https://[2001:db8::67]:8443/upload/chunk%2Ftwo?part=2"}, {"url":"http://127.0.0.1:49202"}])));
-    assert_eq!(rebound.upstreams().collect::<Vec<_>>(), assigned);
+#[rstest]
+#[case::address_alone("http", "")]
+#[case::query_at_the_root("http", "/?part=2")]
+#[case::path_and_query("https", "/upload/chunk%2Ftwo?part=2")]
+fn every_upstream_moves_to_its_assigned_address_and_keeps_the_rest_of_its_url(#[case] scheme: &str, #[case] target: &str) -> Result<(), Box<dyn Error>> {
+    let old: [SocketAddr; 2] = ["192.0.2.12:8080".parse()?, "[2001:db8::51]:443".parse()?];
+    let new: [SocketAddr; 2] = ["[2001:db8::67]:8443".parse()?, "127.0.0.1:49202".parse()?];
+    let serving = |addresses: [SocketAddr; 2]| routes(addresses.map(|address| format!("{scheme}://{address}{target}")));
+    let rebound = serving(old)?.with_upstreams(&old.into_iter().zip(new).collect())?;
+    assert_eq!((rebound.upstreams().collect::<BTreeSet<_>>(), rebound), (BTreeSet::from(new), serving(new)?), "{scheme} upstreams at {old:?} with `{target}`");
+    Ok(())
+}
+
+#[rstest]
+#[case::another_port_of_an_assigned_address("http://192.0.2.12:8081")]
+#[case::name_in_place_of_an_address("http://orders:8080")]
+fn an_upstream_without_an_assigned_address_is_refused(#[case] url: &str) -> Result<(), Box<dyn Error>> {
+    let assigned = BTreeMap::from([("192.0.2.12:8080".parse()?, "127.0.0.1:49202".parse()?)]);
+    let rebound = routes(["http://192.0.2.12:8080", url].map(str::to_owned))?.with_upstreams(&assigned);
+    assert_matches!(rebound, Err(RouteError::Upstream(refused)) if refused == url, "{url} beside an assigned upstream");
     Ok(())
 }
