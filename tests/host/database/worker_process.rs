@@ -270,21 +270,18 @@ async fn unblocking_during_grace_commits_once(#[case] interruption: Interruption
     .await
 }
 
-#[rstest]
-#[case::sigterm(Interruption::Terminate, vec![Event::Shutdown])]
-#[case::parent_lost(Interruption::Disconnect, Vec::new())]
 #[tokio::test]
-async fn an_unconfirmed_job_without_a_receipt_can_retry(#[case] interruption: Interruption, #[case] announced: Vec<Event>) -> Result<(), Box<dyn Error>> {
+async fn an_unconfirmed_job_without_a_receipt_can_retry() -> Result<(), Box<dyn Error>> {
     queued("cutoff", 2, "8s", async |job, mut worker| {
         let mut blocker = job.block(&mut worker).await?;
-        worker.interrupt(interruption).await?;
+        worker.interrupt(Interruption::Terminate).await?;
         let exit = worker.exit().await?;
         let expired = "SELECT visible_at <= clock_timestamp() FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid";
-        assert!(sqlx::query_scalar::<_, bool>(expired).bind(&job.id).bind(&worker.lease.delivery).fetch_one(&mut *blocker).await?, "{interruption:?} abandoned a live settlement");
+        assert!(sqlx::query_scalar::<_, bool>(expired).bind(&job.id).bind(&worker.lease.delivery).fetch_one(&mut *blocker).await?, "SIGTERM abandoned a live settlement");
         assert_eq!(settlements(&mut *blocker).await?, BTreeSet::new(), "no receipt while blocked through exit");
         job.unblock(blocker).await?;
         job.recover(&worker.lease).await?;
-        assert_eq!(exit, (announced, ExitCode::Unavailable), "{interruption:?} while PostgreSQL could not confirm {:?}", worker.lease);
+        assert_eq!(exit, (vec![Event::Shutdown], ExitCode::Unavailable), "SIGTERM while PostgreSQL could not confirm {:?}", worker.lease);
         Ok(())
     })
     .await

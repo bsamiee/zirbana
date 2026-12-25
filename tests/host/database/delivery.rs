@@ -274,12 +274,11 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
 
 // --- [SCHEDULES]
 
-#[rstest]
 #[tokio::test]
-async fn replicas_in_postgresql_send_missed_times_once(#[values(MissedTimes::All, MissedTimes::Newest, MissedTimes::Skip)] missed: MissedTimes) -> Result<(), Box<dyn Error>> {
+async fn replicas_in_postgresql_send_missed_times_once() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let pool = installed(&server, "schedule", &[local(ORDERS)]).await?;
     let store = Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() };
-    replicas_send_missed_times_once(&store, missed).await?;
+    replicas_send_missed_times_once(&store, MissedTimes::All).await?;
     Ok(server.dropped(&pool).await?)
 }

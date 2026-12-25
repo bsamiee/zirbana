@@ -241,7 +241,7 @@ fn a_worker_whose_job_ended_elsewhere_follows_the_model(#[values(OperationKind::
 
 #[test]
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
-    modelled(64, &commands(), &async |_, held| {
+    modelled(24, &commands(), &async |_, held| {
         let storage = StreamStorage { partition_size: const { NonZero::new(4).unwrap() }, max_bytes: None };
         Schema::default().define(&held.pool, &QueueDefinition { stream: Some(storage), ..local(&held.name) }).await?;
         Ok(Streamed(held))

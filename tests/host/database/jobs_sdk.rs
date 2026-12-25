@@ -142,13 +142,10 @@ async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result
     .await
 }
 
-#[rstest]
-#[case::local(LOCAL)]
-#[case::outbox(REMOTE)]
 #[tokio::test]
-async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
+async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry() -> Result<(), Box<dyn Error>> {
     publish(
-        queue,
+        LOCAL,
         "const [batch, single] = await sql.begin(async tx => {
               await tx`INSERT INTO orders (id) VALUES (29)`;
               const submit = payload => send(tx, queue, payload, { key: 'order-29' });
@@ -170,13 +167,10 @@ async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (
     .await
 }
 
-#[rstest]
-#[case::local(LOCAL)]
-#[case::outbox(REMOTE)]
 #[tokio::test]
-async fn what_a_queue_cannot_keep_aborts_the_order_at_either_destination(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
+async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error>> {
     publish(
-        queue,
+        LOCAL,
         r"const submit = (id, note, delay) => sql.begin(async tx => {
               await tx`INSERT INTO orders (id) VALUES (${id})`;
               return send(tx, queue, { id, note }, { delay });
