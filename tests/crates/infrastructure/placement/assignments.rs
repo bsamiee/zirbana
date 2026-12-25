@@ -15,6 +15,7 @@ use proptest::{option, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use zirbana::app::process::Cpus;
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind};
@@ -95,7 +96,7 @@ impl Fleet {
             Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
         });
         let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work.demand.map(|amount| u16::try_from(amount).ok().and_then(NonZero::new)), work.limit?)));
-        let compute = limited.map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus, memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
+        let compute = limited.map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus: cpus.map(Cpus::from), memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
         let (machines, running) = (machines.collect::<Result<_, Failure>>()?, running.collect::<Result<_, Failure>>()?);
         Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
@@ -306,7 +307,7 @@ fn newer_evidence_refuses_a_placement_on_each_overloaded_machine_with_the_amount
         let PlacementConflict::Capacity { machine, resource, needed, held, .. } = conflict else { continue };
         let host = machine.to_string().trim_start_matches('m').parse::<usize>()?;
         let (at, unit) = match resource {
-            Resource::Cpu => (0, 1),
+            Resource::Cpu => (0, 1000),
             Resource::Memory => (1, 1 << 30),
             Resource::Gpu => (2, 1),
             Resource::Disk => (3, LOG_BYTES),
@@ -393,10 +394,10 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4), .. } if needed.values().copied().collect::<Vec<_>>() == [3, 3])
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000), .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
 #[case::a_port_that_the_ingress_opens(
-    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
+    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
     &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
 )]

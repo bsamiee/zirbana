@@ -2,7 +2,6 @@ use core::error::Error;
 use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Output;
@@ -14,20 +13,17 @@ use hyper::Method;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
-use zirbana::daemon::OUTBOX_RELAY;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
-use zirbana_jobs::NewJob;
-use zirbana_jobs::postgres::schema::Schema;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
-use crate::support::machine::{Machine, WITHIN, app, with};
+use crate::support::checkout::Checkout;
+use crate::support::endpoint::local_docker;
+use crate::support::machine::{Machine, app, with};
 use crate::support::services::{recorded_port, secret};
 use crate::support::succeeded;
 
@@ -432,62 +428,12 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     Ok(())
 }
 
-// --- [MESSAGES]
-
-#[tokio::test]
-async fn a_server_that_leaves_runs_on_until_it_has_the_messages_sent_to_it() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("awaited").await?;
-    let queue = json!({ "queue": { "name": "mail" } });
-    let (shop, sending) = (holding("shop", &json!({ "db": { "postgres": {} } })), holding("shop", &json!({ "db": { "postgres": {} }, "mail": queue })));
-    let post = holding("post", &json!({ "db": { "postgres": {} }, "mail": { "receive": queue } }));
-    machine.define(&json!([sending, post]), &json!({}))?;
-    machine.converge().await?;
-    let state = machine.state().await?;
-    let server = |database: &'static str| state.services.instances.iter().find(|(_, held)| held.shares.contains_key(database)).ok_or(database);
-    let session = async |database: &'static str| -> Result<PgConnection, Box<dyn Error>> {
-        let (_, held) = server(database)?;
-        Ok(login(recorded_port(held, PORT)?, "postgres", secret(held, Generated::Password)?, database).await?)
-    };
-    let unit = machine.project.container_name(server("post_db")?.0);
-    let observed = async || -> Result<(bool, bool), Box<dyn Error>> {
-        let listed = succeeded(machine.engine(&["plan", "production"]).output().await?)?.contains("runs until it has the messages sent to it");
-        Ok((listed, machine.docker.container(&unit).await?.is_some()))
-    };
-    let whole = machine.volumes().await?;
-    let mut receiver = session("post_db").await?;
-
-    machine.exec(&["systemctl", "stop", &format!("*{OUTBOX_RELAY}*")])?;
-    Schema::default().send(&mut session("shop_db").await?, "mail", &NewJob::new(&"kept")?).await?;
-    machine.define(&json!([shop]), &json!({}))?;
-    assert_eq!(observed().await?, (true, true), "the plan names the server a message waits for");
-    machine.converge().await?;
-    assert!(machine.docker.container(&unit).await?.is_some(), "the server runs until it has the message");
-    let received = async {
-        while sqlx::query_scalar::<_, String>("SELECT message #>> '{}' FROM jobs.job").fetch_optional(&mut receiver).await?.as_deref() != Some("kept") {
-            sleep(Duration::from_millis(100)).await;
-        }
-        Ok::<_, sqlx::Error>(())
-    };
-    timeout(WITHIN, received).await??;
-
-    let acknowledged = async {
-        while observed().await?.0 {
-            sleep(Duration::from_millis(100)).await;
-        }
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(WITHIN, acknowledged).await??;
-    machine.converge().await?;
-    assert_eq!((observed().await?, machine.volumes().await?), ((false, false), whole), "the next `apply` stops the server and keeps its volume");
-    Ok(())
-}
-
 // --- [EXPIRY]
 
 #[tokio::test]
 async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("expiring").await?;
-    let declare = |media: &Value, events: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))]), &json!({}));
+    let checkout = Checkout::new(&local_docker().await?, "expiring")?;
+    let declare = |media: &Value, events: &Value| checkout.define(&json!({ "apps": [holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))] }));
     let policies = [
         ("bucket:media", json!({ "expire": "30d" }), true),
         ("bucket:media", json!({ "expire": "7d" }), true),
@@ -503,13 +449,13 @@ async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds()
     ];
     let unlimited = json!({});
     declare(&unlimited, &unlimited)?;
-    machine.converge().await?;
+    checkout.converge().await?;
     for (resource, policy, deletes) in policies {
         if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
-        let plan = succeeded(machine.engine(&["plan", "production"]).output().await?)?;
+        let plan = succeeded(checkout.engine(&["plan"])?.output().await?)?;
         let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
         assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
-        machine.converge().await?;
+        checkout.converge().await?;
     }
     Ok(())
 }

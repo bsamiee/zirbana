@@ -20,7 +20,7 @@ use zirbana::route::{Edge, Target, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
-use zirbana_placement::placement::{Addressed, Placement};
+use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
@@ -118,10 +118,10 @@ pub(crate) struct Ingress<'deployment> {
 
 // --- [PLANNING]
 
-pub(crate) fn declares<Machines, Processes>(placement: &Placement<Machines, Processes>, address: &Address) -> bool {
+pub(crate) fn declares(intent: &Intent, address: &Address) -> bool {
     match address.segments() {
-        [Segment::Route(host)] => placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host),
-        _ => placement.dependencies.declares(address),
+        [Segment::Route(host)] => intent.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host),
+        _ => intent.dependencies.declares(address),
     }
 }
 
@@ -136,9 +136,9 @@ pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>
 
 fn destinations<'deployment>(environment: &'deployment Environment, placement: &'deployment Placement) -> BTreeMap<&'deployment Domain, Result<Destination<'deployment>, DeploymentError>> {
     let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
-    let named = public.map(|Addressed { address, route }| (&address.fqdn, [environment.route_zone(route).map(|zone| Destination { zone, edge: route.edge.as_ref() })]));
+    let named = public.map(|Addressed { address, route }| (&address.fqdn, [Destination { zone: &address.zone, edge: route.edge.as_ref() }]));
     let hosts = grouped::<_, _, Vec<_>>(named).into_iter().map(|(host, stated)| {
-        let agreed = stated.into_iter().all_equal_value().ok().flatten();
+        let agreed = stated.into_iter().all_equal_value().ok();
         (host, agreed.ok_or_else(|| refused(environment.id.name(), format!("the routes of {host} name different DNS zones or edges, and one name leads to one place"))))
     });
     hosts.collect()

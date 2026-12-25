@@ -17,12 +17,13 @@ use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana::environment::{Environment, Scheduling};
+use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
-use zirbana_placement::placement::{Candidates, Placement, placed};
+use zirbana_placement::placement::{Intent, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
@@ -169,7 +170,7 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
     })
 }
 
-pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
+pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Intent, DeploymentError> {
     placed(document, named, native).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
@@ -211,7 +212,7 @@ async fn observe<'project>(
     host: &'project Host,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
-    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?)).await?;
+    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?.resources.instances)).await?;
     let (stored, missing) = (operator.state().await, core::mem::take(&mut operator.missing));
     let mut candidates = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
     let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
@@ -261,30 +262,29 @@ impl<'project> Planner<'project> {
 
     // --- [EVIDENCE]
 
-    pub(crate) fn images<'placed>(&'placed self, candidates: &'placed Placement<Candidates, Candidates>) -> Vec<(Address, &'placed Reference)> {
+    pub(crate) fn images<'placed>(&'placed self, candidates: &'placed Intent) -> Vec<(Address, &'placed Reference)> {
         let runs = candidates.processes.iter().map(|run| (&run.process.app, Address::from(&run.process)));
         let runs = runs.filter_map(|(id, process)| match &self.operator.document.apps.iter().find(|app| app.id == *id)?.source {
-            Source::Image(image) => Some((process, image.reference())),
+            Source::Image(image) => Some((process, &image.reference.reference)),
             Source::Base(_) | Source::Files(_) => None,
         });
-        runs.chain(candidates.resources.containers.iter().map(|container| (Address::from(&container.id), &container.image))).collect()
+        runs.chain(candidates.resources.containers.iter().map(|container| (Address::from(&container.id), container.image.as_ref()))).collect()
     }
 
-    fn unavailable(&self, candidates: &Placement<Candidates, Candidates>) -> Vec<Refusal> {
+    fn unavailable(&self, candidates: &Intent) -> Vec<Refusal> {
         let (root, instances) = (&Site::from(&self.named.id), &candidates.resources.instances);
         let hosted = instances.iter().filter(|instance| instance.placed.provider().is_some()).map(Instance::address).collect();
         let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| unavailable(&declaration, &hosted));
         let volumes = self.named.instances.iter().enumerate().filter(|(_, instance)| instance.volume.is_some());
         let volumes = volumes.map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
-        let unstated = self.named.machines.iter().filter(|machine| !machine.uses_ssh());
+        let unstated = self.named.machines.iter().filter(|machine| machine.reach() == Reach::Priced);
         let unstated = unstated.map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"));
-        let clustered = (self.named.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("K3s deployment is unavailable"));
-        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).chain(clustered).collect()
+        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).collect()
     }
 
     async fn survey(
         &self,
-        candidates: &Placement<Candidates, Candidates>,
+        candidates: &Intent,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
         review: Review<'_>,
@@ -314,7 +314,7 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let builds = Builds { registry, repository, document, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
@@ -329,11 +329,8 @@ impl<'project> Planner<'project> {
         };
         let recorded = if let Review::Restore(recorded) = review { recorded } else { &BTreeMap::new() };
         let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded.get(app.id.name()).map_or(Either::Right(app), |held| Either::Left((app, held))));
-        let mut failures = Vec::new();
-        for (app, (contents, earlier)) in restored {
-            let engines = if is_image(app) { Vec::new() } else { hosts(app) };
-            failures.extend(builds.restore(contents, engines, app.id.name(), &earlier.images).await.err().map(|error| error.at(&app.id)));
-        }
+        let restored = restored.into_iter().map(|(app, held)| (app.id.name(), held, if is_image(app) { Vec::new() } else { hosts(app) }));
+        let unrestored = Box::pin(builds.restore(restored, |machine| platform(inventory, machine))).await;
         let built = built.into_iter().filter(|app| !is_image(app)).map(|app| {
             let on = hosts(app);
             let platforms = on.iter().map(|&(name, held)| held.map_or_else(|| platform(inventory, name), |(_, platform)| Some(platform.clone()))).collect::<Option<Vec<_>>>();
@@ -342,7 +339,7 @@ impl<'project> Planner<'project> {
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| operator.host.auth_config.clone()), ..operator.host.clone() };
         let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
         let failed = Box::pin(builds.plan(&host, built.collect(), (reviewed, matches!(review, Review::Capture { saves: true })), self.bound)).await;
-        failures.into_iter().chain(failed.into_iter().map(|(app, error)| error.at(Segment::App(app)))).collect()
+        unrestored.into_iter().chain(failed).map(|(app, error)| error.at(Segment::App(app))).collect()
     }
 
     // --- [CHANGES]

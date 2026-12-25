@@ -272,7 +272,7 @@ async fn opened(accounts: &Accounts, declared: &DnsZone, account: Option<&str>) 
     match accounts.zone_client(declared).await {
         Err(AccountError::Dns(DnsError::Provider(gone))) if gone.refusal() == Some(Refusal::Absent) => {
             if let Some(provider) = accounts.zone_provider(declared).await? {
-                provider.verify_account(declared.id().domain.as_ref(), account).await?;
+                provider.verify_account(declared.id().domain().as_ref(), account).await?;
             }
             Ok(None)
         }

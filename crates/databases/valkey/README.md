@@ -73,7 +73,7 @@ Users reach keys and channels that begin with their name and a colon, such as `c
 - Dropping a password ends every session of that user, those with the next password too. Clients have to reconnect
 - Administrators sign in as `default`, with passwords changed in the same way. Converge the container with the next one before you drop the former
 - Otherwise the former password is valid again after each restart, as the container brings its own
-- Changes the server accepted stay when another one is refused. Each failure names its user and command
+- Changes the server accepted stay when another one is refused
 - `ACL SAVE` among the failures means that the changes hold until the server restarts
 
 `Server::clear` removes a user, ends its sessions and deletes every key under its prefix. Repeat it after an interruption. Before you remove a server, `Server::other_data` names up to eight prefixes that belong to none of the users you list.
