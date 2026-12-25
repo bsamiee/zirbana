@@ -23,7 +23,7 @@ const DOCUMENT: &str = r#"export default { schema: "<version>", backend: "tools"
 const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python");
 const FAILED: &str = "definition `backend.ts` failed: ";
 const FAILED_PYTHON: &str = "definition `backend.py` failed: ";
-const UNDECLARED: &str = "`backend.ts` declares no backend: it has no default export, or one JSON cannot hold";
+const UNDECLARED: &str = "`backend.ts` declares no backend: it has no default export";
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -264,7 +264,7 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
 #[case::backend_json_cannot_hold(
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools", local: { docker: { cpus: NaN } } };"#)],
     ExitCode::DataErr,
-    &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `["local"]["docker"]["cpus"]` holds NaN"#, FAILED],
+    &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `local.docker.cpus` holds NaN"#, FAILED],
 )]
 #[case::builder_left_uncalled_and_variable_left_unset(
     &[("backend.ts", concat!(
@@ -272,7 +272,15 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
         "export default backend('tools', app('api', node('./api'), { resources: { db: postgres }, settings: { url: process.env.UNSET_API_URL, region: 'eu' } }));\n",
     ))],
     ExitCode::DataErr,
-    &[r#"`["apps"][0]["resources"]["db"]` holds the uncalled `postgres`"#, r#"`["apps"][0]["settings"]["url"]` holds undefined"#, FAILED],
+    &["backend.ts:2: the value at `apps[0].resources.db` holds the uncalled `postgres`", "backend.ts:2: the value at `apps[0].settings.url` holds undefined", FAILED],
+)]
+#[case::naming_a_container_with_a_variable_left_unset(
+    &[("backend.ts", concat!(
+        "import { backend, container, local } from 'zirbana';\n",
+        "export default backend('tools', local(container(process.env.UNSET_NAME, { image: 'busybox:1.37.0' })));\n",
+    ))],
+    ExitCode::DataErr,
+    &["container() takes its name as text, and was given undefined", "backend.ts:2:", FAILED],
 )]
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
