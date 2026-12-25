@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use oci_spec::distribution::Reference;
@@ -29,6 +30,7 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
+use crate::release::{Replica, Running};
 use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
@@ -66,9 +68,7 @@ pub(super) async fn read(
         let settings = (instance.placed.engine() == Some(ServiceEngine::Postgres)).then_some(&named.postgres);
         Some((instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings })))
     });
-    let containers = resources.containers.iter().map(|container| {
-        Ok((Address::from(&container.id), json!({ "image": image(container.image.as_ref()), "environment": sealed(key, &container.env)? })))
-    });
+    let containers = resources.containers.iter().map(|container| Ok((Address::from(&container.id), json!({ "image": image(container.image.as_ref()), "environment": sealed(key, &container.env)? }))));
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,
@@ -125,9 +125,23 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         let reason = format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name());
         Some((instance.address(), DeploymentError::Reported(reason)))
     });
+    let leaving = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
+        let address = Address::from(&run.process.app).child(Segment::Release);
+        let Running { containers, volumes, .. } = Running::read(state.record(&address)?.requests().next()?).ok().flatten()?;
+        let copies = run.on.iter().flat_map(|(on, copies)| (1..=copies.get()).map(move |number| Replica { machine: on.name().clone(), process: run.process.clone(), number: NonZero::new(number) }));
+        let placed = copies.collect::<BTreeSet<_>>();
+        let to = placed.iter().find(|replica| !containers.contains_key(*replica))?;
+        let is_left = |replica: &Replica| replica.process == run.process && containers.contains_key(replica) && !placed.contains(replica);
+        let (point, volume) = volumes.iter().find(|(point, _)| is_left(&point.replica))?;
+        let reason = format!(
+            "a copy of {} keeps `{}` in volume {volume} on {}. Moving it to {} requires a volume transfer. Apply once without that copy to start empty there",
+            run.process, point.path, point.replica.machine, to.machine
+        );
+        Some((address, DeploymentError::Reported(reason)))
+    });
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(leaving).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 
