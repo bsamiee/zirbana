@@ -32,6 +32,7 @@ use zirbana_state::{Claim, Environment, Files, Holder, Postgres, Scope, StateFai
 use crate::support::container::published;
 use crate::support::endpoint::local_docker;
 use crate::support::home;
+use crate::support::shared::postgres;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,13 +76,6 @@ async fn azure(docker: &Docker) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> 
     .await?;
     let builder = MicrosoftAzureBuilder::new().with_account(AZURE_ACCOUNT).with_access_key(AZURE_KEY).with_container_name(NAME);
     Ok(Arc::new(builder.with_endpoint(endpoint).with_allow_http(true).build()?))
-}
-
-async fn postgres(docker: &Docker) -> Result<Postgres, Box<dyn Error>> {
-    let image = ServiceEngine::Postgres.image();
-    let address = started(docker, &image.reference.whole(), "host-postgres-store", 5432, &["postgres", "-c", "listen_addresses=*"], &["POSTGRES_PASSWORD=trial"]).await?;
-    let options = format!("postgresql://postgres@{address}/postgres").parse::<PgConnectOptions>()?.password("trial");
-    answered(async || Postgres::open(options.clone()).await).await
 }
 
 fn holder(user: &str) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "trial".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
@@ -138,7 +132,10 @@ async fn azure_blob_storage_keeps_state_and_archives() -> Result<(), Box<dyn Err
 }
 
 #[tokio::test]
-async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> { keeps_state(postgres(&local_docker().await?).await?, NAME).await }
+async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
+    let server = postgres().await?;
+    server.with_database("state", async |database| keeps_state(Postgres::open(server.login(database)).await?, NAME).await).await
+}
 
 #[tokio::test]
 async fn state_moves_and_changes_readers_through_the_commands() -> Result<(), Box<dyn Error>> {

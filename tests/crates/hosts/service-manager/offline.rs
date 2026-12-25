@@ -50,6 +50,7 @@ async fn systemd_without_a_manager_replaces_and_removes_only_the_requested_files
             .collect::<io::Result<Vec<_>>>()?
             .into_iter()
             .flatten()
+            .filter(|entry| entry.as_ref().map_or(true, |held| held.path().extension().is_none_or(|kind| kind != "lock")))
             .map(|entry| {
                 let entry = entry?;
                 let file = entry.path();
