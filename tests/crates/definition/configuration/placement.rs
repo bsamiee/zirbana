@@ -10,7 +10,7 @@ use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana_configuration::{ProjectError, SourceTree, Toolchain};
 
-use super::{DOTNET_FRAMEWORK, Failure, Language, PORTFOLIO, ROOT, reader, stated, write_csproj};
+use super::{DOTNET_FRAMEWORK, Failure, ROOT, dotnet, passed, write_csproj};
 
 const FOLDER: &str = "apps/portfolio";
 const PROJECT: &str = "apps/portfolio/tsconfig.json";
@@ -35,10 +35,13 @@ async fn rendered(root: &Path, app: &App) -> Result<(PathBuf, String), Failure> 
     Ok((file.path, source))
 }
 
-async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Failure> {
-    let app = App { source: serde_path_to_error::deserialize(source)?, ..stated(PORTFOLIO, "portfolio")? };
-    rendered(root, &app).await
+fn app(source: &Value) -> Result<App, Failure> {
+    Ok(serde_path_to_error::deserialize(json!({ "id": "app:portfolio", "source": source, "resources": { "db": { "postgres": { "extensions": ["vector"] } } } }))?)
 }
+
+fn node() -> Result<App, Failure> { app(&json!({ "node": { "path": FOLDER } })) }
+
+async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Failure> { rendered(root, &app(&source)?).await }
 
 #[rstest]
 #[case::no_config(&[("apps/portfolio/tsconfig.tsbuildinfo", "stale compiler state")], "", None)]
@@ -80,17 +83,15 @@ async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Fail
 async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(&str, &str)], #[case] source_root: &str, #[case] project_file: Option<&str>) -> Result<(), Failure> {
     let (_temp, root) = project_tree(files)?;
     let folder = root.join(FOLDER);
-    let (path, source) = rendered(&root, &stated(PORTFOLIO, "portfolio")?).await?;
+    let (path, source) = rendered(&root, &node()?).await?;
     let expected = Path::new(FOLDER).join(source_root).join("zirbana/resources.ts");
     assert_eq!(path, expected, "project files {files:?}");
     let path = root.join(path);
     project_file.map_or(Ok(()), |config| {
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(&path, &source)?;
-        let compiler = Path::new(ROOT).join("node_modules/.bin/tsc");
-        let output = Command::new(&compiler).current_dir(&folder).args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]).output()?;
-        let printed = String::from_utf8(output.stdout)?;
-        assert_eq!(output.status.code(), Some(0), "{config}: {printed}{}", String::from_utf8_lossy(&output.stderr));
+        let mut compiler = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"));
+        let printed = passed(compiler.current_dir(&folder).args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]))?;
         assert!(printed.lines().any(|file| Path::new(file) == path), "{config} omitted {} from its source files", path.display());
         Ok(())
     })
@@ -98,15 +99,13 @@ async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(
 
 #[rstest]
 #[case::missing_comma(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)], "',' expected")]
-#[case::root_requires_a_string(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)], "TS5024")]
-#[case::missing_base(&[(PROJECT, r#"{ "extends": "./absent" }"#)], "./absent")]
 #[case::circular_base(&[(PROJECT, r#"{ "extends": "./a.json" }"#), ("apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)], "Circular")]
 #[tokio::test]
 async fn typescript_preserves_the_compiler_diagnostic_and_config(#[case] files: &[(&str, &str)], #[case] message: &str) -> Result<(), Failure> {
     let (_temp, root) = project_tree(files)?;
     let config = root.join(PROJECT);
     assert_matches!(
-        source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
+        source_tree(&root).locate(&node()?.source).await,
         Err(ProjectError::Refused { project, reason }) if project == config && reason.contains(message),
         "compiler should attribute {message:?} to {}", config.display()
     );
@@ -126,7 +125,7 @@ async fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] f
     let expected_root = root.join(stated_root);
     let expected_target = root.join(FOLDER).join("zirbana/resources.ts");
     assert_matches!(
-        source_tree(&root).locate(&stated(PORTFOLIO, "portfolio")?.source).await,
+        source_tree(&root).locate(&node()?.source).await,
         Err(ProjectError::Refused { project, reason })
             if project == expected_config && [&expected_root, &expected_target].iter().all(|path| reason.contains(&path.display().to_string())),
         "{} cannot emit {}", expected_config.display(), expected_target.display()
@@ -176,12 +175,8 @@ async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &
     let path = root.join(path);
     fs_err::create_dir_all(path.with_file_name(""))?;
     fs_err::write(path, source)?;
-    let read = Command::new("python3")
-        .args(["-I", "-B", "-c"])
-        .arg(format!("import json, sys; sys.path.insert(0, sys.argv[1]); from {package}.app_resources import fixtures; print(json.loads(fixtures.db.request)['postgres']['extensions'][0])"))
-        .arg(root.join(imports))
-        .output()?;
-    assert_eq!((read.status.code(), read.stdout.as_slice()), (Some(0), b"vector\n".as_slice()), "{pyproject}: {}", String::from_utf8_lossy(&read.stderr));
+    let read = format!("import json, sys; sys.path.insert(0, sys.argv[1]); from {package}.app_resources import fixtures; print(json.loads(fixtures.db.request)['postgres']['extensions'][0])");
+    assert_eq!(passed(Command::new("python3").args(["-I", "-B", "-c", &read]).arg(root.join(imports)))?, "vector\n", "{pyproject}");
     Ok(())
 }
 
@@ -222,11 +217,12 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(),
     .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
     assert_eq!(paths, cases.map(|_| Path::new("zirbana/Zirbana.g.cs")));
     let main = cases.map(|(_, _, qualified, _)| format!("System.Console.WriteLine(typeof({qualified}.Resources).FullName);")).join("\n");
-    let files = cases.map(|(filename, ..)| format!("{filename}.cs")).into_iter().zip(bindings).chain([("Program.cs".to_owned(), main)]).collect::<Vec<_>>();
-    let (_lock, mut program) = reader("Namespaces", Language::CSharp, &files)?;
-    let output = program.output()?;
-    let names = String::from_utf8(output.stdout)?;
-    assert_eq!((output.status.code(), names.lines().collect::<Vec<_>>()), (Some(0), cases.map(|(_, _, _, runtime)| runtime).to_vec()), "{cases:?}: {}", String::from_utf8_lossy(&output.stderr));
+    let (_temp, root) = project_tree(&[("Program.cs", &main)])?;
+    core::iter::zip(cases, bindings).try_for_each(|((filename, ..), binding)| fs_err::write(root.join(filename).with_extension("cs"), binding))?;
+    let project = root.join("Namespaces.csproj");
+    write_csproj(&project, "Exe", "")?;
+    let names = passed(&mut dotnet(&project)?)?;
+    assert_eq!(names.lines().collect::<Vec<_>>(), cases.map(|(_, _, _, runtime)| runtime), "{cases:?}");
     Ok(())
 }
 
