@@ -1,13 +1,13 @@
 #![feature(default_field_values, deref_patterns, normalize_lexically)]
 
-mod csharp;
+pub mod csharp;
 mod errors;
 mod files;
 mod location;
 mod python;
 #[cfg(feature = "postgres")]
 pub mod queries;
-mod rust;
+pub mod rust;
 mod typescript;
 mod variables;
 

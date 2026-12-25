@@ -10,7 +10,6 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
 use zirbana_code_hosts::Commit;
-use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
@@ -47,12 +46,9 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(crate) fn unfinished(failed: BTreeMap<Address, Failure<Address, DeploymentError>>, withheld: BTreeMap<Address, BTreeSet<Address>>, ended: Option<DeploymentError>) -> Self {
-        let (pending, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition_map(|(address, failure)| match failure {
-            Failure::Change(ChangeError { fault: Fault::Unfinished(_), .. }) | Failure::Effect(DeploymentError::Change(ChangeError { fault: Fault::Unfinished(_), .. })) if ended.is_some() =>
-                Either::Left((address, BTreeSet::new())),
-            Failure::Change(error) => Either::Right(DeploymentError::from(error)),
-            Failure::Effect(error) => Either::Right(error.at(address)),
+    pub(crate) fn unfinished(failed: BTreeMap<Address, DeploymentError>, withheld: BTreeMap<Address, BTreeSet<Address>>, ended: Option<DeploymentError>) -> Self {
+        let (pending, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition_map(|(address, error)| {
+            if ended.is_some() && error.is_unfinished() { Either::Left((address, BTreeSet::new())) } else { Either::Right(error.at(address)) }
         });
         Self { withheld: withheld.into_iter().chain(pending).collect(), failures: failed.into_iter().chain(ended).collect(), ..Self::default() }
     }

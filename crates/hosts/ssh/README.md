@@ -22,7 +22,9 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 `HostKeyPolicy::known_hosts` reads the keys an operator already trusts from the `known_hosts` files of OpenSSH, and returns the policy you give it for a host they do not name. It matches names as OpenSSH does: plain, hashed or with wildcards, and with their port. Lines marked `@cert-authority` name authorities for a host without a key of its own, and lines marked `@revoked` revoke. A line it cannot read is skipped.
 
-`Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again.
+`Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again. `Client::disconnect` says goodbye and cuts a connection that does not end within the opening timeout.
+
+With `keepalive`, a connection ends when the host answers none of the stated number of probes, or when the network takes no more data for as long. Without it, a connection to a host that vanished can wait without end.
 
 ## [02]-[RUN]
 
@@ -30,7 +32,7 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 - `Client::process` and `Client::subsystem` return a [`zirbana-terminal`](../terminal/README.md) `Process`, whose streams stay open while it runs
 - `Client::attach` joins a local console to a shell or command
 
-`Client::process` starts a command with one message and sends input without waiting for the server's answer.
+`Client::process` starts a command with one message and sends input without waiting for the server's answer. The words are quoted for POSIX shells and `fish`. A login shell of the C family cannot take a word that holds a line break.
 
 ## [03]-[FORWARD]
 

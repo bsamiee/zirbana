@@ -1,16 +1,18 @@
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use serde::Serialize;
+use strum::VariantArray;
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
 use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, Limits, Setting, Structure};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
-use crate::postgres::installation;
+use super::sender_role;
+use crate::postgres::{EngineRole, engine_role, installation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,11 +35,17 @@ impl Share {
     #[must_use]
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
+    pub fn logins(&self) -> impl Iterator<Item = (&Address, String)> {
+        let generated = matches!(self.kind, ShareKind::Database { .. }).then_some(EngineRole::VARIANTS).into_iter().flatten().map(move |&role| engine_role(&self.native_name, role));
+        let own = iter::chain([self.native_name.clone()], generated).map(move |login| (&self.owner, login));
+        own.chain(self.kind.received_queues().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender))))
+    }
+
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> {
-        match &self.kind {
-            ShareKind::Database { extensions, .. } => installation([(self.object(), extensions)]),
-            _ => Ok(Installation::default()),
-        }
+        installation(match &self.kind {
+            ShareKind::Database { extensions, .. } => Some((self.object(), extensions)),
+            ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
+        })
     }
 }
 
@@ -60,7 +68,7 @@ pub enum ShareKind {
 impl ShareKind {
     pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> {
         match self {
-            Self::Database { queues, streams, .. } => Some(queues.iter().chain(streams)),
+            Self::Database { queues, streams, .. } => Some(iter::chain(queues, streams)),
             Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
         }
         .into_iter()
@@ -68,12 +76,8 @@ impl ShareKind {
     }
 
     pub(super) fn received_queues(&self) -> impl Iterator<Item = (&Address, &BTreeMap<Address, usize>)> {
-        let queues = match self {
-            Self::Database { queues, .. } => Some(queues),
-            Self::Bucket(_) | Self::Prefix | Self::Identity(_) => None,
-        };
-        queues.into_iter().flatten().filter_map(|work| match &work.delivery {
-            DeliveryMode::Stored { retention: _, partition: _, size: _, senders } => Some((&work.name, senders)),
+        self.messages().filter_map(|MessageBinding { name, delivery, .. }| match delivery {
+            DeliveryMode::Stored { senders, .. } => Some((name, senders)),
             DeliveryMode::Forwarded(_) => None,
         })
     }
@@ -81,34 +85,27 @@ impl ShareKind {
 
 impl fmt::Display for ShareKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_file_percent }, queues, streams } => {
-                if !extensions.is_empty() {
-                    let releases =
-                        extensions.iter().format_with(", ", |extension, write| write(&extension.version().into_iter().fold(extension.name().to_owned(), |name, version| format!("{name} {version}"))));
-                    writeln!(f, "    extensions {releases}")?;
-                }
-                settings.iter().try_for_each(|(name, value)| writeln!(f, "    PostgreSQL {name} = {value}"))?;
-                write!(f, "    direct connections reserved {reserved_connections}")?;
-                temp_file_percent.iter().try_for_each(|percent| write!(f, ", temporary files up to {percent}% of the free disk"))?;
-                writeln!(f)?;
-                structure.iter().try_for_each(|structure| {
-                    write!(f, "    structure at {}", structure.folder.display())?;
-                    if !structure.allow.is_empty() {
-                        write!(f, ", permits {}", structure.allow.iter().format(", "))?;
-                    }
-                    writeln!(f)
-                })?;
-                queues.iter().try_for_each(|queue| writeln!(f, "    queue {queue}"))?;
-                streams.iter().try_for_each(|stream| writeln!(f, "    stream {stream}"))
+        let lines = match self {
+            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_file_percent }, .. } => {
+                let releases = extensions.iter().map(|extension| iter::chain([extension.name()], extension.version()).format(" "));
+                let extended = (!extensions.is_empty()).then(|| format!("extensions {}", releases.format(", ")));
+                let configured = settings.iter().map(|(name, value)| format!("PostgreSQL {name} = {value}"));
+                let temporary = temp_file_percent.map(|percent| format!("temporary files up to {percent}% of the free disk"));
+                let limited = iter::chain([format!("direct connections reserved {reserved_connections}")], temporary).join(", ");
+                let structured = structure.iter().map(|Structure { folder, allow, .. }| {
+                    let permitted = (!allow.is_empty()).then(|| format!("permits {}", allow.iter().format(", ")));
+                    iter::chain([format!("structure at {}", folder.display())], permitted).join(", ")
+                });
+                let messages = self.messages().map(|message| format!("{} {message}", message.name.kind()));
+                extended.into_iter().chain(configured).chain([limited]).chain(structured).chain(messages).collect_vec()
             }
             Self::Bucket(BucketPolicy { public, expire, lock }) => {
-                write!(f, "    bucket {}, {}", if *public { "public" } else { "private" }, if *lock { "locked" } else { "unlocked" })?;
-                expire.iter().try_for_each(|expire| write!(f, ", expires after {expire}"))?;
-                writeln!(f)
+                let access = [if *public { "public" } else { "private" }, if *lock { "locked" } else { "unlocked" }].map(str::to_owned);
+                vec![format!("bucket {}", iter::chain(access, expire.map(|expire| format!("expires after {expire}"))).format(", "))]
             }
-            Self::Prefix | Self::Identity(_) => Ok(()),
-        }
+            Self::Prefix | Self::Identity(_) => Vec::new(),
+        };
+        lines.iter().try_for_each(|line| writeln!(f, "    {line}"))
     }
 }
 
@@ -137,5 +134,3 @@ pub enum DeliveryMode {
     #[display("lives with {_0}")]
     Forwarded(Id<{ Kind::App }>),
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------

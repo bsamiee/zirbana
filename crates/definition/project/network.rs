@@ -11,8 +11,7 @@ use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
-use crate::app::App;
-use crate::environment::Environment;
+use crate::environment::{Environment, Scope};
 use crate::errors::{InvalidValue, Refusal, Site, listed, repeated};
 use crate::machine::{Capacity, Machine, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
@@ -222,12 +221,13 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
     refused.collect()
 }
 
-pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App]) -> Vec<Refusal> {
+pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
+    let Scope { site: root, environment, routes, .. } = scope;
     let networks = root.rows("networks", &environment.networks);
     let topology = &index(environment.networks.iter().map(|network| (&network.id, network)));
     let peered = networks.clone().flat_map(|(at, network)| at.rows("peers", &network.peers).map(|(at, peer)| (((&network.id).min(peer), (&network.id).max(peer)), at)));
     let peered = repeated(peered, |(network, peer)| format!("the peering of `{network}` and `{peer}` is stated more than once"));
-    let ingress = environment.ingress.as_ref().and_then(|_| environment.public_ingress(environment.addressed_routes(apps).0.iter().map(|(_, route)| route)));
+    let ingress = environment.public_ingress(routes.iter().map(|(_, route)| route));
     let networks = networks.flat_map(|(at, network)| {
         let blocks = at.rows("blocks", &network.blocks).collect_vec();
         let subnets = at.rows("subnets", &network.subnets).map(|(at, subnet)| (at.key("cidr"), &subnet.cidr)).collect_vec();
@@ -235,7 +235,7 @@ pub(crate) fn check(root: &Site, environment: &Environment, apps: &[App]) -> Vec
         let peers = at.rows("peers", &network.peers).unique_by(|&(_, peer)| peer);
         let peers = peers.flat_map(|(place, peer)| peer_faults(network, peer, topology).into_iter().map(move |reason| place.clone().refuse(reason)));
         let unowned = (network.provider.is_none() && network.origin != Origin::Create).then(|| at.key("provider").refuse("a native network ID needs the provider that issued it"));
-        let members = at.rows("subnets", &network.subnets).flat_map(|(at, subnet)| check_subnet(environment, network, subnet, &at));
+        let members = at.rows("subnets", &network.subnets).flat_map(|(at, subnet)| check_subnet(scope, network, subnet, &at));
         unowned.into_iter().chain(spelled).chain(disjoint(&blocks)).chain(disjoint(&subnets)).chain(peers).chain(members).collect_vec()
     });
     check_operators(root, environment, ingress).into_iter().chain(networks).chain(peered).collect()
@@ -268,7 +268,7 @@ fn peer_faults(network: &Vpc, peer: &Id<{ Kind::Network }>, topology: &BTreeMap<
     apart.into_iter().chain(overlaps.map(|(local, other)| format!("`{local}` overlaps `{other}` of `{peer}`"))).collect()
 }
 
-fn check_subnet(environment: &Environment, network: &Vpc, subnet: &Subnet, root: &Site) -> Vec<Refusal> {
+fn check_subnet(scope: &Scope<'_>, network: &Vpc, subnet: &Subnet, root: &Site) -> Vec<Refusal> {
     let Subnet { cidr, machines: members, routes, nat, .. } = subnet;
     let provider = network.provider.as_ref();
     let hosted = matches!(provider, Some(Provider::Digitalocean { .. }));
@@ -276,7 +276,7 @@ fn check_subnet(environment: &Environment, network: &Vpc, subnet: &Subnet, root:
     let outside = (!covered).then(|| root.key("cidr").refuse(format!("`{cidr}` is outside the blocks of `{}`", network.id)));
     let unknown = root.rows("machines", members).filter_map(|(at, id)| {
         let apart = |machine: &Machine| provider.is_some_and(|provider| !provider.hosts(&machine.capacity)).then(|| format!("`{id}` is at another provider, account or region than `{}`", network.id));
-        Some(at.refuse(environment.absent(id).or_else(|| apart(environment.machine(id)?))?))
+        Some(at.refuse(scope.absent(id).or_else(|| apart(scope.machine(id)?))?))
     });
     let destinations = root.rows("routes", routes);
     let routed = destinations.clone().flat_map(|(at, StaticRoute { to, via })| {

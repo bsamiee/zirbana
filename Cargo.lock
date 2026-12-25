@@ -1060,7 +1060,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f70007233e586a768f2ce64eb6446d968eefd89e6bfc389a865c94e3c1866ca"
 dependencies = [
  "aws-smithy-async",
+ "aws-smithy-types",
  "futures-core",
+ "jiff 1.1.1",
 ]
 
 [[package]]
@@ -4682,17 +4684,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "insta"
-version = "1.49.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
-dependencies = [
- "once_cell",
- "similar",
- "tempfile",
-]
-
-[[package]]
 name = "intl-memoizer"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5724,8 +5715,6 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "serde",
- "tonic",
- "tonic-prost",
 ]
 
 [[package]]
@@ -7526,12 +7515,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "slab"
@@ -9585,26 +9568,43 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "aws-sdk-s3",
- "derive_more",
+ "aws-smithy-types-convert",
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
  "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "jiff 1.1.1",
  "object_store",
- "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-object-storage",
+]
+
+[[package]]
+name = "zirbana-backup-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "aws-sdk-s3",
+ "aws-smithy-http-client",
+ "fs-err",
+ "futures",
+ "jiff 1.1.1",
+ "object_store",
+ "proptest",
+ "rstest",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-backup",
+ "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-object-storage",
 ]
 
@@ -9742,6 +9742,7 @@ dependencies = [
  "zirbana",
  "zirbana-accounts",
  "zirbana-backup",
+ "zirbana-backup-tests",
  "zirbana-bindings",
  "zirbana-build",
  "zirbana-configuration",
@@ -9844,12 +9845,12 @@ dependencies = [
  "globset",
  "heck",
  "itertools 0.16.0",
- "nonempty-collections",
  "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
+ "strum 0.28.0",
  "syn 3.0.10",
  "tempfile",
  "thiserror 2.0.24",
@@ -9915,12 +9916,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
- "percent-encoding",
  "proptest",
  "rand 0.10.5",
  "reqwest",
  "rstest",
  "russh",
+ "rust_decimal",
  "rustix",
  "schemars 1.2.3",
  "secrecy",
@@ -10091,6 +10092,7 @@ dependencies = [
 name = "zirbana-faults"
 version = "0.0.0"
 dependencies = [
+ "aws-smithy-runtime-api",
  "derive_more",
  "futures",
  "hyper",
@@ -10111,7 +10113,6 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "itertools 0.16.0",
- "jiff 1.1.1",
  "reqwest",
  "rustix",
  "tar",
@@ -10155,14 +10156,12 @@ dependencies = [
 name = "zirbana-jobs-tests"
 version = "0.0.0"
 dependencies = [
- "croner",
- "insta",
+ "futures",
  "jiff 1.1.1",
  "opentelemetry",
  "opentelemetry_sdk",
  "proptest",
  "rstest",
- "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10171,6 +10170,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "zirbana-faults",
  "zirbana-jobs",
 ]
 
@@ -10182,8 +10182,7 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
- "hex",
- "hmac-sha256",
+ "jiff 1.1.1",
  "jsonrpsee-types",
  "rstest",
  "rustix",
@@ -10210,7 +10209,6 @@ dependencies = [
  "base64 0.23.1",
  "fs-err",
  "hex-literal",
- "reqwest",
  "rstest",
  "serde",
  "serde-saphyr",
@@ -10340,24 +10338,31 @@ dependencies = [
 name = "zirbana-monitoring"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "fs-err",
  "futures",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "proptest",
+ "rcgen",
  "reqwest",
+ "rstest",
+ "rust_decimal",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sqlx",
+ "sqlx-sqlite",
  "tempfile",
  "thiserror 2.0.24",
- "tiny_http",
  "tokio",
  "tokio-rustls",
  "url",
  "x509-cert",
+ "zirbana-faults",
  "zirbana-telemetry",
 ]
 
@@ -10370,24 +10375,26 @@ dependencies = [
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "aws-smithy-runtime-api",
  "aws-types",
  "futures",
  "http",
  "itertools 0.16.0",
  "nonempty-collections",
- "percent-encoding",
+ "proptest",
  "reqwest",
  "rstest",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "tiny_http",
  "tokio",
  "url",
  "uuid",
  "validated",
  "zirbana-accounts",
+ "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10605,6 +10612,7 @@ dependencies = [
  "nonempty-collections",
  "petgraph",
  "plist",
+ "proptest",
  "rstest",
  "rustix",
  "schemars 1.2.3",
@@ -10620,6 +10628,7 @@ dependencies = [
  "validated",
  "zbus",
  "zbus_systemd",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-ssh",
@@ -10642,6 +10651,7 @@ dependencies = [
  "shlex",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-io-timeout",
  "tokio-util",
  "tracing",
  "zirbana-terminal",
@@ -10707,6 +10717,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "backon",
+ "derive_more",
  "flate2",
  "fs-err",
  "futures",
@@ -10723,9 +10734,11 @@ dependencies = [
  "percent-encoding",
  "prometheus-client",
  "prometheus-scraper",
+ "proptest",
  "prost",
  "rcgen",
  "reqwest",
+ "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10736,7 +10749,6 @@ dependencies = [
  "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
- "tiny_http",
  "tokio",
  "tokio-rustls",
  "tonic",
@@ -10746,6 +10758,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -10754,13 +10767,17 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "fs-err",
  "futures",
  "proptest",
  "rlimit",
  "rstest",
  "rustix",
  "serde",
+ "shlex",
  "sysexits",
+ "sysinfo",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",

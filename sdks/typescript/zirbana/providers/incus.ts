@@ -32,4 +32,4 @@ function machine(...stated: unknown[]): unknown {
     return build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);
 }
 
-export const incus: { readonly machine: typeof machine } = { machine };
+export const incus = { machine };

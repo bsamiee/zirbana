@@ -66,7 +66,9 @@ First claims on an environment repeat a write that their store must refuse. If t
 
 Changes are written as separate records beside a small head, so each costs its own size and one read of the head. `release` merges them and removes what crashed programs left, so an idle environment holds a head and one checkpoint.
 
-`transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Until then both can refuse claims, the destination with `StateFailure::Arriving`. Later claims on the origin return `StateFailure::Moved`.
+`transfer` moves an environment to another store. It copies the state, closes the origin and then opens the destination, so one of them accepts claims at most. Run it again after an interruption. Until then both can refuse claims, the destination with `StateFailure::Arriving`, which names who began the move. Later claims on the origin return `StateFailure::Moved`.
+
+Each state keeps the identity of its first record and of every move. A half-finished move accepts the state that began it alone, and a store whose state moved on accepts only that state back, never an older copy.
 
 `stored` lists the environments under a root, so a caller can move or share all of them.
 

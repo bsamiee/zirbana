@@ -15,26 +15,31 @@ doctest = false
 bench = false
 
 [[test]]
+name = "host"
+path = "../../../tests/crates/storage/object-storage/host/main.rs"
+test = false
+required-features = ["seaweedfs"]
+
+[[test]]
 name = "object_storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
 required-features = ["seaweedfs"]
 
 [features]
-seaweedfs = ["dep:aws-sdk-iam", "dep:percent-encoding"]
+seaweedfs = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 async-trait.workspace = true
 aws-s3-transfer = { workspace = true, optional = true }
 aws-sdk-iam = { workspace = true, optional = true }
-aws-sdk-s3.workspace = true
-aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-sdk-s3 = { workspace = true, features = ["default-https-client"] }
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
 aws-types.workspace = true
 futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 nonempty-collections.workspace = true
-percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["json", "query", "rustls"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
@@ -48,9 +53,13 @@ validated.workspace = true
 zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
 
 [dev-dependencies]
+aws-smithy-runtime-api.workspace = true
+proptest.workspace = true
 rstest.workspace = true
-tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true
