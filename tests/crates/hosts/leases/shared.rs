@@ -192,6 +192,7 @@ fn answers(peers: &mut [Lines<BufReader<DuplexStream>>]) -> Result<Vec<(u64, Opt
 
 async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> Result<(), Box<dyn Error + Send + Sync>> {
     pause();
+    sleep(Duration::from_millis(1)).await;
     let (started, cleanups) = (Instant::now(), RefCell::new(BTreeMap::<(u64, LeaseKey), Option<oneshot::Sender<bool>>>::new()));
     let policy = Policy { grace: Duration::from_millis(GRACE), cleanup_concurrency: concurrency, max_pending: const { NonZero::new(64).unwrap() }, .. };
     let clean = async |key: &LeaseKey| {

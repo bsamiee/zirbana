@@ -2,9 +2,10 @@ mod programs;
 
 use core::iter;
 use std::collections::BTreeMap;
-use std::io;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::{io, thread};
 
 use itertools::Itertools;
 use rstest::rstest;
@@ -98,10 +99,10 @@ fn ordered(value: Value) -> Value {
 fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
     let schema = Document::schema();
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let programs = documents(true).into_iter().enumerate().map(|(index, document)| {
+    let checked = |(index, document): (usize, Value)| {
         let (stem, program) = (format!("document{index}"), Program::new(language, schema.as_value(), &document));
         fs_err::write(project.path().join(language.file(&stem)), &program.text)?;
-        let (found, sites) = language.evaluated(project.path(), &stem)?;
+        let (found, sites) = language.evaluated(project.path(), &stem).map_err(|error| io::Error::other(error.to_string()))?;
         assert_eq!(found, program.document, "{}", program.text);
 
         let line = |place: &str| iter::successors(Some(place), |held| Some(held.rsplit_once('/')?.0)).find_map(|held| program.lines.get(held)).copied();
@@ -109,8 +110,11 @@ fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Languag
         let wanted = places.filter_map(|place| Some((place.clone(), (language.file(&stem), line(place)?)))).collect::<BTreeMap<_, _>>();
         assert_eq!(sites, wanted, "each value stands at the line that writes it, in TypeScript at the line of its call: {}", program.text);
         Ok(stem)
-    });
-    let stems = programs.collect::<Result<Vec<_>, Failure>>()?;
+    };
+    let stems = thread::scope(|scope| {
+        let running = documents(true).into_iter().enumerate().map(|document| scope.spawn(|| checked(document))).collect_vec();
+        running.into_iter().map(|run| run.join().unwrap_or_else(|failed| resume_unwind(failed))).collect::<io::Result<Vec<_>>>()
+    })?;
     Ok(language.assert_typed(project.path(), &stems)?)
 }
 
@@ -202,11 +206,7 @@ project = backend('studio', app('api', node('api'), resources={'db': db, 'copy':
     "export default backend('studio', [app('api', node('api'))]);",
     "project = backend('studio', [app('api', node('api'))])"
 )]
-#[case::absent_declaration(
-    "backend() takes app, environment, local, or telemetry as its builder returns it",
-    "export default backend('studio', null);",
-    "project = backend('studio', None)"
-)]
+#[case::absent_declaration("backend() takes app, environment, local, or telemetry as its builder returns it", "export default backend('studio', null);", "project = backend('studio', None)")]
 #[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
 #[case::record_holding_itself(
     "<file>:4: the value at `apps[0].settings.loop` holds itself",
