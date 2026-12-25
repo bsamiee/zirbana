@@ -65,7 +65,7 @@ Empty `Evidence` means that nothing runs yet. List what does. Otherwise its memo
 |  [05]   | `compute`                                 | Limits of a running container             | What the definition states counts              |
 |  [06]   | `installed`                               | PostgreSQL extensions of a running server | No restart is predicted                        |
 |  [07]   | `addresses`, `overlay_addresses`          | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [08]   | `allocating`, `quotas`, `pending_network` | Machines to order, limits of the account  | Machine exists, order has no limit             |
+|  [08]   | `allocating`, `quotas`                    | Machines to order, limits of the account  | Machine exists, order has no limit             |
 
 `placed` lists the machines that `place` allows for each workload, so you know which ones to observe.
 
@@ -120,13 +120,13 @@ Copies spread over the machines whose `Limits::failure_domain` you state, and on
 
 Set `SolveOptions::time_limit` when a person waits, as the search has no limit of its own. `Schedule` borrows nothing, so `solve` can run on a blocking thread. `Schedule::eligibility` tells how many copies of one workload fit on each machine.
 
-Some workloads have to share a machine. A process runs only where each process it calls has a copy, and a seed task beside its database. Servers that pass messages between their databases stay together, because the relay reaches only its own machine. To a server on another machine, a process needs a private path.
+Some workloads have to share a machine. A process runs only where each process it calls has a copy, and a seed task beside its database. Servers that pass messages between their databases stay together, because the relay reaches only its own machine. To a server on another machine, a process needs a private path. A change is refused when it brings such a need between two workloads that already run apart.
 
 ## [04]-[BEFORE_YOU_ACT]
 
 Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. It returns the private paths that exist now, and an error if a workload no longer fits or cannot reach what it uses. Solve again in that case.
 
-`admit` is also stricter about networks. `solve` trusts that a machine in `pending_network` gets an address in its declared subnet. `admit` accepts only addresses that were found, so call it once such a machine runs.
+`admit` is also stricter about networks. `solve` trusts that a machine in `allocating` gets an address in its declared subnet. `admit` accepts only addresses that were found, so call it once such a machine runs.
 
 Configure each server with the memory that `Placement::service_memory` returns. PostgreSQL servers get an equal share of the machine's free memory on top of what they reserve.
 
@@ -138,7 +138,7 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 `connection::Bindings` finds the server or process behind each request. `Bindings::connect` turns the requests of an app into its environment variables, once you pass the published ports or endpoint of each server and its passwords. `Bindings::authorities` returns the certificate files that the URLs of managed databases refer to.
 
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). A definition that states another `major` for one of them is refused. So is a database name with `/`, `?`, `#` or a line break, as clients read such a connection URL in different ways. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). A definition that states another `major` for one of them is refused. So is a database name with `/`, `?`, `#` or a line break, as clients read such a connection URL in different ways. The name `pgbouncer` is refused too, because the pooler opens its console under it. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
 
 ## [06]-[THIS_COMPUTER]
 
