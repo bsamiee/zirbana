@@ -996,11 +996,15 @@ async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#
 #[tokio::test]
 async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<dyn Error>> {
     let app = |name: &str| json!({ "id": format!("app:{name}"), "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
-    let instances = json!([{ "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog"] }]);
-    Box::pin(prepared("adopt-database", (json!([app("web"), app("blog")]), instances, None), async |trial| {
+    let instances = json!([{ "service": "postgres", "id": "instance:rows", "serves": ["app:web", "app:blog", "app:desk"] }]);
+    Box::pin(prepared("adopt-database", (json!([app("web"), app("blog"), app("desk")]), instances, None), async |trial| {
         let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
         let declared = fs_err::read_to_string(&definition)?;
-        let overridden = |origin: &str| declared.replace(r#""place":["#, &format!(r#""overrides":[{{"app":"app:web","resources":{{"db":{{"{origin}":"ledger"}}}}}}],"place":["#));
+        let overridden = |origins: &[(&str, &str)]| {
+            let stated = origins.iter().format_with(",", |(name, origin), out| out(&format_args!(r#"{{"app":"app:{name}","resources":{{"db":{{"{origin}":"ledger"}}}}}}"#)));
+            declared.replace(r#""place":["#, &format!(r#""overrides":[{stated}],"place":["#))
+        };
+        let (reading, adopting) = (overridden(&[("web", "existing"), ("desk", "existing")]), overridden(&[("web", "adopt")]));
         let apply = async |text: &str, apps: &[&str]| -> Result<(), Box<dyn Error>> {
             fs_err::write(&definition, text)?;
             succeeded(timeout(WITHIN, trial.command(&trial.author, &[&["apply", "--json", &environment][..], apps].concat()).output()).await??).map(drop)
@@ -1022,7 +1026,8 @@ async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<
         let made = "CREATE TABLE entry (n int); INSERT INTO entry VALUES (1); CREATE TYPE unit AS ENUM ('one'); CREATE TABLE kept (n int); ALTER TABLE kept OWNER TO ledger";
         sqlx::raw_sql(made).execute(&mut trial.administered("ledger").await?).await?;
 
-        apply(&overridden("existing"), &[]).await?;
+        apply(&reading, &[]).await?;
+        reached("desk_db").await?.close().await?;
         let mut reader = reached("web_db").await?;
         sqlx::query("INSERT INTO entry VALUES (2)").execute(&mut reader).await?;
         assert_eq!(sqlstate(sqlx::query("CREATE TABLE mine (n int)").execute(&mut reader).await)?.as_deref(), Some("42501"), "`existing` gives the app the rows and nothing to define");
@@ -1033,9 +1038,9 @@ async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<
             let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
             Ok(String::from_utf8(plan)?.contains("its adoption gives login `ledger` a new password"))
         };
-        fs_err::write(&definition, overridden("adopt"))?;
+        fs_err::write(&definition, &adopting)?;
         assert!(warns().await?, "the plan says that adoption changes the password of the login");
-        apply(&overridden("adopt"), &[]).await?;
+        apply(&adopting, &[]).await?;
         assert!(!warns().await?, "the adopted login keeps its password from then on");
         let mut writer = reached("ledger").await?;
         let rows = sqlx::query_scalar::<_, i32>("SELECT n FROM entry ORDER BY n").fetch_all(&mut writer).await?;
@@ -1045,11 +1050,13 @@ async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<
         assert!(login(recorded_port(&trial.shared().await?, PORT)?, "ledger", &"before".to_owned().into(), "ledger").await.is_err(), "the login has the password the environment records");
         let logins = "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'web_db'";
         assert_eq!(sqlx::query_scalar::<_, bool>(logins).fetch_optional(&mut trial.administered("postgres").await?).await?, Some(false), "the earlier login of the app is closed");
+        let entering = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('web_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT')";
+        assert_eq!(sqlx::query_scalar::<_, String>(entering).fetch_all(&mut trial.administered("postgres").await?).await?, [""; 0], "an app that has a database of its own by now still enters the one it read");
 
         apply(&declared, &[]).await?;
         let mut databases = trial.shared_databases().await?;
         databases.sort_unstable();
-        assert_eq!(databases, ["blog_db", "ledger"], "the app keeps the adopted database once `adopt` is gone");
+        assert_eq!(databases, ["blog_db", "desk_db", "ledger"], "the app keeps the adopted database once `adopt` is gone");
         Ok(())
     }))
     .await

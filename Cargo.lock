@@ -10461,6 +10461,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
+ "hmac",
  "hmac-sha256",
  "itertools 0.16.0",
  "jiff 1.1.1",

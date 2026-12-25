@@ -569,9 +569,15 @@ async fn an_app_given_its_own_database_leaves_the_one_it_read() -> Result<(), Bo
     let [host, guest] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
     host.reconcile(host.spec()).await?;
     guest.reconcile(DatabaseSpec { name: &host.name, acquisition: Acquisition::Read, ..guest.spec() }).await?;
+    let (writer, own) = (&guest.roles.writer, unique("own").replace('-', "_"));
+    shared.administered(format!("CREATE DATABASE {own} OWNER {writer}")).await?;
+    shared.administered(format!("REVOKE ALL ON DATABASE {own} FROM PUBLIC")).await?;
     guest.reconcile(guest.spec()).await?;
-    let is_admitted = permitted(login(shared.port, &guest.roles.writer, &password, &host.name).await)?;
-    assert!(!is_admitted, "the app still enters the database it read before");
+    let admitted = async |database: &str| permitted(login(shared.port, writer, &password, database).await);
+    let held = [admitted(&host.name).await?, admitted(&own).await?, admitted(&guest.name).await?];
+    assert_eq!(held, [false, true, true], "the database the app read before, one it owns that no declaration names, and the one it was given");
+    assert_eq!(guest.plan(guest.spec()).await?.changes, [], "the next plan");
+    shared.administered(format!("DROP DATABASE {own} WITH (FORCE)")).await?;
     host.dropped().await?;
     Ok(guest.dropped().await?)
 }

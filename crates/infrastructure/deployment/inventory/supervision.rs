@@ -60,9 +60,9 @@ impl Live {
         let differs = differences.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
         let program = program.map(hex::encode);
         Ok(match change.action {
-            Action::Unchanged => Self { standing: Standing::Same, effects, shown: Value::Null },
-            _ if !is_installed => Self { standing: Standing::Absent, effects, shown: json!({ "installed": program }) },
-            _ => Self { standing: Standing::Differs(differs.clone()), effects, shown: json!({ "process": process, "differs": differs, "installed": program }) },
+            Action::Unchanged => Self { standing: Standing::Same, effects, shown: Value::Null, .. },
+            _ if !is_installed => Self { standing: Standing::Absent, effects, shown: json!({ "installed": program }), .. },
+            _ => Self { standing: Standing::Differs(differs.clone()), effects, shown: json!({ "process": process, "differs": differs, "installed": program }), .. },
         })
     }
 }

@@ -137,7 +137,8 @@ pub enum DatabaseChange {
     ResetPassword { role: String },
     EnableLogin { role: String },
     DisableRole { role: String },
-    RestrictRole { role: String, statements: Vec<String>, databases: Vec<String> },
+    RestrictRole { role: String, statements: Vec<String> },
+    LeaveDatabases { role: String, databases: Vec<String> },
     LimitConnections { role: String, connections: i32 },
     CreateDatabase { database: String, owner: String },
     AlterOwner { database: String, owner: String },
@@ -160,8 +161,13 @@ impl DatabaseChange {
     #[must_use]
     pub fn target(&self) -> ChangeTarget<'_> {
         match self {
-            Self::CreateRole { role } | Self::ResetPassword { role } | Self::EnableLogin { role } | Self::DisableRole { role } | Self::RestrictRole { role, .. } | Self::LimitConnections { role, .. } =>
-                ChangeTarget::Role(role),
+            Self::CreateRole { role }
+            | Self::ResetPassword { role }
+            | Self::EnableLogin { role }
+            | Self::DisableRole { role }
+            | Self::RestrictRole { role, .. }
+            | Self::LeaveDatabases { role, .. }
+            | Self::LimitConnections { role, .. } => ChangeTarget::Role(role),
             Self::CreateDatabase { database, .. }
             | Self::AlterOwner { database, .. }
             | Self::RefreshCollation { database }
@@ -672,7 +678,8 @@ impl Server<'_> {
             DatabaseChange::CreateRole { role } => execute(connection, roles::login("CREATE", role, password(role)?, self.owner)).await?,
             DatabaseChange::ResetPassword { role } | DatabaseChange::EnableLogin { role } => execute(connection, roles::login("ALTER", role, password(role)?, self.owner)).await?,
             DatabaseChange::DisableRole { role } => self.disable(connection, role).await?,
-            DatabaseChange::RestrictRole { role, statements, databases } => self.restrict(connection, role, (statements, databases)).await?,
+            DatabaseChange::RestrictRole { statements, .. } => execute(connection, statements.join("; ")).await?,
+            DatabaseChange::LeaveDatabases { role, databases } => self.leave(role, databases).await?,
             DatabaseChange::LimitConnections { role, connections } => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
             DatabaseChange::CreateDatabase { database, owner } => {
                 roles::assume(connection, &[owner]).await?;

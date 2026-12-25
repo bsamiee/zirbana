@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -120,13 +120,10 @@ async fn observed<'record>(
 ) -> Result<(BTreeMap<Database, RelayWork>, Vec<Database>), DeploymentError> {
     let read = async |(stored, names)| relay_work(ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints, stored.name, names).await;
     let read = stream::iter(databases).map(read).buffered(bound.get()).try_collect::<Vec<_>>().await?;
-    Ok(read.into_iter().flatten().partition_map(|(database, work)| match work {
-        Some(work) => Either::Left((database, work)),
-        None => Either::Right(database),
-    }))
+    Ok(read.into_iter().flatten().partition_result())
 }
 
-async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DeploymentError> {
+async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<Result<(Database, RelayWork), Database>>, DeploymentError> {
     let mut observed = Vec::new();
     for name in databases {
         let read = async || {
@@ -134,8 +131,8 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
             asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
         };
         match Box::pin(unblocked(read)).await {
-            Ok(work) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, Some(work)))),
-            Err(DeploymentError::Postgres(source)) if source.code() == Some("3D000") => observed.push((Database { instance: instance.clone(), name }, None)),
+            Ok(work) => observed.extend(work.map(|work| Ok((Database { instance: instance.clone(), name }, work)))),
+            Err(DeploymentError::Postgres(source)) if source.code() == Some("3D000") => observed.push(Err(Database { instance: instance.clone(), name })),
             Err(source) => return Err(source),
         }
     }

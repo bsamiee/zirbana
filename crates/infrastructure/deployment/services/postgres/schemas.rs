@@ -124,7 +124,7 @@ impl SchemaInputs {
 
     pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, Live)> {
         let effects = (Interruption::None, DataEffect::None);
-        self.0.values().flatten().map(move |(owner, input)| (owner, Live { standing: Standing::Absent, effects, shown: input.first() }))
+        self.0.values().flatten().map(move |(owner, input)| (owner, Live { standing: Standing::Absent, effects, shown: input.first(), .. }))
     }
 
     pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {

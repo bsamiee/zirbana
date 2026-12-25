@@ -87,13 +87,8 @@ impl Server<'_> {
                 _ => RoleState::PasswordMismatch,
             },
         };
-        Ok(match state {
-            RoleState::Unmanaged | RoleState::Foreign => Role { state, connection_limit: held.connection_limit, .. },
-            _ => {
-                let left = held.entered.iter().filter(|database| !databases.contains(database.as_str())).cloned().collect();
-                Role { state, connection_limit: held.connection_limit, restrictions: held.restrictions.clone(), left }
-            }
-        })
+        let left = held.entered.iter().filter(|database| !databases.contains(database.as_str())).cloned().collect();
+        Ok(Role { state, connection_limit: held.connection_limit, restrictions: held.restrictions.clone(), left })
     }
 
     async fn accepts(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<bool, PostgresError> {
@@ -122,18 +117,19 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
         let (role, wanted, held) = (name.to_owned(), required.get(name), observed.get(name));
         let drifted = wanted.filter(|&&connections| held.and_then(|held| held.connection_limit) != Some(connections));
         let limit = drifted.map(|&connections| DatabaseChange::LimitConnections { role: name.to_owned(), connections });
+        let restriction = held.filter(|held| !held.restrictions.is_empty()).map(|held| DatabaseChange::RestrictRole { role: name.to_owned(), statements: held.restrictions.clone() });
+        let leaving = held.filter(|held| !held.left.is_empty()).map(|held| DatabaseChange::LeaveDatabases { role: name.to_owned(), databases: held.left.clone() });
         match (held.map(|held| held.state), wanted) {
-            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit],
-            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit],
-            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit],
-            (Some(RoleState::Active), Some(_)) => [None, limit],
-            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None],
-            (Some(RoleState::Unmanaged | RoleState::Foreign | RoleState::Disabled) | None, _) => [None, None],
+            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit, None, None],
+            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit, restriction, leaving],
+            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit, restriction, leaving],
+            (Some(RoleState::Active), Some(_)) => [None, limit, restriction, leaving],
+            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None, restriction, leaving],
+            (Some(RoleState::Disabled), None) => [None, None, restriction, leaving],
+            (Some(RoleState::Unmanaged | RoleState::Foreign) | None, _) => [None, None, None, None],
         }
     });
-    let restricting = observed.iter().filter(|(_, held)| !(held.restrictions.is_empty() && held.left.is_empty()));
-    let restricting = restricting.map(|(role, held)| DatabaseChange::RestrictRole { role: role.clone(), statements: held.restrictions.clone(), databases: held.left.clone() });
-    changing.flatten().chain(restricting).collect()
+    changing.flatten().collect()
 }
 
 // --- [EXECUTION]
@@ -162,9 +158,9 @@ impl Server<'_> {
         pooled
     }
 
-    pub(crate) async fn restrict(&self, connection: &mut PgConnection, role: &str, (statements, databases): (&[String], &[String])) -> Result<(), PostgresError> {
-        const REVOKING: &str = concat!("WITH ", include_str!("roles/revocations.sql"), "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0");
-        execute(connection, statements.join("; ")).await?;
+    pub(crate) async fn leave(&self, role: &str, databases: &[String]) -> Result<(), PostgresError> {
+        const REVOKING: &str =
+            concat!("WITH ", include_str!("roles/revocations.sql"), "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0");
         for database in databases {
             self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
         }

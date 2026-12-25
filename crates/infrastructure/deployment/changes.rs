@@ -146,10 +146,11 @@ pub(crate) struct Live {
     pub standing: Standing,
     pub effects: (Interruption, DataEffect),
     pub shown: Value,
+    pub leaves_databases: bool = false,
 }
 
 impl Live {
-    pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
+    pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }), .. } }
 }
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }

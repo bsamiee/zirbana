@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use hmac_sha256::HMAC;
+use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac_array;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -104,9 +104,10 @@ impl Verifier {
     pub(crate) fn accepts(&self, password: &SecretString) -> bool {
         let stated = password.expose_secret();
         let prepared = saslprep(stated).unwrap_or(Cow::Borrowed(stated));
-        BASE64_STANDARD.decode(&self.salt).is_ok_and(|salt| {
+        let [salt, server_key] = [&self.salt, &self.server_key].map(|held| BASE64_STANDARD.decode(held).ok());
+        salt.zip(server_key).is_some_and(|(salt, server_key)| {
             let salted = pbkdf2_hmac_array::<Sha256, 32>(prepared.as_bytes(), &salt, self.rounds);
-            BASE64_STANDARD.encode(HMAC::mac("Server Key", salted)) == self.server_key
+            Hmac::<Sha256>::new_from_slice(&salted).is_ok_and(|keyed| keyed.chain_update("Server Key").verify_slice(&server_key).is_ok())
         })
     }
 }
