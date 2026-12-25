@@ -216,9 +216,10 @@ impl Server<'_> {
     async fn install(&self, wanted: &[u8]) -> Result<Vec<i32>, PostgresError> {
         let container = self.container()?;
         let (docker, unit) = (container.docker, container.unit());
-        let (checked, held) = tokio::join!(container.check(wanted, "shared_memory_size"), docker.read_file(&unit, CONFIG, Limits { .. }));
+        let reading = ExecConfig { cmd: Some(["cat", CONFIG].map(str::to_owned).into()), ..ExecConfig::default() };
+        let (checked, held) = tokio::join!(container.check(wanted, "shared_memory_size"), docker.output(&unit, reading));
         checked?;
-        let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
+        let previous = held?;
         let load = async |content: &[u8]| {
             docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
             self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.reload(connection, READY).await).await
