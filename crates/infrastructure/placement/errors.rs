@@ -7,7 +7,7 @@ use itertools::{Either, Itertools};
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
 use rust_decimal::Decimal;
-use zirbana::errors::{InvalidValue, Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 
@@ -73,8 +73,8 @@ pub enum PlacementConflict {
         }
     }))]
     Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
-    #[display("{machine} can publish TCP port {port} for one workload, and each of these states it: {}", workloads.iter().format(", "))]
-    Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
+    #[display("{machine} has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
+    Port { machine: Name, port: NonZero<u16>, claims: NEVec<Site> },
     #[display("quota {name} in {scope} has {remaining} left, and the machines need {required}")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
