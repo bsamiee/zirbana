@@ -209,7 +209,7 @@ class _Scope:
         if effect is None and self.step is not None:
             raise RuntimeError(f"The effect of step {self.step} asks for {kind} {terms}. Ask for it after the step")
         earlier = [operation for operation, is_alone in self.unfinished.items() if is_alone or effect is None]
-        finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        finished = asyncio.get_running_loop().create_future()
         self.unfinished[finished] = effect is None
         request = self.attempt.requested()
         try:
