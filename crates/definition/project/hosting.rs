@@ -114,9 +114,14 @@ pub enum HostedService {
 }
 
 impl HostedService {
-    fn check(&self, at: &Site) -> Vec<Refusal> {
+    fn check(&self, root: &Site) -> Vec<Refusal> {
         let operators = if let Self::DigitaloceanPostgres(digitalocean::Postgres { operators, .. }) = self { operators.as_slice() } else { &[] };
-        at.key("digitalocean.postgres").rows("operators", operators).filter_map(|(at, range)| canonical((at, &IpNet::V4(*range)))).collect()
+        let ranges = root.key("digitalocean.postgres").rows("operators", operators);
+        let refused = ranges.filter_map(|(at, range)| match range {
+            IpNet::V4(_) => canonical((at, range)),
+            IpNet::V6(_) => Some(at.refuse(format!("DigitalOcean admits IPv4 ranges alone to a database, and `{range}` is IPv6"))),
+        });
+        refused.collect()
     }
 
     #[must_use]

@@ -66,7 +66,7 @@
                     "id": "instance:ledger",
                     "service": "postgres",
                     "serves": ["app:mail"],
-                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }] } }
+                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
                 },
                 { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } }, "volume": { "refused": "volume:ghost" } },
                 { "id": "instance:sessions", "service": "kv", "volume": "volume:data" },

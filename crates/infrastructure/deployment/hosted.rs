@@ -7,7 +7,6 @@ use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
 use futures::future::OptionFuture;
-use ipnet::IpNet;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -278,7 +277,7 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
 }
 
 fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
-    (!provider.operators.is_empty()).then(|| provider.operators.iter().map(|range| Source::Network(IpNet::V4(*range))).collect())
+    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
 }
 
 fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }

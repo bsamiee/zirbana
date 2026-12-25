@@ -30,7 +30,7 @@ export type Launch = {
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 export type Postgres = {
     readonly credential?: string;
-    /** Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address. */
+    /** IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address. */
     readonly operators?: ReadonlyArray<import("#definition").IpNet>;
     /** The DigitalOcean region slug. */
     readonly region: string;
