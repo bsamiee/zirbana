@@ -1,201 +1,230 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::future::join;
-use futures::{StreamExt, TryStreamExt};
-use ipnet::IpNet;
-use itertools::{Itertools, iproduct};
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Team, network_tag};
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Supplier};
+use zirbana_accounts::http::stated;
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
 
 use super::PROVIDER;
 use crate::networks::{named, named_owner};
-use crate::resources::{self, Firewall, IngressRule, Ports, Protocol};
+use crate::resources::{Firewall, INTERNET, IngressRule, Network, Perimeter, Ports, Protocol};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATH: &str = "firewalls";
 
-const PRIVATE: [IpNet; 3] =
-    [IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16)];
-
-const EVERYWHERE: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct Rule {
-    protocol: String,
-    #[serde(default)]
-    ports: Option<String>,
-    action: Option<String>,
-    #[serde(alias = "destinations", alias = "sources")]
-    peers: Peers,
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-struct Peers {
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    addresses: Vec<String>,
-    #[serde(flatten)]
-    resources: Map<String, Value>,
-}
-
-impl Rule {
-    fn read(&self) -> Result<Vec<IngressRule>, String> {
-        let named = self.peers.resources.iter().filter(|(_, named)| named.as_array().is_some_and(|named| !named.is_empty())).collect_vec();
-        let protocol = self.protocol.parse().ok().filter(|_| named.is_empty() && self.action.as_deref().is_none_or(|action| action == "allow"));
-        let ports = Ports::read(self.ports.as_deref().unwrap_or_default());
-        let sources = self.peers.addresses.iter().map(|text| text.parse().or_else(|_| text.parse::<IpAddr>().map(IpNet::from)).ok());
-        let rules = sources.map(|source| Some(IngressRule { protocol: protocol?, ports: ports?, source: source? })).collect::<Option<_>>();
-        rules.filter(|_| named.is_empty()).ok_or_else(|| {
-            let peers = named.iter().map(|(kind, named)| format!("{kind} {named}")).chain(self.peers.addresses.iter().cloned());
-            format!("{} {} {} from {}", self.action.as_deref().unwrap_or("allow"), self.protocol, self.ports.as_deref().unwrap_or("0"), peers.format(", "))
-        })
-    }
-}
-
-#[serde_as]
 #[derive(Deserialize)]
 struct Native {
     id: String,
     name: String,
     status: String,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    droplet_ids: BTreeSet<u64>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    tags: BTreeSet<String>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    inbound_rules: Vec<Rule>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    outbound_rules: Vec<Rule>,
+    pending_changes: Option<Vec<Value>>,
+    droplet_ids: Option<BTreeSet<u64>>,
+    tags: Option<BTreeSet<String>>,
+    inbound_rules: Option<Vec<Rule>>,
+    outbound_rules: Option<Vec<Value>>,
 }
 
 impl Native {
     fn owner(&self) -> Option<Uuid> { named_owner(&self.name)?.request() }
 
-    fn inbound(&self) -> BTreeSet<IngressRule> { self.inbound_rules.iter().filter_map(|rule| rule.read().ok()).flatten().collect() }
+    fn rules(&self) -> impl Iterator<Item = &Rule> { self.inbound_rules.iter().flatten() }
 
-    fn rules(&self) -> impl Iterator<Item = (Option<Uuid>, Result<IngressRule, String>)> {
-        let (owner, private) = (self.owner(), every(&PRIVATE));
-        let decoded = self.inbound_rules.iter().flat_map(|rule| rule.read().map_or_else(|text| vec![Err(text)], |rules| rules.into_iter().map(Ok).collect()));
-        decoded.filter(move |rule| owner.is_none() || rule.as_ref().map_or(true, |rule| !private.contains(rule))).map(move |rule| (owner, rule))
-    }
-
-    fn stands(&self, tag: &str) -> bool {
-        let sent = self.outbound_rules.iter().map(Rule::read).flatten_ok().collect::<Result<BTreeSet<_>, _>>();
-        let sends_everywhere = sent.is_ok_and(|sent| sent == every(&EVERYWHERE));
-        self.status != "failed" && sends_everywhere && self.inbound().is_superset(&every(&PRIVATE)) && self.tags.contains(tag)
+    fn guards(&self, droplet: &Droplet) -> bool {
+        self.droplet_ids.as_ref().is_some_and(|ids| ids.contains(&droplet.id)) || droplet.tags.iter().flatten().any(|tag| is_tagged(self.tags.as_ref(), tag))
     }
 }
 
-#[serde_as]
+#[derive(Serialize, Deserialize, derive_more::Display)]
+#[display("{} {protocol} {} from {}", action.as_deref().unwrap_or("allow"), ports.as_deref().unwrap_or("0"), sources.iter().map(|(kind, named)| format!("{kind} {named}")).join(", "))]
+struct Rule {
+    action: Option<String>,
+    protocol: String,
+    ports: Option<String>,
+    #[serde(default)]
+    sources: Map<String, Value>,
+}
+
+impl Rule {
+    fn denies(&self) -> bool { self.action.as_deref().is_some_and(|action| action != "allow") }
+
+    fn admitted(&self) -> Option<Vec<IngressRule>> {
+        let is_ranged = self.sources.iter().all(|(kind, named)| kind == "addresses" || named.as_array().is_none_or(Vec::is_empty));
+        let sources = self.sources.get("addresses").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        IngressRule::read(&self.protocol, self.ports.as_deref(), sources).filter(|_| is_ranged && !self.denies())
+    }
+}
+
 #[derive(Deserialize)]
 struct Droplet {
     id: u64,
     vpc_uuid: Option<String>,
-    #[serde(default)]
-    #[serde_as(as = "DefaultOnNull")]
-    tags: BTreeSet<String>,
-}
-
-struct Perimeter {
-    own: Option<Native>,
-    others: Vec<Native>,
-    exposed: Vec<String>,
+    tags: Option<BTreeSet<String>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Supplier<Firewall> for Team {
-    fn list(&self) -> Discovery<'_, Firewall> { super::vpcs(self).and_then(async |network| firewall(self, &network, None).await).boxed() }
+    fn list(&self) -> Discovery<'_, Firewall> {
+        let read = async move {
+            let (networks, held) = join(Supplier::<Network>::list(self).try_collect::<Vec<_>>(), natives(self)).await;
+            let (networks, (firewalls, droplets)) = (networks?, held?);
+            let found = networks.into_iter().map(|network| {
+                let found = observe(&network.identity.id, &firewalls, &droplets, None);
+                found.map(|found| Observation { location: network.location, ..found })
+            });
+            Ok::<_, ProviderError>(stream::iter(found.collect_vec()))
+        };
+        stream::once(read).try_flatten().boxed()
+    }
 
-    async fn recover(&self, wanted: &resources::Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> { firewall(self, wanted.network, Some(owner)).await.map(Some) }
+    async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
+        let (firewalls, droplets) = natives(self).await?;
+        observe(wanted.network, &firewalls, &droplets, Some((owner, &wanted.ingress))).map(Some)
+    }
+
+    fn replay(&self) -> Replay { Replay::Mark }
+
+    async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let tag = network_tag(wanted.network);
+        let everything = INTERNET.map(|source| IngressRule { protocol: Protocol::Any, source }).into();
+        let body = json!({ "name": named(owner), "tags": [&tag], "inbound_rules": rules(&wanted.ingress, "sources"), "outbound_rules": rules(&everything, "destinations") });
+        self.client.tag(&tag, "droplet", []).await?;
+        self.client.submit(Method::POST, [PATH], Some(&body)).await.map(|()| Submission::new(wanted.network, None))
+    }
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &resources::Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (network, held) = (found.identity.id.as_str(), &found.observed);
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?;
-        let Perimeter { own, exposed, .. } = perimeter(self, network, Some(owner)).await?;
-        let own = match own {
-            Some(own) if held.covers(&wanted.subnets) => own,
-            own => {
-                let tag = network_tag(network);
-                self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await?;
-                let inbound = rules(&(&own.as_ref().map_or_default(Native::inbound) | &every(&PRIVATE)), "sources");
-                let body = json!({ "name": named(owner), "tags": [&tag], "inbound_rules": inbound, "outbound_rules": rules(&every(&EVERYWHERE), "destinations") });
-                match own {
-                    Some(own) if own.stands(&tag) => Ok(()),
-                    Some(own) => self.client.submit(Method::PUT, [PATH, &own.id], Some(&body)).await,
-                    None => self.client.submit(Method::POST, [PATH], Some(&body)).await,
-                }?;
-                return Ok(None);
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (tag, held) = (network_tag(wanted.network), &found.observed);
+        let (opened, closed) = (held.opens(wanted), held.closes(wanted));
+        let firewalls = self.client.list::<Native>([PATH], []).await?;
+        match owned(wanted.network, &firewalls, found.owning_request())? {
+            Some(own) if is_tagged(own.tags.as_ref(), &tag) && opened.is_empty() && closed.is_empty() => {
+                let droplets = droplets(self).await?;
+                let exposed = inside(wanted.network, &droplets).filter(|droplet| !is_tagged(droplet.tags.as_ref(), &tag)).map(|droplet| droplet.id.to_string()).collect_vec();
+                self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await
             }
-        };
-        let opened = wanted.open.iter().filter(|rule| !held.admits(rule)).copied().collect::<BTreeSet<_>>();
-        opened.iter().all(|rule| rule.protocol != Protocol::Any).ok_or_else(|| PROVIDER.refuse(network, Refusal::Unsupported("a firewall rule names one protocol")))?;
-        for (method, changed) in [(Method::POST, opened), (Method::DELETE, &wanted.close & &held.ingress)].into_iter().filter(|(_, changed)| !changed.is_empty()) {
-            self.client.submit(method, [PATH, &own.id, "rules"], Some(&json!({ "inbound_rules": rules(&changed, "sources") }))).await?;
+            Some(own) => {
+                let admitted = &(&held.ingress - &closed) | &wanted.ingress;
+                let unread = own.rules().filter(|rule| rule.admitted().is_none()).map(|rule| json!(rule));
+                let body = json!({
+                    "name": own.name,
+                    "droplet_ids": own.droplet_ids,
+                    "tags": own.tags.iter().flatten().chain([&tag]).collect::<BTreeSet<_>>(),
+                    "inbound_rules": rules(&admitted, "sources").into_iter().chain(unread).collect_vec(),
+                    "outbound_rules": own.outbound_rules,
+                });
+                self.client.submit(Method::PUT, [PATH, &own.id], Some(&stated(body))).await
+            }
+            None => Ok(()),
         }
-        Ok(None)
+        .map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match perimeter(self, &found.identity.id, found.owning_request()).await?.own {
-            Some(own) => self.client.delete([PATH, &own.id]).await.map(|()| None),
-            None => Ok(None),
-        }
+        let network = found.identity.id.as_str();
+        let (firewalls, droplets) = natives(self).await?;
+        let Some(own) = owned(network, &firewalls, found.owning_request())? else { return Ok(None) };
+        let guarded = inside(network, &droplets).filter(|droplet| own.guards(droplet));
+        let bared = guarded.filter(|droplet| firewalls.iter().all(|firewall| firewall.id == own.id || !firewall.guards(droplet))).map(|droplet| droplet.id).collect_vec();
+        bared.is_empty().ok_or_else(|| PROVIDER.refuse(format_args!("Droplets {}", bared.iter().format(", ")), Refusal::State("no other firewall stands in front of them")))?;
+        self.client.delete([PATH, &own.id]).await.map(|()| None)
     }
 }
 
-async fn firewall(account: &Team, network: &str, asked: Option<Uuid>) -> Result<Observation<Firewall>, ProviderError> {
-    let (held, subnets) = join(perimeter(account, network, asked), super::subnets(account, network.to_owned()).try_collect::<Vec<_>>()).await;
-    let (Perimeter { own, others, exposed }, subnets) = (held?, subnets?);
-    let owner = asked.or_else(|| own.as_ref()?.owner());
-    let covered = own.as_ref().filter(|own| exposed.is_empty() && own.stands(&network_tag(network)));
-    let covered = covered.map(|_| subnets.into_iter().flat_map(|subnet| subnet.observed.prefixes).collect());
-    let is_settled = own.as_ref().is_none_or(|own| own.status != "waiting");
-    let rules = own.iter().chain(&others).flat_map(Native::rules);
-    Ok(Observation::new(network, network, owner.map(Owner::Request), is_settled, Firewall::new(owner, covered, rules)))
+// --- [OBSERVATIONS]
+
+async fn natives(team: &Team) -> Result<(Vec<Native>, Vec<Droplet>), ProviderError> {
+    let (firewalls, droplets) = join(team.client.list([PATH], []), droplets(team)).await;
+    Ok((firewalls?, droplets?))
 }
 
-async fn perimeter(account: &Team, network: &str, asked: Option<Uuid>) -> Result<Perimeter, ProviderError> {
-    let (tag, listed) = (network_tag(network), account.client.list::<Droplet>(["droplets"], []));
-    let (listed, droplets) = join(account.client.list::<Native>([PATH], []), listed).await;
-    let droplets = droplets?.into_iter().filter(|droplet| droplet.vpc_uuid.as_deref() == Some(network)).collect_vec();
-    let applies = |firewall: &Native| {
-        let covers = |droplet: &Droplet| firewall.droplet_ids.contains(&droplet.id) || !firewall.tags.is_disjoint(&droplet.tags);
-        firewall.tags.contains(&tag) || droplets.iter().any(covers)
+async fn droplets(team: &Team) -> Result<Vec<Droplet>, ProviderError> {
+    let listed = |kind| team.client.list::<Droplet>(["droplets"], [("type", kind)]);
+    let (plain, gpus) = join(listed("droplets"), listed("gpus")).await;
+    Ok(plain?.into_iter().chain(gpus?).collect())
+}
+
+fn inside<'droplet>(network: &str, droplets: &'droplet [Droplet]) -> impl Iterator<Item = &'droplet Droplet> { droplets.iter().filter(move |droplet| droplet.vpc_uuid.as_deref() == Some(network)) }
+
+fn is_tagged(tags: Option<&BTreeSet<String>>, tag: &str) -> bool { tags.is_some_and(|tags| tags.contains(tag)) }
+
+fn owned<'native>(network: &str, firewalls: &'native [Native], owner: Option<Uuid>) -> Result<Option<&'native Native>, ProviderError> {
+    PROVIDER.unique(format_args!("the firewall of {network}"), firewalls.iter().filter(|firewall| owner.is_some() && firewall.owner() == owner))
+}
+
+fn observe(network: &str, firewalls: &[Native], droplets: &[Droplet], asked: Option<(Uuid, &BTreeSet<IngressRule>)>) -> Result<Observation<Firewall>, ProviderError> {
+    let tag = network_tag(network);
+    let droplets = inside(network, droplets).collect_vec();
+    let reaches_all = |firewall: &Native| is_tagged(firewall.tags.as_ref(), &tag);
+    let own = match asked {
+        Some((owner, _)) => owned(network, firewalls, Some(owner))?,
+        None => firewalls.iter().find(|firewall| reaches_all(firewall) && firewall.owner().is_some()),
     };
-    let is_own = |firewall: &Native| asked.map_or_else(|| firewall.tags.contains(&tag) && firewall.owner().is_some(), |owner| firewall.owner() == Some(owner));
-    let (own, others): (Vec<_>, Vec<_>) = listed?.into_iter().partition(is_own);
-    let exposed = droplets.iter().filter(|droplet| !droplet.tags.contains(&tag)).map(|droplet| droplet.id.to_string()).collect();
-    Ok(Perimeter { own: PROVIDER.unique(network, own)?, others: others.into_iter().filter(applies).collect(), exposed })
+    let others = firewalls.iter().filter(|firewall| own.is_none_or(|own| own.id != firewall.id));
+    let others = others.filter(|firewall| reaches_all(firewall) || droplets.iter().any(|droplet| firewall.guards(droplet))).collect_vec();
+    let is_cut = others.iter().copied().chain(own).flat_map(Native::rules).any(Rule::denies);
+    let (kept, unread): (Vec<_>, Vec<_>) = own.into_iter().flat_map(Native::rules).map(|rule| rule.admitted().ok_or_else(|| rule.to_string())).partition_result();
+    let foreign = others.iter().flat_map(|firewall| firewall.rules().map(move |rule| (*firewall, rule)));
+    let foreign = foreign.map(|(firewall, rule)| rule.admitted().filter(|_| !is_cut && reaches_all(firewall)).ok_or_else(|| format!("{}: {rule}", firewall.name)));
+    let (open, partial): (Vec<_>, Vec<_>) = foreign.partition_result();
+    let is_covered = own.is_some_and(reaches_all) && droplets.iter().all(|droplet| is_tagged(droplet.tags.as_ref(), &tag));
+    let firewall = Firewall {
+        subnets: (!is_covered).then(BTreeSet::new),
+        ingress: gathered(kept, asked.map(|(_, wanted)| wanted)),
+        unmanaged: gathered(open, None),
+        undecoded: unread.into_iter().chain(partial).collect(),
+    };
+    let failure = own.filter(|own| own.status == "failed").map(|own| format!("{} {}", own.status, own.pending_changes.iter().flatten().format(", ")));
+    let is_applied = own.is_none_or(|own| own.status != "waiting");
+    Ok(Observation { failure, ..Observation::new(network, network, own.and_then(Native::owner).map(Owner::Request), is_applied, firewall) })
 }
 
-fn every(peers: &[IpNet]) -> BTreeSet<IngressRule> {
-    iproduct!([Protocol::Tcp, Protocol::Udp, Protocol::Icmp], peers).map(|(protocol, source)| IngressRule { protocol, ports: Ports::ALL, source: *source }).collect()
+// --- [RULES]
+
+fn native(protocol: Protocol) -> Vec<(&'static str, Ports)> {
+    match protocol {
+        Protocol::Tcp(ports) => vec![("tcp", ports)],
+        Protocol::Udp(ports) => vec![("udp", ports)],
+        Protocol::Icmp => vec![("icmp", Ports::ALL)],
+        Protocol::Any => ["tcp", "udp", "icmp"].map(|name| (name, Ports::ALL)).into(),
+    }
 }
 
 fn rules(allowed: &BTreeSet<IngressRule>, peers: &str) -> Vec<Value> {
-    let by_port = allowed.iter().map(|rule| ((rule.protocol, rule.ports), rule.source)).into_group_map();
-    let rule = |((protocol, ports), sources): ((Protocol, Ports), Vec<IpNet>)| {
-        let ports = if ports == Ports::ALL { "0".to_owned() } else { format!("{}-{}", ports.first, ports.last) };
-        json!({ "protocol": protocol, "ports": ports, peers: { "addresses": sources } })
+    let natives = allowed.iter().flat_map(|rule| native(rule.protocol).into_iter().map(|kind| (kind, rule.source))).collect::<BTreeSet<_>>();
+    let grouped = natives.into_iter().chunk_by(|(kind, _)| *kind);
+    let described = grouped.into_iter().map(|((protocol, ports), held)| {
+        let ports = if ports == Ports::ALL { "0".to_owned() } else { ports.to_string() };
+        json!({ "protocol": protocol, "ports": ports, peers: { "addresses": held.map(|(_, source)| source).collect_vec() } })
+    });
+    described.collect()
+}
+
+fn gathered(read: Vec<Vec<IngressRule>>, wanted: Option<&BTreeSet<IngressRule>>) -> BTreeSet<IngressRule> {
+    let held = read.into_iter().flatten().collect();
+    let (stated, rest) = whole(&held, wanted.into_iter().flatten().copied());
+    let (joined, rest) = whole(&rest, rest.iter().map(|rule| IngressRule { protocol: Protocol::Any, ..*rule }));
+    [stated, joined, rest].into_iter().flatten().collect()
+}
+
+fn whole(held: &BTreeSet<IngressRule>, candidates: impl Iterator<Item = IngressRule>) -> (BTreeSet<IngressRule>, BTreeSet<IngressRule>) {
+    let parts = |rule: IngressRule| {
+        let protocols = native(rule.protocol).into_iter().filter_map(|(name, ports)| Protocol::read(name, ports)).flatten();
+        protocols.map(move |protocol| IngressRule { protocol, ..rule })
     };
-    by_port.into_iter().sorted().map(rule).collect()
+    let found = candidates.filter(|rule| parts(*rule).all(|part| held.contains(&part))).collect::<BTreeSet<_>>();
+    let rest = held - &found.iter().copied().flat_map(parts).collect::<BTreeSet<_>>();
+    (found, rest)
 }

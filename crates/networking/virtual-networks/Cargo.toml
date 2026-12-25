@@ -21,6 +21,11 @@ test = false
 required-features = ["aws"]
 
 [[test]]
+name = "contents"
+path = "../../../tests/crates/networking/virtual-networks/contents.rs"
+required-features = ["azure", "digitalocean", "google"]
+
+[[test]]
 name = "suppliers"
 path = "../../../tests/crates/networking/virtual-networks/suppliers.rs"
 required-features = ["azure", "digitalocean", "google"]
@@ -42,17 +47,20 @@ derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "
 futures = { workspace = true, features = ["async-await", "std"] }
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["std"] }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
 strum.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio-util.workspace = true
 uuid = { workspace = true, features = ["serde", "std", "v4", "v5"] }
 zirbana-accounts.workspace = true
+zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 
 [dev-dependencies]
 zirbana-accounts-tests.workspace = true
+zirbana-faults.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-docker-tests.workspace = true
 
