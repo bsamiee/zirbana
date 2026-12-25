@@ -1,6 +1,6 @@
 # [SHAPE]
 
-Teams write one definition, `backend.ts` or `backend.py`. It lists the apps with what each one needs, and the environments with the machines and services that supply it. From the same declarations the engine generates the code through which an app reads its connections, and the databases its tests start.
+Teams write one definition, `backend.ts` or `backend.py`. It lists the apps with what each one needs, and the environments with the machines and services that supply it.
 
 ## [01]-[DEFINITION]
 
@@ -131,7 +131,7 @@ On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 
 
 ## [03]-[APP_ACCESS]
 
-`zirbana generate` writes a file into each app with a reader for each resource and setting, and `up` and `exec` do so before they start the app. Importing it opens no connection and reads no variable. [Definition](design/definition.md) lists the file of each language.
+`zirbana generate` writes a file into each app with a reader for each resource and setting. [Definition](design/definition.md#06-app_access) lists the file of each language.
 
 ```ts
 import postgres from 'postgres';
@@ -157,11 +157,10 @@ Node and Python apps can keep SQL in files. `queries: './queries'` turns each `<
 
 - Start each Redis key and channel with the generated `prefix`. The login cannot use any other
 - Pass `forcePathStyle` and `requestChecksumCalculation` of a bucket to the S3 client beside its endpoint and credentials, as suppliers differ
-- Send jobs inside a transaction of the app and receive them in a process, with [`send` and `work`](design/jobs-and-streams.md)
 
 ## [04]-[TESTS]
 
-`fixture` gives a test a real PostgreSQL database with the tables, settings and extensions the app declares. The database is deleted when the scope ends, also after a failed test.
+`fixture` gives a test a real PostgreSQL database with the tables, settings and extensions the app declares. The database is deleted when the scope ends. [Development](design/development.md#05-fixtures) says what it holds and what it cannot test.
 
 ```ts
 import { fixture } from 'zirbana/testing';
@@ -180,7 +179,4 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.R
 ```
 
 - C# takes the resource itself, as in `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md)
-- Fixtures share one server, each with its own database. Ask for a server with `instance: 'own'` to count connections or change logins
-- Pass `postgres({ extensions: ['pg_trgm'] })` in place of a generated fixture for a database without an app
-- Tests run from any folder of a project where `zirbana generate` ran. Elsewhere, pass an `Engine` with its `directory`
 - Only PostgreSQL has fixtures. For the other services, run the tests under `zirbana exec app:shop -- <command>`

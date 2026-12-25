@@ -33,26 +33,19 @@ pub fn display(platform: &Platform) -> impl fmt::Display {
 
 #[must_use]
 pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
-    match (level(one), level(other)) {
-        _ if (one.os(), one.architecture()) != (other.os(), other.architecture()) => None,
-        (Some((base, extended)), Some((other_base, other_extended))) => match (base.cmp(&other_base), extended.cmp(&other_extended)) {
-            (Ordering::Equal, order) | (order, Ordering::Equal) => Some(order),
-            (order, extension) => (order == extension).then_some(order),
-        },
-        _ => (one.variant() == other.variant()).then_some(Ordering::Equal),
+    match ((one.os(), one.architecture()) == (other.os(), other.architecture()), one.variant() == other.variant()) {
+        (false, _) => None,
+        (true, true) => Some(Ordering::Equal),
+        (true, false) => level(one)?.partial_cmp(&level(other)?),
     }
 }
 
-fn level(platform: &Platform) -> Option<(u8, u8)> {
-    let stated = platform.variant().as_deref().unwrap_or_default().trim_start_matches('v');
-    let (major, minor) = stated.split_once('.').unwrap_or((stated, "0"));
-    match (platform.architecture(), major, minor.parse::<u8>().ok()?) {
-        (Arch::Amd64, "", 0) => Some((1, 0)),
-        (Arch::ARM, "", 0) => Some((7, 0)),
-        (Arch::Amd64 | Arch::ARM, version, 0) => Some((version.parse().ok()?, 0)),
-        (Arch::ARM64, "" | "8", revision) => Some((revision, 0)),
-        (Arch::ARM64, "9", revision) => Some((revision.saturating_add(5), revision.saturating_add(1))),
-        _ => None,
+fn level(platform: &Platform) -> Option<u8> {
+    match (platform.architecture(), platform.variant().as_deref().unwrap_or_default()) {
+        (Arch::Amd64, "") => Some(1),
+        (Arch::ARM, "") => Some(7),
+        (Arch::ARM64, "") => Some(8),
+        (_, stated) => stated.trim_start_matches('v').parse().ok(),
     }
 }
 
