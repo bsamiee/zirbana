@@ -133,7 +133,7 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 - `Shared` keeps the server for later leases with the same image and settings, and copies each database from a template. Release drops the copy
 - That server runs until you remove its containers, `<namespace>.<project>.<hash>.postgres` and the same name with `-pgbouncer`
-- `Fixture` releases itself when dropped, in the background. Killed processes leave their database or server behind
+- `Fixture` and a dropped `lease` release themselves in the background. Await `Docker::finished` before the process ends. Killed processes leave their database or server behind
 
 ## [04]-[ADMINISTRATION]
 

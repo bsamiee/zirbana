@@ -2,7 +2,7 @@ use core::convert::identity;
 use core::future::pending;
 use core::num::NonZero;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::ContainerSummaryStateEnum;
 use futures::future::OptionFuture;
@@ -17,7 +17,7 @@ use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::Id;
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::schema::{Installed, QueueWork, RelayWork, RemoteQueue, Schema};
@@ -55,6 +55,12 @@ pub(crate) enum Duty {
 
 impl Duty {
     pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Transfers {
+    pub(crate) draining: BTreeSet<String>,
+    pub(crate) partners: HashMap<String, usize>,
 }
 
 #[derive(Debug)]
@@ -170,13 +176,13 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
     work.queues.get(queue)?.destination.is_none().then_some(home)
 }
 
-pub(crate) async fn draining_receivers<'run>(
+pub(crate) async fn transfers<'run>(
     runtime @ (docker, project): (&Docker, &Project),
     own: impl Iterator<Item = &'run Name>,
     instances: &'run [Instance],
     record: &'run Record,
     bound: NonZero<usize>,
-) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
+) -> Result<Transfers, DeploymentError> {
     let (own, homes) = (own.collect::<BTreeSet<_>>(), &homes(instances));
     let wanted = &grouped::<_, _, BTreeSet<_>>(databases(instances).map(|(database, share)| (database, share.kind.messages().map(|message| message.native_name.as_str()))));
     let is_declared = |holder: &Database, queue: &str| wanted.get(holder).is_some_and(|queues| queues.contains(queue));
@@ -193,8 +199,19 @@ pub(crate) async fn draining_receivers<'run>(
         let absent = declared.filter(|&(database, queue)| known.get(database).is_none_or(|work| !work.queues.contains_key(queue))).map(|(_, queue)| queue);
         changed.chain(absent).map(str::to_owned).collect::<BTreeSet<_>>()
     };
-    if moving.is_empty() {
-        return Ok(BTreeMap::new());
+    let receiving = known.iter().filter(|(_, work)| work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home.clone()).collect::<Vec<_>>();
+    let partners = |observed: &BTreeMap<Database, RelayWork>, unread: &BTreeMap<Database, DeploymentError>| {
+        let stated = wanted.iter().flat_map(|(source, queues)| queues.iter().filter_map(move |queue| Some([source.clone(), homes.get(queue)?.clone()])));
+        let carried = observed.iter().flat_map(|(source, work)| {
+            let sent = work.queues.values().filter(|held| held.retained || !held.retired);
+            sent.filter_map(move |held| Some([source.clone(), home(held.destination.as_ref()?)?]))
+        });
+        let uncertain = unread.keys().flat_map(|source| receiving.iter().map(move |home| [source.clone(), home.clone()]));
+        let pairs = stated.chain(carried).chain(uncertain).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
+        pairs.into_iter().flatten().filter(|database| own.contains(&database.instance)).map(|database| database.name).counts()
+    };
+    if moving.is_empty() && receiving.is_empty() {
+        return Ok(Transfers { partners: partners(&known, &silent), ..Transfers::default() });
     }
 
     let named = instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
@@ -206,6 +223,10 @@ pub(crate) async fn draining_receivers<'run>(
     let (others, unread) = observed(runtime, beside.into_iter().chain(left), bound).await;
     let observed = &known.into_iter().chain(others).collect::<BTreeMap<_, _>>();
     let unread = silent.into_iter().chain(unread).filter(|(_, failure)| !is_gone(failure)).collect::<BTreeMap<_, _>>();
+    let partners = partners(observed, &unread);
+    if moving.is_empty() {
+        return Ok(Transfers { partners, ..Transfers::default() });
+    }
 
     let moved = homes.iter().filter(|(queue, _)| moving.contains(**queue)).map(|(&queue, declared)| {
         let held = observed.get(declared).and_then(|work| work.queues.get(queue));
@@ -213,7 +234,7 @@ pub(crate) async fn draining_receivers<'run>(
     });
     let moved = moved.collect::<Vec<_>>();
     if moved.iter().any(|&(_, declared, is_active)| !is_active && unread.keys().any(|database| database != declared)) {
-        return DeploymentError::all(unread.into_values()).map(|()| BTreeMap::new());
+        return DeploymentError::all(unread.into_values()).map(|()| Transfers::default());
     }
     let is_forgotten = |home: Database| record.instances.get(&home.instance).is_none_or(|held| !held.shares.contains_key(&home.name));
     let remains = |held: &QueueWork| held.retained && (held.publishing || !held.destination.as_ref().and_then(home).is_some_and(is_forgotten));
@@ -230,7 +251,8 @@ pub(crate) async fn draining_receivers<'run>(
             let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.publishing);
             let draining = publishing.filter_map(|(queue, held)| receiver(observed, queue, held.destination.as_ref()?));
             let uncertain = observed.iter().filter(|(_, work)| !unread.is_empty() && work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home);
-            Ok(grouped(draining.chain(uncertain).map(|home| (home.instance.clone(), [home.name.clone()]))))
+            let draining = draining.chain(uncertain).filter(|home| own.contains(&home.instance)).map(|home| home.name.clone()).collect();
+            Ok(Transfers { draining, partners })
         }
         Some((_, first)) => Err(DeploymentError::Unsupported {
             target: first.instance.clone(),
@@ -308,12 +330,7 @@ impl Routes {
 
     pub(crate) async fn start(&self, record: &Record) -> Result<RelayGroup<String>, DeploymentError> { relays(&self.bound(record)?).await }
 
-    pub(crate) fn daemon(
-        &self,
-        machine: &Id<{ Kind::Machine }>,
-        record: &Record,
-        version: &str,
-    ) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>, DeploymentError> {
+    pub(crate) fn daemon(&self, record: &Record, version: &str) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
         let encoded = self.bound(record)?;
         if encoded.is_empty() {
             return Ok(None);
@@ -329,7 +346,7 @@ impl Routes {
             scope: Scope::System,
             env: values,
             keep: Supervision { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, .. },
-            on: machine.clone(),
+            on: (),
             ..
         };
         Ok(Some(daemon))

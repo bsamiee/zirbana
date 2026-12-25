@@ -12,3 +12,5 @@ mod repair;
 mod rollback;
 mod saved;
 mod tasks;
+#[cfg(target_os = "linux")]
+mod takeover;

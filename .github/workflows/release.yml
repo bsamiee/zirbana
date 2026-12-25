@@ -37,9 +37,10 @@ jobs:
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
-            actions: read # finds a run that built this commit
+            actions: read # finds a run that built the engines of this commit
             contents: read
         outputs:
+            publish: ${{ github.ref_type == 'tag' && !inputs.dry-run }}
             version: ${{ steps.plan.outputs.version }}
             tag: ${{ steps.plan.outputs.tag }}
             engines: ${{ steps.plan.outputs.engines }}
@@ -52,14 +53,15 @@ jobs:
               with:
                   persist-credentials: false
             - id: plan
-              name: Resolve the version, the engines and an earlier build of this commit
+              name: Resolve the version, the engines and a run that built them
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |-
-                  yq -p toml -o json ea '[.]' Cargo.toml rust-toolchain.toml | jq -r -L .github 'include "release"; plan' >>"$GITHUB_OUTPUT"
-                  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=release&per_page=100" --jq '
-                    "built=\(first(.artifacts[] | select(.workflow_run.head_sha == env.GITHUB_SHA and (.expired | not)) | .workflow_run.id) // "")"
-                  ' >>"$GITHUB_OUTPUT"
+                  {
+                    yq -p toml -o json '.npm = load("sdks/typescript/zirbana/package.json")' Cargo.toml
+                    gh run list --workflow release.yml --commit "$GITHUB_SHA" --json databaseId --jq '.[].databaseId' |
+                      xargs -I{} gh api "repos/$GITHUB_REPOSITORY/actions/runs/{}/artifacts"
+                  } | jq -rs -L .github 'include "release"; plan' >>"$GITHUB_OUTPUT"
 
     # --- [ENGINE]
 
@@ -89,32 +91,38 @@ jobs:
                   MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
               run: |-
                   ! type -P dev-setup >/dev/null || dev-setup
-                  cp LICENSE sdks/python/zirbana
                   SOURCE_DATE_EPOCH="$(git show -s --format=%ct)" uv build --wheel sdks/python/zirbana --out-dir wheels
             - name: Upload engine wheel
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
-                  name: wheel-${{ matrix.platform }}
+                  name: ${{ matrix.platform }}
                   path: wheels
                   compression-level: 0
-                  retention-days: 1
                   if-no-files-found: error
                   overwrite: true
 
-    # --- [PACK]
+    # --- [RELEASE]
 
-    pack:
-        name: Package the release
+    release:
+        name: Release
         needs: [plan, engine]
+        if: ${{ !failure() && !cancelled() }}
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 30
+        environment:
+            name: ${{ case(needs.plan.outputs.publish == 'true', 'release', '') }}
+            deployment: false
         permissions:
-            contents: read
+            actions: read # downloads the engines an earlier run built
+            contents: write # publishes the GitHub release
+            id-token: write # trusted publishing
         defaults:
             run:
-                shell: nix develop --no-update-lock-file .#pack --command bash --noprofile --norc -eo pipefail {0}
+                shell: nix develop --no-update-lock-file .#release --command bash --noprofile --norc -eo pipefail {0}
         env:
+            PNPM_CONFIG_TAG: ${{ needs.plan.outputs.tag }}
+            UV_PUBLISH_CHECK_URL: https://pypi.org/simple
             VERSION: ${{ needs.plan.outputs.version }}
         steps:
             - *checkout
@@ -124,111 +132,59 @@ jobs:
                     uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
                     with:
-                        pattern: wheel-*
                         path: wheels
+                        run-id: ${{ needs.plan.outputs.built || github.run_id }}
+                        github-token: ${{ github.token }}
             - name: Stage engines from their wheels
               run: |-
-                  source=sdks/typescript/zirbana launcher="$RUNNER_TEMP/npm-launcher"
-                  mkdir -p engines "$launcher"
-                  for folder in wheels/*; do
-                    platform="${folder#wheels/wheel-}" package="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
-                    mkdir -p "$package"
-                    unzip -jq "$folder"/*.whl '*.data/scripts/zirbana' -d "$package"
+                  mkdir engines
+                  for package in sdks/typescript/cli-*; do
+                    platform="${package#*/cli-}" native="$RUNNER_TEMP/runtimes/${platform/darwin/osx}/native"
+                    unzip -jq "wheels/$platform"/*.whl '*.data/scripts/zirbana' -d "$package"
+                    mkdir -p "$native"
+                    ln "$package/zirbana" "$native"
                     ln "$package/zirbana" "engines/zirbana-$platform"
-                    jq -L .github --arg version "$VERSION" --arg platform "$platform" 'include "release"; platform_manifest($version; $platform)' \
-                      "$source/package.json" >"$package/package.json"
-                    cp LICENSE "$source/README.md" "$package"
                   done
-                  jq -L .github --arg version "$VERSION" 'include "release"; launcher_manifest($version; inputs)' \
-                    "$source/package.json" "$RUNNER_TEMP"/runtimes/*/native/package.json >"$launcher/package.json"
-                  cp LICENSE "$source/README.md" "$launcher"
                   (cd engines && sha256sum -- * >SHA256SUMS)
             - parallel:
-                  - name: Build the TypeScript package and pack npm tarballs
+                  - name: Pack npm packages
                     run: |-
-                        launcher="$RUNNER_TEMP/npm-launcher"
-                        mkdir -p npm/platforms npm/main
-                        npm pack "$RUNNER_TEMP"/runtimes/*/native/ --pack-destination npm/platforms
-                        pnpm --filter zirbana install --frozen-lockfile
-                        pnpm --filter zirbana exec tsc --noEmit false --outDir "$launcher/dist"
-                        chmod +x "$launcher/dist/launcher.js"
-                        npm pack "$launcher" --pack-destination npm/main
+                        pnpm install
+                        pnpm --recursive publish --new-version "$VERSION" --dry-run
                   - name: Pack NuGet packages
                     run: |-
                         export SOURCE_DATE_EPOCH="$(git show -s --format=%ct)"
-                        for project in Zirbana Zirbana.Engine; do
-                          dotnet pack "sdks/dotnet/$project" --configuration Release "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget
+                        for project in sdks/dotnet/*/; do
+                          dotnet pack "$project" "-p:Version=$VERSION" "-p:EngineRuntimes=$RUNNER_TEMP/runtimes" --output nuget
                         done
-            - name: Upload the release
-              uses: actions/upload-artifact@v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: release
-                  path: |-
-                      engines
-                      npm
-                      nuget
-                      wheels
-                  compression-level: 0
-                  if-no-files-found: error
-                  overwrite: true
-
-    # --- [PUBLISH]
-
-    publish:
-        name: Publish
-        needs: [plan, pack]
-        if: ${{ github.ref_type == 'tag' && !inputs.dry-run && !failure() && !cancelled() }}
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
-        timeout-minutes: 30
-        environment:
-            name: release
-            deployment: false
-        permissions:
-            actions: read # downloads the release an earlier run built
-            contents: write # publishes the GitHub release
-            id-token: write # trusted publishing
-        defaults:
-            run:
-                shell: nix develop --no-update-lock-file .#publish --command bash --noprofile --norc -eo pipefail {0}
-        env:
-            TAG: ${{ needs.plan.outputs.tag }}
-        steps:
-            - *checkout
-            - parallel:
-                  - *nix
-                  - name: Download the release
-                    uses: actions/download-artifact@v8.0.2
+                  - name: Compare wheels with PyPI
                     timeout-minutes: *net
-                    with:
-                        name: release
-                        path: release
-                        run-id: ${{ needs.plan.outputs.built || github.run_id }}
-                        github-token: ${{ github.token }}
+                    run: uv publish --dry-run 'wheels/*/*.whl'
             - id: login
               name: Exchange OIDC token for NuGet API key
+              if: &publish ${{ needs.plan.outputs.publish == 'true' }}
               uses: NuGet/login@v1.2.0
               timeout-minutes: *net
               with:
                   user: ${{ github.repository_owner }}
             - parallel:
                   - name: Publish npm packages
+                    if: *publish
                     timeout-minutes: *net
-                    run: |-
-                        for tgz in release/npm/platforms/*.tgz release/npm/main/*.tgz; do
-                          npm publish "$tgz" --access public --tag "$TAG" \
-                            || npm view "$(tar -xOzf "$tgz" package/package.json | jq -r '"\(.name)@\(.version)"')" version
-                        done
+                    run: pnpm --recursive publish --new-version "$VERSION"
                   - name: Push NuGet packages
+                    if: *publish
                     timeout-minutes: *net
                     env:
                         NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-                    run: dotnet nuget push release/nuget/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+                    run: dotnet nuget push nuget/*.nupkg --source https://api.nuget.org/v3/index.json --skip-duplicate
                   - name: Publish wheels
+                    if: *publish
                     timeout-minutes: *net
-                    run: uv publish --trusted-publishing always --check-url https://pypi.org/simple 'release/wheels/*/*.whl'
+                    run: uv publish --trusted-publishing always 'wheels/*/*.whl'
             - name: Publish the GitHub release
+              if: *publish
               timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: gh release create "$GITHUB_REF_NAME" release/engines/* --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"
+              run: gh release create "$GITHUB_REF_NAME" engines/* --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"

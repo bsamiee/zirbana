@@ -144,7 +144,8 @@ impl ServiceManager {
         }
     }
 
-    pub(crate) fn owned_paths(&self, id: &ServiceId) -> BTreeMap<PathBuf, FileKind> {
+    #[must_use]
+    pub fn owned_paths(&self, id: &ServiceId) -> BTreeMap<PathBuf, FileKind> {
         let (unit, programs) = (self.unit_path(id, Start::Login), (self.uploads(id), FileKind::Programs));
         match self.manager {
             Manager::Launchd => [programs, (unit, FileKind::Plist), (self.unit_path(id, Start::Manual), FileKind::Plist), (self.state_path(id, "logs"), FileKind::Logs)].into(),
