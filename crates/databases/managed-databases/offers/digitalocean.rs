@@ -64,7 +64,7 @@ impl Catalog for Team {
             let class = if size.starts_with("db-") { "Shared" } else { "Dedicated" };
             let shape = [("cpu_type", class), ("vcpu", count("vcpu")), ("memory_gb", count("gb"))];
             let (nodal, unpriced) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
-            let storage = listing.products.iter().flat_map(|product| &product.prices).filter(|price| price.measure == Measure::Gibibyte).cloned();
+            let storage = listing.products.iter().flat_map(|product| product.rates.iter().flatten()).filter(|price| price.measure == Measure::Gibibyte).cloned();
             let prices = nodal.into_iter().chain(storage).unique_by(|price| (price.amount, price.unit_rate())).collect::<Vec<_>>();
             let rates = prices.iter().filter(|price| price.measure == Measure::Item).filter_map(Price::unit_rate).count();
             let ambiguous = (rates > 1).then(|| format!("The catalog names no size, and {rates} rates fit the vCPUs, memory and CPU class of {size}"));

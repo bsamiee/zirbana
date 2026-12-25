@@ -182,7 +182,7 @@ fn attached(reference: Option<&Reference>) -> Option<String> { reference?.id.as_
 async fn edit(account: &Subscription, kind: ResourceType, id: &str, field: &str, value: Value, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     let url = account.url(kind, id)?;
     let send = async || {
-        let mut native = account.client.get::<Value>(url.clone()).await?;
+        let mut native = account.client.get::<Value>(&url).await?;
         let etag = native.get("etag").and_then(Value::as_str).map(str::to_owned).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         let properties = native.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         if value.is_null() {

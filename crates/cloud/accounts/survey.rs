@@ -9,7 +9,7 @@ use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::resource::{Identity, Lookup, Observation, Owner, Recorded, is_same};
+use crate::resource::{Lookup, Observation, Owner, Recorded, is_same};
 use crate::supplier::{Resource, Standing, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -18,10 +18,6 @@ use crate::supplier::{Resource, Standing, Supplier};
 pub struct Records {
     pub objects: Vec<Recorded>,
     pub requests: BTreeSet<Uuid>,
-}
-
-impl Records {
-    fn has_requested(&self, request: Uuid) -> bool { self.requests.contains(&request) || self.objects.iter().any(|held| held.owner == Some(request)) }
 }
 
 #[derive(Debug, Clone)]
@@ -65,12 +61,6 @@ pub struct Surveyed<T> {
     pub declared: Vec<(&'static str, Standing)>,
 }
 
-impl<T> Surveyed<T> {
-    pub fn conflicts(&self) -> impl Iterator<Item = (&'static str, Refusal)> {
-        self.declared.iter().filter_map(|(field, standing)| if let Standing::Refused(refusal) = standing { Some((*field, *refusal)) } else { None })
-    }
-}
-
 impl<T> fmt::Display for Surveyed<T> {
     fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Observation { identity, name, location, .. } = &self.found;
@@ -111,8 +101,9 @@ impl<T> Survey<T> {
 impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn holder(&self, found: &Observation<T>, records: &Records) -> Holder {
+        let is_own = |request| records.requests.contains(&request) || records.objects.iter().any(|held| held.owner == Some(request));
         match &found.owner {
-            Some(Owner::Request(request)) if records.has_requested(*request) => Holder::Project,
+            Some(Owner::Request(request)) if is_own(*request) => Holder::Project,
             Some(Owner::Request(request)) => Holder::Another(*request),
             Some(Owner::Other(mark)) => Holder::Other(mark.clone()),
             None if self.marks() => Holder::Nobody,
@@ -126,18 +117,16 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let (mut listed, unlisted): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
         let stated = declared.iter().map(|wanted| {
             let sole = listed.iter().positions(|held| is_same(self.provider(), &held.identity.id, wanted.id)).exactly_one().ok();
-            let held = sole.and_then(|at| listed.try_remove(at));
-            (wanted, held.map(|held| Observation { identity: Identity { id: wanted.id.to_owned(), ..held.identity }, ..held }))
+            (wanted, sole.and_then(|at| listed.try_remove(at)))
         });
-        let stated = stated.collect::<Vec<_>>();
-        let answered = join_all(stated.into_iter().map(async |(wanted, held)| match held {
+        let answered = join_all(stated.map(async |(wanted, held)| match held {
             Some(found) => Ok((wanted, Some(found))),
             None => self.read(Lookup::Id(wanted.id)).await.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)),
         }));
         let (answered, unread): (Vec<_>, Vec<_>) = answered.await.into_iter().partition_result();
         let (named, absent): (Vec<_>, Vec<_>) = answered.into_iter().partition_map(|(wanted, found)| found.map_or_else(|| Either::Right(wanted.id.to_owned()), |found| Either::Left((wanted, found))));
-        let others = listed.into_iter().filter(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity))).collect::<Vec<_>>();
-        let others = others.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
+        listed.retain(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity)));
+        let others = listed.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
         let named = named.into_iter().map(|(wanted, found)| {
             let holder = self.holder(&found, records);
             let changes = wanted.changes.iter().map(|change| ((*change).into(), T::compare(&found, change, self.provider())));

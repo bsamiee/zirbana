@@ -8,7 +8,7 @@ use futures::TryStreamExt;
 use futures::future::join;
 use itertools::Itertools;
 use serde::Deserialize;
-use zirbana_accounts::azure::{ResourceType, Subscription, resource_url};
+use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::http::gather;
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
@@ -114,7 +114,7 @@ impl Catalog for Subscription {
 fn available<T>(listed: &[Capability<T>]) -> impl Iterator<Item = &Capability<T>> { listed.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
 
 pub(crate) fn regional_capabilities(subscription: &Subscription) -> Result<Url, ProviderError> {
-    resource_url(&subscription.id, &["providers", SERVERS.namespace, "locations", subscription.region()?, "capabilities"], SERVERS.version)
+    subscription.resource_url(["providers", SERVERS.namespace, "locations", subscription.region()?, "capabilities"], SERVERS.version)
 }
 
 pub(crate) async fn compute(subscription: &Subscription, capabilities: Url, size: &str) -> Result<(String, Option<&'static str>), ProviderError> {

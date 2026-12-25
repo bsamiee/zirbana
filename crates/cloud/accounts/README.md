@@ -47,7 +47,8 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
 
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
-- `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login. `AZURE_CLIENT_ID` alone names a user-assigned identity
+- `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login
+- `AZURE_CLIENT_ID` alone names a user-assigned identity
 - Set `AZURE_TOKEN_CREDENTIALS` to `prod` on a virtual machine that has a managed identity, or to `dev` to use the login alone
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client` and `hostinger::Client` take an API token
@@ -77,7 +78,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version
 - `survey` tells your project from another one, someone else and nobody by its `Records`, the objects it recorded and the requests it sent
-- `Resource::MANAGED` names the observed fields a change can write. `Surveyed::conflicts` lists the declared fields that are refused
+- `Resource::MANAGED` names the observed fields a change can write. `Surveyed::declared` pairs each declared field with what the declaration meets
 - `Survey::absent` lists declared IDs the account does not hold. `Survey::failures` lists failed reads beside the resources that were read
 - `Supplier::list` is the one method a resource needs. Creation, marks, changes and removal are refused until a provider supplies them
 - Implement `Kind<Account>` for a type to supply it from every account of a provider. It states the calls and fields that differ
@@ -92,7 +93,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 ## [04]-[OUTCOMES]
 
 - `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
-- An answer of 4xx, a conflict included, or lacks capacity. Without a connection or a credential nothing was sent
+- Refusals are a 4xx answer, a conflict included, and a lack of capacity. Without a connection or a credential nothing was sent
 - After a 408, any other 5xx or a lost answer the outcome is open
 - `present` turns the answer that a resource does not exist into `None`, for reads and for a deletion that somebody else finished
 - `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own

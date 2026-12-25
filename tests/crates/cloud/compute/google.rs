@@ -23,7 +23,7 @@ use zirbana_accounts::google::{Client, Credential};
 use zirbana_compute::machines::Size;
 use zirbana_compute::offers::{Availability, Catalog, Location, LocationKind, Offer};
 use zirbana_costs::prices::google::{covers, price, skus};
-use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
+use zirbana_costs::prices::{Charge, Period, Price};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -183,8 +183,8 @@ async fn quote_in_both_orders(shape: Shape, meters: impl IntoIterator<Item = Met
 
 #[track_caller]
 fn assert_hourly(offer: &Offer, want: Decimal) {
-    let quoted = offer.prices.iter().map(|Price { scope, currency, amount, charge, period, count, first_amount, .. }| (*amount, currency.as_str(), *charge, *period, *count, *scope, *first_amount));
-    assert_eq!(quoted.collect::<Vec<_>>(), [(want, "USD", Charge::Usage, Period::Hour, 1, PriceScope::Public, None)], "{offer:?}");
+    let quoted = offer.prices.iter().map(|Price { currency, amount, charge, period, count, first_amount, .. }| (*amount, currency.as_str(), *charge, *period, *count, *first_amount));
+    assert_eq!(quoted.collect::<Vec<_>>(), [(want, "USD", Charge::Usage, Period::Hour, 1, None)], "{offer:?}");
     assert_eq!(offer.price_warnings, Vec::<String>::new(), "{offer:?}");
 }
 

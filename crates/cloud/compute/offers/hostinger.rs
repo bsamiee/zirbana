@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::hostinger::{Client, cents};
 use zirbana_accounts::{ProviderError, Scope};
-use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
+use zirbana_costs::prices::{Charge, Period, Price};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
@@ -57,7 +57,6 @@ impl PlanPrice {
         let period = self.period_unit?;
         Some(Price {
             product: self.id?,
-            scope: PriceScope::Account,
             currency: self.currency?,
             amount: self.price?,
             charge: Charge::Prepaid,

@@ -43,7 +43,7 @@ impl Catalog for Account {
         let selected_type = zones.as_ref().ok().and_then(|zones| zones.iter().find(|zone| is_named(zone, selected))?.zone_type());
         let listing = match (selected, selected_type) {
             (None, _) | (_, Some("availability-zone")) => machine_prices(self, size).await,
-            (Some(zone), _) => PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone")).into(),
+            (Some(zone), _) => Listing { products: Vec::new(), failure: Some(PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone"))) },
         };
         let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let offers = types.iter().filter_map(|spec| {

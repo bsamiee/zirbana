@@ -85,16 +85,8 @@ impl ProviderError {
 
     #[must_use]
     pub fn mutation(self) -> Self {
-        let is_rejected = match &self {
-            Self::Unconfirmed(_) | Self::Unissued(_) | Self::Client(_) | Self::Refused { .. } => true,
-            Self::Exchange { source, .. } if Answer::of(source).is_unsent => true,
-            Self::Sdk { source, .. } if Answer::of(source.as_ref()).is_unsent => true,
-            _ => self.status().is_some_and(|status| match status.as_u16() {
-                408 | 499 => false,
-                301 | 307 | 308 | 400..=499 | 501 | 521 | 523 | 525 | 526 => true,
-                _ => false,
-            }),
-        };
+        let is_refused = self.status().is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
+        let is_rejected = is_refused || Answer::of(&self).is_unsent || matches!(self, Self::Unconfirmed(_) | Self::Unissued(_) | Self::Refused { .. });
         if is_rejected { self } else { self.unconfirmed() }
     }
 

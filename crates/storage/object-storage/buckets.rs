@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;

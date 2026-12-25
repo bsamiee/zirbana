@@ -122,7 +122,7 @@ impl Supplier<IpForwarding> for Subscription {
 
     async fn recover(&self, Forwarder { subnet, machine, .. }: &Forwarder<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
         let id = &machine.identity.id;
-        let native = self.client.get(self.url(MACHINES, id)?).await?;
+        let native = self.client.get(&self.url(MACHINES, id)?).await?;
         let found = forwarding(self, native, Some(subnet)).await?.ok_or_else(|| PROVIDER.refuse(id, "it has no network interface in the subnet"))?;
         found.identity.immutable.eq_ignore_ascii_case(&machine.identity.immutable).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
         Ok(Some(found))
@@ -138,7 +138,7 @@ async fn forwarding(account: &Subscription, native: Native<VirtualMachine>, subn
         .ok_or_else(|| ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a virtual machine")))?;
     let interfaces = profile.unwrap_or_default().network_interfaces.into_iter().filter_map(|interface| interface.id);
     let interfaces = join_all(interfaces.map(async |interface| {
-        let held = account.client.get::<Native<NetworkInterface>>(account.url(INTERFACES, &interface)?).await?;
+        let held = account.client.get::<Native<NetworkInterface>>(&account.url(INTERFACES, &interface)?).await?;
         held.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))
     }));
     let interfaces = interfaces.await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
