@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::io;
 use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
@@ -22,7 +23,7 @@ use zirbana::literal;
 use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Origin};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
@@ -201,7 +202,7 @@ impl Account {
         Ok(retired)
     }
 
-    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome {
+    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome<String> {
         let Checkout { environment, host, .. } = &self.checkout;
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
         let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
@@ -212,7 +213,8 @@ impl Account {
         });
         assert_eq!(failed.collect::<BTreeSet<_>>(), refused.into_iter().chain(["machine:web"]).map(str::to_owned).collect(), "{failures:#?}");
         let whole = BTreeSet::from(["release".parse::<Address>()?]);
-        Ok(self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??)
+        self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??;
+        Ok(failures.iter().map(Report::new).join("\n"))
     }
 
     async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<Option<BTreeSet<String>>, DeploymentError> {
@@ -325,6 +327,28 @@ async fn a_disk_whose_adoption_failed_stays_until_it_is_named() -> Outcome {
     assert_eq!((unnamed, account.peer().removed.len()), (Some(BTreeSet::new()), 0));
     let named = BTreeSet::from([address.to_owned()]);
     assert_eq!((account.destroy(&dropped, &named, [&plain, &plain]).await?, account.peer().removed.len()), (Some(named), 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> Outcome {
+    let (ledger, address) = (Ledger { owner: None, origin: "existing" }, "disk:restored");
+    let account = Account::open(ledger).await?;
+    account.apply(&account.document(&["disk:data", "snapshot:daily"], "", ledger)?, None).await?;
+    let restoring = account.document(&["disk:data", "snapshot:daily", address], "", ledger)?;
+    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
+    account.apply(&restoring, Some(address)).await?;
+    let order = account.checkout.state().await?.record(&address.parse()?).and_then(Record::basis).ok_or("the failed order is not recorded")?;
+    let volume = format!("fast/volume-{}", order.simple());
+
+    account.peer().answers.clear();
+    let told = account.apply(&restoring, Some(address)).await?;
+    assert!(told.contains(&volume) && told.contains("No space left on device"), "{told}");
+    let mut adopting = restoring;
+    for disk in adopting.environments.iter_mut().flat_map(|environment| &mut environment.disks).filter(|disk| disk.id.to_string() == address) {
+        (disk.origin, disk.snapshot) = (Origin::Adopt(volume.clone()), None);
+    }
+    account.apply(&adopting, None).await?;
     Ok(())
 }
 

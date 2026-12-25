@@ -1,4 +1,4 @@
-#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
 use core::assert_matches;
 use core::error::Error;
