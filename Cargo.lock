@@ -10429,6 +10429,7 @@ dependencies = [
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
