@@ -43,9 +43,9 @@ use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
 use crate::release::{Running, kept};
+use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
-use crate::services::Services;
 use crate::storage::refused;
 use crate::{DeploymentError, continuity, worker};
 
@@ -264,9 +264,7 @@ impl<'run> Deploying<'run> {
             }
             let keeping = self.claim.update(|next| {
                 next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
-                next.services
-                    .instances
-                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
+                next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;

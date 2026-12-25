@@ -86,7 +86,7 @@ impl Suppliers<'_> {
                     ([], Action::Remove) => Box::pin(asset.remove(step)).await,
                     ([], _) => Box::pin(asset.acquire(step)).await,
                     (_, Action::Remove) => Box::pin(asset.detach(step)).await,
-                    (_, _) => Box::pin(asset.attach(step)).await,
+                    (..) => Box::pin(asset.attach(step)).await,
                 }
             }
             ([Segment::Machine(_)], Action::Remove) => {
