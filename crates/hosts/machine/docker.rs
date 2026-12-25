@@ -99,15 +99,14 @@ impl Installation {
             (Change::AddToGroup, refused && self.membership == Membership::Absent),
             (Change::Reconnect, refused && self.membership != Membership::Effective),
         ];
-        steps.into_iter().filter(|&(_, needed)| needed).map(|(change, _)| change).collect()
+        steps.into_iter().filter_map(|(change, needed)| needed.then_some(change)).collect()
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("could not {change} Docker{}", if completed.is_empty() { String::new() } else { format!(" (completed {})", completed.iter().format(", ")) })]
+#[error("could not {change} Docker")]
 pub struct PreparationError {
     pub change: Change,
-    pub completed: Vec<Change>,
     pub source: Box<MachineError>,
 }
 
@@ -121,7 +120,7 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
         exit 1
     ";
     const JOIN: &str = r#"if command -v usermod >/dev/null 2>&1; then exec usermod -aG "$1" "$2"; else exec addgroup "$2" "$1"; fi"#;
-    for (index, &change) in changes.iter().enumerate() {
+    for &change in changes {
         async {
             match change {
                 Change::Install => {
@@ -135,7 +134,7 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
             Ok::<(), MachineError>(())
         }
         .await
-        .map_err(|source| PreparationError { change, completed: changes.iter().copied().take(index).collect(), source: Box::new(source) })?;
+        .map_err(|source| PreparationError { change, source: Box::new(source) })?;
     }
     Ok(())
 }
