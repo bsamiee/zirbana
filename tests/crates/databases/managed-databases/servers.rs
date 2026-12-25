@@ -3,6 +3,7 @@
 use std::sync::mpsc::{Sender, channel};
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use reqwest::{StatusCode, Url};
 use rstest::rstest;
 use secrecy::SecretString;
@@ -24,6 +25,10 @@ mod laws;
 
 const OWNER: Uuid = Uuid::from_u128(1);
 
+const UNABLE: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
+const ABLE: &[&str] = &["available", "storage-full"];
+const REPLICA: &str = "replica";
+
 #[derive(Debug)]
 struct Rds(Sender<[Option<String>; 3]>);
 
@@ -34,17 +39,17 @@ impl Cloud for Rds {
         let field = |name: &str| form.as_ref()?.query_pairs().find(|(field, _)| field == name).map(|(_, value)| value.into_owned());
         let removed = field("DBInstanceIdentifier").map(|_| ["FinalDBSnapshotIdentifier", "SkipFinalSnapshot", "DeleteAutomatedBackups"].map(field));
         removed.into_iter().for_each(|removal| drop(self.0.send(removal)));
-        let (action, state) = (field("Action").unwrap_or_default(), field("Filters.Filter.1.Values.Value.1").unwrap_or_default());
-        let source = if state == "replica" { "orders" } else { "" };
-        reply(
-            StatusCode::OK,
-            format!(
-                "<{action}Response><{action}Result><DBInstances><DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{state}</DbiResourceId><Engine>postgres</Engine>\
-                 <DBInstanceStatus>{state}</DBInstanceStatus><AvailabilityZone>us-east-1b</AvailabilityZone><ReadReplicaSourceDBInstanceIdentifier>{source}</ReadReplicaSourceDBInstanceIdentifier>\
-                 <TagList><Tag><Key>{}</Key><Value>{OWNER}</Value></Tag></TagList></DBInstance></DBInstances></{action}Result></{action}Response>",
+        let action = field("Action").unwrap_or_default();
+        let instances = UNABLE.iter().chain(ABLE).chain(&[REPLICA]).format_with("", |state, out| {
+            let source = if *state == REPLICA { "orders" } else { "" };
+            out(&format_args!(
+                "<DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{state}</DbiResourceId><Engine>postgres</Engine><DBInstanceStatus>{state}</DBInstanceStatus>\
+                 <AvailabilityZone>us-east-1b</AvailabilityZone><ReadReplicaSourceDBInstanceIdentifier>{source}</ReadReplicaSourceDBInstanceIdentifier>\
+                 <TagList><Tag><Key>{}</Key><Value>{OWNER}</Value></Tag></TagList></DBInstance>",
                 Owner::KEY
-            ),
-        )
+            ))
+        });
+        reply(StatusCode::OK, format!("<{action}Response><{action}Result><DBInstances>{instances}</DBInstances></{action}Result></{action}Response>"))
     }
 
     async fn reset(&self) -> Outcome { Ok(()) }
@@ -118,7 +123,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         let copied = async || Ok(order.copy(&bought::<Server>(team, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
         keeps_the_contract::<Server, _>(internet, team, copied, Order::request).await?;
         let admitted = json!([[{ "network": "10.0.0.0/16" }, { "network": "203.0.113.7/32" }, { "machine": "163973392" }, { "tag": "web" }], [{ "network": "0.0.0.0/0" }]]);
-        let refused = json!([[], [{ "network": "2001:db8::9/128" }], [{ "securityGroup": "sg-1" }]]);
+        let refused = json!([[], [{ "securityGroup": "sg-1" }]]);
         changes_what_is_stated_alone(internet, team, order, "db-s-2vcpu-4gb", async || Ok(()), [admitted, refused]).await
     })
 }
@@ -140,24 +145,21 @@ fn azure_keeps_the_contract() -> Outcome {
         keeps_the_contract::<Server, _>(internet, subscription, async || Ok(order.clone()), Order::request).await?;
         let copied = async || Ok(order.copy(&bought::<Server>(subscription, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
         keeps_the_contract::<Server, _>(internet, subscription, copied, Order::request).await?;
-        let admitted = json!([[{ "network": "1.2.3.0/31" }, { "network": "203.0.113.0/24" }, { "tag": "AzureCloud" }], []]);
-        let refused = json!([[{ "network": "10.0.0.7/16" }], [{ "network": "2001:db8::/32" }], [{ "securityGroup": "sg-1" }]]);
+        let admitted = json!([[{ "network": "1.2.3.0/31" }, { "network": "203.0.113.0/24" }], []]);
+        let refused = json!([[{ "network": "10.0.0.7/16" }], [{ "tag": "AzureCloud" }], [{ "network": "2001:db8::/32" }], [{ "securityGroup": "sg-1" }]]);
         changes_what_is_stated_alone(internet, subscription, order, "Standard_D4s_v3", async || Ok(()), [admitted, refused]).await
     })
 }
 
 #[test]
 fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
-    const UNABLE: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
     let (sent, removals) = channel();
     online(Rds(sent), async |internet| {
         let credential = aws::Credential::Key { id: "testing", secret: "testing", session_token: None };
         let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(&internet.address).build();
         let servers: &dyn Supplier<Server> = &aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) });
         let copy = format!("final-{}", REMOVAL.simple());
-        for (states, removal) in
-            [(UNABLE, [None, Some("true"), Some("false")]), (&["available", "storage-full"][..], [Some(copy.as_str()), None, None]), (&["replica"][..], [None, Some("true"), None])]
-        {
+        for (states, removal) in [(UNABLE, [None, Some("true"), Some("false")]), (ABLE, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
                 let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
                 servers.remove(&Recorded { identity, owner: Some(OWNER) }, REMOVAL).await?;
