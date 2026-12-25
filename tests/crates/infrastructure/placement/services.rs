@@ -14,8 +14,10 @@ use zirbana::reference::Address;
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
 use zirbana::route::Target;
+use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::Bindings;
+use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
@@ -219,11 +221,12 @@ fn a_database_server_is_refused_only_where_it_is_new(#[case] runs: bool, #[case]
             let server = placement.resources.instances.first().ok_or(Failure::Missing("server"))?.address();
             assert_eq!((fits, placement.service_memory(&server, Some("1GiB".parse()?))), (true, Some("512MiB".parse()?)));
         }
-        Err(refused) => {
-            let (text, server) = (refused.to_string(), earlier.resources.instances.first().ok_or(Failure::Missing("server"))?.address());
-            let shares = ["app:shop/process:web 900.0 MiB".to_owned(), format!("{server} 512.0 MiB")];
-            assert!(!fits && shares.iter().all(|share| text.contains(share)), "{text}");
+        Err(PlanError::Conflicts(conflicts)) => {
+            let server = earlier.resources.instances.first().ok_or(Failure::Missing("server"))?.address();
+            let want = BTreeMap::from([("app:shop/process:web".parse()?, u128::from(mebibytes) << 20), (server, 512 << 20)]);
+            assert!(!fits && conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Capacity { needed, .. } if *needed == want)), "{conflicts:?}");
         }
+        Err(refused) => return Err(refused.into()),
     }
     Ok(())
 }

@@ -1,0 +1,260 @@
+"""Builders of a definition, and the types they accept.
+
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+import zirbana
+
+lazy from typing import Literal, NotRequired
+lazy from zirbana._lists import ListOf
+
+__all__ = [
+    "BackupSchedule",
+    "DiskPlacementResourceGroup",
+    "DiskPlacementStoragePool",
+    "DiskSlotDevice",
+    "DiskSlotLun",
+    "Docker",
+    "ExtensionNameVersion",
+    "HostIdentityHostAuthority",
+    "HostIdentityHostKey",
+    "Lifecycle",
+    "Limits",
+    "Logs",
+    "MachineConnection",
+    "Origin",
+    "PostgresLimits",
+    "Process",
+    "ProcessRunSeed",
+    "ReadyExec",
+    "ReadyHttp",
+    "ReadyTcp",
+    "RequestProcess",
+    "SshAlgorithms",
+    "Stop",
+    "Structure",
+    "Supervision",
+]
+
+
+
+class BackupSchedule(TypedDict):
+    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
+
+    every: zirbana.Duration
+    """Time between scheduled backup attempts for one database."""
+    keep: int
+    """Number of completed recovery copies kept for each database."""
+
+
+class DiskPlacementResourceGroup(TypedDict):
+    resourceGroup: str
+
+
+class DiskPlacementStoragePool(TypedDict):
+    storagePool: str
+
+
+class DiskSlotDevice(TypedDict):
+    device: str
+
+
+class DiskSlotLun(TypedDict):
+    lun: int
+
+
+class Docker(TypedDict):
+    """Configuration for Docker on the development computer."""
+
+    cpus: NotRequired[int]
+    """Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default."""
+    memory: NotRequired[zirbana.Size]
+    """Memory for the Linux guest on macOS. Omit to use Lima's default."""
+    start: NotRequired[zirbana.DockerStart]
+    """Automatic Docker startup policy. Omit to start Docker on first use."""
+
+
+class ExtensionNameVersion(TypedDict):
+    name: str
+    version: str
+
+
+class HostIdentityHostAuthority(TypedDict):
+    """OpenSSH public key of the authority trusted to sign host certificates."""
+
+    hostAuthority: str
+
+
+class HostIdentityHostKey(TypedDict):
+    """Expected OpenSSH host public key."""
+
+    hostKey: str
+
+
+class Lifecycle(TypedDict):
+    """Readiness and shutdown settings for an application process."""
+
+    ready: NotRequired[zirbana.Ready]
+    """Readiness probe. A running process is ready by default unless its source supplies a probe."""
+    stop: NotRequired[zirbana.Stop]
+    """Shutdown signal and grace period."""
+
+
+class Limits(TypedDict):
+    """Resource limits for a native service."""
+
+    cpus: NotRequired[int]
+    """Maximum CPU allocation."""
+    files: NotRequired[int]
+    """Maximum open file descriptors."""
+    memory: NotRequired[zirbana.Size]
+    """Maximum memory usage."""
+
+
+class Logs(TypedDict):
+    """Log file limits for a Docker container or a launchd job."""
+
+    maxFiles: NotRequired[int]
+    """Maximum number of files including the active log. By default only the active log remains."""
+    maxSize: NotRequired[zirbana.Size]
+    """Log size before rotation. Defaults to 50 MB."""
+
+
+class MachineConnection(TypedDict):
+    """SSH authentication, host verification, and connection settings."""
+
+    algorithms: NotRequired[zirbana.SshAlgorithms]
+    """SSH algorithm preferences, ordered from most preferred to least preferred."""
+    host: NotRequired[zirbana.HostIdentity]
+    """Expected SSH host key or certificate authority. Omit to record the host key on the first apply and require it on later connections."""
+    identity: NotRequired[zirbana.SshIdentity]
+    """SSH login identity. Defaults to the private key stored under the machine name."""
+    jump: NotRequired[zirbana.Machine]
+    """Machine in this environment to use as an SSH jump host."""
+    keepalive: NotRequired[zirbana.Duration]
+    """Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds."""
+    port: NotRequired[int]
+    """SSH port on a provider's server. Defaults to 22."""
+    private: NotRequired[bool]
+    """Use a private address reachable from the engine. Defaults to the kind of address the server has."""
+    sessions: NotRequired[int]
+    """Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none."""
+    timeout: NotRequired[zirbana.Duration]
+    """Timeout for connecting and authenticating. Defaults to 30 seconds."""
+    unanswered: NotRequired[int]
+    """Consecutive unanswered keepalives before disconnecting. Defaults to 3."""
+    user: NotRequired[str]
+    """Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies."""
+
+
+class Origin(TypedDict):
+    adopt: NotRequired[str]
+    """Native ID of an existing object to take over. The engine then manages it as one it created."""
+    existing: NotRequired[str]
+    """Native ID of an object to read. The engine uses it and never changes or removes it."""
+
+
+class PostgresLimits(TypedDict):
+    """Connection and temporary disk space limits for one PostgreSQL database."""
+
+    reservedConnections: NotRequired[int]
+    """Extra direct connections reserved beyond one per app replica. Defaults to one."""
+    tempFilePercent: NotRequired[int]
+    """Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the free space."""
+
+
+class Process(TypedDict):
+    """Application process or one-time task. Continuous processes restart after exit."""
+
+    cpus: NotRequired[int]
+    """CPUs requested and limited per replica. Omit for no limit."""
+    entry: NotRequired[ListOf[str]]
+    """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
+    gpus: NotRequired[int]
+    """Number of GPUs required per replica. Omit to request none."""
+    keep: NotRequired[zirbana.Lifecycle]
+    """Readiness criteria and shutdown behavior."""
+    memory: NotRequired[zirbana.Size]
+    """Memory requested and limited per replica. Omit for no limit."""
+    port: NotRequired[int]
+    """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
+    run: NotRequired[Literal["continuous", "release"] | zirbana.ProcessRunSeed]
+    """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
+
+
+class ProcessRunSeed(TypedDict):
+    seed: str | zirbana.Postgres
+
+
+class ReadyExec(TypedDict):
+    """Ready once a command exits with success."""
+
+    exec: ListOf[str]
+    within: NotRequired[zirbana.Duration]
+
+
+class ReadyHttp(TypedDict):
+    """Ready once an HTTP request answers."""
+
+    http: zirbana.HttpProbe
+    within: NotRequired[zirbana.Duration]
+
+
+class ReadyTcp(TypedDict):
+    """Ready once a port accepts a connection."""
+
+    tcp: int
+    within: NotRequired[zirbana.Duration]
+
+
+class RequestProcess(TypedDict):
+    """Another app's process, reached through its address."""
+
+    process: zirbana.ProcessReference
+
+
+class SshAlgorithms(TypedDict):
+    """SSH algorithm preferences by category. Empty lists use the engine defaults."""
+
+    cipher: NotRequired[ListOf[str]]
+    compression: NotRequired[ListOf[str]]
+    hostKey: NotRequired[ListOf[str]]
+    keyExchange: NotRequired[ListOf[str]]
+    mac: NotRequired[ListOf[str]]
+
+
+class Stop(TypedDict):
+    """Shutdown signal and time before forced termination."""
+
+    signal: NotRequired[zirbana.Signal]
+    """Initial shutdown signal. Defaults to `TERM` or the container image's stop signal."""
+    within: NotRequired[zirbana.Duration]
+    """Grace period before forced termination. Defaults to 10 seconds."""
+
+
+class Structure(TypedDict):
+    """SQL schema directory and reconciliation options."""
+
+    allow: NotRequired[ListOf[zirbana.SchemaRisk]]
+    """Kinds of potentially destructive changes permitted when reconciling this database."""
+    folder: str
+    """SQL directory relative to the application source."""
+    lockTimeout: NotRequired[zirbana.Duration]
+    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
+
+
+class Supervision(TypedDict):
+    """Startup, restart, readiness, and shutdown settings for a daemon or container."""
+
+    attempts: NotRequired[zirbana.Attempts]
+    """Maximum number of start attempts. Unlimited by default."""
+    ready: NotRequired[zirbana.Ready]
+    """Readiness probe. A daemon or container is ready at startup by default."""
+    restart: NotRequired[zirbana.Restart]
+    """Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default."""
+    start: NotRequired[zirbana.Start]
+    """Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request."""
+    stop: NotRequired[zirbana.Stop]
+    """Shutdown signal and grace period."""

@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerSummary, DeviceRequest};
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
@@ -18,6 +18,7 @@ use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::PlanError;
 use zirbana_placement::errors::PlacementConflict;
@@ -29,11 +30,11 @@ use zirbana_ssh::forwarding::Forward;
 use super::Deploying;
 use super::graph::{Assignment, Planning};
 use crate::application::image::is_built_for;
-use crate::application::seeds::Contents;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
-use crate::containers::ContainerHost;
-use crate::ingress::{ContainerScope, Gateway, retained_backends};
+use crate::containers::{ContainerHost, Routed};
+use crate::hosted::{Shared, share};
+use crate::ingress::{Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
@@ -43,9 +44,9 @@ use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
 use crate::release::{Running, kept};
+use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
-use crate::services::Services;
 use crate::storage::refused;
 use crate::{DeploymentError, continuity, worker};
 
@@ -178,7 +179,8 @@ impl<'run> Deploying<'run> {
             Ok::<_, DeploymentError>((destination, version))
         }));
         let installed = installed.await.transpose()?;
-        let settled = launching(observed.clone(), retained_backends(&state)?.remove(name).unwrap_or_default());
+        let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
+        let settled = Observation { ready, ..launching(observed.clone(), retained_backends(&state)?.remove(name).unwrap_or_default()) };
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
         drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed }));
         Ok(())
@@ -210,7 +212,8 @@ impl<'run> Deploying<'run> {
         let connectivity = self.connectivity()?;
         let prepare = async |taken: &BTreeSet<_>, owners: Option<&BTreeSet<Address>>| {
             let (record, operations) = self.drawn(host, &services, &connectivity, taken, owners).await?;
-            Ok((record, operations.without_removals().of(|owner| self.includes(owner))))
+            let operations = Operations { plan: operations.plan.without_removals(), ..operations };
+            Ok((record, operations.of(|owner| self.includes(owner))?))
         };
         start(&host.ready()?.docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
@@ -225,8 +228,8 @@ impl<'run> Deploying<'run> {
     ) -> Result<(Record, Operations), DeploymentError> {
         let id = &host.machine.id;
         let Runtime { connection, docker, daemon, observed, .. } = host.ready()?;
-        let retained = retained_backends(&self.claim.state())?.remove(id.name()).unwrap_or_default();
-        let scope = ContainerScope { origin: self.paths(|paths| crate::ingress::origin(paths, id))?, routed: &self.routed_containers, retained: Some(&retained) };
+        let serving = retained_backends(&self.claim.state())?.remove(id.name()).unwrap_or_default();
+        let routed = Routed { origin: self.paths(|paths| crate::ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
         let mut reservations = Vec::new();
         let prepared = async {
             let mut observed = match owners {
@@ -264,14 +267,12 @@ impl<'run> Deploying<'run> {
             }
             let keeping = self.claim.update(|next| {
                 next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
-                next.services
-                    .instances
-                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
+                next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;
             let (declared, private) = (host.target.containers.as_slice(), connectivity.publications(id));
-            let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(scope), private, lifetime: ServiceLifetime::Durable };
+            let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, lifetime: ServiceLifetime::Durable };
             let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
             let operations = services.changes(&machine, &record, refused, observed, image).await?;
             Ok((record, operations))
@@ -286,10 +287,8 @@ impl<'run> Deploying<'run> {
         let host = self.host(on)?;
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
-        let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
         let services = services.contents(instance, |owner| self.includes(owner));
-        let (docker, instances, assigned) = (&host.ready()?.docker, host.target.instances.as_slice(), Some((apps, &host.machine.id)));
-        Contents { docker, document: self.operator.document, instances, assigned, proxies: &host.proxies, claim: self.claim }.reconcile(&services, retires, settled).await
+        services.reconcile(self.operator.document, &host.ready()?.docker, &host.proxies, self.claim, retires, settled).await
     }
 
     // --- [DATABASES]
@@ -302,10 +301,10 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, &|owner| self.includes(owner), self.bound)).await?;
+        let Shared { endpoint, databases, failures } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
-        failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
-        Ok(())
+        databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
+        DeploymentError::all(failures)
     }
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
@@ -353,12 +352,14 @@ impl<'run> Deploying<'run> {
         let host = self.host(name)?;
         let Some(runtime) = host.runtime.get() else { return Ok(Outputs::default()) };
         let finishing = async {
-            let desired = host.target.containers.iter().map(|container| &container.id).collect();
-            let scope = ContainerScope { origin: None, routed: &self.routed_containers, retained: Some(&runtime.settled.serving) };
-            scope.completed((&runtime.docker, &self.operator.project), &runtime.docker.observe_project(&self.operator.project, self.bound).await?, &desired).await?;
+            let (docker, project) = (&runtime.docker, &self.operator.project);
+            let replacing = docker.observe_project(project, self.bound).await?.replacing(project);
+            let replaced = host.target.containers.iter().map(|container| project.container_name(container.id.name())).filter(|unit| replacing.contains(unit));
+            let settled = join_all(replaced.map(async |unit| docker.settle(project, &unit, Handover::Complete).await)).await;
+            DeploymentError::all(settled.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
-                runtime.docker.apply_plan(&self.operator.project, operations.removals(), self.bound).await?;
+                docker.apply_plan(project, operations.plan.removals(), self.bound).await?;
             }
             Ok(Outputs::default())
         };

@@ -40,28 +40,30 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 
 ### [02.1]-[CHANGES]
 
-`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads again and repeats until its own part is there.
+`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads once more, and writes again when another writer took its part out.
 
 S3 and R2 have no conditional write for these settings, so writers at the same moment can lose a part:
-
 - What another writer adds between the reading and the write is gone, and `change_bucket` reports success
 - When another writer read before the write and writes after the last reading, the part of `change_bucket` is gone until the next `change`
 
 B2 refuses a write over a newer revision, so both parts stay there.
 
-- When a statement of others already decides anonymous access, `public` is refused. A custom domain of R2 keeps a bucket public until it is disabled
-- Turning `public` on opens the public access block of the bucket, and turning it off closes the block again
+- When a statement of others already decides anonymous access, `public` is refused
+- Custom domains of R2 keep a bucket public, so the plan refuses a private one until they are disabled
+- Turning `public` on opens the public access block of the bucket, and turning it off closes the block before the policy goes
 - `append_only` holds all versions until they expire, for at most 36,500 days, or 3,000 on B2. Existing versions get the same hold
-- Uploads that began before the lock escape it. The change names the key and is complete once such an upload ends
+- Uploads that began before the lock escape it. The change holds all versions, names the key and is complete once a run finds no such upload
 - Unlocking ends the default retention `append_only` set and removes replaced versions a day after their hold ends. A lock of others stays
 - Expiry also removes replaced versions and aborts unfinished multipart uploads
+- Expiry rules of others stay, and the shortest one applies. B2 rules have no name, so the bucket info records which one is ours
+- Once one change of a list took effect, every later failure is unconfirmed
 - Object Lock protects versions. A newer version or delete marker can still hide an object
 
 ## [03]-[OBJECTS]
 
 - `list_objects` streams the objects under a prefix, and `head_object` reads one
-- `delete_objects` returns each failure with its objects, and `Refusal::State` marks an object that a hold keeps
-- Deletion goes one by one where a store has no batches
+- `delete_object` deletes one object or version, and an object that is gone is no failure
+- `Refusal::State` marks an object that a lock rule of R2 keeps. Other stores answer 403 for a held version, so read its hold with `head_object`
 - `retain_until` holds one version until a time. It extends a shorter hold and keeps a longer one
 - `s3` returns the client of the SDK for every other call, such as signed requests
 
@@ -70,7 +72,7 @@ Feature `transfers` adds `upload`, `download` and `abort_uploads` for large file
 - `Upload::create_only` sends nothing when an object holds the key and returns `Uploaded::Held`
 - B2 judges no conditional write, so uploads of one key at the same moment can both be stored there
 - `Upload::lock` holds the new version until a time, in governance or compliance mode
-- `abort_uploads` selects unfinished uploads by key and by the moment the last part arrived
+- `abort_uploads` selects unfinished uploads by key and by the moment the last part arrived, and `list_uploads` streams them
 - Cancelling `upload` leaves its parts in the bucket until `abort_uploads` or an expiry rule removes them
 
 ## [04]-[SEAWEEDFS]

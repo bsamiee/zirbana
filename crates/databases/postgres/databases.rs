@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
@@ -22,7 +22,7 @@ use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::changes::HazardKind;
-use crate::schema::{Comparison, Declaration};
+use crate::schema::{Comparison, Declaration, Desired};
 use crate::server::{LiveState, Server};
 use crate::{database_settings, extensions};
 
@@ -45,7 +45,7 @@ pub struct DatabaseSpec<'spec> {
     pub roles: &'spec RoleNames,
     pub extensions: &'spec BTreeMap<String, Option<String>>,
     pub settings: &'spec BTreeMap<String, String>,
-    pub schema: Option<Declaration<'spec>>,
+    pub schema: Option<Desired<'spec>>,
     pub replicas: usize,
     pub reserved_connections: u32 = 1,
     pub temp_file_percent: Option<NonZero<u8>> = None,
@@ -181,12 +181,14 @@ pub enum DatabaseRefusal {
     SchemaManagement { database: String },
     #[error("database {database} declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
     SchemaFile { database: String, path: PathBuf },
+    #[error("database {database} holds {}, where schema {expected} was applied before", found.as_ref().map_or_else(|| "no declared schema".to_owned(), |found| format!("schema {found}")))]
+    SchemaChanged { database: String, expected: String, found: Option<String> },
 }
 
 impl DatabaseRefusal {
     #[must_use]
     pub fn database(&self) -> &str {
-        let (Self::Absent { database } | Self::Connections { database, .. } | Self::SchemaManagement { database } | Self::SchemaFile { database, .. }) = self;
+        let (Self::Absent { database } | Self::Connections { database, .. } | Self::SchemaManagement { database } | Self::SchemaFile { database, .. } | Self::SchemaChanged { database, .. }) = self;
         database
     }
 }
@@ -251,14 +253,18 @@ impl DatabaseSpec<'_> {
         let Self { name, acquisition, roles, extensions, settings, schema, .. } = *self;
         let database = || name.to_owned();
         let found = observed.databases.get(name);
-        match (acquisition, found) {
-            (Acquisition::Adopt | Acquisition::Read, None) => return (Vec::new(), vec![DatabaseRefusal::Absent { database: database() }]),
-            (Acquisition::Read, Some(held)) =>
+        let declared = match (acquisition, schema, found) {
+            (Acquisition::Adopt | Acquisition::Read, _, None) | (Acquisition::Create, Some(Desired::Applied(_)), None) => return (Vec::new(), vec![DatabaseRefusal::Absent { database: database() }]),
+            (Acquisition::Read, _, Some(held)) =>
                 return ((!held.privileges_current).then(|| DatabaseChange::GrantAccess { database: database(), roles: roles.clone() }).into_iter().collect(), Vec::new()),
-            (Acquisition::Create | Acquisition::Adopt, _) => (),
-        }
+            (_, Some(Desired::Applied(expected)), Some(held)) if held.schema.digest() != Some(expected) => {
+                return (Vec::new(), vec![DatabaseRefusal::SchemaChanged { database: database(), expected: expected.to_owned(), found: held.schema.digest().map(str::to_owned) }]);
+            }
+            (Acquisition::Create | Acquisition::Adopt, Some(Desired::Declared(declared)), _) => Some(declared),
+            (Acquisition::Create | Acquisition::Adopt, Some(Desired::Applied(_)) | None, _) => None,
+        };
         let adopts = acquisition == Acquisition::Adopt && found.is_some_and(|held| held.claim != Claim::Own);
-        let (files, misplaced): (Vec<_>, Vec<_>) = schema.into_iter().flat_map(Declaration::ordered).partition_map(|file| match file {
+        let (files, misplaced): (Vec<_>, Vec<_>) = declared.into_iter().flat_map(Declaration::ordered).partition_map(|file| match file {
             Ok((path, bytes)) => Either::Left((path.clone(), bytes.clone())),
             Err(path) => Either::Right(DatabaseRefusal::SchemaFile { database: database(), path: path.clone() }),
         });
@@ -286,7 +292,7 @@ impl DatabaseSpec<'_> {
             configured.then(|| DatabaseChange::Configure { database: database(), settings: settings.clone() }),
             granted.then(|| DatabaseChange::GrantPrivileges { database: database(), roles: roles.clone(), declared_schema: schema.is_some(), adopts }),
             limited.map(|kibibytes| DatabaseChange::SetTempFileLimit { database: database(), roles: roles.runtime().map(str::to_owned).to_vec(), kibibytes }),
-            schema.map(|declared| DatabaseChange::ApplySchema {
+            declared.map(|declared| DatabaseChange::ApplySchema {
                 database: database(),
                 roles: roles.clone(),
                 files,
@@ -326,10 +332,10 @@ impl Server<'_> {
         let (plan, refused) = self.plan(spec, &observed, unread).await;
         let failed = Mutex::new(refused);
         let settled = async |database: &str, result: Result<(), PostgresError>| {
-            drop(result.err().and_then(|failure| failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure)));
+            drop(result.err().and_then(|failure| failed.lock().insert(database.to_owned(), failure)));
         };
         let left = self.apply(&plan, &BTreeSet::new(), &|role| credentials.get(role).copied(), async |_, _| Ok(()), settled).await;
-        let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let failed = failed.into_inner();
         let created = plan.created().into_iter().filter(|database| !failed.contains_key(database)).collect();
         NEVec::try_from_vec(failed.into_values().chain(left).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
     }
@@ -556,7 +562,7 @@ impl Server<'_> {
         let settling = stream::iter(targets).map(async |(database, steps)| {
             let applied = async {
                 steps.iter().flat_map(|change| change.required_roles()).find_map(|role| Some((role, failed.get(role)?))).map_or(Ok(()), |(role, failure)| {
-                    let failure = failure.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let failure = failure.lock().take();
                     Err(failure.unwrap_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "could not be prepared for another database")))
                 })?;
                 self.apply_target(&steps, credential).await?;
@@ -570,7 +576,7 @@ impl Server<'_> {
             settled(database, applied).await;
         });
         settling.buffer_unordered(limit).collect::<()>().await;
-        let unclaimed = failed.into_values().filter_map(|failure| failure.into_inner().unwrap_or_else(PoisonError::into_inner));
+        let unclaimed = failed.into_values().filter_map(Mutex::into_inner);
         unretired.into_iter().chain(unclaimed).chain(pooled).map(E::from).collect()
     }
 

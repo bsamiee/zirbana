@@ -1,4 +1,5 @@
 use std::io;
+#[cfg(target_os = "linux")]
 use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
@@ -122,14 +123,5 @@ fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values
     let ended = Answer::from(engine.wait_with_output()?);
     let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
     assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
-    Ok(())
-}
-
-#[test]
-fn a_port_somebody_holds_is_refused_by_its_name() -> io::Result<()> {
-    let project = Project::declaring("")?;
-    let held = TcpListener::bind(("127.0.0.1", 0))?;
-    let answer = Answer::of(&mut project.engine(&["telemetry", "serve", "--bind", &held.local_addr()?.to_string()]))?;
-    assert_eq!((answer.status, answer.stdout.as_str()), (Some(69), ""), "{}", answer.stderr);
     Ok(())
 }

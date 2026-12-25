@@ -56,7 +56,7 @@ export class Engine {
 
     constructor({ directory, environment, executable }: EngineOptions = {}) {
         this.directory = directory;
-        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#/evaluation'), ...environment };
+        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#evaluation'), ...environment };
         this.#executable = executable;
     }
 
@@ -101,11 +101,11 @@ const polled = async (): Promise<void> => {
 };
 
 const installed = ({ name, optionalDependencies }: { readonly name: string; readonly optionalDependencies?: object }): string => {
-    if (optionalDependencies === undefined) return name;
     const engine = `@${name}/cli-${process.platform}-${process.arch}`;
     try {
         return fileURLToPath(import.meta.resolve(`${engine}/${name}`));
     } catch (cause) {
+        if (optionalDependencies === undefined) return name;
         throw new Error(`${engine} is not installed. The engines of ${name} are its optional dependencies: ${Object.keys(optionalDependencies).join(', ')}`, { cause });
     }
 };

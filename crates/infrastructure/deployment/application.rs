@@ -2,12 +2,12 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, DeviceRequest, RestartPolicyNameEnum};
+use bollard::models::{ContainerSummary, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use zirbana::names::Name;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::{is_completed, is_running};
+use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
@@ -23,7 +23,6 @@ pub(crate) mod configuration;
 pub(crate) mod container;
 pub(crate) mod image;
 pub(crate) mod process;
-pub(crate) mod seeds;
 pub(crate) mod task;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,14 +47,8 @@ pub(crate) struct Runtime<'deployment> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn launching(seen: Observation, serving: BTreeSet<String>) -> Observation {
-    let ended = seen.containers.iter().filter(|held| has_ended(held)).filter_map(|held| held.id.clone()).collect();
+    let ended = seen.containers.iter().filter(|held| has_ended(held) && !is_completed(held)).filter_map(|held| held.id.clone()).collect();
     Observation { retain_others: true, network_members: BTreeMap::new(), serving, pending_restart: ended, ..seen }
-}
-
-fn has_ended(held: &ContainerInspectResponse) -> bool {
-    let policy = held.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name);
-    let started = held.state.as_ref().and_then(|state| state.started_at.as_deref()).is_some_and(|at| !at.starts_with("0001"));
-    matches!(policy, None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY)) && started && !is_running(held) && !is_completed(held)
 }
 
 pub(crate) fn application(held: &ContainerSummary) -> Option<Name> {
@@ -92,7 +85,7 @@ impl AppHost<'_> {
             labelled(labels, WorkloadLabel::Application).is_some()
                 && has_same_owner(labels, Some(&owner))
                 && project.runs_currently(held)
-                && !held.names.iter().flatten().any(|name| wanted.contains(name.trim_start_matches('/')))
+                && !names(held).any(|name| wanted.contains(name))
                 && !launched.iter().any(|launch| launch.predecessor == held.id)
         };
         let removing = stream::iter(containers.into_iter().filter(is_obsolete)).map(async |held| {

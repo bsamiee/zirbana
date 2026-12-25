@@ -8,7 +8,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, 
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::environment::Environment;
-use zirbana::errors::Subject;
+use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::literal;
 use zirbana::project::Document;
@@ -127,7 +127,7 @@ impl Schedule {
         if refused.is_empty() || refused.len() == tried { Ok((assigned, refused)) } else { self.separately(refused.keys().cloned().collect(), assigned, refused, options) }
     }
 
-    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }
+    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths } }
 
     fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
@@ -158,7 +158,7 @@ impl Schedule {
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept) }.yielding(evidence, &standing), instances))
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(&present, kept) }.yielding(evidence, &standing), instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
@@ -169,7 +169,10 @@ impl Schedule {
         };
         let requested = instance.postgres_installation();
         let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| parameters(&installation, &self.settings))).transpose());
-        let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
+        let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| {
+            let site = if self.settings.contains_key(&invalid.name) { Site::from(self.within.clone()).keys(&["postgres", &invalid.name]) } else { instance.site(&self.within) };
+            PlacementConflict::Invalid(site.refuse(invalid.to_string()))
+        });
         let stored = instance.placed.provider().zip(self.evidence.retained.get(&instance.address())).map(|(offering, machine)| PlacementConflict::Unsuitable {
             workload: instance.address(),
             machine: machine.clone(),
@@ -257,7 +260,7 @@ impl Placement {
         let paths = Routes::new(document, environment, evidence, false);
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
         let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
-        let admission = Model { workloads: &workloads, evidence, paths: &paths, provisional: false }.admit();
+        let admission = Model { workloads: &workloads, evidence, paths: &paths }.admit();
         (paths, admission)
     }
 }
