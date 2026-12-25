@@ -273,7 +273,7 @@ fn elapsed(seconds: f64) -> impl fmt::Display {
         _ => Unit::Second,
     };
     let length = SignedDuration::try_from_secs_f64(seconds).and_then(|length| length.round(unit)).unwrap_or(SignedDuration::MAX);
-    fmt::from_fn(move |f| write!(f, "{length:#}"))
+    fmt::from_fn(move |out| write!(out, "{length:#}"))
 }
 
 impl fmt::Display for Session {

@@ -48,10 +48,10 @@ impl Server<'_> {
         }
         let resolving = self.endpoints.with_session(self.endpoints.database, async |connection| {
             let mut outcomes = Vec::with_capacity(databases.len());
-            for (paths, databases) in wanted {
+            for (paths, sharing) in wanted.into_iter().sorted_by(|(left, _), (right, _)| left.cmp(right)) {
                 select_paths(connection, &paths).await?;
-                let requested = databases.iter().map(|database| (database.name, database.extensions)).collect();
-                let installed = databases.iter().filter_map(|database| Some((database.name, &held.get(database.name)?.extensions))).collect();
+                let requested = sharing.iter().map(|database| (database.name, database.extensions)).collect();
+                let installed = sharing.iter().filter_map(|database| Some((database.name, &held.get(database.name)?.extensions))).collect();
                 outcomes.extend(resolved(connection, &requested, Some(&installed)).await?);
             }
             Ok(outcomes)

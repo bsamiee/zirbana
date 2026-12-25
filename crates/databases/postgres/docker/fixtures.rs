@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 
 use bollard::models::{ContainerInspectResponse, HealthStatusEnum};
-use futures::future::{OptionFuture, join_all, try_join};
+use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
 use rand::RngExt;
@@ -121,12 +121,12 @@ impl Fixture {
         let allocated = |held| Allocation { docker: docker.clone(), project: project.clone(), runtime, held: Some(held) };
         match isolation {
             Isolation::Exclusive => {
-                let prepared = allocated(Held::Server).completed(async {
+                let prepared = allocated(Held::Server).completed(Box::pin(async {
                     let (ports, administrator) = start(docker, &project, configuration).await?;
                     let server = Server { reserved_schemas: declared.reserved_schemas, ..server(docker, &project, ports, &administrator) };
                     provision(&server, declared, declared.name, [&password, &reader_password]).await?;
                     Ok(ports)
-                });
+                }));
                 let (allocation, ports) = prepared.await?;
                 Ok(Self { database: declared.name.to_owned(), ports, password, reader_password, allocation })
             }
@@ -220,11 +220,11 @@ async fn reached(docker: &Docker, project: &Project, configuration: &Configurati
     let ready = serving(docker, project, is_healthy).await?;
     drop(started);
     match ready {
-        Some(ready) => Ok(ready),
+        Some(found) => Ok(found),
         None => {
             let _starting = Lock::acquire_async(lock, Access::Exclusive).await?;
             match serving(docker, project, is_healthy).await? {
-                Some(ready) => Ok(ready),
+                Some(found) => Ok(found),
                 None => start(docker, project, configuration).await,
             }
         }
@@ -243,9 +243,9 @@ async fn start(docker: &Docker, project: &Project, configuration: &Configuration
 
 async fn serving(docker: &Docker, project: &Project, is_ready: impl Fn(&ContainerInspectResponse) -> bool) -> Result<Option<(Ports, SecretString)>, DockerError> {
     let (server, pooler) = (project.container_name(NAME), containers::pooler(project, NAME));
-    let (server, pooler) = try_join(docker.container(&server), docker.container(&pooler)).await?;
+    let (server, pooler) = tokio::join!(docker.container(&server), docker.container(&pooler));
     let ready = |held: Option<ContainerInspectResponse>| held.filter(|held| project.owns(labels(held)) && is_ready(held));
-    Ok(ready(server).zip(ready(pooler)).and_then(|(server, pooler)| Some((Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? }, administrator(&server)?))))
+    Ok(ready(server?).zip(ready(pooler?)).and_then(|(server, pooler)| Some((Ports { server: published(&server, server::PORT)?, pooler: published(&pooler, pgbouncer::PORT)? }, administrator(&server)?))))
 }
 
 fn published(held: &ContainerInspectResponse, inside: NonZero<u16>) -> Option<NonZero<u16>> {

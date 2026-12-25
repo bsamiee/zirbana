@@ -41,8 +41,8 @@ impl Mark {
         (claim != Claim::Another).ok_or_else(|| unowned("database", database))?;
         let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, settings_pending: false }));
         if held.as_ref() != Some(&changed) {
-            let comment = serde_json::to_string(&changed).map_err(|source| sqlx::Error::Encode(source.into()))?;
-            execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&comment))).await?;
+            let written = serde_json::to_string(&changed).map_err(|source| sqlx::Error::Encode(source.into()))?;
+            execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&written))).await?;
         }
         Ok(())
     }

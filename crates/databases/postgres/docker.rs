@@ -101,7 +101,7 @@ struct Running {
 }
 
 impl Running {
-    fn restarts(&self) -> bool { !self.changes.restart.is_empty() }
+    const fn restarts(&self) -> bool { !self.changes.restart.is_empty() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -215,9 +215,9 @@ impl Server<'_> {
     async fn install(&self, wanted: &[u8]) -> Result<Vec<i32>, PostgresError> {
         let container = self.container()?;
         let (docker, unit) = (container.docker, container.unit());
-        let reading = async { Ok::<_, PostgresError>(docker.read_file(&unit, CONFIG, FILE_LIMIT).await?) };
-        let ((), held) = tokio::try_join!(container.check(wanted), reading)?;
-        let previous = held.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
+        let (checked, held) = tokio::join!(container.check(wanted), docker.read_file(&unit, CONFIG, FILE_LIMIT));
+        checked?;
+        let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
             docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
             let loading = self.endpoints.with_session(self.endpoints.database, async |connection| {

@@ -89,7 +89,7 @@ impl SettingsFile<'_> {
         self.read(connection, const { &BTreeMap::new() }).await?.accepted()?;
         let signalled = sqlx::query_scalar::<_, bool>("SELECT pg_reload_conf()").fetch_one(&mut *connection).await?;
         signalled.ok_or_else(|| PostgresError::refused("server", "could not signal a reload of its configuration"))?;
-        let loading = (|connection| self.loaded(connection, within)).retry(pauses(within)).when(|failure| matches!(failure, PostgresError::Refused { .. })).context(connection);
+        let loading = (|session| self.loaded(session, within)).retry(pauses(within)).when(|failure| matches!(failure, PostgresError::Refused { .. })).context(connection);
         loading.await.1
     }
 

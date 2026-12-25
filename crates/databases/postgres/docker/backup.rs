@@ -81,9 +81,10 @@ impl Server<'_> {
                 let replica = Replica::read(&mut transaction).await?;
                 let (jobs, shared) = (format!("--jobs={}", self.concurrency), format!("SET TRANSACTION SNAPSHOT '{identity}';"));
                 let arguments = ["--format=directory", &jobs, "--compress=zstd", "--no-sync", "--statistics", "--snapshot", &identity, "--file", DATA];
-                let (inventory, _) = tokio::try_join!(session.inventory(&shared), session.run("pg_dump", &arguments, None))?;
+                let (inventory, dumped) = tokio::join!(session.inventory(&shared), session.run("pg_dump", &arguments, None));
+                dumped?;
                 let snapshot = Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().flatten().next().unwrap_or(id), settings };
-                Ok((snapshot, Manifest { bytes, replica, inventory }))
+                Ok((snapshot, Manifest { bytes, replica, inventory: inventory? }))
             });
             let (snapshot, manifest) = captured.await?;
             let content = serde_json::to_vec(&manifest).map_err(std::io::Error::from)?;
@@ -180,7 +181,7 @@ impl Server<'_> {
         tokio::select! {
             biased;
             renamed = &mut renaming => Ok(renamed?),
-            Err(vacating) = vacating => renaming.await.map_err(|refused| PostgresError::independent(nev![refused.into(), vacating])),
+            Err(stopped) = vacating => renaming.await.map_err(|refused| PostgresError::independent(nev![refused.into(), stopped])),
         }
     }
 }
@@ -270,9 +271,9 @@ impl Manifest {
         let missing = entries.filter(|(_, [_, catalog, oid, _])| *catalog != "2615" || !oid.parse::<u32>().is_ok_and(|oid| self.replica.schemas.contains(&oid)));
         let (views, objects) = missing.partition::<Vec<_>, _>(|(_, [.., object])| object.starts_with("MATERIALIZED VIEW DATA "));
         let jobs = format!("--jobs={jobs}");
-        let load = async |entries: Vec<(&str, [&str; 4])>, on_error: &[&str]| {
+        let load = async |selected: Vec<(&str, [&str; 4])>, on_error: &[&str]| {
             let arguments = [&["--dbname=", "--use-list=/dev/stdin", &jobs, "--no-subscriptions", "--no-tablespaces", "--statistics", DATA], on_error].concat();
-            session.run("pg_restore", &arguments, Some(entries.iter().map(|(entry, _)| entry).join("\n").as_bytes())).await
+            session.run("pg_restore", &arguments, Some(selected.iter().map(|(entry, _)| entry).join("\n").as_bytes())).await
         };
         load(objects, &["--exit-on-error"]).await?;
         match load(views, &[]).await {

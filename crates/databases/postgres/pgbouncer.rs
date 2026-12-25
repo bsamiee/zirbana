@@ -56,19 +56,19 @@ impl PoolerLimits {
 
     async fn observe(connection: &mut PgConnection) -> Result<(Self, BTreeSet<String>), PostgresError> {
         let limit = |row: &PgRow| (row.try_get::<&str, _>("key")? == "max_client_conn").then(|| row.try_get::<String, _>("value")).transpose();
-        let limits = sqlx::raw_sql("SHOW CONFIG").fetch(&mut *connection).try_filter_map(|row| ready(limit(&row)));
-        let clients = pin!(limits).try_next().await?.ok_or_else(|| PostgresError::refused("pooler", "reports no `max_client_conn`"))?;
+        let stated = sqlx::raw_sql("SHOW CONFIG").fetch(&mut *connection).try_filter_map(|row| ready(limit(&row)));
+        let clients = pin!(stated).try_next().await?.ok_or_else(|| PostgresError::refused("pooler", "reports no `max_client_conn`"))?;
         let user = |row: &PgRow| {
             let size = row.try_get::<Option<&str>, _>("pool_size")?.map(str::trim).filter(|size| !size.is_empty());
-            let limits = size.map(|size| {
+            let held = size.map(|size| {
                 let pool_size = size.parse::<u64>().map_err(|source| undecodable("pool_size", source))?;
                 Ok::<_, sqlx::Error>(UserLimits { pool_size, connections: count(row, "max_user_connections")?, clients: count(row, "max_user_client_connections")? })
             });
-            Ok::<_, sqlx::Error>((row.try_get::<String, _>("name")?, limits.transpose()?, count(row, "current_client_connections")?))
+            Ok::<_, sqlx::Error>((row.try_get::<String, _>("name")?, held.transpose()?, count(row, "current_client_connections")?))
         };
         let users = sqlx::raw_sql("SHOW USERS").fetch(connection).and_then(|row| ready(user(&row))).try_collect::<Vec<_>>().await?;
         let connected = users.iter().filter(|(.., held)| *held > 0).map(|(role, ..)| role.clone()).collect();
-        let users = users.into_iter().filter_map(|(role, limits, _)| Some((role, limits?))).collect();
+        let users = users.into_iter().filter_map(|(role, held, _)| Some((role, held?))).collect();
         Ok((Self { clients: clients.parse::<u64>().map_err(|source| undecodable("value", source))?, users }, connected))
     }
 }

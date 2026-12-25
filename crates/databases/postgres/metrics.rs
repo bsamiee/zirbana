@@ -1,4 +1,5 @@
 use core::cmp::Reverse;
+use core::iter;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -51,7 +52,7 @@ impl ServerSample {
             .collect::<Vec<_>>();
         let consumer = |sender: &WalSender| {
             let application = sender.application.clone().map(|application| KeyValue::new("postgresql.application_name", application));
-            [KeyValue::new("replication_client", sender.client.clone())].into_iter().chain(application)
+            iter::once(KeyValue::new("replication_client", sender.client.clone())).chain(application)
         };
         let delay = series("postgresql.replication.data_delay", "By");
         let delays = standbys.iter().filter_map(|sender| Some(delay.point(number(sender.replay_lag_bytes?), consumer(sender)))).collect();
@@ -78,8 +79,8 @@ impl ServerSample {
         let slot_states =
             [SlotState::Active, SlotState::Synced, SlotState::Inactive, SlotState::Invalid].map(|state| (state.to_string(), self.slots.iter().filter(|slot| slot.state == state).count() as u64));
         let receiver = self.standby.iter().map(|standby| standby.receiver.as_ref().map_or_else(|| ("none".to_owned(), 0), |state| (state.clone(), 1)));
-        let checkpoints = Series { start: self.checkpoints.reset, ..series("postgresql.bgwriter.checkpoint.count", "{checkpoints}") };
-        let requests = [("scheduled", self.checkpoints.scheduled), ("requested", self.checkpoints.requested)].map(|(kind, count)| checkpoints.point(number(count), [KeyValue::new("type", kind)]));
+        let causes = Series { start: self.checkpoints.reset, ..series("postgresql.bgwriter.checkpoint.count", "{checkpoints}") };
+        let requests = [("scheduled", self.checkpoints.scheduled), ("requested", self.checkpoints.requested)].map(|(kind, count)| causes.point(number(count), [KeyValue::new("type", kind)]));
         let archived = |name, unit, read: fn(&ArchiverActivity) -> u64| self.archives.as_ref().and_then(|archives| total(name, unit, archives.reset, read(archives)));
         let senders = self.senders.iter().counts_by(|sender| sender.state.clone().unwrap_or_else(|| "unknown".to_owned()));
         [
@@ -120,7 +121,7 @@ impl ServerSample {
             slots("postgresql.replication.slot.inactive_duration", "s", |slot| slot.inactive.map(Value::AsDouble)),
             gauge("postgresql.wal.replay_backlog", "By", self.standby.as_ref().and_then(|standby| standby.replay_backlog_bytes).map(number)),
             seconds("postgresql.wal.replay_delay", self.standby.as_ref().and_then(|standby| standby.replay_delay)),
-            checkpoints.metric(requests.into(), Counter),
+            causes.metric(requests.into(), Counter),
             total("postgresql.wal.records", "{record}", self.wal.reset, self.wal.records),
             total("postgresql.wal.io", "By", self.wal.reset, self.wal.bytes),
             total("postgresql.wal.full_page_images", "{image}", self.wal.reset, self.wal.full_page_images),

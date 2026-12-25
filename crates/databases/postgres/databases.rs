@@ -374,8 +374,8 @@ impl Server<'_> {
         let known_databases = spec.known().map(|(name, _)| name).unique().collect::<Vec<_>>();
         let known_roles = spec.known().flat_map(|(_, roles)| roles.iter()).chain(spec.logins.iter().map(|login| login.role)).unique().collect::<Vec<_>>();
         let reading = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(Cluster::read(connection, self.endpoints.superuser, (&known_databases, &known_roles)).await?));
-        let (cluster, measured, pooled) = tokio::join!(reading, self.measured(), self.endpoints.observe_pooler());
-        let (mut cluster, measured, (pooler, connected)) = (cluster?, measured?, pooled?.unzip());
+        let (cluster, measured, console) = tokio::join!(reading, self.measured(), self.endpoints.observe_pooler());
+        let (mut cluster, measured, (pooler, connected)) = (cluster?, measured?, console?.unzip());
         cluster.roles.iter_mut().for_each(|(role, held)| held.is_connected |= connected.as_ref().is_some_and(|roles| roles.contains(role)));
 
         let (required, adopted) = (required_roles(spec), self.adopted(spec, &cluster));

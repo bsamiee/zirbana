@@ -1,7 +1,6 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::time::Instant;
 use std::{env, io};
 
 use backon::{Backoff, BackoffBuilder, ExponentialBuilder};
@@ -11,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::QueryScalar;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 #[cfg(feature = "docker")]
 use crate::docker::Container;
