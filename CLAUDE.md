@@ -6,22 +6,37 @@ Teams define their backend once in code. One Rust engine resolves that definitio
 
 - Start with the [brief and companies](docs/BRIEF.md). Follow the [consumer interface](docs/SHAPE.md) to the [owner](docs/ARCHITECTURE.md)
 - Use the [roadmap](docs/ROADMAP.md) and [designs](docs/design/). Distinguish an offer, a library operation and a deployable capability
-- Select compute, network, ingress, DNS, data, state, secrets, backup and observation independently. Explain required dependencies in the plan
 - Keep individual accounts, machines and projects out of defaults. Changing suppliers should preserve the app request
-- Account for sharing, partial failure, moves, recovery and removal. Identify unsupported operations before a purchase or data change
+- Explain in the plan what a selected service requires. Identify unsupported operations before a purchase or data change
+- Account for sharing, partial failure, moves, recovery and removal in each capability
 
 ## [02]-[IMPLEMENTATION]
 
-- Keep capabilities usable with ordinary inputs. Resolve declarations in the engine. Place native options in the supplier’s module
-- Use the current maintained SDK or published protocol. Generate a client when the supplier publishes a specification without an SDK
-- Record ownership and request identity. After a lost reply, recover the original request. A failed observation leaves the outcome unknown
-- Name concepts in domain terms. Rename declarations, consumers, help and examples together. Remove the obsolete path
-- Give a failure a distinct type or variant when a caller can act on it. Preserve the source, partial result and resource involved
-- Put application-independent calculations in the library that owns their inputs. Keep entry points small and transport concerns at the boundary
+Read the guide of your subject before you write: [architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [file organization](docs/quality/FileOrganization.md) · [naming](docs/quality/Naming.md) · [functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md)
+
+- No package is published. Change names and formats without a compatibility path, and update every consumer in the same change
 - Remove superseded code and guidance. Explain what the added code enables
+- Put application-independent calculations in the library that owns their inputs. Keep entry points small and transport concerns at the boundary
 
-## [03]-[GUIDES]
+## [03]-[COMMANDS]
 
-[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md)
+Run commands in the development shell with `flakenv exec -- <command>`, or `nix develop --command <command>` without `flakenv`. Where [`devSandbox`](flake.nix) applies, `cargo`, `docker`, `dotnet`, `pnpm` and `uv` run in the checkout's cloud sandbox and their file changes come back.
 
-Keep the current contract in the subject's document. Update remaining work when the consumer can rely on the new behavior. Keep session reports, inventories and research notes outside the repository. Run the `writing:prose` script on edited Markdown and source with `uv run --frozen --script`.
+| [INDEX] | [COMMAND]                                                   | [USE]                                                    |
+| :-----: | :---------------------------------------------------------- | :------------------------------------------------------- |
+|  [01]   | `cargo clippy --workspace --all-targets --all-features`     | Lints of libraries, the engine and portable tests        |
+|  [02]   | `cargo clippy --workspace --test host --all-features`       | Lints of host suites, which `--all-targets` leaves out   |
+|  [03]   | `cargo nextest run --workspace`                             | Portable tests                                           |
+|  [04]   | `cargo nextest run -p <package> --test host --profile host` | Host suite of a package against Docker and real services |
+|  [05]   | `cargo xtask generate`                                      | SDK declarations after a change to `definition/project`  |
+
+## [04]-[DOCUMENTS]
+
+- Keep the current contract in the subject's document. Update remaining work when the consumer can rely on the new behavior
+- Keep session reports, inventories and research notes outside the repository
+
+Run the script of the `writing:prose` skill on edited Markdown and source.
+
+```sh
+uv run --no-config --locked --script <skill>/scripts/prose.py --fix <path>
+```
