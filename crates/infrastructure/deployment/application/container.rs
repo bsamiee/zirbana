@@ -22,6 +22,7 @@ use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
 use zirbana_state::records::Fingerprint;
+use zirbana_telemetry::ServiceIdentity;
 
 use super::configuration::Configuration;
 use super::image::Runnable;
@@ -29,7 +30,7 @@ use super::{AppHost, Runtime};
 use crate::DeploymentError;
 use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
-use crate::observation::{Instrumentation, RESOURCE_ATTRIBUTES, release_attributes};
+use crate::observation::{RESOURCE_ATTRIBUTES, instrumentation};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -93,22 +94,20 @@ impl Workload<'_> {
             let binding = |ip: IpAddr, fixed: Option<NonZero<u16>>| PortBinding { host_ip: Some(ip.to_string()), host_port: fixed.map(|fixed| fixed.to_string()) };
             HashMap::from([(key, Some(iter::once(binding(Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| binding(ip, None))).collect()))])
         });
-        let telemetry = release.map_or_default(|(_, document, environment)| {
-            let instrumentation = Instrumentation {
-                namespace: document.backend.as_ref(),
-                environment: environment.id.name().as_ref(),
-                service: app.id.name().as_ref(),
-                instance: &name,
-                process: Some(&address),
-                settings: environment.telemetry.as_ref().or(document.telemetry.as_ref()),
+        let (telemetry, provenance) = release.map_or_default(|(runtime, document, environment)| {
+            let identity = ServiceIdentity {
+                instance: Some(name.clone()),
+                host: Some(runtime.machine.to_string()),
+                ..ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), app.id.name().as_ref())
             };
-            instrumentation.variables(&app.source)
-        });
-        let telemetry = telemetry.into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).collect::<Vec<_>>();
-        let provenance = release.map_or_default(|(runtime, ..)| {
-            let revision = runtime.release.id;
-            let attributes = telemetry.iter().filter(|(key, _)| *key == RESOURCE_ATTRIBUTES).map(|(key, value)| ((*key).to_owned(), release_attributes(value, revision)));
-            Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision.to_string())]), variables: attributes.collect() }
+            let described = |service: &ServiceIdentity| {
+                let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
+                instrumentation(service, Some(&address), settings, &app.source).into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
+            };
+            let revision = runtime.release.id.to_string();
+            let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });
+            let released = released.filter(|(variable, _)| variable == RESOURCE_ATTRIBUTES).collect();
+            (described(&identity).collect::<Vec<_>>(), Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision)]), variables: released })
         });
         let served = site.iter().flat_map(|_| iter::once("SERVER_ROOT=/public".to_owned()).chain(port.map(|port| format!("SERVER_PORT={port}"))));
         let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(|target| format!("PORT={target}"))).chain(served);

@@ -3,8 +3,8 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod buckets;
-pub mod client;
-pub mod objects;
+mod client;
+mod objects;
 #[cfg(feature = "seaweedfs")]
 pub mod seaweedfs;
 #[cfg(feature = "transfers")]

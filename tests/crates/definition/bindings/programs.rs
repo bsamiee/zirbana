@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsLowerCamelCase;
 use itertools::Itertools;
@@ -37,6 +37,7 @@ pub(crate) struct Program<'schema> {
     schema: &'schema Value,
     imports: BTreeSet<String>,
     pub(crate) calls: Vec<Pointer>,
+    pub(crate) lines: BTreeMap<Pointer, usize>,
 }
 
 struct Call<'schema, 'given> {
@@ -48,7 +49,7 @@ struct Call<'schema, 'given> {
 
 impl<'schema> Program<'schema> {
     pub(crate) fn new(language: Language, schema: &'schema Value, document: &Value) -> (Self, String) {
-        let mut program = Self { language, schema, imports: BTreeSet::new(), calls: Vec::new() };
+        let mut program = Self { language, schema, imports: BTreeSet::new(), calls: Vec::new(), lines: BTreeMap::new() };
         let backend = program.written(schema, document, &Pointer::default(), "Backend");
         let imports = program.imports.iter().join("; ");
         let text = match language {
@@ -56,6 +57,13 @@ impl<'schema> Program<'schema> {
             Language::Python => format!("from typing import Any, cast; {imports}; project = ({backend})\n"),
         };
         (program, text)
+    }
+
+    fn stands(&mut self, place: &Pointer) { self.lines.insert(place.clone(), self.calls.len() + 1); }
+
+    fn calls(&mut self, place: &Pointer) {
+        self.calls.push(place.clone());
+        self.stands(place);
     }
 
     fn written(&mut self, node: &'schema Value, value: &Value, place: &Pointer, name: &str) -> String {
@@ -70,7 +78,7 @@ impl<'schema> Program<'schema> {
             let Some((tag, given, payload)) = tagged else { return self.written(form, value, place, name) };
             let payload = definition(self.schema, payload).map_or(payload, |(_, target)| target);
             let is_record = payload.get("type").is_some_and(|word| word == "object");
-            self.calls.push(place.clone());
+            self.calls(place);
             return self.called(
                 form,
                 &if is_record { Call { name: tag, record: payload, given, place: place.join([Segment::Key(tag.clone())]) } } else { Call { name, record: form, given: value, place: place.clone() } },
@@ -78,7 +86,7 @@ impl<'schema> Program<'schema> {
         }
         match value {
             _ if role(node, "builder").is_some() => {
-                self.calls.push(place.clone());
+                self.calls(place);
                 self.called(node, &Call { name, record: node, given: value, place: place.clone() })
             }
             Value::Object(fields) => {
@@ -88,7 +96,9 @@ impl<'schema> Program<'schema> {
                     .map(|items| items.as_object().and_then(|held| held.values().next()).filter(|item| item.is_object()).unwrap_or(items));
                 let rows = fields.iter().map(|(key, field)| {
                     let inner = node.get("properties").and_then(|known| known.get(key)).or(each).unwrap_or(node);
-                    format!("{}: {}", Value::from(key.as_str()), self.written(inner, field, &place.join([Segment::Key(key.clone())]), name))
+                    let at = place.join([Segment::Key(key.clone())]);
+                    self.stands(&at);
+                    format!("{}: {}", Value::from(key.as_str()), self.written(inner, field, &at, name))
                 });
                 format!("{{{}}}", rows.collect_vec().join(", "))
             }
@@ -99,7 +109,12 @@ impl<'schema> Program<'schema> {
     }
 
     fn items(&mut self, node: &'schema Value, items: &[Value], place: &Pointer) -> Vec<String> {
-        items.iter().enumerate().map(|(index, item)| self.written(node.get("items").unwrap_or(node), item, &place.join([Segment::Index(index)]), "")).collect()
+        let each = items.iter().enumerate().map(|(index, item)| {
+            let at = place.join([Segment::Index(index)]);
+            self.stands(&at);
+            self.written(node.get("items").unwrap_or(node), item, &at, "")
+        });
+        each.collect()
     }
 
     fn called(&mut self, builder: &'schema Value, Call { name, record, given, place }: &Call<'schema, '_>) -> String {
@@ -119,11 +134,14 @@ impl<'schema> Program<'schema> {
         let mut arguments = Vec::new();
         for key in &positional {
             let Some((node, value, at)) = stated(key) else { break };
+            self.stands(&at);
             let identity = value.as_str().and_then(|id| id.split_once(':')).filter(|_| *key == "id").map(|(_, id)| Value::from(id).to_string());
             arguments.push(match (identity, role(node, "copied").and_then(Value::as_str), definition(self.schema, node)) {
                 (Some(identity), ..) => identity,
                 (_, Some(tag), Some((_, target))) => {
+                    let lines = self.lines.clone();
                     let copied = self.called(self.tagged(tag).unwrap_or(node), &Call { name: tag, record: target, given: value, place: at });
+                    self.lines = lines;
                     self.language.unchecked(copied.trim_start())
                 }
                 _ => self.written(node, value, &at, ""),
@@ -138,6 +156,7 @@ impl<'schema> Program<'schema> {
         let mut options = Vec::new();
         for (key, _) in fields.iter().filter(|(key, node)| !positional.contains(&key.as_str()) && !is_part(key) && node.get(EXTENSION).is_none_or(|word| word != "version")) {
             let Some((node, value, at)) = stated(key) else { continue };
+            self.stands(&at);
             let option = self.written(node, value, &at, "");
             options.push(if self.language == Language::Python { format!("{}={option}", self.language.spelled(key)) } else { format!("{key}: {option}") });
         }

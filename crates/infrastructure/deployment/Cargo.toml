@@ -42,7 +42,6 @@ nonempty-collections.workspace = true
 aws-credential-types.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 oci-spec.workspace = true
-percent-encoding.workspace = true
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
