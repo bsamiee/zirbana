@@ -18,7 +18,7 @@ use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
-use zirbana_backup::RepositoryError;
+use zirbana_backup::{RepositoryError, Unread};
 use zirbana_build::{BuildError, EcosystemError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
@@ -173,8 +173,10 @@ pub enum DeploymentError {
     Ssh(#[from] SshError),
     #[error(transparent)]
     Account(#[from] AccountError),
+    #[error("{_0}. `backup remove` plans its removal")]
+    Unread(Box<Unread>),
     #[error(transparent)]
-    Repository(#[from] RepositoryError),
+    Repository(RepositoryError),
     #[error(transparent)]
     Retirement(Box<RemovalError>),
     #[error(transparent)]
@@ -225,7 +227,7 @@ impl DeploymentError {
                 _ => None,
             },
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
-            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::Repository(RepositoryError::Missing { .. }) | Self::Unread(_) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         }
     }
@@ -254,6 +256,7 @@ impl DeploymentError {
             | Self::Reported(_)
             | Self::Repository(_)
             | Self::Session { .. }
+            | Self::Unread(_)
             | Self::Unreleased { .. }
             | Self::Unresolved(_) => FailureClass::Unavailable,
             _ => FailureClass::Refused,
@@ -377,6 +380,10 @@ converted! {
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
+    RepositoryError => |value| match value {
+        RepositoryError::Unread(unread) => Self::Unread(unread),
+        value => Self::Repository(value),
+    },
     SourceError => |value| BuildError::from(value).into(),
 }
 

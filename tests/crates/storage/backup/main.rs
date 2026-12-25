@@ -115,10 +115,7 @@ async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<i64>, Opti
 }
 
 async fn retained(repository: &Repository, subject: &Subject, keep: usize) -> Result<(Vec<Uuid>, Vec<Unread>), Failure> {
-    let (removed, unread) = match repository.retain(subject, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await {
-        Err(RepositoryError::Unremoved { removed, left, unread }) if left.is_empty() => (removed, unread),
-        outcome => (outcome?, Vec::new()),
-    };
+    let (removed, unread) = repository.retain(subject, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await?;
     Ok((removed.into_iter().map(|archive| archive.id).collect(), unread))
 }
 
@@ -194,7 +191,7 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     let reader = repository(Arc::new(Cut { held: held.clone(), line: Arc::new(Line::intact()), saved, .. }));
     let save = async |id| Ok::<_, Failure>(writer.save(Capture { captured: at(id, 0)?, ..capture(&orders, id, source.path()) }).await?);
     let latest = async || match reader.latest(&orders).await {
-        Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(named)),
+        Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(*named)),
         found => Ok(Ok(found?.map(|archive| archive.id))),
     };
     let listed = async || reader.list(Some(&orders), NonZero::<usize>::MIN).await.map(|(archives, others)| (archives.into_iter().map(|archive| archive.id).collect::<Vec<_>>(), others));
@@ -206,7 +203,7 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     attributes.insert(damaged, "half".into());
     held.put_opts(&key, PutPayload::from_static(b"archive"), attributes.into()).await?;
 
-    let named = Unread { subject: orders.clone(), id: unread, version: None, bytes: 7, field };
+    let named = Unread { subject: orders.clone(), id: unread, version: None, bytes: 7, hold: None, field };
     assert_eq!(latest().await?, Err(named.clone()), "an older archive is no answer while a later one stands unread");
     assert_eq!(listed().await?, (vec![older], vec![named.clone()]), "beside the archives");
     assert_eq!(retained(&reader, &orders, 1).await?, (Vec::new(), vec![named.clone()]), "it takes the place of no other archive");
@@ -232,7 +229,7 @@ fn a_subject_sees_and_removes_its_own_archives_alone(
             repository.save(capture(subject, Uuid::nil(), source.path())).await?;
         }
         let (listed, _) = repository.list(Some(&own), one).await?;
-        repository.remove(&listed, one).await?;
+        repository.remove(&own, Uuid::nil(), None).await?;
         Ok((listed, repository.list(None, one).await?.0))
     })?;
     prop_assert_eq!(listed.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&own]);

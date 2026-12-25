@@ -14,6 +14,7 @@ zirbana daemon restart daemon:sync production --machine machine:worker-1
 zirbana rollback production --out rollback.json
 zirbana apply --plan rollback.json
 zirbana backup list production --instance postgres --database app
+zirbana backup remove production postgres app 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
@@ -24,6 +25,8 @@ Name one or more apps after the environment to change those alone. Their process
 `plan` prints the changes `apply` runs. Each states its reason, settings, interruption, effect on data, cost and the changes it waits for. Unknown effects and missing prices are reported as unknown. A database change lists its [statements, hazards and locks](../docs/design/postgresql.md#03-declarative_schema), and a daemon change [what its host runs](../docs/design/processes.md#05-host_supervisors). Without an environment, `plan` covers this computer.
 
 `destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go. Each goes whatever else its server holds, and a volume goes with the last of them. A server that no longer runs is started alone on its volume to say what is on it. Data nobody recorded keeps the volume, and the report names both. `--delete instance:rows/runtime` deletes such a volume with everything on it. A managed server, network or zone goes only after it says what it holds, and anything there that you did not name keeps it. Repeat the command after an interruption.
+
+`backup remove` shows the archive with this ID and deletes it with `--apply`. It refuses an archive that a lock keeps, and one of a protected database. `backup list` names each archive that cannot be read. Such an archive takes the place of no other one, and a scheduled backup reports it as a failure in every run until it is removed.
 
 Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
 
@@ -38,7 +41,7 @@ zirbana apply --plan release.json
 
 Every change of a named environment can be saved, including machines, networks, disks, services, queues, routes and daemons that do not exist yet. The file holds the changes with the digest of each image, captured source, schema and host program, what was read of the live databases and daemons, and the state they were decided on. An app is bound to its own [captured source](../docs/design/builds.md#02-capture), also for a machine that does not exist yet. A plan with unresolved parts cannot be saved.
 
-`apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment, which continues when everything left of a change was reviewed. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
+`apply --plan` also runs the plans `rollback --out`, `destroy --out` and `backup remove --out` save. Run the same command to resume a deployment, which continues when everything left of a change was reviewed. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
 
 - Reports print as text, or as JSON with `--json`
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect` or `exec` session outlives it

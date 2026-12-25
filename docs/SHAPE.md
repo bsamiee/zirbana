@@ -128,7 +128,7 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [05]   | `connect`, `exec`, `logs`                               | Reach a resource or run a command with app settings                            |
 |  [06]   | `state inspect`, `history`, `repair`, `adopt`, `unlock` | Inspect ownership and releases, adopt machines, repair or unlock state         |
 |  [07]   | `state move`, `state share`                             | Move the state of all environments to another store, or change who can read it |
-|  [08]   | `rollback`, `destroy`                                   | Review a change, save it with `--out` or execute it with `--apply`             |
+|  [08]   | `rollback`, `destroy`, `backup remove`                  | Review a change, save it with `--out` or execute it with `--apply`             |
 |  [09]   | `backup create`, `backup list`, `backup test`           | Capture, list and rehearse recovery of supported databases                     |
 |  [10]   | `cost`, `metrics`, `telemetry`                          | Read provider charges and runtime observations                                 |
 |  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |

@@ -16,7 +16,7 @@ Await `serve_stdio` from Tokio's main future or `Runtime::block_on`. `Server::se
 
 - Tool names replace spaces in command names with hyphens (`state-repair` for `state repair`)
 - Set `apps` on `plan` or `apply` to change those apps alone, such as `["app:shop"]`
-- Set `out` on `plan`, `rollback` or `destroy` to save the plan to a project file
+- Set `out` on `plan`, `rollback`, `destroy` or `backup-remove` to save the plan to a project file
 - Pass that path to `apply` as `plan` and omit `environment`. Pass it again to resume a deployment
 - Clients can run `daemon-status` without approval. `daemon-restart` asks the supervisor to restart the unit
 - Set `directory` to a project path relative to the server's project or an absolute path. Set `within` to bound an operation

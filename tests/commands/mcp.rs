@@ -90,15 +90,19 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
 }
 
 #[rstest]
-#[case::rollback("rollback")]
-#[case::destroy("destroy")]
-fn a_tool_that_says_it_only_reads_cannot_be_told_to_apply(#[case] tool: &str) -> io::Result<()> {
+#[case::rollback("rollback", json!({ "environment": "production" }))]
+#[case::destroy("destroy", json!({ "environment": "production" }))]
+#[case::archive("backup-remove", json!({ "environment": "production", "instance": "main", "database": "shop_db", "archive": "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55" }))]
+fn a_tool_that_says_it_only_reads_cannot_be_told_to_apply(#[case] tool: &str, #[case] mut arguments: Value) -> io::Result<()> {
     let project = Project::declaring(r#"environments: [{ id: "environment:production" }]"#)?;
     let mut client = Client::start(&project)?;
     let listed = client.request("tools/list", &json!({}))?;
     let named = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().find(|held| held.get("name").and_then(Value::as_str) == Some(tool));
-    let answer = client.call(tool, &json!({ "environment": "production", "apply": true }))?;
-    assert_eq!((named.and_then(|held| held.pointer("/annotations/readOnlyHint")), answer.pointer("/result/isError"), failure(&answer)), (Some(&json!(true)), Some(&json!(true)), None), "{answer}");
+    let planned = client.call(tool, &arguments)?;
+    arguments.as_object_mut().into_iter().for_each(|fields| drop(fields.insert("apply".to_owned(), json!(true))));
+    let answer = client.call(tool, &arguments)?;
+    let hint = named.and_then(|held| held.pointer("/annotations/readOnlyHint"));
+    assert_eq!((hint, failure(&planned).is_some(), answer.pointer("/result/isError"), failure(&answer)), (Some(&json!(true)), true, Some(&json!(true)), None), "{planned}\n{answer}");
     Ok(())
 }
 

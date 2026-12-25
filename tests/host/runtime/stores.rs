@@ -1,10 +1,13 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::process::Output;
 use std::sync::Arc;
 
+use aws_sdk_s3::primitives::ByteStream;
 use bollard::models::ContainerCreateBody;
+use jiff::{SignedDuration, Timestamp};
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential, S3ConditionalPut};
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
@@ -13,18 +16,24 @@ use object_store::path::Path;
 use reqwest::Client;
 use rstest::rstest;
 use secrecy::ExposeSecret;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::timeout;
+use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana::reference::Address;
 use zirbana_accounts::Provider;
-use zirbana_backup::{Objects, Store as ArchiveStore};
-use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents};
+use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Store as ArchiveStore, Subject};
+use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::state::ClaimStore;
+use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::containers::health::Check;
+use zirbana_docker_tests::{Store as Server, store};
 use zirbana_faults::Line;
+use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
 use zirbana_registry::PinnedImage;
 use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
 use zirbana_state_tests::{holder, keeps};
@@ -98,6 +107,69 @@ async fn azure_keeps_archives() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_covers_it() -> Result<(), Box<dyn Error>> {
+    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
+    let (checkout, endpoint) = (Checkout::new(&local_docker().await?, "archives")?, store(Server::Seaweedfs, KEY.id, KEY.secret)?);
+    let bucket = S3 { storage: ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path), bucket: "archives".to_owned() };
+    let s3 = bucket.storage.s3();
+    s3.create_bucket().bucket(&bucket.bucket).object_lock_enabled_for_bucket(true).send().await?;
+    checkout.define(&json!({ "environments": [{ "id": "environment:production", "backup": { "store": { "s3Compatible": { "bucket": bucket.bucket, "endpoint": endpoint, "region": "us-east-1" } } } }] }))?;
+    let run = async |arguments: &[&str]| -> Result<(Option<i32>, String), Box<dyn Error>> {
+        let mut command = checkout.engine(arguments)?;
+        let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("S3_ACCESS_KEY_ID", KEY.id).env("S3_SECRET_ACCESS_KEY", KEY.secret).output()).await??;
+        Ok((status.code(), String::from_utf8([stdout, stderr].concat())?))
+    };
+    let remove = async |database: &str, id: Uuid, form: &[&str]| run(&[&["backup", "remove", "production", "main", database, &id.to_string()], form].concat()).await;
+
+    let format = ArchiveFormat { metadata_name: "snapshot", ..FORMAT };
+    let archives = Repository::new(Arc::new(bucket.clone()), format!("{}/production/backups/", checkout.backend), format);
+    let (source, [shop, web], [unread, kept, locked]) = (file(b"archive")?, ["shop_db", "web_db"].map(|name| Subject { service: "main".to_owned(), name: name.to_owned() }), [1, 2, 3].map(Uuid::from_u128));
+    let month = Timestamp::now() + SignedDuration::from_hours(30 * 24);
+    archives.save(capture(&shop, kept, source.path())).await?;
+    archives.save(Capture { retain_until: Some(month), ..capture(&shop, locked, source.path()) }).await?;
+    archives.save(capture(&web, kept, source.path())).await?;
+    s3.put_object().bucket(&bucket.bucket).key(archives.key(&shop, unread)).body(ByteStream::from_static(b"half")).send().await?;
+
+    let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));
+    let claim = ClaimStore::new(files, &checkout.backend, None).open(&literal!(Name, "production"), Scope::everything(), &holder("ann")).await?;
+    let owner = "app:web/database:db".parse::<Address>()?;
+    let protected = |draft: &mut Snapshot| {
+        let ownership = json!({ "category": "relational-database", "engine": "postgres", "declared": null, "shares": { "web_db": owner } });
+        draft.services = serde_path_to_error::deserialize(json!({ "instances": { "main": { "secrets": {}, "ports": {}, "shares": {}, "ownership": ownership } } }))?;
+        let database = draft.records.entry(owner.clone()).or_default();
+        database.intend(Action::Create, json!({ "name": "web_db" }), Value::Null);
+        database.complete(Outputs::default());
+        database.protect(true);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    claim.update(protected).await?;
+    claim.release().await?;
+
+    for (arguments, expected) in [(&["backup", "list", "production"][..], 0), (&["backup", "test", "production", "main", "shop_db"], 69)] {
+        let (status, report) = run(arguments).await?;
+        assert!(status == Some(expected) && report.contains(&unread.to_string()) && report.contains("`backup remove`"), "{arguments:?}: {status:?} {report}");
+    }
+    for (database, id, reason) in [("web_db", kept, "app:web/database:db is protected"), ("shop_db", locked, "a lock keeps it until"), ("shop_db", Uuid::nil(), "is missing")] {
+        let (status, refusal) = remove(database, id, &["--apply"]).await?;
+        assert!(status != Some(0) && refusal.contains(reason), "{database} {id}: {refusal}");
+    }
+    let planned = [remove("shop_db", unread, &["--out", "unread.json"]).await?, remove("shop_db", kept, &["--out", "kept.json"]).await?];
+    assert!(planned.iter().all(|(status, _)| *status == Some(0)), "{planned:?}");
+    let ids = async || Ok::<_, Box<dyn Error>>(bucket.list("").await?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>());
+    let before = [(&shop, unread), (&shop, kept), (&shop, locked), (&web, kept)].map(|(subject, id)| archives.key(subject, id));
+    assert_eq!(ids().await?, BTreeSet::from(before.clone()), "neither a refusal nor a plan deletes anything");
+
+    s3.put_object().bucket(&bucket.bucket).key(&before[1]).body(ByteStream::from_static(b"another")).send().await?;
+    for (plan, expected, stated) in [("kept.json", 65, "another one than its plan shows"), ("unread.json", 0, "is deleted"), ("unread.json", 0, "was already absent")] {
+        let (status, answer) = run(&["apply", "--plan", plan]).await?;
+        assert!(status == Some(expected) && answer.contains(stated), "{plan}: {status:?} {answer}");
+    }
+    let [_, left @ ..] = before;
+    assert_eq!(ids().await?, BTreeSet::from(left), "the reviewed archive goes alone");
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
     let server = postgres().await?;
     server.with_database("state", async |database| keeps_state(Arc::new(Postgres::open(server.login(database)).await?)).await).await
@@ -117,7 +189,7 @@ async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
         let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", key.expose_secret()).output()).await??;
         Ok((status.success(), String::from_utf8([stdout, stderr].concat())?))
     };
-    let define = |state: Option<&serde_json::Value>| checkout.define(&json!({ "environments": [{ "id": "environment:production" }], "state": state }));
+    let define = |state: Option<&Value>| checkout.define(&json!({ "environments": [{ "id": "environment:production" }], "state": state }));
     let reads = async |key: &secrecy::SecretString, environment: &str| run(key, &["state", "inspect", environment]).await.map(|(is_read, report)| is_read && report.contains("Machine web"));
 
     let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));

@@ -31,7 +31,7 @@ Keep the source file unchanged until `save` returns. An archive holds the SHA-25
 - Repeating the same request returns the existing archive, and another content returns `Conflict`
 - `retain_until` asks the store to keep the archive until then. A repeated `save` extends an earlier end and never shortens one
 - `list` returns archives with the newest capture first and reads each one. A backup that started earlier and finished later does not count as newest
-- Beside them it returns `Unread`, the archives it cannot read, each with its ID, size and the field that is missing or in another form
+- Beside them it returns `Unread`, the archives it cannot read, each with its ID, size, lock and the field that is missing or in another form
 - `latest` answers the first archive of `list` and stops reading once every archive left was saved before that capture
 - `latest` fails with `Unread` while an archive it cannot read can be newer than its answer. Choose one from `list`, or save another first
 - When the clock of a database ran ahead of the store, `latest` can differ from `list`. Its answer is never older than the archive saved last
@@ -39,9 +39,9 @@ Keep the source file unchanged until `save` returns. An archive holds the SHA-25
 - `read_description` decodes the description into a type of the caller and names the archive and field that differ
 - No other operation decodes it, so an archive whose description has the shape of another program version is still listed, counted and removed
 - `retain` removes all but the newest archives of a subject. A held archive stays until a later run after its hold ends
-- `remove` deletes the archives a caller names, in the version that was listed, such as those of a customer who leaves
-- Both return what they removed. `Unremoved` holds that as well, and each archive that is left with its cause
-- `retain` neither counts nor removes an unread archive, and every run names it in `Unremoved`. `Store::remove` deletes it by its `key` and version
+- It neither counts nor removes an unread archive, and returns each one beside those it removed
+- `Unremoved` holds what went, and each archive that is left with its cause
+- `remove` deletes one archive by its ID, in the version that was listed, also one that cannot be read. `Refusal::State` says that a lock keeps it
 - `discard_unfinished` clears the parts of interrupted uploads, selected by archive ID and the moment the last part arrived
 - `ArchiveFormat::metadata_name` holds letters, digits and underscores, as Azure accepts no other name
 

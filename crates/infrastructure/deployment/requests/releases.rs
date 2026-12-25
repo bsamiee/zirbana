@@ -16,6 +16,7 @@ use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_state::Readers;
 
 use super::{Answer, Reply, declared};
+use crate::continuity::removal;
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
@@ -65,7 +66,7 @@ pub struct Apply {
     #[command(flatten)]
     #[serde(flatten)]
     pub selected: Selected,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved to this file")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback`, `destroy` or `backup remove` saved to this file")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -121,10 +122,11 @@ pub struct Delivery {
 #[serde_as]
 #[derive(Serialize, Deserialize, derive_more::From)]
 #[serde(rename_all = "lowercase")]
-enum Saved {
+pub(super) enum Saved {
     Deployment(Box<Executable>),
     Rollback(rollback::Rollback),
     Removal(Retirement),
+    Archive(removal::Removal),
     #[from(skip)]
     Sealed {
         environment: Name,
@@ -202,7 +204,7 @@ pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, 
 }
 
 impl Review {
-    async fn complete(self, plan: Saved, unresolved: Option<DeploymentError>, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    pub(super) async fn complete(self, plan: Saved, unresolved: Option<DeploymentError>, run: &Run, document: &Document, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         if self.apply {
             return plan.apply(run, document, host, None, reply).await;
         }
@@ -228,13 +230,14 @@ impl Saved {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
             }
-            Self::Removal(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".into(), reason: "a removal takes no limit of concurrent operations".into() }),
+            Self::Removal(_) | Self::Archive(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".into(), reason: "a removal takes no limit of concurrent operations".into() }),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Removal(plan) => match plan.apply(run, document, host).await {
                 Ok(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
                 Err(error) => Err(error),
             },
+            Self::Archive(plan) => plan.apply(run, document, host).await.and_then(|applied| reply.send(&applied)),
         };
         applied.map_err(|error| error.within(Some(named)))
     }
@@ -243,6 +246,7 @@ impl Saved {
         match self {
             Self::Rollback(plan) => Some(plan),
             Self::Removal(plan) => Some(plan),
+            Self::Archive(plan) => Some(plan),
             Self::Deployment(_) | Self::Sealed { .. } => None,
         }
     }
@@ -252,6 +256,7 @@ impl Saved {
             Self::Deployment(plan) => &plan.environment,
             Self::Rollback(plan) => &plan.environment,
             Self::Removal(plan) => &plan.environment,
+            Self::Archive(plan) => &plan.environment,
             Self::Sealed { environment, .. } => environment,
         }
     }

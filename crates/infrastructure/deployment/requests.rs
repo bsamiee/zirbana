@@ -19,7 +19,7 @@ use zirbana_monitoring::probes::ProbeIdentity;
 use zirbana_terminal::process::{ExitStatus, Output};
 
 use self::access::{Connect, Exec, Logs};
-use self::backups::{BackupCreate, BackupList, BackupTest};
+use self::backups::{BackupCreate, BackupList, BackupRemove, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
 use self::releases::{Apply, Delivery, Destroy, Generate, Plan, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
@@ -249,6 +249,7 @@ requests! {
     "backup create" Create BackupCreate => backups::create, "Capture PostgreSQL databases and publish them to the declared backup bucket";
     "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
     "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
+    "backup remove" Read BackupRemove => backups::remove, "Plan or delete one archive by its ID, such as one nobody can read";
     "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", repeats: true;
     "metrics" Change Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
     "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";

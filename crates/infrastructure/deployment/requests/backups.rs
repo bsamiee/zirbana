@@ -1,11 +1,13 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
+use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
+use super::releases::Review;
 use super::{ArchiveId, Reply, declared};
 use crate::DeploymentError;
-use crate::continuity::{self, Database};
+use crate::continuity::{self, Database, removal};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 
@@ -47,6 +49,22 @@ pub struct BackupTest {
     pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRemove {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(help = "The PostgreSQL service the archive came from")]
+    pub instance: Name,
+    #[arg(help = "The database the archive holds")]
+    pub database: String,
+    #[arg(help = "Archive UUID, as `backup list` prints it")]
+    pub archive: Uuid,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub review: Review,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn create(BackupCreate { environment, database }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
@@ -76,4 +94,12 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
             reason: "select a live database request or name the deployed environment, PostgreSQL service and database for an archive".to_owned(),
         }),
     }
+}
+
+pub(super) async fn remove(BackupRemove { environment, instance, database, archive, review }: BackupRemove, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let plan = removal::plan(run, document, &environment, host, &Database { instance, name: database }, archive).await?;
+        Box::pin(review.complete(plan.into(), None, run, document, host, reply)).await
+    })
+    .await
 }
