@@ -2,7 +2,6 @@ use core::time::Duration;
 use core::{error, fmt, iter};
 
 use hyper_util::client::legacy;
-use itertools::Itertools;
 use reqwest::{StatusCode, Url};
 use serde::Serialize;
 
@@ -37,23 +36,23 @@ pub enum Refusal {
 pub enum ProviderError {
     #[error(transparent)]
     Unconfirmed(Box<Self>),
-    #[error("no credential was issued: {0}")]
+    #[error("no credential was issued")]
     Unissued(#[source] Box<Self>),
     #[error("{provider} cannot use {resource}: {refusal}")]
     Refused { provider: Provider, resource: String, refusal: Refusal },
     #[error("{provider} returned {defect} for {resource}")]
     Unusable { provider: Provider, defect: &'static str, resource: String },
-    #[error("{location} was not read: {source}")]
+    #[error("{location} was not read")]
     Unread { location: String, source: Box<Self> },
     #[error("no HTTPS client starts on this host")]
     Client(#[source] reqwest::Error),
-    #[error("{call} got no whole answer: {source}")]
+    #[error("{call} got no whole answer")]
     Exchange { call: Call, source: reqwest::Error },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, after: Option<Duration>, body: String },
-    #[error("{call} answered unreadable JSON: {source}")]
+    #[error("{call} answered unreadable JSON")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{provider} failed to {operation}: {}", causes(source.as_ref()).format(": "))]
+    #[error("{provider} failed to {operation}")]
     Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, source: Box<dyn error::Error + Send + Sync> },
 }
 
@@ -86,16 +85,8 @@ impl ProviderError {
 
     #[must_use]
     pub fn mutation(self) -> Self {
-        let is_rejected = match &self {
-            Self::Unconfirmed(_) | Self::Unissued(_) | Self::Client(_) | Self::Refused { .. } => true,
-            Self::Exchange { source, .. } if Answer::of(source).is_unsent => true,
-            Self::Sdk { source, .. } if Answer::of(source.as_ref()).is_unsent => true,
-            _ => self.status().is_some_and(|status| match status.as_u16() {
-                408 | 499 => false,
-                301 | 307 | 308 | 400..=499 | 501 | 521 | 523 | 525 | 526 => true,
-                _ => false,
-            }),
-        };
+        let is_refused = self.status().is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
+        let is_rejected = is_refused || Answer::of(&self).is_unsent || matches!(self, Self::Unconfirmed(_) | Self::Unissued(_) | Self::Refused { .. });
         if is_rejected { self } else { self.unconfirmed() }
     }
 
