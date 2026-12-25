@@ -20,7 +20,7 @@ fn changes_the_release(method: &Method, uri: &Uri) -> bool {
 
 #[tokio::test]
 async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_finishes_it() -> Result<(), Broken<Box<dyn Error>>> {
-    let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] }));
+    let environment = |machine: &Machine| with(machine.routed("app:web/process:serve"), &json!({ "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] }));
     let version = |word: &str| -> Value { json!([app("web", &json!({}), &json!({ "serve": answering(word), "migrate": { "entry": ["true"], "run": "release" } }))]) };
     let idle = Mutex::new(Vec::<(Machine, String)>::new());
     sweep(Fault::KilledAfter, 4, async |line: &Arc<Line>| {
@@ -29,13 +29,13 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
             Some(held) => held,
             None => {
                 let (machine, first) = (Machine::start("cut").await?, unique("version"));
-                machine.define(&version(&first), &environment)?;
+                machine.define(&version(&first), &environment(&machine))?;
                 machine.converge().await?;
                 (machine, first)
             }
         };
         let next = unique("version");
-        machine.define(&version(&next), &environment)?;
+        machine.define(&version(&next), &environment(&machine))?;
         machine.through(line, changes_the_release)?;
         drop(line.until_killed(machine.engine(&["apply", "production"]).output()).await);
         let during = machine.served("example.org").await?;
