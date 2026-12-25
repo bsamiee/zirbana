@@ -102,7 +102,8 @@ fn a_tool_that_says_it_only_reads_cannot_be_told_to_apply(#[case] tool: &str, #[
     arguments.as_object_mut().into_iter().for_each(|fields| drop(fields.insert("apply".to_owned(), json!(true))));
     let answer = client.call(tool, &arguments)?;
     let hint = named.and_then(|held| held.pointer("/annotations/readOnlyHint"));
-    assert_eq!((hint, failure(&planned).is_some(), answer.pointer("/result/isError"), failure(&answer)), (Some(&json!(true)), true, Some(&json!(true)), None), "{planned}\n{answer}");
+    let is_answered = [&planned, &answer].map(|told| told.pointer("/result/structuredContent").is_some());
+    assert_eq!((hint, is_answered, answer.pointer("/result/isError")), (Some(&json!(true)), [true, false], Some(&json!(true))), "{planned}\n{answer}");
     Ok(())
 }
 

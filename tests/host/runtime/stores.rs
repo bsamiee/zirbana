@@ -113,7 +113,11 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let bucket = S3 { storage: ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path), bucket: "archives".to_owned() };
     let s3 = bucket.storage.s3();
     s3.create_bucket().bucket(&bucket.bucket).object_lock_enabled_for_bucket(true).send().await?;
-    checkout.define(&json!({ "environments": [{ "id": "environment:production", "backup": { "store": { "s3Compatible": { "bucket": bucket.bucket, "endpoint": endpoint, "region": "us-east-1" } } } }] }))?;
+    let declare = |name: &str| {
+        let store = json!({ "s3Compatible": { "bucket": name, "endpoint": endpoint, "region": "us-east-1" } });
+        checkout.define(&json!({ "environments": [{ "id": "environment:production", "backup": { "store": store } }] }))
+    };
+    declare(&bucket.bucket)?;
     let run = async |arguments: &[&str]| -> Result<(Option<i32>, String), Box<dyn Error>> {
         let mut command = checkout.engine(arguments)?;
         let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("S3_ACCESS_KEY_ID", KEY.id).env("S3_SECRET_ACCESS_KEY", KEY.secret).output()).await??;
@@ -123,7 +127,8 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
 
     let format = ArchiveFormat { metadata_name: "snapshot", ..FORMAT };
     let archives = Repository::new(Arc::new(bucket.clone()), format!("{}/production/backups/", checkout.backend), format);
-    let (source, [shop, web], [unread, kept, locked]) = (file(b"archive")?, ["shop_db", "web_db"].map(|name| Subject { service: "main".to_owned(), name: name.to_owned() }), [1, 2, 3].map(Uuid::from_u128));
+    let (source, [shop, web], [unread, kept, locked]) =
+        (file(b"archive")?, ["shop_db", "web_db"].map(|name| Subject { service: "main".to_owned(), name: name.to_owned() }), [1, 2, 3].map(Uuid::from_u128));
     let month = Timestamp::now() + SignedDuration::from_hours(30 * 24);
     archives.save(capture(&shop, kept, source.path())).await?;
     archives.save(Capture { retain_until: Some(month), ..capture(&shop, locked, source.path()) }).await?;
@@ -166,6 +171,9 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     }
     let [_, left @ ..] = before;
     assert_eq!(ids().await?, BTreeSet::from(left), "the reviewed archive goes alone");
+    declare("elsewhere")?;
+    let (status, answer) = run(&["apply", "--plan", "unread.json"]).await?;
+    assert!(status == Some(65) && answer.contains("another backend or backup store"), "a plan of another store: {status:?} {answer}");
     Ok(())
 }
 

@@ -230,7 +230,8 @@ impl Saved {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
             }
-            Self::Removal(_) | Self::Archive(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".into(), reason: "a removal takes no limit of concurrent operations".into() }),
+            Self::Removal(_) | Self::Archive(_) if parallel.is_some() =>
+                Err(DeploymentError::Destination { name: "parallel".into(), reason: "a removal takes no limit of concurrent operations".into() }),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Removal(plan) => match plan.apply(run, document, host).await {

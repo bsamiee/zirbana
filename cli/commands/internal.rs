@@ -57,7 +57,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
             let run = Run::new("maintain", Timestamp::now()).with_signals()?.within(project.within);
             let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
             Output::Text.send(&backups)?;
-            backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
+            Ok(DeploymentError::all(backups.failures())?)
         }),
     }
     .map(|()| ExitCode::SUCCESS)

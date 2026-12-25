@@ -216,10 +216,11 @@ async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[
 }
 
 #[tokio::test]
-async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
-    let guarded = json!({ "id": "app:shop", "source": source(), "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "entry": ENTRY } } });
+async fn protection_outlasts_a_backup_and_keeps_its_archives() -> Result<(), Box<dyn Error>> {
+    let guarded = |name: &str| json!({ "id": name, "source": source(), "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "entry": ENTRY } } });
     let neighbor = json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } });
-    Box::pin(prepared("remove-backup", (json!([neighbor, guarded]), json!([]), None), async |trial| {
+    let serving = |apps: &[&str]| json!({ "service": "postgres", "id": "instance:rows", "serves": apps });
+    Box::pin(prepared("remove-backup", (json!([neighbor, guarded("app:shop")]), json!([serving(&["app:shop"])]), None), async |trial| {
         let archives = unique("remove-archives");
         own(&trial.docker, &[Object::Named(&archives)])?;
         let image = ServiceEngine::Seaweedfs.image().to_string();
@@ -234,7 +235,11 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
         fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(r#""id":"environment:production""#, &format!(r#""id":"environment:production","backup":{store}"#)))?;
 
         trial.converge().await?;
-        succeeded(trial.run(&["backup", "create", trial.environment.as_ref()]).await?)?;
+        trial.inside(&trial.project.container_name("rows"), "psql -U postgres -c 'CREATE DATABASE ledger'").await?;
+        let reading = json!({ "app": "app:report", "resources": { "db": { "existing": "ledger" } } });
+        trial.define(&[neighbor.clone(), guarded("app:shop"), guarded("app:report")], &[serving(&["app:shop", "app:report"])], &[reading])?;
+        trial.converge().await?;
+        let saved = read::<Value>(&succeeded(trial.run(&["backup", "create", "--json", trial.environment.as_ref()]).await?)?)?;
         let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;
         trial.define(&[neighbor], &[], &[])?;
         trial.converge().await?;
@@ -242,6 +247,13 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
         let (is_held, volumes) = (trial.holds("app:shop/database:db").await?, trial.volumes().await?);
         let report = format!("{}{}", String::from_utf8_lossy(&destroyed.stdout), String::from_utf8_lossy(&destroyed.stderr));
         assert!(plan.contains("nothing to change") && is_held && volumes.len() == 1, "{plan}\n{volumes:?}\n{report}");
+        for (database, owner) in [("shop_db", "app:shop/database:db"), ("ledger", "app:report/database:db")] {
+            let mut copies = saved.pointer("/archives").and_then(Value::as_array).into_iter().flatten();
+            let archive = copies.find(|archive| archive.pointer("/subject/name") == Some(&json!(database))).and_then(|archive| archive.get("id")?.as_str());
+            let refused = trial.run(&["backup", "remove", trial.environment.as_ref(), "rows", database, archive.ok_or("the backup names no archive")?, "--apply"]).await?;
+            let stated = String::from_utf8(refused.stderr)?;
+            assert!(refused.status.code() == Some(65) && stated.contains(&format!("{owner} is protected")), "{database}: {} {stated}", refused.status);
+        }
         Ok(())
     }))
     .await

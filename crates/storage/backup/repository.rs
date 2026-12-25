@@ -115,19 +115,19 @@ impl Repository {
         });
         let (removed, left): (_, Vec<_>) = removals.buffered(concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         let left = left.into_iter().filter(|(.., source)| !matches!(source.refusal(), Some(Refusal::State(_)))).collect();
-        unless_left(removed, left).map(|removed| (removed, unread))
+        unless_left(removed, left, unread)
     }
 
     pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool + Sync, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
         let is_selected = |key: &str, received| self.source(key).is_some_and(|(_, id)| select(id, received));
         let failed = self.store.discard_unfinished(&format!("{}{}", self.prefix, subject.path()), &is_selected, concurrency).await?;
         let left = failed.into_iter().filter_map(|(key, failure)| self.source(&key).map(|(source, id)| (source, id, failure)));
-        unless_left(Vec::new(), left.collect()).map(drop)
+        unless_left(Vec::new(), left.collect(), Vec::new()).map(drop)
     }
 }
 
-fn unless_left(removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>) -> Result<Vec<Archive>, RepositoryError> {
-    if left.is_empty() { Ok(removed) } else { Err(RepositoryError::Unremoved { removed, left }) }
+fn unless_left(removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>, unread: Vec<Unread>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
+    if left.is_empty() { Ok((removed, unread)) } else { Err(RepositoryError::Unremoved { removed, left, unread }) }
 }
 
 async fn digest(mut file: File) -> io::Result<String> {

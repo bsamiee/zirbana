@@ -133,8 +133,10 @@ pub struct Failure {
 }
 
 impl Backups {
-    #[must_use]
-    pub fn failure(&self) -> Option<DeploymentError> { (!self.failures.is_empty() || !self.unread.is_empty()).then_some(DeploymentError::IncompleteBackup) }
+    pub fn failures(self) -> impl Iterator<Item = DeploymentError> {
+        let incomplete = (!self.failures.is_empty()).then_some(DeploymentError::IncompleteBackup);
+        incomplete.into_iter().chain(self.unread.into_iter().map(|unread| DeploymentError::Unread(Box::new(unread))))
+    }
 }
 
 impl fmt::Display for Backups {
@@ -191,7 +193,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         .collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
-    let (_, storage) = run.bounded(async || storage(&operator, named).await).await?;
+    let storage = run.bounded(async || storage(&operator, named).await).await?;
     let schedule = named.backup.as_ref().and_then(|backups| backups.schedule);
     let saving = operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
         let save = async |database: &Database| Box::pin(recorded(run, &operator, &storage, database, owners.get(database).ok_or_else(|| database.unmanaged())?, claim)).await;
@@ -212,7 +214,10 @@ async fn saved(
         let failures = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
                 let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep }| {
-                    let retained = storage.retain(&saved.subject, keep, bound).await.map(|(_, unread)| report.unread.extend(unread));
+                    let retained = storage.retain(&saved.subject, keep, bound).await;
+                    if let Ok((_, unread)) | Err(RepositoryError::Unremoved { unread, .. }) = &retained {
+                        report.unread.extend_from_slice(unread);
+                    }
                     let abandoned = Timestamp::now().saturating_sub(*every.as_ref()).unwrap_or(Timestamp::MIN);
                     [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
                 }));
@@ -256,15 +261,19 @@ pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let (archives, unread) = storage(&operator, named).await?.1.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        let (archives, unread) = storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
         Ok(Backups { archives, unread, ..Backups::default() })
     })
     .await
 }
 
-async fn storage<'named>(operator: &Operator<'_>, named: &'named Environment) -> Result<(&'named Store, Repository), DeploymentError> {
+fn destination(named: &Environment) -> Result<&Store, DeploymentError> {
     let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
-    Ok((&backups.store, repository(&operator.document.backend, named.id.name(), &backups.store, &operator.accounts).await?))
+    Ok(&backups.store)
+}
+
+async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
+    repository(&operator.document.backend, named.id.name(), destination(named)?, &operator.accounts).await
 }
 
 async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository, DeploymentError> {
@@ -278,7 +287,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let ((_, storage), subject) = (storage(&operator, named).await?, database.subject());
+        let (storage, subject) = (storage(&operator, named).await?, database.subject());
         let archive = match archive {
             ArchiveId::Exact(id) => storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?,
             ArchiveId::Latest => storage.latest(&subject).await?.ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,

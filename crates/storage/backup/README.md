@@ -40,7 +40,7 @@ Keep the source file unchanged until `save` returns. An archive holds the SHA-25
 - No other operation decodes it, so an archive whose description has the shape of another program version is still listed, counted and removed
 - `retain` removes all but the newest archives of a subject. A held archive stays until a later run after its hold ends
 - It neither counts nor removes an unread archive, and returns each one beside those it removed
-- `Unremoved` holds what went, and each archive that is left with its cause
+- `Unremoved` holds what went, each archive that is left with its cause, and the unread ones
 - `remove` deletes one archive by its ID, in the version that was listed, also one that cannot be read. `Refusal::State` says that a lock keeps it
 - `discard_unfinished` clears the parts of interrupted uploads, selected by archive ID and the moment the last part arrived
 - `ArchiveFormat::metadata_name` holds letters, digits and underscores, as Azure accepts no other name

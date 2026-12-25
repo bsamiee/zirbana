@@ -7,7 +7,7 @@ use zirbana::reference::{Address, Id, Kind, LOCAL};
 use super::releases::Review;
 use super::{ArchiveId, Reply, declared};
 use crate::DeploymentError;
-use crate::continuity::{self, Database, removal};
+use crate::continuity::{self, Backups, Database, removal};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 
@@ -70,7 +70,7 @@ pub struct BackupRemove {
 pub(super) async fn create(BackupCreate { environment, database }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| {
         let backups = Box::pin(continuity::backup(run, document, &environment, host, database.as_ref())).await?;
-        reply.send_partial(backups, |backups| backups.failure())
+        reply.send_partial(backups, Backups::failures)
     })
     .await
 }

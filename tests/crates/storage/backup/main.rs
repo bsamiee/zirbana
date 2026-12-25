@@ -36,6 +36,7 @@ struct Cut {
     held: Arc<InMemory>,
     line: Arc<Line>,
     may_read: bool = true,
+    may_remove: bool = true,
     saved: BTreeMap<Path, SystemTime> = BTreeMap::new(),
 }
 
@@ -64,7 +65,10 @@ impl ObjectStore for Cut {
         paths
             .and_then(move |path| {
                 let cut = cut.clone();
-                async move { cut.line.call(cut.held.delete(&path), lost).await.map(|()| path) }
+                async move {
+                    cut.may_remove.ok_or_else(|| object_store::Error::PermissionDenied { path: path.to_string(), source: "the login may not remove".into() })?;
+                    cut.line.call(cut.held.delete(&path), lost).await.map(|()| path)
+                }
             })
             .boxed()
     }
@@ -212,6 +216,24 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
     assert_eq!(latest().await?, Ok(Some(newer)), "what was saved before the capture cannot be newer");
     assert_eq!(retained(&reader, &orders, 1).await?, (vec![older], vec![named.clone()]), "named again");
     assert_eq!(listed().await?, (vec![newer], vec![named]), "and never removed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_that_may_not_remove_leaves_what_expired_and_still_names_what_nobody_can_read() -> Result<(), Failure> {
+    let (held, orders, source, [older, newer, half]) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
+    let writer = repository(held.clone());
+    for id in [older, newer] {
+        writer.save(Capture { captured: Timestamp::from_second(i64::try_from(id.as_u128())?)?, ..capture(&orders, id, source.path()) }).await?;
+    }
+    held.put(&writer.key(&orders, half).into(), PutPayload::from_static(b"half")).await?;
+    let reader = repository(Arc::new(Cut { held, line: Arc::new(Line::intact()), may_remove: false, .. }));
+    let named = match reader.retain(&orders, NonZero::<usize>::MIN, NonZero::<usize>::MIN).await {
+        Err(RepositoryError::Unremoved { removed, left, unread }) =>
+            (removed.len(), left.into_iter().map(|(_, id, _)| id).collect::<Vec<_>>(), unread.into_iter().map(|archive| archive.id).collect::<Vec<_>>()),
+        outcome => return Err(format!("{outcome:?} by a login that may not remove").into()),
+    };
+    assert_eq!(named, (0, vec![older], vec![half]));
     Ok(())
 }
 
