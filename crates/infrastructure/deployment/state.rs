@@ -340,7 +340,7 @@ impl Snapshot {
             last.release == identity && apps.iter().all(|(app, request)| last.apps.get(app) == Some(request)) && (!covered.contains(&environment()) || last.apps.len() == apps.len())
         };
         if self.history().next().is_none_or(|last| !is_known(&last)) {
-            let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), basis: self.parts_of(covered)?, apps };
+            let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 held.pop_if(|last| last.release == committed.release);
