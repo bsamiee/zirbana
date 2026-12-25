@@ -10066,6 +10066,7 @@ dependencies = [
  "azure_core",
  "base64 0.23.1",
  "derive_more",
+ "fs-err",
  "futures",
  "google-cloud-dns-v1",
  "google-cloud-gax",
@@ -10078,6 +10079,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
@@ -10697,6 +10699,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "url",
  "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]

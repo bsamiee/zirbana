@@ -1,93 +1,102 @@
-use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use core::{assert_matches, iter};
 use std::collections::BTreeSet;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 
-use nonempty_collections::NEBTreeSet;
-use zirbana_docker_tests::{docker, named};
-use zirbana_reverse_proxy::traefik::proxy::{Drain, Switch};
-use zirbana_reverse_proxy::traefik::{Proxy, Routes};
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use rstest::rstest;
+use serde_json::Value;
+use zirbana_faults::{Fault, sweep};
+use zirbana_reverse_proxy::RouteError;
+use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
+use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
 
-use crate::proxy::{ADMINISTRATION, Container, DIRECTORY, ENTRY_POINT, Failure, Outcome};
+use crate::proxy::{Container, DIRECTORY, Failure, Outcome, WITHIN, answered, asked, routes, serving};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) const WITHIN: Duration = Duration::from_secs(30);
 const HOST: &str = "orders.example.com";
-
-pub(crate) fn routes<'path>(paths: impl IntoIterator<Item = (Option<&'path str>, SocketAddr)>) -> Result<Routes, RouteError> {
-    let paths = paths.into_iter().map(|(path, backend)| (path, NEBTreeSet::new(backend))).collect::<Vec<_>>();
-    Routes::new(paths.iter().map(|(path, backends)| Route { host: HOST, path: *path, listener: Listener::Http { entry_point: ENTRY_POINT }, backends, response_timeout: None }))
-}
-
-fn backend(name: &str, beside: &Container) -> Outcome<SocketAddr> {
-    let answer = format!("while read -r line && [ ${{#line}} -gt 1 ]; do :; done; printf 'HTTP/1.1 200 OK\\r\\ncontent-length: {}\\r\\nconnection: close\\r\\n\\r\\n{name}'", name.len());
-    let container = named("zirbana-reverse-proxy-backend")?;
-    docker(&["run", "--detach", "--name", &container, "--network", &beside.name, "--entrypoint", "nc", &beside.image, "-lk", "-p", "8080", "-e", "sh", "-c", &answer], "")?;
-    let address = docker(&["inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", &container], "")?;
-    Ok(format!("{address}:8080").parse()?)
-}
-
-fn asked(proxy: &str) -> io::Result<String> {
-    let mut stream = TcpStream::connect(proxy)?;
-    write!(stream, "GET / HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\n\r\n")?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer)?;
-    Ok(answer.lines().last().unwrap_or_default().to_owned())
-}
-
-fn constant_traffic(address: &str) -> (Arc<AtomicBool>, thread::JoinHandle<Vec<String>>) {
-    let (is_over, address) = (Arc::new(AtomicBool::new(false)), address.to_owned());
-    let ends = Arc::clone(&is_over);
-    let sent = thread::spawn(move || {
-        let mut answers = Vec::new();
-        while !ends.load(Ordering::Relaxed) {
-            answers.push(asked(&address).unwrap_or_else(|error| error.to_string()));
-        }
-        answers
-    });
-    (is_over, sent)
-}
+const FILE: &str = "orders";
+const DRAINED: Drain = Drain { routed: BTreeSet::new(), connected: BTreeSet::new() };
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
 #[tokio::test]
-async fn traffic_moves_to_new_backends_and_back_without_a_lost_request() -> Outcome {
-    let host = Container::start()?;
-    let address = docker(&["port", &host.name, "80/tcp"], "")?;
-    let (old, new) = (backend("old", &host)?, backend("new", &host)?);
-    let proxy = Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() };
-    let (first, second) = (routes([(None, old)])?, routes([(None, new), (Some("/files"), new)])?);
-    let opening = proxy.prepare("orders", &first, &proxy.loaded().await?, None).await?;
-    assert_eq!(opening, Switch { file: "orders".to_owned(), previous: Routes::default(), retired: BTreeSet::new() });
-    proxy.switch(&opening, &first, WITHIN).await?;
-    assert_eq!(asked(&address)?, "old");
-
-    let (is_over, traffic) = constant_traffic(&address);
-    let change: Switch = serde_path_to_error::deserialize(serde_json::to_value(proxy.prepare("orders", &second, &proxy.loaded().await?, None).await?)?)?;
-    assert_eq!((&change.previous, &change.retired), (&first, &BTreeSet::from([old])));
-    let loaded = proxy.switch(&change, &second, WITHIN).await?;
-    assert_eq!(asked(&address)?, "new", "a finished switch serves the new backend alone");
-    assert_eq!(proxy.drain(&change.retired, &loaded, WITHIN).await?, Drain { routed: BTreeSet::new(), connected: BTreeSet::new() }, "nothing is left at the old backend");
-    proxy.restore(&change, WITHIN).await?;
-    assert_eq!(asked(&address)?, "old", "a restored proxy serves what it served before");
-    is_over.store(true, Ordering::Relaxed);
+async fn a_hand_over_cut_at_any_step_is_finished_by_the_next_without_a_lost_request(#[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault) -> Outcome {
+    let (proxy, address, [old, new, ..]) = serving().await?;
+    let (first, second) = (routes([(HOST, "/", old)])?, routes([(HOST, "/", new)])?);
+    proxy.install(FILE, &first, WITHIN).await?;
+    let (client, (ends, ended)) = (address.clone(), mpsc::channel::<()>());
+    let traffic = thread::spawn(move || {
+        let answers = iter::repeat_with(|| asked(&client, HOST, "/").map_err(|error| error.to_string()));
+        answers.take_while(|_| ended.try_recv() == Err(TryRecvError::Empty)).collect::<BTreeSet<_>>()
+    });
+    let swept = sweep(fault, 1, async |line| -> Outcome {
+        let cut = Proxy { host: Container { line: Some(Arc::clone(line)), ..proxy.host.clone() }, ..proxy.clone() };
+        let mut stored = Value::Null;
+        let release = async {
+            let change = cut.prepare(FILE, &second, &cut.loaded().await?, None).await?;
+            stored = serde_json::to_value(&change)?;
+            Ok::<_, Box<dyn core::error::Error>>(cut.hand_over(&change, &second, WITHIN, WITHIN).await?)
+        };
+        drop(line.until_killed(release).await);
+        let unfinished: Option<Switch> = serde_path_to_error::deserialize(stored)?;
+        let resumed = proxy.prepare(FILE, &second, &proxy.loaded().await?, unfinished.as_ref()).await?;
+        assert_eq!(resumed, Switch { file: FILE.to_owned(), previous: first.clone(), retired: BTreeSet::from([old]) }, "{line}");
+        assert_eq!((proxy.hand_over(&resumed, &second, WITHIN, WITHIN).await?, asked(&address, HOST, "/")?), (DRAINED, Some(new)), "{line}");
+        proxy.restore(&resumed, WITHIN).await?;
+        assert_eq!(asked(&address, HOST, "/")?, Some(old), "{line}, then restored");
+        Ok(())
+    });
+    swept.await.map_err(|broken| broken.to_string())?;
+    drop(ends);
     let answers = traffic.join().map_err(|_| "the client stopped")?;
-    assert!(answers.len() > 10 && answers.iter().all(|answer| ["old", "new"].contains(&answer.as_str())), "requests were lost: {:?}", answers.iter().collect::<BTreeSet<_>>());
+    assert_eq!(answers, BTreeSet::from([old, new].map(|backend| Ok(Some(backend)))), "each request is answered by a backend");
+    Ok(())
+}
 
+#[tokio::test]
+async fn routes_traefik_refuses_leave_the_previous_ones_serving_and_name_what_is_invalid() -> Outcome {
+    let (proxy, address, [old, new, ..]) = serving().await?;
+    let (first, second, neighbor) = (routes([(HOST, "/", old)])?, routes([(HOST, "/", new)])?, format!("{DIRECTORY}/neighbor.toml"));
+    proxy.install(FILE, &first, WITHIN).await?;
     let mut broken = second.clone();
     broken.routers.values_mut().for_each(|router| router.rule = "Host(".to_owned());
-    let refused = proxy.switch(&proxy.prepare("orders", &broken, &proxy.loaded().await?, None).await?, &broken, Duration::from_secs(2)).await;
-    assert!(matches!(refused, Err(Failure::Route(RouteError::Unloaded { .. }))), "a rule Traefik refuses is not loaded");
-    proxy.restore(&change, WITHIN).await?;
-    assert_eq!(asked(&address)?, "old");
+    let router = broken.routers.keys().next().ok_or("the routes hold no router")?;
+    for (stated, beside, invalid) in [(&broken, None, router), (&second, Some(b"[".as_slice()), &neighbor)] {
+        proxy.host.write(&neighbor, beside).await?;
+        let refused = proxy.hand_over(&proxy.prepare(FILE, stated, &proxy.loaded().await?, None).await?, stated, Duration::from_secs(5), WITHIN).await;
+        assert_matches!(&refused, Err(HandOverError::Returned { failure: Failure::Route(RouteError::Unloaded { reasons, .. }), drain: Ok(_) }) if reasons.concat().contains(invalid), "{invalid}");
+        assert_eq!(asked(&address, HOST, "/")?, Some(old), "beside the invalid {invalid}");
+    }
+    proxy.host.write(&neighbor, None).await?;
     let nothing = Routes::default();
-    proxy.switch(&proxy.prepare("orders", &nothing, &proxy.loaded().await?, None).await?, &nothing, WITHIN).await?;
-    assert_eq!((proxy.installed("orders").await?, asked(&address)?.contains("404")), (None, true), "no routes leave no file");
+    proxy.hand_over(&proxy.prepare(FILE, &nothing, &proxy.loaded().await?, None).await?, &nothing, WITHIN, WITHIN).await?;
+    assert_eq!((proxy.installed(FILE).await?, asked(&address, HOST, "/")?), (None, None), "no routes leave no file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_file_to_leave_a_backend_waits_for_an_upload_past_the_read_limit_of_its_entry_point() -> Outcome {
+    let (proxy, address, [shared, next, ..]) = serving().await?;
+    proxy.install(FILE, &routes([(HOST, "/", shared)])?, WITHIN).await?;
+    proxy.install("search", &routes([(HOST, "/search", shared)])?, WITHIN).await?;
+    let mut upload = TcpStream::connect(&address)?;
+    write!(upload, "POST / HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: 1\r\nexpect: 100-continue\r\nconnection: close\r\n\r\n")?;
+    upload.read_exact(&mut [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()])?;
+
+    let (orders, search) = (routes([(HOST, "/", next)])?, routes([(HOST, "/search", next)])?);
+    let loaded = proxy.loaded().await?;
+    let (leaving, last) = (proxy.prepare(FILE, &orders, &loaded, None).await?, proxy.prepare("search", &search, &loaded, None).await?);
+    assert_eq!(proxy.hand_over(&leaving, &orders, WITHIN, Duration::ZERO).await?, Drain { routed: BTreeSet::from([shared]), ..DRAINED }, "the other file sends to it");
+    assert_eq!(proxy.hand_over(&last, &search, WITHIN, Duration::ZERO).await?, Drain { connected: BTreeSet::from([shared]), ..DRAINED }, "the upload is open");
+
+    assert_eq!(TcpStream::connect(&address)?.read(&mut [0])?, 0, "a connection opened after the upload reached the limit");
+    writeln!(upload)?;
+    assert_eq!((answered(upload)?, proxy.drain(&last.retired, &proxy.loaded().await?, WITHIN).await?), (Some(shared), DRAINED), "the upload ends at its backend, and nothing is left");
     Ok(())
 }

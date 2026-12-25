@@ -96,16 +96,9 @@ async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>>
 #[tokio::test(start_paused = true)]
 async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn Error>> {
     let (client, served) = serve(vec![String::new(), answer("503 Service Unavailable", ""), answer("429 Too Many Requests", ""), answer("200 OK", r#"{"id":7}"#)])?;
-    assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
+    let query = client.request(Method::POST, ["query"])?.json(&json!({ "type": "ActualCost" }));
+    assert_eq!(client.query(query).await?.decode::<Value>()?, json!({ "id": 7 }), "a query with a body is a read too");
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 4);
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_query_sent_with_a_body_is_repeated_as_a_read() -> Result<(), Box<dyn Error>> {
-    let (client, served) = serve(vec![answer("503 Service Unavailable", ""), answer("200 OK", r#"{"rows":[]}"#)])?;
-    let answered = client.query(client.request(Method::POST, ["query"])?.json(&json!({ "type": "ActualCost" }))).await?.decode::<Value>()?;
-    assert_eq!((answered, served.join().map_err(|_| "the server stopped")??), (json!({ "rows": [] }), 2));
     Ok(())
 }
 
