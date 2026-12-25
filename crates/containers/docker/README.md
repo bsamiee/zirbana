@@ -81,7 +81,7 @@ What an interruption leaves:
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
 
-A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it.
+A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. `Docker::release_later` starts a release of your own once such work has ended, and `finished` waits for it too. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
