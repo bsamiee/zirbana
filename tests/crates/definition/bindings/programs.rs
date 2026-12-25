@@ -1,180 +1,146 @@
-use std::collections::BTreeSet;
+use core::iter;
+use std::collections::BTreeMap;
 
 use heck::AsLowerCamelCase;
-use itertools::Itertools;
-use serde_json::Value;
-use zirbana::errors::{Pointer, Segment};
+use itertools::{Either, Itertools};
+use serde_json::{Value, json};
 use zirbana::names::python_identifier;
 use zirbana::schema::EXTENSION;
 use zirbana_project_tests::samples::{definition, forms};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Language {
     TypeScript,
     Python,
 }
 
 impl Language {
-    fn spelled(self, name: &str) -> String {
+    fn function(self, name: &str) -> String {
+        let (module, local) = name.split_once('.').map_or((None, name), |(module, local)| (Some(module), local));
+        let local = AsLowerCamelCase(local).to_string();
         match self {
-            Self::TypeScript => name.to_owned(),
-            Self::Python => python_identifier(name),
+            Self::TypeScript => format!("(await import('{}')).{}", iter::chain(["zirbana"], module).join("/"), iter::chain(module, [local.as_str()]).join(".")),
+            Self::Python => iter::chain(["zirbana"], module).chain([python_identifier(&local).as_str()]).join("."),
         }
     }
 
-    fn unchecked(self, value: &str) -> String {
+    fn unchecked(self, value: &Value) -> String {
         match self {
             Self::TypeScript => format!("({value} as any)"),
-            Self::Python => format!("cast(Any, {value})"),
+            Self::Python => format!("typing.cast(typing.Any, {value})"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Order {
+    Argument(usize),
+    Part,
+    Option,
 }
 
 pub(crate) struct Program<'schema> {
     language: Language,
     schema: &'schema Value,
-    imports: BTreeSet<String>,
-    pub(crate) calls: Vec<Pointer>,
-}
-
-struct Call<'schema, 'given> {
-    name: &'given str,
-    record: &'schema Value,
-    given: &'given Value,
-    place: Pointer,
+    pub(crate) text: String,
+    pub(crate) document: Value,
+    pub(crate) lines: BTreeMap<String, usize>,
 }
 
 impl<'schema> Program<'schema> {
-    pub(crate) fn new(language: Language, schema: &'schema Value, document: &Value) -> (Self, String) {
-        let mut program = Self { language, schema, imports: BTreeSet::new(), calls: Vec::new() };
-        let backend = program.written(schema, document, &Pointer::default(), "Backend");
-        let imports = program.imports.iter().join("; ");
+    pub(crate) fn new(language: Language, schema: &'schema Value, document: &Value) -> Self {
+        let mut program = Self { language, schema, text: String::new(), document: document.clone(), lines: BTreeMap::new() };
+        let backend = program.written(schema, document, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
         let text = match language {
-            Language::TypeScript => format!("{imports}; export default {backend};\n"),
-            Language::Python => format!("from typing import Any, cast; {imports}; project = ({backend})\n"),
+            Language::TypeScript => format!("export default {backend};\n"),
+            Language::Python => format!("import typing, zirbana; true, false = True, False; project = ({backend})\n"),
         };
-        (program, text)
+        Self { text, ..program }
     }
 
-    fn written(&mut self, node: &'schema Value, value: &Value, place: &Pointer, name: &str) -> String {
-        if role(node, "reference").is_some() {
-            return self.language.unchecked(&value.to_string());
-        }
-        if let Some((defined, target)) = definition(self.schema, node) {
-            return if role(target, "kind").is_some() { self.language.unchecked(&value.to_string()) } else { self.written(target, value, place, defined) };
-        }
-        if let Some(form) = forms(node).and_then(|forms| forms.iter().find(|form| self.admits(form, value))) {
-            let tagged = role(form, "builder").and_then(|_| value.as_object()?.iter().next()).and_then(|(tag, given)| Some((tag, given, form.get("properties")?.get(tag)?)));
-            let Some((tag, given, payload)) = tagged else { return self.written(form, value, place, name) };
-            let payload = definition(self.schema, payload).map_or(payload, |(_, target)| target);
-            let is_record = payload.get("type").is_some_and(|word| word == "object");
-            self.calls.push(place.clone());
-            return self.called(
-                form,
-                &if is_record { Call { name: tag, record: payload, given, place: place.join([Segment::Key(tag.clone())]) } } else { Call { name, record: form, given: value, place: place.clone() } },
-            );
-        }
+    fn written(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
+        let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
-            _ if role(node, "builder").is_some() => {
-                self.calls.push(place.clone());
-                self.called(node, &Call { name, record: node, given: value, place: place.clone() })
-            }
+            _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
+            _ if let Some(tag) = role(node, "copied").and_then(Value::as_str) => self.language.unchecked(&json!({ tag: value })),
+            _ if let Some(form) = forms(target).and_then(|forms| forms.iter().find(|form| self.admits(form, value))) => self.written(form, value, place, name),
+            _ if role(target, "builder").is_some() => self.called(target, value, place, name),
             Value::Object(fields) => {
-                let each = ["patternProperties", "additionalProperties"]
-                    .into_iter()
-                    .find_map(|keyword| node.get(keyword))
-                    .map(|items| items.as_object().and_then(|held| held.values().next()).filter(|item| item.is_object()).unwrap_or(items));
+                let row = target.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next()).or_else(|| target.get("additionalProperties"));
                 let rows = fields.iter().map(|(key, field)| {
-                    let inner = node.get("properties").and_then(|known| known.get(key)).or(each).unwrap_or(node);
-                    format!("{}: {}", Value::from(key.as_str()), self.written(inner, field, &place.join([Segment::Key(key.clone())]), name))
+                    let held = target.get("properties").and_then(|known| known.get(key)).or(row).unwrap_or(target);
+                    format!("{}: {}", Value::from(key.as_str()), self.written(held, field, &format!("{place}/{key}"), name))
                 });
                 format!("{{{}}}", rows.collect_vec().join(", "))
             }
-            Value::Array(items) => format!("[{}]", self.items(node, items, place).join(", ")),
-            Value::Bool(flag) if self.language == Language::Python => if *flag { "True" } else { "False" }.to_owned(),
+            Value::Array(items) => {
+                let item = target.get("items").unwrap_or(target);
+                format!("[{}]", items.iter().enumerate().map(|(index, held)| self.written(item, held, &format!("{place}/{index}"), name)).collect_vec().join(", "))
+            }
             _ => value.to_string(),
         }
     }
 
-    fn items(&mut self, node: &'schema Value, items: &[Value], place: &Pointer) -> Vec<String> {
-        items.iter().enumerate().map(|(index, item)| self.written(node.get("items").unwrap_or(node), item, &place.join([Segment::Index(index)]), "")).collect()
-    }
-
-    fn called(&mut self, builder: &'schema Value, Call { name, record, given, place }: &Call<'schema, '_>) -> String {
-        let positional = role(builder, "builder").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect_vec();
-        let fields = record.get("properties").and_then(Value::as_object).into_iter().flatten().collect_vec();
-        let parts = fields.iter().filter(|(key, _)| !positional.contains(&key.as_str())).filter_map(|(key, node)| Some((key.as_str(), self.built(node)?))).collect_vec();
-        let is_part = |key: &str| parts.iter().any(|(held, target)| *held == key && parts.iter().filter(|(_, other)| other == target).count() == 1);
-        let (module, local) = name.split_once('.').map_or((None, *name), |(module, local)| (Some(module), local));
-        let function = self.language.spelled(&AsLowerCamelCase(local).to_string());
-        self.imports.insert(match (self.language, module) {
-            (Language::TypeScript, None) => format!("import {{ {function} }} from 'zirbana'"),
-            (Language::TypeScript, Some(module)) => format!("import {{ {module} }} from 'zirbana/{module}'"),
-            (Language::Python, module) => format!("from zirbana import {}", module.unwrap_or(&function)),
+    fn called(&mut self, builder: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
+        self.lines.insert(place.to_owned(), self.lines.len() + 2);
+        let (language, schema) = (self.language, self.schema);
+        let tagged = properties(builder).exactly_one().ok().and_then(|(tag, payload)| {
+            let record = definition(schema, payload).map_or(payload, |(_, target)| target);
+            is_record(record).then_some((tag, record, value.get(tag)?, format!("{place}/{tag}")))
         });
+        let (name, record, given, place) = tagged.unwrap_or_else(|| (name, builder, value, place.to_owned()));
 
-        let stated = |key: &str| Some((fields.iter().find(|(held, _)| *held == key)?.1, given.get(key)?, place.join([Segment::Key(key.to_owned())])));
-        let mut arguments = Vec::new();
-        for key in &positional {
-            let Some((node, value, at)) = stated(key) else { break };
-            let identity = value.as_str().and_then(|id| id.split_once(':')).filter(|_| *key == "id").map(|(_, id)| Value::from(id).to_string());
-            arguments.push(match (identity, role(node, "copied").and_then(Value::as_str), definition(self.schema, node)) {
-                (Some(identity), ..) => identity,
-                (_, Some(tag), Some((_, target))) => {
-                    let copied = self.called(self.tagged(tag).unwrap_or(node), &Call { name: tag, record: target, given: value, place: at });
-                    self.language.unchecked(copied.trim_start())
-                }
-                _ => self.written(node, value, &at, ""),
-            });
-        }
-        for (node, value, at) in fields.iter().filter(|(key, _)| is_part(key)).filter_map(|(key, _)| stated(key)) {
-            match value {
-                Value::Array(items) => arguments.extend(self.items(node, items, &at)),
-                _ => arguments.push(self.written(node, value, &at, "")),
+        let fields = properties(record).collect::<BTreeMap<_, _>>();
+        let built = |node: &'schema Value| definition(schema, node.get("items").unwrap_or(node)).filter(|(_, target)| role(target, "builder").is_some()).map(|(function, _)| function);
+        let returned = fields.values().copied().filter_map(built).counts();
+        let positional = role(builder, "builder").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect_vec();
+        let order = |key: &str, node| match positional.iter().position(|held| *held == key) {
+            Some(index) => Order::Argument(index),
+            None if built(node).is_some_and(|function| returned.get(function) == Some(&1)) => Order::Part,
+            None => Order::Option,
+        };
+        let stated = fields.iter().filter(|(_, node)| node.get(EXTENSION).is_none_or(|word| word != "version")).filter_map(|(&key, &node)| Some((order(key, node), key, node, given.get(key)?)));
+        let (arguments, options): (Vec<_>, Vec<_>) = stated.sorted_by_key(|(rank, ..)| *rank).partition_map(|(rank, key, node, held)| {
+            let text = self.written(node, held, &format!("{place}/{key}"), name);
+            match (rank, language) {
+                (Order::Argument(_), _) if key == "id" => Either::Left(Value::from(held.as_str().and_then(|id| id.split_once(':')).map(|(_, local)| local)).to_string()),
+                (Order::Part, Language::TypeScript) if held.is_array() => Either::Left(format!("...{text}")),
+                (Order::Part, Language::Python) if held.is_array() => Either::Left(format!("*{text}")),
+                (Order::Argument(_) | Order::Part, _) => Either::Left(text),
+                (Order::Option, Language::TypeScript) => Either::Right(format!("{key}: {text}")),
+                (Order::Option, Language::Python) => Either::Right(format!("{}={text}", python_identifier(key))),
             }
-        }
-        let mut options = Vec::new();
-        for (key, _) in fields.iter().filter(|(key, node)| !positional.contains(&key.as_str()) && !is_part(key) && node.get(EXTENSION).is_none_or(|word| word != "version")) {
-            let Some((node, value, at)) = stated(key) else { continue };
-            let option = self.written(node, value, &at, "");
-            options.push(if self.language == Language::Python { format!("{}={option}", self.language.spelled(key)) } else { format!("{key}: {option}") });
-        }
-        if self.language == Language::Python {
-            arguments.extend(options);
-        } else if !options.is_empty() {
-            arguments.push(format!("{{ {} }}", options.join(", ")));
-        }
-        format!("\n{}{function}({})", module.map_or_else(String::new, |module| format!("{module}.")), arguments.join(", "))
-    }
+        });
+        let options = match language {
+            Language::TypeScript if !options.is_empty() => vec![format!("{{ {} }}", options.join(", "))],
+            _ => options,
+        };
 
-    fn built(&self, node: &'schema Value) -> Option<&'schema str> {
-        definition(self.schema, node.get("items").unwrap_or(node)).filter(|(_, target)| role(target, "builder").is_some()).map(|(name, _)| name)
-    }
-
-    fn tagged(&self, tag: &str) -> Option<&'schema Value> {
-        let definitions = self.schema.get("$defs")?.as_object()?.values();
-        definitions.filter_map(forms).flatten().find(|form| form.get("properties").is_some_and(|fields| fields.get(tag).is_some()))
+        for (key, _) in fields.iter().filter(|(_, node)| role(node, "copied").is_some()) {
+            let copied = self.document.pointer_mut(&format!("{place}/{key}")).and_then(Value::as_object_mut);
+            copied.into_iter().for_each(|source| source.retain(|held, _| !fields.contains_key(held.as_str())));
+        }
+        format!("\n{}({})", language.function(name), [arguments, options].concat().join(", "))
     }
 
     fn admits(&self, form: &Value, value: &Value) -> bool {
-        let form = definition(self.schema, form).map_or(form, |(_, target)| target);
-        let typed = |word: &str| form.get("type").is_some_and(|held| held == word);
-        match (forms(form), form.get("const"), form.get("enum").and_then(Value::as_array), value) {
-            (Some(forms), ..) => forms.iter().any(|other| self.admits(other, value)),
-            (_, Some(word), ..) => word == value,
-            (_, _, Some(words), _) => words.contains(value),
-            (.., Value::Object(fields)) => form.get("properties").and_then(Value::as_object).is_some_and(|known| fields.keys().all(|key| known.contains_key(key))),
-            (.., Value::String(_)) => typed("string"),
-            (.., Value::Bool(_)) => typed("boolean"),
-            (.., Value::Number(_)) => typed("integer"),
-            (.., Value::Array(_)) => typed("array"),
-            (.., Value::Null) => false,
-        }
+        let target = definition(self.schema, form).map_or(form, |(_, target)| target);
+        let is_whole = || {
+            is_record(target) == value.is_object()
+                && target.get("const").is_none_or(|word| word == value)
+                && target.get("enum").and_then(Value::as_array).is_none_or(|words| words.contains(value))
+                && value.as_object().is_none_or(|fields| fields.keys().all(|key| properties(target).any(|(known, _)| known == key)))
+        };
+        forms(target).map_or_else(is_whole, |forms| forms.iter().any(|other| self.admits(other, value)))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn role<'schema>(node: &'schema Value, role: &str) -> Option<&'schema Value> { node.get(EXTENSION)?.get(role) }
+
+fn is_record(node: &Value) -> bool { node.get("type").is_some_and(|word| word == "object") }
+
+fn properties(node: &Value) -> impl Iterator<Item = (&str, &Value)> { node.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(key, field)| (key.as_str(), field)) }

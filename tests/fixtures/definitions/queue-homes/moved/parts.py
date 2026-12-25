@@ -9,7 +9,7 @@ bills = queue("invoices", database=main)
 accounts = app(
     "billing",
     node("./apps/billing"),
-    processes={"work": {"port": 4000, "entry": ["work.js"]}},
+    processes={"work": {"port": 4000, "entry": ("work.js",)}},
     resources={"imports": queue(database=archive), "invoices": receive(bills, database=books), "warehouse": archive, "ledger": books},
 )
 store = app(
