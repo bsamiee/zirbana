@@ -12,7 +12,7 @@ _FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
     str: ("text", str),
     Secret: ("text", str),
     bool: ("true or false", {"true": True, "false": False}.get),
-    int: ("a whole number", lambda text: int(text) if fullmatch("-?[0-9]+", text) else None),
+    int: ("a whole number", lambda text: int(text) if fullmatch("0|-?[1-9][0-9]{0,18}", text) and -(2**63) <= int(text) < 2**63 else None),
     Port: ("a port from 1 to 65535", lambda text: int(text) if fullmatch("[1-9][0-9]{0,4}", text) and int(text) < 65536 else None),
 }
 
