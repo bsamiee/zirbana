@@ -28,11 +28,13 @@ use crate::services::{Hosting, Instance, InstancePlacement, ServicePlacement, co
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod choice;
 mod evidence;
 mod model;
 mod solver;
 mod workloads;
 
+pub use choice::{Choice, Passed};
 pub use evidence::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Resource};
 pub(crate) use workloads::Workloads;
 
@@ -168,7 +170,7 @@ impl Schedule {
         routes.retain(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some()));
         dependencies.links.extend(workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, _)| Link::new(demand.workload.clone(), Relation::RunsOn, machine))));
         let (selection, paths) = (dependencies.select(change, &self.evidence)?, self.paths.clone().selected(&workloads.connections().collect()));
-        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), paths, termination, workloads })
+        Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination, workloads })
     }
 }
 
