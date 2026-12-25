@@ -72,7 +72,10 @@ impl Store for Held {
 
     async fn pass(&self, time: Duration) -> Result<(), JobsError> {
         if time >= Duration::from_secs(1) {
-            sqlx::query("UPDATE jobs.installation SET clock_offset = clock_offset + $1").bind(time).execute(&self.pool).await?;
+            let mut alone = self.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('jobs.maintain', 0))").execute(&mut *alone).await?;
+            sqlx::query("UPDATE jobs.installation SET clock_offset = clock_offset + $1").bind(time).execute(&mut *alone).await?;
+            alone.commit().await?;
         }
         Ok(())
     }
