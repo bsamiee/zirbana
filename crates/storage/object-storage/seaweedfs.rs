@@ -59,7 +59,7 @@ impl<'name> From<&'name str> for Tenancy<'name> {
 pub struct Grant<'request> {
     pub key: AccessKey<'request>,
     pub former: Option<&'request str> = None,
-    pub spec: BucketSpec,
+    pub spec: &'request BucketSpec,
     pub is_read: bool = false,
 }
 

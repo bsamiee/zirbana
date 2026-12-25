@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
-use futures::StreamExt;
 use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt, stream};
 use http::{Method, StatusCode};
-use jiff::Timestamp;
+use itertools::Itertools;
 use jiff::civil::Date;
 use jiff::fmt::friendly::SpanPrinter;
+use jiff::{SignedDuration, Timestamp};
 use rust_decimal::Decimal;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use url::Url;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
-use zirbana_monitoring::alerts::BurnRateRule;
+use zirbana_monitoring::alerts::{Alert, BurnRateRule, ThresholdRule, ThresholdState};
 use zirbana_monitoring::probes::{Check, HttpRequest, ProbeIdentity, Target};
 use zirbana_monitoring::storage::{Definition, Webhook, WebhookError};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
@@ -81,6 +82,37 @@ pub struct History {
 impl History {
     #[must_use]
     pub fn path(self, host: &Host) -> PathBuf { history_path(host, self.history) }
+}
+
+#[serde_as]
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(rename_all = "camelCase")]
+pub struct Receiver {
+    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert whose rule is no longer stated recovers")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[schemars(with = "Option<Url>")]
+    pub webhook: Option<Url>,
+    #[arg(long, default_value_t = Receiver::limit(), help = "Maximum time for one request to the webhook")]
+    #[serde(default = "Receiver::limit")]
+    pub webhook_timeout: Duration,
+}
+
+impl Receiver {
+    const fn limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
+
+    fn webhook(self) -> Result<Option<Webhook>, InvalidSetting> { self.webhook.map(|endpoint| Webhook::new(endpoint, self.webhook_timeout.into())).transpose() }
+}
+
+#[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "An attribute of a series as name=value")]
+pub struct Attribute(pub String, pub String);
+
+impl FromStr for Attribute {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.split_once('=').map(|(name, value)| Self(name.to_owned(), value.to_owned())).ok_or("expected the name of an attribute, `=` and its value")
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -240,19 +272,49 @@ pub struct Evaluation {
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
     pub alerts: Vec<BurnRateRule>,
-    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert of this objective whose rule is no longer stated recovers")]
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[schemars(with = "Option<Url>")]
-    pub webhook: Option<Url>,
-    #[arg(long, default_value_t = Evaluation::webhook_limit(), help = "Maximum time for one request to the webhook")]
-    #[serde(default = "Evaluation::webhook_limit")]
-    pub webhook_timeout: Duration,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub receiver: Receiver,
 }
 
 impl Evaluation {
     const fn week() -> Duration { Duration::from_secs(const { NonZero::new(7 * 24 * 60 * 60).unwrap() }) }
+}
 
-    const fn webhook_limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Thresholds {
+    #[arg(help = "The named environment, whose `alert` rules are judged")]
+    pub environment: Name,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
+    #[arg(long, allow_negative_numbers = true, help = "Moment the rules judge, in RFC 3339 or Unix seconds. Defaults to the current time")]
+    pub until: Option<Moment>,
+    #[arg(long, value_name = "NAME=VALUE", help = "End the alerts of every series with this attribute, such as host.name of a removed machine. Repeat it to name one subject by more attributes")]
+    #[serde(default)]
+    pub end: Vec<Attribute>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub receiver: Receiver,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct ThresholdReport(Vec<Alert<ThresholdState>>);
+
+impl fmt::Display for ThresholdReport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|Alert { rule, subject, firing, evidence }| {
+            let state = match firing {
+                Some(true) => "firing",
+                Some(false) => "quiet",
+                None => "undetermined",
+            };
+            let latest = evidence.latest.map_or_default(|(at, value)| format!(" · {value} at {at}"));
+            writeln!(out, "{rule} · {} · {state}{latest}", subject.iter().format_with(" ", |(name, value), shown| shown(&format_args!("{name}={value}"))))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -269,6 +331,8 @@ pub struct Retention {
     pub age: Option<Duration>,
     #[arg(long, help = "Keep probe checks started within this period, which bounds the window of an objective")]
     pub checks: Option<Duration>,
+    #[arg(long, value_name = "DESTINATION", help = "Stop owing the batches that wait for this destination, such as backend/environment of a collector that is gone")]
+    pub abandon: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,37 +425,86 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
 }
 
 pub(super) async fn evaluate(request: Evaluation, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let Evaluation { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
+    let Evaluation { history, objective, identity, target, window, until, alerts, receiver } = request;
     let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
-    let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
+    let receiver = receiver.webhook()?;
     let (store, probe) = (MonitoringStore::new(&history.path(host)), identity.identity());
     run.bounded(async || {
         let now = Timestamp::now();
         let report = store.evaluate(probe, &objective, until.map_or(now, |moment| moment.0), now).await?;
         let sent = reply.send(&report);
-        let notifying = receiver.as_ref().map(async |held| {
-            let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
-            let stated = Definition { name: &definition, rules: &rules, destinations: &[&definition] };
-            store.record_alerts(&stated, report.alerts(), report.through).await?;
-            store.deliver(&definition, held).await
-        });
-        let undelivered = OptionFuture::from(notifying).await.transpose()?.into_iter().flat_map(|held| iter::chain(held.refused, held.failures));
-        let undelivered = undelivered.map(|(alert, source)| {
-            let class = if let WebhookError::Status { status, .. } = source { Some(status).into() } else { FailureClass::Unavailable };
-            DeploymentError::foreign(class, source).during(format!("deliver the {} alert", alert.rule))
-        });
-        DeploymentError::all(sent.err().into_iter().chain(undelivered))
+        let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
+        let stated = Definition { name: &definition, rules: &rules, destinations: &[&definition] };
+        DeploymentError::all(sent.err().into_iter().chain(notified(&store, receiver.as_ref(), &stated, report.alerts(), report.through).await?))
     })
     .await
 }
 
-pub(super) async fn retain(Retention { history, signal, age, checks }: Retention, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub(super) async fn alert(Thresholds { environment, history, until, end, receiver }: Thresholds, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let receiver = receiver.webhook()?;
+    let subject = end.into_iter().map(|Attribute(name, value)| (name, value)).collect::<BTreeMap<_, _>>();
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let declared = &plan::environment(document, &environment)?.alerts;
+        let rules = declared.iter().map(|stated| stated.rule.as_ref().parse::<ThresholdRule>()).collect::<Result<Vec<_>, _>>()?;
+        let (definition, names) = (format!("{}/{environment}", document.backend), rules.iter().map(|rule| rule.name.as_str()).collect::<Vec<_>>());
+        let stated = Definition { name: &definition, rules: &names, destinations: &[&definition] };
+        let path = history.path(host);
+        let (telemetry, monitoring) = (TelemetryStore::new(&path), MonitoringStore::new(&path));
+        run.bounded(async || {
+            let now = Timestamp::now();
+            let through = until.map_or(now, |moment| moment.0);
+            OptionFuture::from((!subject.is_empty()).then(|| monitoring.end_subject(&stated, &subject, through))).await.transpose()?;
+            let judged = stream::iter(iter::zip(declared, &rules)).then(async |(asked, rule)| {
+                let query = storage::Query {
+                    since: Some(through.saturating_sub(rule.period()).unwrap_or(Timestamp::MIN)),
+                    until: Some(through),
+                    namespace: Some(document.backend.to_string()),
+                    environment: Some(environment.to_string()),
+                    service: asked.service.as_ref().map(Name::to_string),
+                    metric: Some(asked.metric.clone()),
+                    step: Some(SignedDuration::from_secs(1)),
+                    limit: Some(NonZero::<u32>::MAX),
+                    ..storage::Query::default()
+                };
+                let series = telemetry.series(&query, now).await?.records;
+                monitoring.evaluate_series(&stated, rule, &series, |sample| if asked.rate { sample.rate } else { sample.value }, through).await
+            });
+            let report = ThresholdReport(judged.try_collect::<Vec<_>>().await?.concat());
+            let sent = reply.send(&report);
+            DeploymentError::all(sent.err().into_iter().chain(notified(&monitoring, receiver.as_ref(), &stated, report.0, through).await?))
+        })
+        .await
+    })
+    .await
+}
+
+async fn notified<E: Serialize>(
+    store: &MonitoringStore,
+    receiver: Option<&Webhook>,
+    stated: &Definition<'_>,
+    alerts: impl IntoIterator<Item = Alert<E>>,
+    through: Timestamp,
+) -> Result<Vec<DeploymentError>, DeploymentError> {
+    let notifying = receiver.map(async |held| {
+        store.record_alerts(stated, alerts, through).await?;
+        store.deliver(stated.name, held).await
+    });
+    let undelivered = OptionFuture::from(notifying).await.transpose()?.into_iter().flat_map(|held| iter::chain(held.refused, held.failures));
+    let undelivered = undelivered.map(|(alert, source)| {
+        let class = if let WebhookError::Status { status, .. } = source { Some(status).into() } else { FailureClass::Unavailable };
+        DeploymentError::foreign(class, source).during(format!("deliver the {} alert", alert.rule))
+    });
+    Ok(undelivered.collect())
+}
+
+pub(super) async fn retain(Retention { history, signal, age, checks, abandon }: Retention, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
     let path = history.path(host);
     run.bounded(async || {
         let (telemetry, monitoring) = (TelemetryStore::new(&path), MonitoringStore::new(&path));
         OptionFuture::from(signal.zip(age).map(|(signal, age)| telemetry.retain(signal, age.into(), Timestamp::now()))).await.transpose()?;
         OptionFuture::from(checks.map(|period| monitoring.retain(period.into()))).await.transpose()?;
+        OptionFuture::from(abandon.map(async |destination| telemetry.abandon(&destination, Timestamp::now()).await)).await.transpose()?;
         reply.send(&RetentionReport(telemetry.retention().await?))
     })
     .await

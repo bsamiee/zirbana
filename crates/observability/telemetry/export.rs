@@ -15,7 +15,7 @@ use futures::stream;
 use http_body_util::{BodyExt, Collected, Full};
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimeParser;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, percent_encode};
 use prost::Message;
 use prost::bytes::Bytes;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, TE, USER_AGENT};
@@ -30,7 +30,7 @@ use tonic_types::StatusExt;
 
 use crate::http::{EncodedMessage, read_body};
 use crate::protocol::Protocol;
-use crate::signals::{Batch, Signal, decode_json, read, read_json};
+use crate::signals::{Batch, RESERVED, Signal, decode_json, read, read_json};
 #[cfg(feature = "storage")]
 use crate::storage::StoreError;
 
@@ -58,6 +58,11 @@ impl From<Destination> for Destinations {
 
 impl Destinations {
     pub fn variables(&self) -> impl Iterator<Item = (&'static str, String)> {
+        let headers = self.headers.iter().map(|(name, value)| format!("{name}={}", percent_encode(value.as_bytes(), RESERVED))).collect::<Vec<_>>().join(",");
+        self.addresses().chain((!headers.is_empty()).then_some(("OTEL_EXPORTER_OTLP_HEADERS", headers)))
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = (&'static str, String)> {
         let base = self.base.iter().flat_map(|base| [("OTEL_EXPORTER_OTLP_ENDPOINT", base.endpoint.to_string()), ("OTEL_EXPORTER_OTLP_PROTOCOL", base.protocol.unwrap_or_default().to_string())]);
         base.chain(self.signals.iter().flat_map(|(signal, target)| {
             let [endpoint, protocol] = match signal {
@@ -182,7 +187,7 @@ impl DeliveryError {
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
-        let declared = destinations.variables().map(|(name, value)| (name.into(), value.into()));
+        let declared = destinations.addresses().map(|(name, value)| (name.into(), value.into()));
         let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(declared).collect::<HashMap<_, _>>();
         let mut clients = HashMap::<_, Client>::new();
         let mut route = |signal| -> Result<Route, DeliveryError> {
@@ -241,6 +246,8 @@ impl OtlpExporter {
         }
     }
 
+    pub fn endpoints(&self) -> impl Iterator<Item = &Url> { self.0.iter().map(|route| &route.endpoint) }
+
     fn route(&self, signal: Signal) -> &Route {
         let [metrics, logs, traces] = &*self.0;
         match signal {
@@ -298,8 +305,7 @@ impl<'stated> Settings<'stated> {
             (Some(certificate), Some(key)) => Ok(Some(Identity::from_pem(&[fs_err::read(certificate)?, key].join(&b'\n'))?)),
             (Some(_), None) | (None, Some(_)) => Err("a client certificate and its key are stated together".into()),
         })?;
-        let is_loopback = |host: &str| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback());
-        let is_near = endpoint.host_str().is_some_and(is_loopback);
+        let is_near = is_loopback(endpoint);
         let client = || {
             let client = identity.iter().cloned().fold(Client::builder().redirect(Policy::none()), ClientBuilder::identity);
             let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
@@ -312,6 +318,10 @@ impl<'stated> Settings<'stated> {
             _ => trusting(),
         }?)
     }
+}
+
+pub(crate) fn is_loopback(endpoint: &Url) -> bool {
+    endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback()))
 }
 
 fn unsupported(text: &str) -> Box<dyn Error + Send + Sync> { format!("unsupported value {text}").into() }

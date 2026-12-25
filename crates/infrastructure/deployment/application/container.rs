@@ -31,7 +31,7 @@ use super::{AppHost, Runtime};
 use crate::DeploymentError;
 use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
-use crate::observation::{RESOURCE_ATTRIBUTES, identity, instrumentation, settings};
+use crate::observation::{RESOURCE_ATTRIBUTES, identity, instrumentation};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
 use crate::release::{MountPoint, Replica};
 
@@ -67,7 +67,7 @@ pub(super) struct ProcessContainer {
 impl Workload<'_> {
     pub(super) fn container(&self, AppHost { project, daemon, document, environment, .. }: AppHost<'_>, replica: Option<NonZero<usize>>, copies: usize) -> Result<ProcessContainer, DeploymentError> {
         const FIRST: NonZero<usize> = NonZero::<usize>::MIN;
-        let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities } } = *self;
+        let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities, telemetry } } = *self;
         let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
         let run = Run::of(app, reference.clone(), stated);
         let entrypoint = run.command(&app.source)?.map(|words| words.iter().cloned().collect());
@@ -95,7 +95,7 @@ impl Workload<'_> {
         let port_bindings = port.map(|port| publish(addresses.map(|(ip, fixed)| PublishedPort::tcp(port, ip, fixed))));
         let identity = ServiceIdentity { instance: Some(name.clone()), host: release.map(|runtime| runtime.machine.to_string()), ..identity(document, environment, app) };
         let described = |service: &ServiceIdentity| {
-            let exported = site.is_none().then(|| instrumentation(service, Some(&address), settings(document, environment), &app.source));
+            let exported = site.is_none().then(|| instrumentation(service, Some(&address), telemetry, &app.source));
             exported.into_iter().flatten().map(|(variable, value)| (variable.to_owned(), value))
         };
         let provenance = release.map_or_default(|runtime| {

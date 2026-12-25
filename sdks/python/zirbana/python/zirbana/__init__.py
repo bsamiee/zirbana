@@ -17,6 +17,7 @@ __all__ = [
     "Acme",
     "Address",
     "AddressFamily",
+    "Alert",
     "App",
     "Attempts",
     "Backend",
@@ -140,6 +141,7 @@ __all__ = [
     "Vpc",
     "Zone",
     "acme",
+    "alert",
     "app",
     "aws",
     "azure",
@@ -413,6 +415,24 @@ def acme(email: str, /, *, directory: str | None = None) -> Acme:
         directory: The ACME directory URL over HTTPS. Omit it to use the ingress provider's default.
     """
     return build(Acme, {"email": email, "directory": directory})
+
+
+class Alert(Declaration):
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric."""
+
+    __slots__ = ()
+
+
+def alert(rule: str, metric: str, /, *, rate: bool | None = None, service: str | None = None) -> Alert:
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+
+    Args:
+        rule: Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+        metric: Name of the metric whose series the rule judges.
+        rate: Judge the growth of a counter per second in place of its value.
+        service: Service whose series the rule judges. Defaults to every service of the environment.
+    """
+    return build(Alert, {"rule": rule, "metric": metric, "rate": rate, "service": service})
 
 
 class App(Declaration):
@@ -888,7 +908,7 @@ class Environment(Declaration):
 def environment(
     name: str,
     /,
-    *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
+    *declarations: ReservedAddress | Alert | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
     apps: ListOf[App] | None = None,
     hosted: ListOf[HostedService] | None = None,
     label: str | None = None,
@@ -928,6 +948,7 @@ def environment(
         one={Backups: "backup", Ingress: "ingress", Telemetry: "telemetry"},
         many={
             ReservedAddress: "addresses",
+            Alert: "alerts",
             Container: "containers",
             Daemon: "daemons",
             Disk: "disks",
@@ -1309,6 +1330,7 @@ def bucket(
     aliases: ListOf[Address] | None = None,
     expire: Days | None = None,
     lock: bool | None = None,
+    origins: ListOf[str] | None = None,
     protect: bool | None = None,
     public: bool | None = None,
 ) -> Bucket:
@@ -1319,12 +1341,21 @@ def bucket(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
+        origins: Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         public: Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `False`.
     """
     return build(
         Bucket,
-        {"name": name, "aliases": aliases, "expire": expire, "lock": lock, "protect": protect, "public": public},
+        {
+            "name": name,
+            "aliases": aliases,
+            "expire": expire,
+            "lock": lock,
+            "origins": origins,
+            "protect": protect,
+            "public": public,
+        },
         tag="bucket",
     )
 
@@ -1789,6 +1820,7 @@ def telemetry(
     endpoint: str,
     /,
     *,
+    headers: Mapping[str, str] | None = None,
     logs: Otlp | None = None,
     metrics: Otlp | None = None,
     protocol: OtlpProtocol | None = None,
@@ -1800,6 +1832,7 @@ def telemetry(
 
     Args:
         endpoint: Collector base URL. HTTP exporters append the path for each signal.
+        headers: Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value.
         logs: Destination of logs. Defaults to the collector.
         metrics: Destination of metrics. Defaults to the collector.
         protocol: Export transport. Defaults to OTLP over HTTP with binary protobuf.
@@ -1811,6 +1844,7 @@ def telemetry(
         Telemetry,
         {
             "endpoint": endpoint,
+            "headers": headers,
             "logs": logs,
             "metrics": metrics,
             "protocol": protocol,

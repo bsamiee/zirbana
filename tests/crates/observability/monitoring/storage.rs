@@ -47,7 +47,7 @@ fn checks() -> io::Result<(TempDir, MonitoringStore)> {
 
 fn at(second: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second) }
 
-fn subject(name: &str) -> BTreeMap<String, String> { BTreeMap::from([("name".to_owned(), name.to_owned())]) }
+fn subject(name: &str) -> BTreeMap<String, String> { [("location", "external"), ("name", name)].map(|(key, value)| (key.to_owned(), value.to_owned())).into() }
 
 fn alert(rule: &str, name: &str, firing: Option<bool>) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), firing, evidence: () } }
 
@@ -94,6 +94,7 @@ const ALERTS: [(&str, &str, &str); 4] = [("mail", "page", "cart"), ("shop", "pag
 #[derive(Debug, Clone)]
 enum Step {
     Evaluate { definition: &'static str, left: Vec<&'static str>, firing: [Option<bool>; 4], destinations: Vec<&'static str>, after: i64 },
+    End { definition: &'static str, name: &'static str, after: i64 },
     Deliver(&'static str, Option<u16>),
     Acknowledge(&'static str, usize),
 }
@@ -107,13 +108,15 @@ struct View {
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let leaving = prop_oneof![3 => Just(Vec::new()), 1 => subsequence(vec!["page", "ticket"], 1..=2)];
     let verdicts = uniform4(select(vec![Some(true), Some(false), None]));
-    let evaluate = (select(vec!["shop", "mail"]), leaving, verdicts, subsequence(RECEIVERS.to_vec(), 0..=2), select(vec![-1, 0, 1, 3 * 24 * 60 * 60]));
+    let (definitions, delays) = (|| select(vec!["shop", "mail"]), || select(vec![-1, 0, 1, 3 * 24 * 60 * 60]));
+    let evaluate = (definitions(), leaving, verdicts, subsequence(RECEIVERS.to_vec(), 0..=2), delays());
     let evaluate = evaluate.prop_map(|(definition, left, firing, destinations, after)| Step::Evaluate { definition, left, firing, destinations, after });
+    let end = (definitions(), select(vec!["blog", "cart"]), delays()).prop_map(|(definition, name, after)| Step::End { definition, name, after });
     let unsettled = select(vec![None, Some(307), Some(401), Some(404), Some(409), Some(415), Some(429), Some(500), Some(503)]);
     let answers = prop_oneof![1 => Just(Some(204)), 1 => select(vec![Some(400), Some(413), Some(422)]), 2 => unsettled];
     let deliver = (select(RECEIVERS.to_vec()), answers).prop_map(|(name, answer)| Step::Deliver(name, answer));
     let acknowledge = (select(RECEIVERS.to_vec()), 0..4_usize).prop_map(|(name, position)| Step::Acknowledge(name, position));
-    vec(prop_oneof![3 => evaluate, 2 => deliver, 1 => acknowledge], 1..14)
+    vec(prop_oneof![3 => evaluate, 1 => end, 2 => deliver, 1 => acknowledge], 1..14)
 }
 
 #[property_test(config = ProptestConfig { cases: ProptestConfig::default().cases / 4, ..ProptestConfig::default() })]
@@ -149,7 +152,19 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
                                 view.owed.push((alert.clone(), is_firing, times));
                             }
                         }
-                        states.extend((is_stated || is_firing).then_some((alert, (is_firing, times))));
+                        states.extend((is_stated || now < times[1]).then_some((alert, (is_firing, times))));
+                    }
+                }
+                Step::End { definition, name, after } => {
+                    now += SignedDuration::from_secs(*after);
+                    let service = BTreeMap::from([("name".to_owned(), (*name).to_owned())]);
+                    let ended = store.end_subject(&Definition { name: definition, rules: &[], destinations: &[] }, &service, now).await?;
+                    let left = states.extract_if(.., |alert, (_, [_, through])| alert.definition == *definition && alert.subject == subject(name) && *through <= now);
+                    let left = left.map(|(alert, _)| alert).collect::<Vec<_>>();
+                    assert_eq!(ended, u64::try_from(left.len())?, "alerts ended at {step:?}");
+                    for (_, view) in &mut views {
+                        let told = left.iter().filter(|alert| view.told.get_mut(*alert).is_some_and(mem::take));
+                        view.owed.extend(told.map(|alert| (alert.clone(), false, [now; 2])));
                     }
                 }
                 Step::Deliver(name, answer) => {
@@ -215,9 +230,11 @@ async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() 
     assert_eq!(firing, (6..=55).collect::<Vec<_>>());
     assert_eq!(owed(&store, None).await?.into_iter().map(|(_, is_firing, _)| is_firing).collect::<Vec<_>>(), [true, false]);
 
-    let retired = judged(&stated, &[], 62).await?.into_iter().map(|alert| Alert { rule: alert.rule, subject: alert.subject, firing: Some(false), evidence: () });
-    store.record_alerts(&stated, retired, hour(62)).await?;
-    assert_eq!(judged(&stated, &[], 63).await?, [], "a subject whose alert ended without evidence is forgotten");
+    store.record_alerts(&stated, judged(&stated, &[], 62).await?, hour(62)).await?;
+    let mail = BTreeMap::from([("service.name".to_owned(), "mail".to_owned())]);
+    assert_eq!(store.end_subject(&stated, &mail, hour(63)).await?, 1);
+    assert_eq!(judged(&stated, &[], 64).await?, [], "a subject that was ended is forgotten");
+    assert_eq!(owed(&store, None).await?.into_iter().map(|(_, is_firing, _)| is_firing).collect::<Vec<_>>(), [true, false, true, false]);
     Ok(())
 }
 

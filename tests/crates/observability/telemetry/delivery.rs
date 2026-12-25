@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use axum::serve::Listener;
@@ -156,7 +156,7 @@ async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protoc
     }
     let (endpoint, _serving) = answering(answer).await?;
     let exporter = exporter(&endpoint, protocol)?;
-    let runs = [store.deliver(&exporter, "collector").await?, store.deliver(&exporter, "collector").await?];
+    let runs = [store.deliver(&exporter, "collector", at(9)).await?, store.deliver(&exporter, "collector", at(9)).await?];
     let seen = runs.each_ref().map(|run| (run.accepted, run.warnings.len(), run.refused.iter().map(|batch| batch.records).collect::<Vec<_>>(), run.pending));
     let expected = match expected {
         Outcome::Accepted { warnings } => [(3, warnings, vec![], 0), (0, 0, vec![], 0)],
@@ -180,7 +180,7 @@ async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
     let arrived = Arc::<Mutex<Vec<Bytes>>>::default();
     let answer = async |State(taken): State<Arc<Mutex<Vec<Bytes>>>>, body: Bytes| taken.lock().push(body);
     let (endpoint, _serving) = served(Router::new().fallback(answer).with_state(Arc::clone(&arrived))).await?;
-    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector").await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector", at(9)).await?;
     assert_eq!((export.accepted, arrived.lock().as_slice()), (1, [Bytes::from(stored)].as_slice()), "a batch that is read into messages loses the field");
     Ok(())
 }
@@ -194,7 +194,7 @@ async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_i
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
     sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
     let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(100_000)))).await?;
-    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector").await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector", at(9)).await?;
     assert!(export.refused.iter().all(|batch| batch.reason.contains("page page") && batch.reason.len() < 65_536), "{:?}", export.refused);
     assert_eq!((export.refused.len(), export.failures.len(), export.pending), (2, 2, 2), "both are named, and both are asked again");
     Ok(())
@@ -221,7 +221,7 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
         for batch in &sent {
             store.record(batch, at(9), None, &["collector"]).await?;
         }
-        let receiver = OtlpReceiver::new(collected.clone(), Limits::default());
+        let receiver = OtlpReceiver::new(collected.clone(), Limits::default(), []);
         let (sound, _sound) = served(receiver.clone().router()).await?;
         let wire = Arc::clone(line);
         let cutting = from_fn(move |request: Request, next: Next| {
@@ -229,10 +229,10 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
             async move { wire.call(async { Ok(next.run(request).await) }, || http(StatusCode::SERVICE_UNAVAILABLE)).await.unwrap_or_else(|lost| lost) }
         });
         let (torn, _torn) = served(receiver.router().layer(cutting)).await?;
-        let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf)?, "collector")).await;
+        let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf)?, "collector", at(9))).await;
         let whole = exporter(&sound, Protocol::HttpProtobuf)?;
-        store.deliver(&whole, "collector").await?;
-        assert_eq!(store.deliver(&whole, "collector").await?.accepted, 0, "a settled batch is not sent again");
+        store.deliver(&whole, "collector", at(9)).await?;
+        assert_eq!(store.deliver(&whole, "collector", at(9)).await?.accepted, 0, "a settled batch is not sent again");
         let held = collected.batches(&Query { since: Some(at(0)), ..Query::default() }, Timestamp::now()).await?.records;
         let mut arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
         arrived.dedup();
@@ -274,6 +274,24 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
     Ok(())
 }
 
+#[rstest]
+#[case::reserved("Basic a,b=c;d%20\"\\ e\tf")]
+#[case::beyond_ascii("café")]
+#[tokio::test]
+async fn a_declared_header_reaches_an_app_through_its_variables_and_stays_out_of_debug_output(#[case] token: &str) -> Result<(), Failure> {
+    let seen = Arc::<Mutex<Vec<HeaderValue>>>::default();
+    let recording = async |State(sent): State<Arc<Mutex<Vec<HeaderValue>>>>, headers: HeaderMap| sent.lock().extend(headers.get(AUTHORIZATION).cloned());
+    let (endpoint, _serving) = served(Router::new().fallback(recording).with_state(Arc::clone(&seen))).await?;
+    let mut secret = HeaderValue::from_bytes(token.as_bytes())?;
+    secret.set_sensitive(true);
+    let declared = Destinations { headers: HeaderMap::from_iter([(AUTHORIZATION, secret.clone())]), ..over(&endpoint, Protocol::HttpProtobuf)? };
+    let variables = declared.variables().map(|(name, value)| (name.into(), value.into()));
+    assert_eq!(OtlpExporter::new(&Destinations::default(), variables)?.send(&note("first")).await?, Delivery::Accepted { warning: None });
+    assert_eq!(*seen.lock(), [secret]);
+    assert!(format!("{declared:?}").contains(r#"{"authorization": Sensitive}"#), "{declared:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_limit_holds_to_the_byte_and_is_named() -> Result<(), Failure> {
     let (batch, warning) = (note("first"), "retention shortened");
@@ -300,7 +318,7 @@ async fn an_export_trusts_the_stated_authority_alone() -> Result<(), Failure> {
     config.alpn_protocols = vec![b"h2".to_vec()];
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let destinations = over(&format!("https://localhost:{}", listener.local_addr()?.port()), Protocol::Grpc)?;
-    let router = OtlpReceiver::new(store, Limits::default()).router();
+    let router = OtlpReceiver::new(store, Limits::default(), []).router();
     let _serving = JoinSet::from_iter([axum::serve(Secured(listener, TlsAcceptor::from(Arc::new(config))), router).into_future()]);
     let short = ("OTEL_EXPORTER_OTLP_TIMEOUT".into(), "900".into());
     let refused = OtlpExporter::new(&destinations, [short])?.send(&note("first")).await.err().ok_or("an unknown authority is trusted")?;

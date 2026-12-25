@@ -64,6 +64,7 @@ const REQUESTS: [(&str, &[&str]); 34] = [
     ("state settle", &["production", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "--absent"]),
     ("state share", &["readers.txt"]),
     ("state unlock", &["production"]),
+    ("telemetry alert", &["production", "--end", "host.name=web", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
     ("telemetry probe", &["http://trial:confidential-password@127.0.0.1:1/?token=confidential-query", "--header", "authorization:confidential-header"]),
     ("telemetry query", &[]),
     ("telemetry releases", &["production", "--otlp"]),
@@ -116,7 +117,7 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
     ];
     let mut document = json!({
         "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
-        "telemetry": { "endpoint": format!("http://trial:{MARK}collector@{peer}") },
+        "telemetry": { "endpoint": format!("http://trial:{MARK}collector@{peer}"), "headers": { "x-api-key": "OTLP_API_KEY" } },
         "apps": [
             { "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": { "entry": ["node", "server.ts"] } } },
             { "id": "app:shop", "source": { "image": { "reference": image("shop") } }, "processes": { "serve": { "entry": ["serve"] } }, "resources": { "db": { "postgres": {} } } }
@@ -129,7 +130,8 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
             "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
             "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
             "backup": { "store": store("archives") },
-            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics?token={MARK}scrape-query"), "service": "web" }]
+            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics?token={MARK}scrape-query"), "service": "web" }],
+            "alerts": [{ "rule": "disk=above:0.9:10m:3m", "metric": "system.filesystem.utilization" }]
         }]
     });
     if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
@@ -146,6 +148,7 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
         ("DIGITALOCEAN_TOKEN", "digitalocean"),
         ("GITHUB_TOKEN", "github"),
         ("HOSTINGER_API_TOKEN", "hostinger\n"),
+        ("OTLP_API_KEY", "header"),
         ("PGPASSWORD", "store"),
         ("S3_SECRET_ACCESS_KEY", "archives"),
         ("S3_SESSION_TOKEN", "archives-session"),

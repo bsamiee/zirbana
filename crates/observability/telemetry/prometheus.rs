@@ -25,6 +25,7 @@ use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload, text_par
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
+use tokio::time::Instant;
 
 use crate::http::read_body;
 use crate::metrics::number;
@@ -111,9 +112,24 @@ struct Origin<'scrape> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, resource: Resource) -> Result<Scrape, ScrapeError> {
+    let (started, [_, texts @ ..]) = (Instant::now(), &FORMATS);
+    let accepted = format!("{},*/*;q=0.1", offered(&FORMATS));
+    Ok(match exposed(client, endpoint, timeout, max_bytes, resource.clone(), accepted).await? {
+        (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            exposed(client, endpoint, remaining, max_bytes, resource, offered(texts)).await.map_or(read, |(_, stated)| stated)
+        }
+        (_, read) => read,
+    })
+}
+
+fn offered(formats: &[(&str, Format)]) -> String {
+    let weighted = formats.iter().zip((2..formats.len() + 2).rev());
+    weighted.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}"))).to_string()
+}
+
+async fn exposed(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, resource: Resource, accepted: String) -> Result<(Option<Format>, Scrape), ScrapeError> {
     let received = unix_nanos(Timestamp::now());
-    let offered = FORMATS.iter().zip((2..FORMATS.len() + 2).rev());
-    let accepted = format!("{},*/*;q=0.1", offered.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}"))));
     let request = client.get(endpoint.clone()).timeout(timeout).header(ACCEPT, accepted).header("x-prometheus-scrape-timeout-seconds", timeout.as_secs_f64().to_string());
     let response = request.send().await.map_err(reqwest::Error::without_url)?;
     let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
@@ -126,7 +142,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
     let exposition = body?.ok_or(ScrapeError::Size(max_bytes.get()))?;
     let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
     let attributes = iter::chain(resource.attributes, attributes(address.map(|address| (SERVICE_INSTANCE_ID, address)))).collect();
-    Ok(spawn_blocking(move || converted(&exposition, format, received, &Resource { attributes, ..resource })).await?)
+    Ok((format, spawn_blocking(move || converted(&exposition, format, received, &Resource { attributes, ..resource })).await?))
 }
 
 fn exposition_format(header: &HeaderValue) -> Result<Format, ScrapeError> {

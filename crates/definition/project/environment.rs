@@ -24,7 +24,7 @@ use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Addressed, Edge, Ingress, Route};
 use crate::schema::{builder, record};
-use crate::telemetry::{Scrape, Telemetry};
+use crate::telemetry::{Alert, Scrape, Telemetry};
 use crate::{hosting, network, route};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -77,6 +77,8 @@ pub struct Environment {
     pub telemetry: Option<Telemetry> = None,
     #[schemars(description = "Prometheus endpoints to scrape while observing the environment.")]
     pub prometheus: Vec<Scrape> = Vec::new(),
+    #[schemars(description = "Limits on stored metrics, which `telemetry alert` judges.")]
+    pub alerts: Vec<Alert> = Vec::new(),
     #[schemars(description = "Settings and native resources of one app that differ in this environment.")]
     pub overrides: Vec<Override> = Vec::new(),
     #[schemars(description = "Containers deployed in this environment.")]
@@ -294,6 +296,7 @@ pub(crate) fn check(scopes: &[Scope<'_>], apps: &[App]) -> Vec<Refusal> {
             .chain(scope.unaddressed.iter().cloned())
             .chain(route::check(scope))
             .chain(check_scrapes(scope))
+            .chain(check_alerts(scope))
             .chain(check_backups(scope))
     });
     iter::chain(route::hosts(scopes), within).collect()
@@ -442,6 +445,11 @@ fn check_scrapes(Scope { environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {
     let endpoints = repeated(scrapes.clone().map(|(at, scrape)| (&scrape.endpoint, at.key("endpoint"))), |endpoint| format!("another entry already reads `{endpoint}`"));
     let services = repeated(scrapes.map(|(at, scrape)| (&scrape.service, at.key("service"))), |service| format!("another endpoint already reports as `{service}`"));
     iter::chain(endpoints, services).collect()
+}
+
+fn check_alerts(Scope { environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {
+    let names = site.rows("alerts", &environment.alerts).filter_map(|(at, alert)| Some((alert.rule.as_ref().split_once('=')?.0, at.key("rule"))));
+    repeated(names, |name| format!("another rule is already named `{name}`"))
 }
 
 pub(crate) fn divided<K: Ord + Clone, V: PartialEq>(stated: impl IntoIterator<Item = (K, V, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> {
