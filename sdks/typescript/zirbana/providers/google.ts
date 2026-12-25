@@ -39,7 +39,7 @@ export type Launch = {
     readonly image: string;
     /** An existing network resource path. Omit when a subnetwork identifies its network. */
     readonly network?: string;
-    /** An existing subnetwork resource path. Omit when a declared subnet assigns this machine. */
+    /** An existing subnetwork resource path. Leave it out when a declared subnet lists this machine. */
     readonly subnetwork?: string;
 };
 

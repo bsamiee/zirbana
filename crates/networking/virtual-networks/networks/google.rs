@@ -15,13 +15,14 @@ use zirbana_accounts::compute_engine::{Location, Mutation, Native, Path, describ
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::{NAME, Networks, Reach, looped, named, named_owner, uncontended};
-use crate::resources::{Connection, Network, Occupant, Peering, Segment, State, Subnet};
+use super::{NAME, Networks, Reach, looped, named, named_owner, uncontended, untranslatable};
+use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod firewall;
+mod nat_gateway;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -40,21 +41,32 @@ impl Networks for Project {
         let shadowed = routes.find(|(destination, via)| via.is_some() && spec.subnets.keys().any(|range| range.contains(*destination)));
         let shadowed = shadowed.map(|(destination, _)| PROVIDER.refuse(destination, Refusal::Invalid("a static route cannot lead into a subnet of its network")));
         let unplaced = made().find(|(_, subnet)| subnet.location.is_none()).and_then(|_| region_of(self, &self.location).err());
-        unfit.or(shadowed).or(unplaced).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
+        let shaped = untranslatable(PROVIDER, spec, |range, nat| {
+            (nat.size.is_some() || nat.uplink.is_some_and(|uplink| uplink != range)).then_some(Refusal::Unsupported("Cloud NAT takes no size and no uplink"))
+        });
+        unfit.or(shadowed).or(shaped).or(unplaced).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
     }
+
+    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
+
+    fn routes_nat_gateways(&self) -> bool { false }
 
     fn admits(&self) -> Reach { Reach::Nothing }
 
     async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         let is_inside = |native: &Instance| native.network_interfaces.iter().any(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
         let machines = Instance::list(self, None).try_filter(|native| ready(is_inside(native)));
-        machines.and_then(async |native| Ok(Occupant::Machine(native.observation(true, ())?.identity))).try_collect().await
+        let machines = machines.and_then(async |native| Ok(Occupant::Machine(native.observation(true, ())?.identity)));
+        let gateways = Supplier::<NatGateway>::list(self).try_filter(|found| ready(found.observed.placements.iter().any(|place| place.subnet.as_deref() == Some(subnet))));
+        machines.chain(gateways.map_ok(|found| Occupant::NatGateway(found.identity.id))).try_collect().await
     }
 }
 
 fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_owned() }
 
 fn mark(description: Option<&str>) -> Option<Uuid> { described(description)?.request() }
+
+fn regional<N: Native>(project: &Project, region: &str, owner: Uuid) -> String { format!("projects/{}/regions/{region}/{}/{}", project.id, N::COLLECTION, named(owner)) }
 
 async fn within<N: Native>(project: &Project, network: &str) -> Result<Vec<N>, ProviderError> { N::list(project, Some(format!("network eq \".*/{network}\""))).try_collect().await }
 
@@ -133,8 +145,7 @@ impl Kind<Project> for Subnet {
 }
 
 fn subnetwork(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<String, ProviderError> {
-    let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
-    Ok(format!("projects/{}/regions/{region}/subnetworks/{}", project.id, named(owner)))
+    Ok(regional::<Subnetwork>(project, wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?, owner))
 }
 
 // --- [PEERINGS]

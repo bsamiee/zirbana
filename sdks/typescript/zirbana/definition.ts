@@ -676,10 +676,10 @@ export type Mesh = {
     };
 };
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** Gateway through which machines without a public address reach the internet. */
 declare class Nat extends Declared<"nat"> {
-    /** An allocated, unassigned public IPv4 address from the provider account. */
-    readonly address?: string;
+    /** Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose. */
+    readonly addresses?: ReadonlyArray<string>;
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -690,8 +690,10 @@ declare class Nat extends Declared<"nat"> {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** DigitalOcean NAT gateway size. Required when creating a gateway. */
+    /** Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes. */
     readonly size?: number;
+    /** Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone. */
+    readonly uplink?: IpNet;
 }
 export type { Nat };
 
@@ -1185,6 +1187,8 @@ declare class Subnet extends Declared<"subnet"> {
     readonly cidr: IpNet;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`. */
+    readonly ipv6?: boolean;
     /** AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers. */
     readonly location?: string;
     /** Machines with an address in the subnet. A provider's machine joins one subnet. */
@@ -1192,6 +1196,7 @@ declare class Subnet extends Declared<"subnet"> {
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
     /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
+    /** NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -1250,6 +1255,8 @@ declare class Vpc extends Declared<"vpc"> {
     readonly id: `network:${string}`;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
+    /** Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`. */
+    readonly ipv6?: boolean;
     /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
@@ -1710,15 +1717,16 @@ export function machineImage(...stated: unknown[]): unknown {
     return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** Gateway through which machines without a public address reach the internet. */
 export function nat(options?: Pick<Nat,
-    | "address"
+    | "addresses"
     | "adopt"
     | "aliases"
     | "existing"
     | "mark"
     | "protect"
     | "size"
+    | "uplink"
 >): Nat;
 export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
@@ -2028,6 +2036,7 @@ export type SubnetOptions = Pick<Subnet,
     | "adopt"
     | "aliases"
     | "existing"
+    | "ipv6"
     | "location"
     | "machines"
     | "mark"
@@ -2068,6 +2077,7 @@ export type VpcOptions = Pick<Vpc,
     | "aliases"
     | "existing"
     | "mark"
+    | "ipv6"
     | "operators"
     | "peers"
     | "protect"

@@ -33,7 +33,7 @@ use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 use crate::application::launching;
-use crate::ingress::{Exposure, Gateway, dns};
+use crate::ingress::{Exposure, Gateway, dns, edge};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Planner, works};
 use crate::state::Snapshot;
@@ -222,7 +222,8 @@ impl Inventory {
         self.machines.iter_mut().for_each(|(name, machine)| machine.requested = demands.get(name).copied().unwrap_or_default());
         self.notes.extend(placement.termination.map(|_| "the time for placement ran out, so another assignment may keep more workloads where they run, spread them wider or cost less".to_owned()));
         self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
-        self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().map(|(subject, error)| error.at(subject)));
+        let uncertified = edge::uncertified(&operator.accounts, &self.zones, &placement).await;
+        self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
         self.notes.extend(returning(&operator.project, &placement, reached));

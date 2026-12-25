@@ -305,7 +305,7 @@ impl Decisions<'_> {
             let (interruption, data, cost) = effects(&change, held, (live(address), self.stopping.contains(*address)), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
-        let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
+        let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address) && !matches!(address.segments(), [Segment::Network(_), Segment::Ingress]));
         Graph::new(changes, records).map_err(|invalid| DeploymentError::Unsupported { target: target.clone(), reason: invalid.to_string() })
     }
 

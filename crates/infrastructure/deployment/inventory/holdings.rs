@@ -261,14 +261,15 @@ impl<'plan> Surveying<'plan> {
         let Part { provider, network, .. } = claims.first().declared;
         let client = self.planner.operator.accounts.networks(provider, network.id.name()).await?;
         let specs = claims.iter().filter(|claim| claim.declared.subnet.is_none()).filter_map(|claim| {
-            let prefixes = claim.declared.network.blocks.iter().copied().collect();
-            Some((claim.adopted()?, NetworkSpec { owner: Uuid::nil(), source: Source::Create, prefixes, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None }))
+            let Vpc { blocks, ipv6, .. } = claim.declared.network;
+            let prefixes = blocks.iter().copied().collect();
+            Some((claim.adopted()?, NetworkSpec { owner: Uuid::nil(), source: Source::Create, prefixes, ipv6: *ipv6, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None }))
         });
         let specs = specs.collect::<Vec<_>>();
         let wholes = specs.iter().map(|(id, spec)| Declaration { id, changes: vec![spec] }).collect::<Vec<_>>();
         let parts = claims.iter().filter_map(|claim| {
             let subnet = claim.declared.subnet?;
-            Some(Declaration { id: claim.adopted()?, changes: vec![resources::Segment { network: "", prefix: subnet.cidr, location: subnet.location.as_deref() }] })
+            Some(Declaration { id: claim.adopted()?, changes: vec![resources::Segment { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }] })
         });
         let parts = parts.collect::<Vec<_>>();
         let survey = join((&*client as &dyn Supplier<Network>).survey(records, &wholes), (&*client as &dyn Supplier<resources::Subnet>).survey(records, &parts));

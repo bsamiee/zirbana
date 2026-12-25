@@ -28,7 +28,7 @@ export type Launch = {
     readonly securityGroups?: ReadonlyArray<string>;
     /** Name of an existing EC2 key pair to admit beside the engine's own key. */
     readonly sshKey?: string;
-    /** An existing subnet ID. Omit when a declared subnet assigns this machine. */
+    /** An existing subnet ID. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
 };
 

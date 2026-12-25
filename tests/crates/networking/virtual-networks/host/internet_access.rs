@@ -4,12 +4,13 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use aws_sdk_ec2::types::{IpPermission, IpRange};
+use aws_sdk_ec2::types::{IpPermission, IpRange, PortRange, RuleAction};
 use futures::TryStreamExt;
 use uuid::Uuid;
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_accounts_tests::{Moto, converges, online};
 use zirbana_docker_tests::cloud;
-use zirbana_virtual_networks::resources::{IngressRule, Protocol};
+use zirbana_virtual_networks::resources::{IngressRule, Ports, Protocol};
 use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -28,6 +29,7 @@ fn topology(networks: &Arc<dyn Networks>, owner: Uuid, ingress: &BTreeSet<Ingres
         owner,
         source: Source::Create,
         prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
+        ipv6: false,
         subnets: BTreeMap::from([("10.20.1.0/24".parse()?, subnet)]),
         peers: BTreeSet::new(),
         ingress: Some(ingress.clone()),
@@ -77,5 +79,51 @@ fn a_network_cut_at_any_write_is_finished_by_the_next_run() -> Result<(), Box<dy
             Ok((wanted.changes(NETWORK, &observed)?, owned.len()))
         };
         converges(internet, async || Ok(()), async |()| Ok(wanted.reconcile(None, SETTLES).await.map(drop)?), left).await
+    })
+}
+
+#[test]
+fn aws_tells_a_rule_that_a_network_acl_denies() -> Result<(), Box<dyn Error>> {
+    online(Moto::ec2(cloud()?), async |internet| {
+        let account = connected(&internet.address).await;
+        let (client, networks) = (aws_sdk_ec2::Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
+        let ssh = rule(22, "203.0.113.7/32")?;
+        let declared = topology(&networks, Uuid::from_u128(4), &BTreeSet::from([ssh]))?;
+        let key = |part| ResourceKey { part, network: NETWORK.to_owned() };
+        let network = declared.reconcile(None, SETTLES).await?.remove(&key(Part::Network)).ok_or("the network is missing")?.identity.id;
+        let acls = client.describe_network_acls().send().await?;
+        let acl = acls.network_acls().iter().find(|acl| acl.vpc_id() == Some(&network)).and_then(|acl| acl.network_acl_id()).ok_or("the network has no ACL")?;
+        let (port, answers) = (Ports::from(22), Ports { first: 1024, last: u16::MAX });
+        for (number, is_answer, ports, range, is_told, is_admitted) in [
+            (90, false, port, "203.0.113.0/24", true, false),
+            (90, true, answers, "0.0.0.0/0", true, false),
+            (90, true, Ports { last: 32767, ..answers }, "0.0.0.0/0", true, true),
+            (90, false, port, "203.0.113.8/32", true, true),
+            (110, false, port, "0.0.0.0/0", false, true),
+        ] {
+            let denied = PortRange::builder().from(ports.first.into()).to(ports.last.into()).build();
+            let denial = client.create_network_acl_entry().network_acl_id(acl).rule_number(number).egress(is_answer).protocol("6").rule_action(RuleAction::Deny);
+            denial.port_range(denied).cidr_block(range).send().await?;
+            let text = format!("{acl} rule {number}: deny tcp {ports} {} {range}", if is_answer { "to" } else { "from" });
+            let found = declared.observe(declared.keys()).await?.remove(&key(Part::Firewall)).ok_or("the network has no firewall")?;
+            let firewall = found.observed.try_as_firewall().ok_or("the firewall reads as something else")?;
+            let blocked = (!is_admitted).then(|| (ssh, text.clone()));
+            let failure = (!is_admitted).then(|| format!("{ssh} is closed by `{text}`"));
+            let told = is_told.then_some(text);
+            assert_eq!(
+                (firewall.admits(&ssh), firewall.blocked, firewall.undecoded, found.failure),
+                (is_admitted, blocked.into_iter().collect(), told.into_iter().collect(), failure),
+                "rule {number} denies {ports} of {range}, for answers: {is_answer}"
+            );
+            internet.written();
+            let is_settled = match declared.reconcile(None, SETTLES).await {
+                Ok(_) => true,
+                Err(ProviderError::Sdk { provider: Provider::Aws, operation: "provide a network resource", .. }) => false,
+                Err(other) => return Err(other.into()),
+            };
+            assert_eq!((is_settled, internet.written()), (is_admitted, 0), "a run writes nothing, and refuses what rule {number} shuts out: {ports} of {range}, for answers: {is_answer}");
+            client.delete_network_acl_entry().network_acl_id(acl).rule_number(number).egress(is_answer).send().await?;
+        }
+        Ok(())
     })
 }

@@ -20,7 +20,7 @@ use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{ProviderError, Recorded, Refusal};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
 use zirbana_edge::Tunnel;
-use zirbana_edge::cloudflare::{CacheRules, Tunnels};
+use zirbana_edge::cloudflare::{CacheRules, Tunnels, check_certificate};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -83,6 +83,20 @@ impl Cloud for Connectors {
     async fn reset(&self) -> Outcome {
         self.seen.store(0, Ordering::Relaxed);
         self.shelf.reset().await
+    }
+}
+
+#[derive(Debug)]
+struct Certificates {
+    status: StatusCode,
+    hosts: &'static [&'static str],
+}
+
+#[async_trait]
+impl Cloud for Certificates {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let status = if request.uri().path().ends_with("/zones/shop/ssl/certificate_packs") { self.status } else { StatusCode::NOT_FOUND };
+        reply(status, json!({ "success": status.is_success(), "result": [{ "hosts": self.hosts }] }).to_string())
     }
 }
 
@@ -189,6 +203,31 @@ fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'sta
             let left = tunnels.require(&held).await?.observed.routes.unwrap_or_default();
             assert_eq!(left, BTreeMap::from([("shop.example.com".to_owned(), origin(8000))]), "{looks:?}");
         }
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::the_zone("example.com", StatusCode::FORBIDDEN, &[], None)]
+#[case::one_label_below("shop.example.com", StatusCode::FORBIDDEN, &[], None)]
+#[case::every_name_one_label_below("*.example.com", StatusCode::FORBIDDEN, &[], None)]
+#[case::deeper_under_its_own_name("v1.shop.example.com", StatusCode::OK, &["example.com", "v1.shop.example.com"], None)]
+#[case::deeper_under_a_wildcard("v1.shop.example.com", StatusCode::OK, &["example.com", "*.shop.example.com"], None)]
+#[case::every_deeper_name("*.shop.example.com", StatusCode::OK, &["*.shop.example.com"], None)]
+#[case::a_wildcard_covers_one_label("v2.v1.shop.example.com", StatusCode::OK, &["*.shop.example.com"], Some("v2.v1.shop.example.com beside certificates for *.shop.example.com"))]
+#[case::a_name_is_no_wildcard("*.shop.example.com", StatusCode::OK, &["*.example.com"], Some("*.shop.example.com beside certificates for *.example.com"))]
+#[case::a_name_that_ends_alike("v1.shopexample.com", StatusCode::OK, &["*.example.com", "example.com"], Some("v1.shopexample.com beside certificates for *.example.com, example.com"))]
+#[case::no_certificate("v1.shop.example.com", StatusCode::OK, &[], Some("v1.shop.example.com beside certificates for nothing"))]
+#[case::certificates_the_token_may_not_read("v1.shop.example.com", StatusCode::FORBIDDEN, &[], Some("the certificate of v1.shop.example.com, for which its token needs `SSL and Certificates Read`,"))]
+fn a_hostname_is_refused_that_no_certificate_covers(#[case] host: &str, #[case] status: StatusCode, #[case] hosts: &'static [&'static str], #[case] subject: Option<&str>) -> Outcome {
+    online(Certificates { status, hosts }, async |_| {
+        let refused = match check_certificate(&Client::connect("token")?, ("shop", "example.com"), host).await {
+            Ok(()) => None,
+            Err(ProviderError::Refused { resource, refusal: Refusal::Unsupported(_), .. }) => Some((StatusCode::OK, resource)),
+            Err(ProviderError::Unread { location, source }) => Some((source.status().ok_or("the failed read holds no status")?, location)),
+            Err(error) => return Err(error.into()),
+        };
+        assert_eq!(refused, subject.map(|subject| (status, subject.to_owned())), "{host} beside {hosts:?}, read with {status}");
         Ok(())
     })
 }

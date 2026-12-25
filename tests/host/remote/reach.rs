@@ -58,7 +58,7 @@ fn answering(word: &str, port: u16) -> Value {
     json!({ "entry": ["sh", "-c", script], "port": port, "keep": { "ready": { "http": "/" } } })
 }
 
-fn texts(plan: &Value, field: &str) -> Vec<String> { plan.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
+pub(super) fn texts(plan: &Value, field: &str) -> Vec<String> { plan.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
 
 pub(super) fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
     let changes = plan.get("changes").and_then(Value::as_array).into_iter().flatten();

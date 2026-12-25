@@ -192,7 +192,7 @@ impl Snapshot {
             let segment = |cidr| Address::from(&network.id).child(Segment::Subnet(cidr));
             let earlier = prior.networks.iter().filter(|before| before.id == network.id).flat_map(|before| &before.subnets).collect::<Vec<_>>();
             let kept = network.subnets.iter().map(|subnet| {
-                let is_free = subnet.routes.iter().all(|route| !INTERNET.contains(&route.to)) && live(&segment(subnet.cidr).child(Segment::Gateway));
+                let is_free = subnet.routes.iter().all(|route| route.to != INTERNET[0]) && live(&segment(subnet.cidr).child(Segment::Gateway));
                 let gateway = earlier.iter().find(|before| is_free && before.cidr == subnet.cidr).and_then(|before| before.nat.clone());
                 Subnet { nat: subnet.nat.clone().or(gateway), ..subnet.clone() }
             });

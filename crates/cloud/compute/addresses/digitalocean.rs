@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;
@@ -56,7 +56,8 @@ impl Kind<Team> for Address {
         let (path, body) = match (request.family, request.machine) {
             (AddressFamily::Ipv4, Some(machine)) => ("reserved_ips", json!({ "droplet_id": numeric(&machine.identity.id)? })),
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": team.region()? })),
-            (AddressFamily::Ipv6, _) => ("reserved_ipv6", json!({ "region_slug": team.region()? })),
+            (AddressFamily::Ipv6(Some(range)), _) => return Err(PROVIDER.refuse(range.subnet, Refusal::Unsupported("a reserved IPv6 address belongs to a region and no subnet"))),
+            (AddressFamily::Ipv6(None), _) => ("reserved_ipv6", json!({ "region_slug": team.region()? })),
         };
         team.post(&[path], body).await
     }

@@ -9521,6 +9521,7 @@ dependencies = [
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
+ "percent-encoding",
  "petgraph",
  "regex",
  "schemars 1.2.3",
