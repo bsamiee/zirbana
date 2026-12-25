@@ -50,9 +50,9 @@ pub(crate) fn evidence<'observed>(
         processes.counts().into_iter().map(move |(process, copies)| (Address::from(process), [(name.clone(), copies)]))
     });
     let addresses = hosts.iter().filter_map(|(&name, host)| Some((name.clone(), host.addresses()?))).collect::<BTreeMap<_, _>>();
-    let peers = peers.into_iter().filter_map(|peer| Some((peer.name.as_deref()?, &peer.observed))).into_group_map();
+    let peers = peers.into_iter().filter(|peer| peer.ready).filter_map(|peer| Some((peer.name.as_deref()?, &peer.observed))).into_group_map();
     let overlay_addresses = addresses.iter().filter_map(|(name, addresses)| {
-        let peer = peers.get(name.as_ref())?.iter().exactly_one().ok().filter(|peer| peer.connected != Some(false))?;
+        let peer = peers.get(name.as_ref())?.iter().exactly_one().ok()?;
         Some((name.clone(), addresses & &peer.addresses)).filter(|(_, common)| !common.is_empty())
     });
     let evidence = Evidence { machines: machines.collect(), running: grouped(running), overlay_addresses: overlay_addresses.collect(), addresses, ..Evidence::default() };
@@ -212,8 +212,8 @@ impl Inventory {
         let demands = included.map(|allocation| (allocation.machine.name(), demand(&allocation))).into_grouping_map().sum();
         self.machines.iter_mut().for_each(|(name, machine)| machine.requested = demands.get(name).copied().unwrap_or_default());
         self.notes.extend(placement.termination.map(|_| "the time for placement ran out, so another assignment may keep more workloads where they run, spread them wider or cost less".to_owned()));
-        self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
+        self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         Some(placement)
