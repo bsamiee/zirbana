@@ -9,6 +9,7 @@ use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
+use zirbana::local::Local;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -66,40 +67,38 @@ impl<Assignment> Run<Assignment> {
 }
 
 impl Run<()> {
-    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Self::of(app, name, process, Start::Manual).map_err(|refused| PlanError::Refused(NEVec::new(refused))) }
+    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Ok(Self::of(app, name, process, Start::Manual)) }
 
-    pub(crate) fn of(app: &App, name: &Name, process: &Process, start: Start) -> Result<Self, Refusal> {
-        let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-        let (at, port) = (Site::from(&reference), app.serving_port(process));
+    fn of(app: &App, name: &Name, process: &Process, start: Start) -> Self {
+        let port = app.serving_port(process);
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
-        let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), within: Ready::within() });
+        let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), .. });
         let ready = process.keep.ready.clone().or_else(listening);
-        let keep = addressed(&at, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port)?;
-        Ok(Self {
-            process: reference,
+        Self {
+            process: ProcessReference { app: app.id.clone(), process: name.clone() },
             entry: process.entry.clone(),
             port,
-            published: port.and(process.port),
+            published: process.port,
             memory: process.memory,
             cpus: process.cpus,
             gpus: process.gpus,
             trigger: process.run.clone(),
             on: (),
-            keep,
-        })
+            keep: addressed(Supervision { start, restart, ready, stop: process.keep.stop, .. }, port),
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn runs<'app>(apps: impl IntoIterator<Item = &'app App>, start: Start) -> impl Iterator<Item = Run<()>> {
+    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, name, process, start)))
+}
+
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
-    let containers = document.local.containers.iter().map(container);
-    let daemons = document.local.daemons.iter().map(|stated| daemon(stated, &document.local.daemons, system, Scope::User));
-    let processes = document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| Run::of(app, name, process, Start::Manual)));
-    let ports = document
-        .apps
-        .iter()
-        .flat_map(|app| app.processes().filter_map(move |(name, process)| Some((process.port?, Site::from(&ProcessReference { app: app.id.clone(), process: name.clone() }).key("port")))));
+    let Local { containers, daemons, .. } = &document.local;
+    let supervised = daemons.iter().map(|stated| daemon(stated, daemons, system, Scope::User));
+    let ports = runs(&document.apps, Start::Manual).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
     let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
@@ -107,5 +106,5 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     instances.extend(front.iter().flatten().cloned());
     let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    refused.map4(containers.collect(), daemons.collect(), processes.collect(), |(), containers, daemons, _: Vec<_>| Resources { containers, daemons, instances }).ok()
+    refused.map2(supervised.collect(), |(), daemons| Resources { containers: containers.iter().map(container).collect(), daemons, instances }).ok()
 }

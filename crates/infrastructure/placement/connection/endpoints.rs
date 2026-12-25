@@ -1,12 +1,14 @@
 use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use url::Host;
 use validated::Validated;
+use zirbana::errors::Subject;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::project::Document;
+use zirbana::reference::ProcessReference;
 
 use super::Credential;
 use crate::PlanError;
@@ -21,6 +23,45 @@ pub enum Access<'network> {
     Loopback,
     Bridge { proxy: Option<&'network Name> },
     Private { proxy: Option<&'network Name>, hosts: &'network BTreeMap<Name, IpAddr> },
+}
+
+impl Access<'_> {
+    pub(super) fn process(self, document: &Document, reference: &ProcessReference, hosts: &BTreeMap<ProcessReference, Host<String>>) -> Result<(Host<String>, NonZero<u16>), PlanError> {
+        let refused = |reason: &str| PlanError::unconnected(Subject::from(reference), reason);
+        let app = document.apps.iter().find(|app| app.id == reference.app);
+        let listening = app.and_then(|app| app.process(&reference.process).and_then(|process| Some((app.serving_port(process)?, process.port))));
+        let (serving, published) = listening.ok_or_else(|| refused("is no declared process that listens on a port"))?;
+        match (hosts.get(reference), self) {
+            (Some(host), _) => Ok((host.clone(), serving)),
+            (None, Self::Loopback) => published.map(|port| (Host::Ipv4(Ipv4Addr::LOCALHOST), port)).ok_or_else(|| refused("has no fixed port on this computer. State its `port`")),
+            (None, Self::Bridge { .. } | Self::Private { .. }) => Ok((Host::Domain(reference.hostname().to_string()), serving)),
+        }
+    }
+
+    pub(super) fn service(self, category: ServiceKind, instance: &Name, engine: ServiceEngine, published: &BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<HostedEndpoint, PlanError> {
+        let refused = |reason: String| PlanError::unconnected(service(instance), reason);
+        let (address, proxy) = match self {
+            Self::Loopback => (Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None),
+            Self::Bridge { proxy } => (None, proxy),
+            Self::Private { proxy, hosts } => (hosts.get(instance).copied(), proxy),
+        };
+        let outward = match (address, interface(category).routing) {
+            (Some(IpAddr::V4(address)), _) => Some(Host::Ipv4(address)),
+            (Some(IpAddr::V6(address)), _) => Some(Host::Ipv6(address)),
+            (None, Routing::Direct) => None,
+            (None, Routing::Proxied) => Some(Host::Domain(proxy.ok_or_else(|| refused("requires a proxy on this network".to_owned()))?.to_string())),
+        };
+        let containers = [instance.to_string(), format!("{instance}-{POOLER}")];
+        let reached = ports(engine).iter().zip(containers).map(|(&listens, container)| match &outward {
+            Some(host) => published.get(&listens).map(|&port| (host.clone(), port)).ok_or(listens),
+            None => Ok((Host::Domain(container), listens)),
+        });
+        let reached = reached.collect::<Validated<Vec<_>, _>>().ok().map_err(|missing| PlanError::unpublished(instance, missing.as_ref().as_slice()))?;
+        let mut reached = reached.into_iter();
+        let (host, port) = reached.next().ok_or_else(|| refused(format!("gives no connection value for {category}")))?;
+        let pool = reached.next().map(|(pooler, listens)| PostgresPool::Shared { host: pooler, port: listens });
+        Ok(HostedEndpoint { host, port, pool, reader: None, region: Some(REGION.to_owned()), tls: Tls::Disabled })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -75,46 +116,4 @@ pub enum ServiceEndpoint<'kept> {
 pub struct Serving<'kept> {
     pub endpoint: ServiceEndpoint<'kept>,
     pub credentials: BTreeMap<&'kept str, Credential<'kept>>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn endpoint<'target>(
-    category: ServiceKind,
-    instance: &Name,
-    engine: Option<ServiceEngine>,
-    target: ServiceEndpoint<'target>,
-    access: Access<'_>,
-) -> Result<Cow<'target, HostedEndpoint>, PlanError> {
-    let refused = |reason: String| PlanError::unconnected(service(instance), reason);
-    let published = match target {
-        ServiceEndpoint::Hosted(endpoint) => return Ok(Cow::Borrowed(endpoint)),
-        ServiceEndpoint::Machine(published) => published,
-    };
-    let listening = ports(engine.ok_or_else(|| PlanError::unrecorded(instance))?);
-    let outward = match (access, interface(category).routing) {
-        (Access::Loopback, _) => Some(Host::Ipv4(Ipv4Addr::LOCALHOST)),
-        (Access::Private { hosts, .. }, _) if let Some(&IpAddr::V4(address)) = hosts.get(instance) => Some(Host::Ipv4(address)),
-        (Access::Private { hosts, .. }, _) if let Some(&IpAddr::V6(address)) = hosts.get(instance) => Some(Host::Ipv6(address)),
-        (Access::Bridge { .. } | Access::Private { .. }, Routing::Direct) => None,
-        (Access::Bridge { proxy: Some(proxy) } | Access::Private { proxy: Some(proxy), .. }, Routing::Proxied) => Some(Host::Domain(proxy.to_string())),
-        (Access::Bridge { proxy: None } | Access::Private { proxy: None, .. }, Routing::Proxied) => return Err(refused("requires a proxy on this network".to_owned())),
-    };
-    let reached = |port: NonZero<u16>, container: String| match &outward {
-        Some(host) => published.get(&port).map(|&port| (host.clone(), port)).ok_or(port),
-        None => Ok((Host::Domain(container), port)),
-    };
-    let (server, pooler) = match listening {
-        [] => return Err(refused(format!("gives no connection value for {category}"))),
-        [server, poolers @ ..] => (reached(*server, instance.to_string()), poolers.first().map(|&port| reached(port, format!("{instance}-{POOLER}"))).transpose()),
-    };
-    let endpoint = Validated::from(server).map2(Validated::from(pooler), |(host, port), pooler| HostedEndpoint {
-        host,
-        port,
-        pool: pooler.map(|(pooled, listens)| PostgresPool::Shared { host: pooled, port: listens }),
-        reader: None,
-        region: (category == ServiceKind::ObjectStorage).then(|| REGION.to_owned()),
-        tls: Tls::Disabled,
-    });
-    endpoint.ok().map(Cow::Owned).map_err(|missing| PlanError::unpublished(instance, missing.as_ref().as_slice()))
 }
