@@ -17,7 +17,7 @@ use crate::machine::{Machine, Reach, Retirement, check_jumps};
 use crate::names::{Key, Name};
 use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
-use crate::provider::{DnsZone, Store};
+use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
@@ -51,6 +51,8 @@ pub struct Environment {
     pub images: Vec<Image> = Vec::new(),
     #[schemars(description = "Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place.")]
     pub retire_machines: Vec<Retirement> = Vec::new(),
+    #[schemars(description = "BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there.")]
+    pub billing_exports: BTreeMap<ProviderName, google::BillingExport> = BTreeMap::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     pub networks: Vec<Vpc> = Vec::new(),
     #[schemars(description = "Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.")]
@@ -344,6 +346,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
                 format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
             }
+            (Some(Request::Postgres(_) | Request::Bucket(_)), origin) if origin.mark().is_some() => format!("`{key}` is stored on a server and carries no mark. State its name alone"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => format!("state the native ID of `{key}` as `existing` or `adopt`"),
             (Some(_), _) => format!("`{key}` is neither a database nor a bucket"),

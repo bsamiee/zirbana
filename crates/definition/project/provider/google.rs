@@ -1,9 +1,16 @@
 use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
-use crate::names::VariableName;
+use crate::names::{VariableName, text};
 use crate::provider::ProviderName;
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+text! {
+    BillingExport(
+        named "a BigQuery table as `project.dataset.table`, such as `shop.billing.gcp_billing_export_resource_v1_0A1B2C_3D4E5F_6A7B8C`",
+        r"(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+"
+    );
+}
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.")]
@@ -28,7 +35,7 @@ impl Compute {
             login: Login::Unprivileged,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.network.is_none() && launch.subnetwork.is_none()),
             private: self.launch.as_ref().is_some_and(|launch| !launch.external_ip),
-            options: &[AssetOption::Device, AssetOption::Interface],
+            options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface],
             ..
         }
     }

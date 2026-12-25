@@ -199,6 +199,8 @@ fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Opt
         (Kind::Daemon, Origin::Existing(_) | Origin::Adopt(_)) => "a service manager records no owner of a unit, so nothing can tell one made elsewhere from another tool's",
         (Kind::Instance, Origin::Existing(_) | Origin::Adopt(_)) if !hosted.contains(address) =>
             "a self-hosted server runs in a container, and Docker cannot hand over one made elsewhere. Name a hosted server",
+        (Kind::Network | Kind::Subnet | Kind::Gateway, origin) if origin.mark().is_some() =>
+            "`mark` takes back no network. Under the former names of backend, environment and network, the engine finds the ones it made without `adopt`",
         _ => return None,
     };
     Some(at.clone().refuse(reason))

@@ -156,6 +156,8 @@ class Origin(TypedDict):
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
+    mark: NotRequired[str]
+    """UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused."""
 
 
 class PostgresLimits(TypedDict):

@@ -20,9 +20,9 @@ use zirbana_accounts::azure::{
 };
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
 
-use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
+use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Removal, Request};
 use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
-use crate::disks::check_exclusive;
+use crate::disks::{Disk, DiskKind, check_exclusive, launched};
 use crate::hardware::Hardware;
 use crate::offers::azure::{ResourceSku, location_name, sku};
 
@@ -244,7 +244,7 @@ impl Kind<Subscription> for Machine {
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
         let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
-        let is_removed_running = machine.storage_profile.os_disk.diff_disk_settings.is_some();
+        let removal = if machine.storage_profile.os_disk.diff_disk_settings.is_some() { Removal::Running } else { Removal::Stopped };
         let VirtualMachine { vm_id, provisioning_state, hardware_profile, instance_view, addresses: listed, .. } = machine;
         let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
         let reached = async {
@@ -268,7 +268,7 @@ impl Kind<Subscription> for Machine {
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
         let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
-        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, is_removed_running };
+        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, removal };
         let found = native.observe(vm_id, provisioning_state.as_ref(), observed)?;
         let failure = found.failure.map(|ended| view.failure().map_or(ended, str::to_owned));
         Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })
@@ -276,7 +276,7 @@ impl Kind<Subscription> for Machine {
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
-        let has_rates = request.boot.kind.is_some_and(|kind| kind.iops.is_some() || kind.throughput.is_some());
+        let has_rates = request.boot.kind.is_some_and(DiskKind::has_rates);
         (!has_rates).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out")))?;
         let (network, plan) = join(network(subscription, launch, &request, owner), launch.image.plan(subscription)).await;
         let body = json!({
@@ -311,11 +311,22 @@ impl Kind<Subscription> for Machine {
         subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
     }
 
+    async fn mark(subscription: &Subscription, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (disks, connected) = join(launched(subscription, found), connected(subscription, found)).await;
+        let connected = connected?.into_iter().filter(|part| part.mark.is_some() && part.mark == found.owner).map(|part| (part.kind, part.id));
+        let parts = disks?.into_iter().map(|disk| (<Disk as Kind<Subscription>>::ENDPOINT, disk.identity.id)).chain(connected);
+        for (place, (kind, id)) in parts.chain([(<Self as Kind<Subscription>>::ENDPOINT, found.identity.id.clone())]).enumerate() {
+            let marked = subscription.client.tag(&subscription.url(kind, &id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await;
+            marked.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
+        }
+        Ok(None)
+    }
+
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
             Change::Power(power) => {
-                let is_possible = *power == Power::On || !found.observed.is_removed_running;
+                let is_possible = *power == Power::On || found.observed.removal == Removal::Stopped;
                 is_possible.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
                 let (step, is_cut) = match (power, found.observed.power) {
                     (Power::On, _) => ("start", false),
@@ -340,15 +351,10 @@ impl Kind<Subscription> for Machine {
 
     async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
         let attached = async {
-            let cards = cards(subscription, found.observed.interfaces.iter().map(|held| held.id.as_str()).collect()).await?;
-            let marks = cards.iter().flat_map(|(id, card)| {
-                let addresses = configurations(card).filter_map(|part| public(part).transpose()).filter_ok(|address| address.properties.as_ref().is_some_and(PublicIp::is_deleted));
-                iter::once(Ok((card.owner(), card.id.clone()))).chain(addresses.map_ok(|address| (address.owner(), address.id))).map_ok(move |(mark, subject)| (id, mark, subject))
-            });
-            let foreign = marks.filter_ok(|(_, mark, _)| mark.is_some() && *mark != found.owner).collect::<Result<Vec<_>, ProviderError>>()?;
+            let foreign = connected(subscription, found).await?.into_iter().filter(|part| part.mark.is_some() && part.mark != found.owner).collect::<Vec<_>>();
             let machine = OptionFuture::from((!foreign.is_empty()).then(|| find(subscription, &found.identity.id))).await.transpose()?;
-            let lost = foreign.into_iter().find(|(id, ..)| machine.as_ref().is_some_and(|machine| machine.deletes(id)));
-            lost.map_or(Ok(()), |(.., subject)| Err(PROVIDER.refuse(subject.unwrap_or_default(), Refusal::Foreign)))
+            let lost = foreign.into_iter().find(|part| machine.as_ref().is_some_and(|machine| machine.deletes(&part.card)));
+            lost.map_or(Ok(()), |part| Err(PROVIDER.refuse(part.id, Refusal::Foreign)))
         };
         let (exclusive, attached) = join(check_exclusive(subscription, found, None), attached).await;
         exclusive.and(attached)
@@ -409,6 +415,23 @@ pub(crate) fn joined<'scope, Parts: Send + 'scope>(
 
 pub(crate) async fn cards(subscription: &Subscription, ids: Vec<&str>) -> Result<BTreeMap<String, Resource<NetworkInterface>>, ProviderError> {
     read(subscription, NETWORK_INTERFACES, Some(ids), Some(("$expand", "ipConfigurations/publicIPAddress"))).await
+}
+
+struct Connected {
+    card: String,
+    kind: ResourceType,
+    id: String,
+    mark: Option<Owner>,
+}
+
+async fn connected(subscription: &Subscription, machine: &Observation<Machine>) -> Result<Vec<Connected>, ProviderError> {
+    let cards = cards(subscription, machine.observed.interfaces.iter().map(|held| held.id.as_str()).collect()).await?;
+    let parts = cards.iter().flat_map(|(id, card)| {
+        let deleted = configurations(card).filter_map(|part| public(part).transpose()).filter_ok(|address| address.properties.as_ref().is_some_and(PublicIp::is_deleted));
+        let addresses = deleted.map(|address| address.and_then(|address| Ok(Connected { card: id.clone(), kind: PUBLIC_ADDRESSES, id: address.path()?.to_owned(), mark: address.owner() })));
+        iter::once(Ok(Connected { card: id.clone(), kind: NETWORK_INTERFACES, id: id.clone(), mark: card.owner() })).chain(addresses)
+    });
+    parts.collect()
 }
 
 fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> {

@@ -15,7 +15,7 @@ use zirbana::errors::grouped;
 use zirbana::machine::Retirement;
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, Adoption, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Recorded, Supplier, is_same};
 use zirbana_compute::machines::NetworkAttachment;
@@ -308,7 +308,7 @@ impl<'deployment> Topology<'deployment> {
             Some((_, is_default)) => *is_default,
             None => state.is_default(address)?,
         };
-        let acquisition = if let Some((identity, false)) = found.as_ref().filter(|_| is_new) { &Origin::Adopt(identity.id.clone()) } else { stated };
+        let acquisition = if let Some((identity, false)) = found.as_ref().filter(|_| is_new) { &Origin::Adopt(Adoption { id: identity.id.clone(), .. }) } else { stated };
         let native_identity = match found {
             Some((identity, _)) => Some(identity),
             None if is_new => Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity),
@@ -437,6 +437,6 @@ fn source_of(origin: Origin) -> Source {
     match origin {
         Origin::Create => Source::Create,
         Origin::Existing(id) => Source::Read(id),
-        Origin::Adopt(id) => Source::Adopt(id),
+        Origin::Adopt(Adoption { id, .. }) => Source::Adopt(id),
     }
 }

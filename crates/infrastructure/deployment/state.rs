@@ -160,14 +160,12 @@ impl Snapshot {
     pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
         let Some(held) = self.held(address)? else { return Ok(None) };
         let stated = self.output::<Origin>(address, ORIGIN)?.unwrap_or_default();
-        match (origin, held.owner) {
+        match (origin.id(), held.owner) {
             _ if *origin == stated => Ok(Some(held)),
-            (Origin::Create, owner) => Ok(owner.map(|_| held)),
+            (None, owner) => Ok(owner.map(|_| held)),
             (_, None) => Ok(None),
-            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) =>
-                Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
-            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) =>
-                Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
+            (Some(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) => Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
+            (Some(id), Some(_)) => Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
         }
     }
 

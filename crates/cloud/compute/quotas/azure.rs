@@ -1,15 +1,16 @@
+use core::iter;
+
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join};
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::azure::{COMPUTE_API, Resource, Subscription};
+use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, Resource, Subscription};
 use zirbana_accounts::{ProviderError, Scope, is_same};
 
-use super::{Allowance, Quota, QuotaScope};
-use crate::machines::Size;
+use super::{Allowance, Order, Quota, QuotaScope};
 use crate::machines::azure::PROVIDER;
-use crate::offers::azure::{location_name, sku};
+use crate::offers::azure::{ResourceSku, STANDARD_DISK, location_name, sku};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,23 +37,39 @@ struct VmFamily {
 
 #[async_trait]
 impl Allowance for Subscription {
-    async fn quotas(&self, size: &Size, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
+    async fn quotas(&self, order: Order<'_>, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
         let region = location_name(self.region()?);
-        let url = self.resource_url(["providers", "Microsoft.Compute", "locations", &region, "usages"], COMPUTE_API)?;
-        let (sku, usages) = join(sku(self, &region, size.name(PROVIDER)?), self.client.list::<Usage>(url).try_collect::<Vec<_>>()).await;
-        let (sku, usages) = (sku?, usages?);
-        let family = match &sku.family {
-            Some(family) => quota_name(self, &region, family, &usages).await,
-            None => Err(ProviderError::incomplete(PROVIDER, size)),
+        let (namespace, version) = if matches!(order, Order::Address(_)) { ("Microsoft.Network", NETWORK_API) } else { ("Microsoft.Compute", COMPUTE_API) };
+        let listed = self.client.list::<Usage>(self.resource_url(["providers", namespace, "locations", &region, "usages"], version)?).try_collect::<Vec<_>>();
+        let sku = OptionFuture::from(if let Order::Machine(size) = order { Some(sku(self, &region, size.name(PROVIDER)?)) } else { None });
+        let (sku, usages) = join(sku, listed).await;
+        let (sku, usages) = (sku.transpose()?, usages?);
+        let scope = QuotaScope { provider: PROVIDER, account: self.id.to_ascii_lowercase(), region: Some(region.clone()) };
+        let found = |name: &str| usages.iter().find(|usage| is_same(PROVIDER, &usage.name.value, name));
+        let quota = |name: &str, required: Option<u64>| {
+            let (used, limit) = found(name).map(|usage| (usage.current_value, usage.limit)).unzip();
+            let name = found(name).map_or(name, |usage| usage.name.value.as_str()).to_owned();
+            Quota { scope: scope.clone(), name, used, limit, required, observed: Some(at), counts_reservations: false }.complete()
         };
-        let scope = QuotaScope { account: self.id.to_ascii_lowercase(), region: Some(region) };
-        let quota = |name: &str, required: Option<u32>| {
-            let usage = usages.iter().find(|usage| is_same(PROVIDER, &usage.name.value, name));
-            let (used, limit) = usage.map(|usage| (usage.current_value, usage.limit)).unzip();
-            let name = usage.map_or(name, |usage| usage.name.value.as_str()).to_owned();
-            Quota { scope: scope.clone(), name, used, limit, required: required.map(u64::from), observed: Some(at) }.complete(PROVIDER)
-        };
-        Ok(vec![quota("virtualMachines", Some(1)), quota("cores", sku.cores()), family.and_then(|family| quota(&family, sku.cores()))])
+        Ok(match (order, sku) {
+            (Order::Machine(size), sku) => {
+                let cores = sku.as_ref().and_then(ResourceSku::cores).map(u64::from);
+                let family = match sku.and_then(|sku| sku.family) {
+                    Some(family) => quota_name(self, &region, &family, &usages).await,
+                    None => Err(ProviderError::incomplete(PROVIDER, size)),
+                };
+                vec![quota("virtualMachines", Some(1)), quota("cores", cores), family.and_then(|family| quota(&family, cores))]
+            }
+            (Order::Disk(disk), _) => {
+                let kind = disk.kind.map_or(STANDARD_DISK, |kind| kind.name.as_str()).to_ascii_lowercase();
+                let pool = kind.trim_end_matches("_lrs").replace('_', "");
+                let capacity = format!("{pool}DiskSizeInGB");
+                let sized = found(&capacity).map(|_| quota(&capacity, PROVIDER.gibibytes(disk.bytes).ok()));
+                iter::once(quota(&format!("{pool}DiskCount"), Some(1))).chain(sized).collect()
+            }
+            (Order::Snapshot, _) => vec![quota("StandardSnapshotCount", Some(1))],
+            (Order::Address(_), _) => vec![quota("StandardSkuPublicIpAddresses", Some(1))],
+        })
     }
 }
 

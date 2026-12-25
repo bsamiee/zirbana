@@ -8,6 +8,7 @@ use tokio::time::sleep;
 use zirbana::daemon::BACKUP;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana_compute::machines::Removal;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_machine::Machine;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
@@ -15,7 +16,7 @@ use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use super::data::Cleared;
 use super::discovery::Inputs;
 use super::observation::Runtime;
-use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
+use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Stage, Target};
 use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
@@ -205,7 +206,12 @@ impl Removing<'_> {
             (None, Some(needs)) if needs.is_empty() => Settlement::Unavailable("the run ended before its turn".to_owned()),
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
             (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,
-            (None, None) if completed.contains_key(step) && !matches!(self.found.get(target), Some(Effect::Object(None))) => Settlement::Removed,
+            (None, None) if completed.contains_key(step) => match self.found.get(target) {
+                Some(Effect::Object(None)) => Settlement::Absent,
+                Some(Effect::Machine(ProviderImpact { allocation: Some(Allocation { removal: Removal::TermEnd, .. }), .. })) =>
+                    Settlement::Kept(Reason::Stated("its renewal is off, so it runs until its paid term ends. Its record is gone".to_owned())),
+                _ => Settlement::Removed,
+            },
             (None, None) => Settlement::Absent,
         };
         let planned = self.plan.actions.iter().map(|(target, effect)| {

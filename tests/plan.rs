@@ -27,7 +27,7 @@ use zirbana::literal;
 use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, google_key, online};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
@@ -270,6 +270,56 @@ fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
         let orders = plan.changes.iter().flat_map(|graph| graph.changes()).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
         assert_eq!((plan.is_partial(), orders), (false, vec![Action::Create]), "{plan}");
         assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
+        Ok(())
+    })
+}
+
+fn volumes(request: &Request<Bytes>) -> Option<Value> {
+    match request.uri().path() {
+        "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
+        "/v2/account/resource_limits" => Some(json!({ "resource_limits": [
+            { "product": "volume", "resource": "volume_count", "limit": "2", "unit": "count" },
+            { "product": "volume", "resource": "volume_global_capacity_bytes", "limit": "17592186044416", "unit": "bytes" }
+        ] })),
+        "/v2/volumes" => Some(json!({ "volumes": [{ "id": "logs", "name": "logs", "size_gigabytes": 10, "region": { "slug": "nyc3" } }] })),
+        "/v2/catalog/product-groups/volume-volumes/skus" => {
+            let price = json!({ "currency": "USD", "unit": "GIB_PER_HOUR", "rate": "0.00015", "monthly_cap": "0.10" });
+            Some(json!({ "skus": [{ "sku": "volume", "attributes": [], "prices": [price] }], "next_page_token": "" }))
+        }
+        _ => None,
+    }
+}
+
+fn disk(request: &Request<Bytes>) -> Option<Value> {
+    const DATA: &str = "projects/shop/zones/us-east1-b/disks/data";
+    let kind = "projects/shop/zones/us-east1-b/diskTypes/pd-standard";
+    let is_asked = request.uri().path().strip_prefix("/compute/v1/") == Some(DATA);
+    is_asked.then(|| json!({ "name": "data", "id": "7", "selfLink": DATA, "zone": "zones/us-east1-b", "type": kind, "status": "READY", "sizeGb": "10" }))
+}
+
+#[rstest]
+#[case::as_it_was_ordered("pd-standard", false)]
+#[case::changed("pd-ssd", true)]
+fn a_plan_refuses_another_kind_for_a_disk_that_exists(#[case] kind: &str, #[case] is_refused: bool) -> Outcome {
+    let key = google_key("shop")?;
+    let web = json!({ "id": "machine:web", "capacity": { "google.compute": { "project": "shop", "zone": "us-east1-b", "machineType": "e2-small" } } });
+    let data = json!({ "id": "disk:data", "on": "machine:web", "adopt": "data", "kind": { "name": kind }, "detached": true });
+    temp_env::with_var("GOOGLE_SERVICE_ACCOUNT_JSON", Some(key), || {
+        planned(&json!({ "id": "environment:production", "machines": [web], "disks": [data] }), Answers(disk), |plan, _| {
+            assert_eq!(plan.to_string().contains("has another `kind`"), is_refused, "{plan}");
+            Ok(())
+        })
+    })
+}
+
+#[rstest]
+#[case::priced_within_it(&["disk:data"], "disk data: volume 0.0015")]
+#[case::refused_past_it(&["disk:data", "disk:logs"], "quota volume_count in DigitalOcean 1 has 1 left, and the orders need 2")]
+fn a_plan_prices_new_disks_and_adds_up_the_quota_they_take(#[case] disks: &[&str], #[case] want: &str) -> Outcome {
+    let web = json!({ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
+    let disks = disks.iter().map(|id| json!({ "id": id, "on": "machine:web", "size": "10GiB", "detached": true })).collect::<Vec<_>>();
+    planned(&json!({ "id": "environment:production", "machines": [web], "disks": disks }), Answers(volumes), |plan, _| {
+        assert!(plan.to_string().contains(want), "{plan}");
         Ok(())
     })
 }

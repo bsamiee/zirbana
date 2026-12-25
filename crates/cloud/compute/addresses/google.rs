@@ -6,10 +6,10 @@ use google_cloud_compute_v1::model::{self, AccessConfig, access_config, address,
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, current, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Identity, Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Address, AddressFamily, Change, Request, finished, selected};
-use crate::disks::google::{Attachable, placed_id};
+use crate::disks::google::Attachable;
 use crate::machines::google::PROVIDER;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -76,8 +76,7 @@ impl Kind<Project> for Address {
         let assigned = address.attached(project, &native.users, interface).await?;
         let found = native.observation(matches!(native.status, Some(address::Status::Reserved | address::Status::InUse)), Self { ip, assigned })?;
         let requested = Owner::named(<Self as Kind<Project>>::ENDPOINT, &found.identity.id);
-        let id = placed_id(native.self_link.as_deref(), "regions").unwrap_or(found.identity.id);
-        Ok(Observation { identity: Identity { id, ..found.identity }, owner: found.owner.or(requested), ..found })
+        Ok(Observation { owner: found.owner.or(requested), ..found })
     }
 }
 

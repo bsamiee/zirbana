@@ -52,6 +52,7 @@ pub enum Credential<'credential> {
     AccessToken(&'credential str),
     ClientSecret { tenant: &'credential str, client: &'credential str, secret: &'credential str },
     WorkloadIdentity { tenant: &'credential str, client: &'credential str, token_file: &'credential Path },
+    ManagedIdentity { client: &'credential str },
     Environment,
 }
 
@@ -93,6 +94,7 @@ impl Client {
             Credential::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
             Credential::ClientSecret { tenant, client, secret } => client_secret(client_options, tenant, client, secret)?,
             Credential::WorkloadIdentity { tenant, client, token_file } => workload_identity(client_options, Some((tenant, client, token_file)))?,
+            Credential::ManagedIdentity { client } => managed_identity(client_options, Some(client.to_owned()))?,
             Credential::Environment => environment(client_options)?,
         };
         let login = Arc::new(Login { credential, scope });
@@ -194,10 +196,7 @@ fn environment(client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>
     Ok(match ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"].map(stated) {
         [Some(tenant), Some(client), Some(secret)] if is_tried("environmentcredential") => client_secret(client_options, &tenant, &client, &secret)?,
         _ if is_tried("workloadidentitycredential") && stated("AZURE_FEDERATED_TOKEN_FILE").is_some() => workload_identity(client_options, None)?,
-        [_, client, _] if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) => {
-            let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(UserAssignedId::ClientId), client_options };
-            ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
-        }
+        [_, client, _] if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) => managed_identity(client_options, client)?,
         _ => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
     })
 }
@@ -211,6 +210,11 @@ fn workload_identity(client_options: ClientOptions, settings: Option<(&str, &str
     let (tenant_id, client_id, token_file_path) = settings.map_or_default(|(tenant, client, path)| (Some(tenant.to_owned()), Some(client.to_owned()), Some(path.to_path_buf())));
     let options = WorkloadIdentityCredentialOptions { credential_options: ClientAssertionCredentialOptions { client_options }, tenant_id, client_id, token_file_path, ..Default::default() };
     Ok(WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?)
+}
+
+fn managed_identity(client_options: ClientOptions, client: Option<String>) -> Result<Arc<dyn TokenCredential>, ProviderError> {
+    let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(UserAssignedId::ClientId), client_options };
+    Ok(ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?)
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {

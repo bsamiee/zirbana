@@ -56,13 +56,14 @@ pub struct Quota {
     pub scope: String,
     pub name: String,
     pub remaining: u64,
-    pub by_machine: BTreeMap<Name, u64>,
+    pub orders: BTreeMap<Address, u64>,
 }
 
 impl Quota {
     pub(super) fn required<'machine>(&self, evidence: &'machine Evidence, used: impl IntoIterator<Item = &'machine Name>) -> u128 {
-        let machines = used.into_iter().filter(|machine| !evidence.allocating.contains(*machine)).chain(&evidence.allocating);
-        machines.filter_map(|machine| self.by_machine.get(machine)).copied().map(u128::from).sum()
+        let used = used.into_iter().chain(&evidence.allocating).collect::<BTreeSet<_>>();
+        let is_ordered = |order: &Address| if let [Segment::Machine(machine)] = order.segments() { used.contains(machine) } else { true };
+        self.orders.iter().filter(|(order, _)| is_ordered(order)).map(|(_, &required)| u128::from(required)).sum()
     }
 
     pub(super) fn conflict(&self, required: u128) -> Option<PlacementConflict> {

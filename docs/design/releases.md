@@ -14,13 +14,13 @@ Named environments change by these rules, also when a change stops halfway. The 
 
 Saved deployments, rollbacks and removals that stopped halfway can be applied again, as they accept their own progress. Applying a finished deployment or rollback again changes nothing. It is refused with the address once somebody changed a live object or a record since.
 
-| [INDEX] | [NOT_KNOWN]                                                   | [PLAN_SHOWS]                           |
-| :-----: | :------------------------------------------------------------ | :------------------------------------- |
-|  [01]   | Schema change on a managed or a stopped server                | Interruption `unknown`                 |
-|  [02]   | What a release task does to data                              | Data `unknown`                         |
-|  [03]   | Price of disks, snapshots, images, addresses and NAT gateways | Cost `unknown`, and an `unknown` total |
-|  [04]   | Charges of what already runs                                  | Nothing, `cost` reports them           |
-|  [05]   | Machine, account or price that does not answer                | `unresolved`, and it cannot be saved   |
+| [INDEX] | [NOT_KNOWN]                                            | [PLAN_SHOWS]                           |
+| :-----: | :----------------------------------------------------- | :------------------------------------- |
+|  [01]   | Schema change on a managed or a stopped server         | Interruption `unknown`                 |
+|  [02]   | What a release task does to data                       | Data `unknown`                         |
+|  [03]   | Price of snapshots, images, addresses and NAT gateways | Cost `unknown`, and an `unknown` total |
+|  [04]   | Charges of what already runs                           | Nothing, `cost` reports them           |
+|  [05]   | Machine, account or price that does not answer         | `unresolved`, and it cannot be saved   |
 
 Each command looks once at a supplier while it plans. If nobody can reach it, every address that needs it says so once. `apply` asks again when a change starts. When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
 
@@ -65,7 +65,7 @@ With state in local files, a claim ends with its process. In a shared store, a r
 
 [`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
-State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and `adopt` refuses an object that carries the mark of a lost order. Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
+State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and takes objects at suppliers back only [by their marks](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
 
 ## [05]-[ROLLBACK]
 

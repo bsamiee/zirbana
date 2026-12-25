@@ -17,7 +17,7 @@ use zirbana_accounts::hostinger::{Client, Subscription, cents};
 use zirbana_accounts::http::{Response, pages, stated};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
-use super::{BootDisk, Change, Machine, MachineDisk, Power, PowerState, Request};
+use super::{BootDisk, Change, Machine, MachineDisk, Power, PowerState, Removal, Request};
 use crate::hardware::Hardware;
 use crate::offers::hostinger::{Plan, plans};
 
@@ -358,11 +358,10 @@ impl Account {
     async fn follow_ending(&self, machine: &str, subscription: &str) -> Result<Progress, ProviderError> {
         match self.server(machine).await?.map(|server| server.power()) {
             None | Some(PowerState::Deleted) => Ok(Progress::Finished),
-            Some(_) => Ok(Progress::Awaiting(match self.subscribed(subscription).await? {
-                Some(Subscription { is_auto_renewed: Some(true), .. }) => format!("VPS {machine} stays while subscription {subscription} renews. Turn its renewal off"),
-                Some(Subscription { expires_at: Some(end), .. }) => format!("VPS {machine} is paid until {end}, when subscription {subscription} ends"),
-                _ => format!("VPS {machine} ends with subscription {subscription}, which no longer renews"),
-            })),
+            Some(_) => Ok(match self.subscribed(subscription).await? {
+                Some(Subscription { is_auto_renewed: Some(true), .. }) => Progress::Failed { reason: format!("VPS {machine} stays, as subscription {subscription} still renews") },
+                ending => Progress::Ending { at: ending.and_then(|held| held.expires_at) },
+            }),
         }
     }
 
@@ -392,7 +391,7 @@ impl Account {
             interfaces: Vec::new(),
             public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
             private: Vec::new(),
-            is_removed_running: false,
+            removal: Removal::TermEnd,
         };
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
         Ok(Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) })

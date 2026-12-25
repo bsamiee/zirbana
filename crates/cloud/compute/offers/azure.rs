@@ -14,13 +14,17 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
 use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
-use zirbana_costs::prices::azure::hourly;
-use zirbana_costs::prices::{Listing, Product};
+use zirbana_costs::prices::azure::on_demand;
+use zirbana_costs::prices::{Listing, Price, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::azure::PROVIDER;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const STANDARD_DISK: &str = "Standard_LRS";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -102,7 +106,7 @@ struct Capability {
 impl Catalog for Subscription {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let (size, region) = (size.map(|size| size.name(PROVIDER)).transpose()?, location_name(self.region()?));
-        let (sold, listing) = future::join(skus(self, &region), hourly("Virtual Machines", &region, size, at)).await;
+        let (sold, listing) = future::join(skus(self, &region), on_demand("Virtual Machines", &region, size.map(|size| ("armSkuName", size)), at)).await;
         let listing = Listing { products: listing.products.into_iter().filter(is_linux_on_demand).collect(), ..listing };
         let sold = sold?;
         let asked = sold.iter().filter(|sku| size.is_none_or(|size| sku.name.eq_ignore_ascii_case(size)));
@@ -112,6 +116,32 @@ impl Catalog for Subscription {
             Offer { provider: PROVIDER, name: sku.name.clone(), hardware: sku.hardware(), storage: sku.storage(), locations, prices, price_warnings, .. }
         });
         Ok(offers.collect())
+    }
+
+    async fn storage_prices(&self, kind: Option<&str>, bytes: NonZero<u64>, at: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        match disk_meter(kind.unwrap_or(STANDARD_DISK), PROVIDER.gibibytes(bytes)?) {
+            Some((product, meter)) => {
+                let listing = on_demand("Storage", &location_name(self.region()?), Some(("productName", product)), at).await;
+                Listing { products: listing.products.into_iter().filter(|sold| sold.has("meterName", &meter)).collect(), ..listing }.prices()
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn disk_meter(kind: &str, gibibytes: u64) -> Option<(&'static str, String)> {
+    let (family, redundancy) = kind.split_once('_')?;
+    let tier = |product, letter: char, least: u64| {
+        let step = gibibytes.max(least).checked_next_power_of_two()?.ilog2() - 2;
+        let tiers = [1, 2, 3, 4, 6, 10, 15, 20, 30, 40, 50, 60, 70, 80];
+        tiers.get(usize::try_from(step).ok()?).map(|tier| (product, format!("{letter}{tier} {redundancy} Disk")))
+    };
+    match family.to_ascii_lowercase().as_str() {
+        "premium" => tier("Premium SSD Managed Disks", 'P', 4),
+        "standardssd" => tier("Standard SSD Managed Disks", 'E', 4),
+        "standard" => tier("Standard HDD Managed Disks", 'S', 32),
+        "premiumv2" => Some(("Azure Premium SSD v2", format!("Premium {redundancy} Provisioned Capacity"))),
+        _ => None,
     }
 }
 

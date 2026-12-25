@@ -1,13 +1,16 @@
 use core::fmt;
+use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
-use zirbana_costs::prices::Price;
+use zirbana_costs::prices::{Charge, Price};
 
+use crate::disks::DiskKind;
 use crate::hardware::Hardware;
 use crate::machines::Size;
 use crate::quotas::Allowance;
@@ -38,8 +41,14 @@ pub trait Catalog: Allowance {
         found.ok_or_else(|| self.provider().refuse(size, Refusal::Unsupported("the catalog lists no such size")))
     }
 
-    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        Err(self.provider().refuse(kind.unwrap_or("a disk"), Refusal::Unsupported("the provider's catalog has no rate per GiB")))
+    async fn storage_prices(&self, _: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> { Ok(Vec::new()) }
+
+    async fn disk_price(&self, kind: Option<&DiskKind>, bytes: NonZero<u64>, at: Timestamp) -> Result<Option<Price>, ProviderError> {
+        let prices = match kind {
+            Some(kind) if kind.has_rates() => Vec::new(),
+            _ => self.storage_prices(kind.map(|kind| kind.name.as_str()), bytes, at).await?,
+        };
+        Ok(prices.into_iter().filter(|price| price.charge == Charge::Usage).exactly_one().ok().and_then(|price| price.of_bytes(bytes)))
     }
 }
 

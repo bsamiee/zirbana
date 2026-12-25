@@ -53,7 +53,7 @@ aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 google-cloud-auth = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "firewalls", "global-operations", "images", "instances", "networks", "region-operations", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "firewalls", "global-addresses", "global-operations", "images", "instances", "networks", "region-disks", "region-operations", "routes", "snapshots", "subnetworks", "zone-operations"], optional = true }
 google-cloud-dns-v1 = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }

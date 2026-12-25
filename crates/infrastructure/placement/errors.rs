@@ -76,7 +76,7 @@ pub enum PlacementConflict {
     Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
     #[display("{machine} has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, claims: NEVec<Site> },
-    #[display("quota {name} in {scope} has {remaining} left, and the machines need {required}")]
+    #[display("quota {name} in {scope} has {remaining} left, and the orders need {required}")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
     Joint(NEVec<Address>),

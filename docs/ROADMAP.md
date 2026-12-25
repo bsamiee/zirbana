@@ -96,7 +96,7 @@ Ledger, analytics and every team with a growing database need data on a disk of 
 
 Works: declared disks are ordered, grown, captured and attached (`deployment/storage.rs`) and stay blank devices. All data lives on the root disk, whose size cannot be stated. Deployed processes keep files only in folders that their image declares as volumes. Each service reserves a fixed amount of memory (`infrastructure/placement/catalog.rs`). Containers have no limit, and placement does not count them.
 
-Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` and `DiskKind` in `cloud/compute` hold size, type and throughput, and orders leave them at their defaults. `containers/docker` mounts volumes and limits memory and processors.
+Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` in `cloud/compute` holds size, type and throughput, and orders leave it at its defaults. `containers/docker` mounts volumes and limits memory and processors.
 
 Missing:
 - Declared disks that are formatted, mounted at boot and grown together with their filesystem
@@ -126,7 +126,7 @@ Archives that nobody can put into service protect no company. Ledger, marketplac
 
 Works: timers on the machine archive PostgreSQL without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
 
-Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` in `storage/backup` locks an archive. Every object at a supplier holds the ID of its order as a mark (`cloud/accounts/supplier.rs`).
+Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` in `storage/backup` locks an archive.
 
 Missing:
 - `backup restore`, which shows what differs, pauses writers and relay, exchanges the databases and keeps the former one until a stated end
@@ -134,7 +134,7 @@ Missing:
 - Archives of `kv()`, declared volumes and buckets, and a warning for durable data without any
 - Retention by age, manual archives counted apart, a lock, and a credential for deletion that writers do not hold
 - Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
-- Environments whose state is lost, taken back from the marks of their objects and from volumes without a known password
+- Volumes of an environment whose state is lost, opened without the passwords it held. `mark` takes back only the machines and disks under them
 
 Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
 
@@ -769,17 +769,16 @@ Done when a database under load moves to a hosted server and back, writers pause
 
 Teams that replace Terraform arrive with an account and have to begin with what is there.
 
-Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
+Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. With `mark`, `adopt` takes back an object whose environment lost its state. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
 
 Within reach: `Supplier::survey` in `cloud/accounts` and `Stock::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
 
 Missing:
 - Command that lists an account and writes declarations for it
-- Accounts by name, each with its kind of login. Another account cannot use the login of the computer, and no login is a user-assigned identity of Azure
+- Accounts by name, each with its kind of login. Another account cannot use the login of the computer
 - Resources that Zirbana has no model for, with plan, drift and removal
-- Rules of an organization: OS Login at Google Cloud, Trusted Launch at Azure, open capacity reservations at AWS
-- Regional disks and global addresses, which are listed and cannot be managed
-- Quotas of disks, addresses and snapshots before an order
+- Orders into a targeted capacity reservation at AWS
+- Quotas that the boot disk and public address of a new machine take, those that a growing disk or an image takes, and those of provisioned IOPS and throughput
 
 Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
 
@@ -787,12 +786,10 @@ Done when an account with ten servers, a network and a zone becomes a definition
 
 Media pipeline sells renditions and AI product sells answers. Both must know what one costs.
 
-Works: plans price machines and databases, and one unpriced disk makes the total unknown. `cost` reads the bill of whole accounts at AWS, Azure and DigitalOcean (`cloud/costs`). Neither was ever compared with a real bill.
-
-Within reach: `Catalog::storage_prices` in `cloud/compute` prices disks at AWS, Google Cloud and DigitalOcean. `cloud/costs/charges/google.rs` reads Google's export once a definition names its table. `set_renewal` ends or renews a prepaid term at Hostinger.
+Works: plans price machines, disks and databases, and one object without a price makes the total unknown. `cost` reads the bill of whole accounts at AWS, Azure, DigitalOcean and Google Cloud (`cloud/costs`). Neither was ever compared with a real bill.
 
 Missing:
-- Prices of disks, addresses, buckets, zones and traffic, and the difference that a resize or removal makes
+- Prices of addresses, buckets, IOPS and throughput of disks, zones and traffic, and the difference that a resize or removal makes
 - Charges joined with recorded objects, by app and environment, with the rest named
 - Budget with a forecast and an alert, checked in the plan
 - Cost per unit of use, joined with [metering](#055-payments_and_metering)

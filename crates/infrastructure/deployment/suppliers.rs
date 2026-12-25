@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, Adoption, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Observation, Recorded, Standing, Supplier, is_same};
 use zirbana_docker::Docker;
@@ -101,7 +101,7 @@ pub(crate) async fn obtain<T: Native>(
             Ok((Recorded { identity: found.identity.clone(), ..held }, found))
         }
         (_, None, Some((left, former))) => recorded(left, former).await,
-        (Origin::Adopt(id), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity).await?, request).await,
+        (Origin::Adopt(Adoption { id, mark }), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity, *mark).await?, request).await,
         (Origin::Create, None, None) => recorded(create(step).await?, request).await,
     }
 }

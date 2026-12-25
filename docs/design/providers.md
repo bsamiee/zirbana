@@ -13,28 +13,31 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 |  [03]   | Azure         | `AZURE_ACCESS_TOKEN`                                               | `AZURE_AUTHORITY_HOST` |
 |  [04]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`        | `AZURE_AUTHORITY_HOST` |
 |  [05]   | Azure         | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | `AZURE_AUTHORITY_HOST` |
-|  [06]   | Google Cloud  | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      |                        |
-|  [07]   | Google Cloud  | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     |                        |
-|  [08]   | DigitalOcean  | `DIGITALOCEAN_TOKEN`                                               |                        |
-|  [09]   | DigitalOcean  | `DIGITALOCEAN_ACCESS_TOKEN`                                        |                        |
-|  [10]   | Hostinger     | `HOSTINGER_API_TOKEN`                                              |                        |
-|  [11]   | Incus         | `INCUS_CLIENT_IDENTITY`                                            | `INCUS_SERVER_CA`      |
-|  [12]   | Cloudflare    | `CLOUDFLARE_API_TOKEN`                                             |                        |
-|  [13]   | Cloudflare R2 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
-|  [14]   | Backblaze B2  | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      |                        |
-|  [15]   | S3-compatible | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
-|  [16]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
-|  [17]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
-|  [18]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
+|  [06]   | Azure         | `AZURE_CLIENT_ID`                                                  | `AZURE_AUTHORITY_HOST` |
+|  [07]   | Google Cloud  | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      |                        |
+|  [08]   | Google Cloud  | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     |                        |
+|  [09]   | DigitalOcean  | `DIGITALOCEAN_TOKEN`                                               |                        |
+|  [10]   | DigitalOcean  | `DIGITALOCEAN_ACCESS_TOKEN`                                        |                        |
+|  [11]   | Hostinger     | `HOSTINGER_API_TOKEN`                                              |                        |
+|  [12]   | Incus         | `INCUS_CLIENT_IDENTITY`                                            | `INCUS_SERVER_CA`      |
+|  [13]   | Cloudflare    | `CLOUDFLARE_API_TOKEN`                                             |                        |
+|  [14]   | Cloudflare R2 | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
+|  [15]   | Backblaze B2  | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      |                        |
+|  [16]   | S3-compatible | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
+|  [17]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
+|  [18]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
+|  [19]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
 - `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN`, as Cloudflare's own API alone tells who reads a bucket
+- `AZURE_CLIENT_ID` alone is a user-assigned identity of the Azure host that runs `zirbana`. It also works from Doppler and under a `credential`
+- When you forget `AZURE_CLIENT_SECRET`, the client ID counts as such an identity, and the sign-in fails
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
 
 When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off.
 - AWS uses the default chain of its SDK, such as a profile or an instance role
-- Azure uses the managed identity of the host, or else the login of its command line tools
+- Azure uses the system-assigned identity of the host, or else the login of its command line tools
 - Google Cloud uses Application Default Credentials
 
 [Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights each credential needs. Grant those for quotas too, as an order waits until the engine has read them.
@@ -68,9 +71,11 @@ Deployments use this much of each supplier:
 
 Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets, which a deployment [does not create](../SHAPE.md#02-unsupported_choices). The packages for [managed databases](../../crates/databases/managed-databases/README.md) and [object storage](../../crates/storage/object-storage/README.md) do so from Rust code.
 
+Definitions name the suppliers of this table alone. Rust code orders machines, disks and addresses at any other company through [its own account type](../../crates/cloud/accounts/README.md#06-add_a_supplier), with the same marks, records and refusals. Unless that code states otherwise, IDs that differ in case name different objects, and an address moves only after you unassign it. If that is wrong for a company, changes are refused, and none reaches the object of somebody else.
+
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody. When its state is lost, the marks stay, and [`mark`](definition.md#032-lost_state) takes the objects back.
 
 The record of an object also names the account it was made in. When a credential opens another account, the object is not there, and `destroy` answers with a failure and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
 
@@ -111,4 +116,4 @@ Suppliers can also accept an order and fail it later, and the object it left can
 
 `zirbana cost production` prints the price of each declared size. With `--billed-from` and `--billed-until`, it also reads what the accounts were charged. That statement covers the whole account, subscription or project, other systems included.
 
-Google Cloud and Hostinger list no charges, and AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.
+Google Cloud lists charges in a BigQuery export alone, which you name as [`billingExports`](observability.md#05-cost). Hostinger lists none, and AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.

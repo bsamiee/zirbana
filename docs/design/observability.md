@@ -149,7 +149,7 @@ No command alerts on metrics. Rust programs can evaluate limits on stored series
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog prices of the machines and hosted databases that the environment declares or still runs, with the quota and reservations of their accounts. Identical machines share a line, which states the price of one. What has no known price is named, such as disks, addresses and gateways. Traffic, buckets and backups are left out without a word. There is no total, and amounts keep the currency of the provider.
+`zirbana cost production` lists catalog prices of the machines, disks and hosted databases that the environment declares or still runs, with the quota and reservations of their accounts. Identical machines share a line, which states the price of one. What has no known price is named, such as addresses and gateways. Traffic, buckets and backups are left out without a word. There is no total, and amounts keep the currency of the provider.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
@@ -159,10 +159,16 @@ With dates, `cost` also reads the charges of the provider accounts behind these 
 
 - AWS states usage by resource for the last 14 days alone, and by region before that
 - DigitalOcean marks its charges as estimated
-- Google Cloud returns no charges, as a definition cannot name the billing export
+- Google Cloud returns charges from the billing export to BigQuery that the environment names for the project. BigQuery bills each scan
 - Hostinger returns subscriptions with their price and next charge, and no charges of the period
 
-When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#02-charges) it returns.
+Name the exports by project ID. Projects of one billing account share a table, and the credential of the machines reads it.
+
+```ts
+const production = environment('production', web, { billingExports: { shop: 'finance.billing.gcp_billing_export_v1_0A1B2C_3D4E5F_6A7B8C' } });
+```
+
+When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Hostinger, and for a Google Cloud project without an export. AWS [bills each page](../../crates/cloud/costs/README.md#02-charges) it returns.
 
 ## [06]-[NOT_BUILT]
 
