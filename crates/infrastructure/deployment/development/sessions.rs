@@ -50,8 +50,8 @@ pub async fn held(home: &Path, engine: &Engine, key: &LeaseKey) -> Result<Client
 }
 
 pub(crate) async fn opened(home: &Path, engine: &Engine, key: &LeaseKey) -> Result<(Docker, Owner, Client<UnixStream>), DeploymentError> {
-    let user = EngineHome::User(home);
-    Ok((guest::connect(user).await?, session(user, &engine.version, key.as_ref())?, held(home, engine, key).await?))
+    let (user, lease) = (EngineHome::User(home), held(home, engine, key).await?);
+    Ok((guest::connect(user).await?, session(user, &engine.version, key.as_ref())?, lease))
 }
 
 pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {

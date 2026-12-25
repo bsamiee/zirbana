@@ -8,7 +8,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
-use rmcp::model::{CallToolResult, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use schemars::generate::SchemaSettings;
 use schemars::transform::{RecursiveTransform, Transform};
@@ -245,20 +245,21 @@ fn route<Asked: DeserializeOwned + 'static>(tool: Tool, work: impl AsyncFnOnce(A
     ToolRoute::new_dyn(tool, move |context: ToolCallContext<'_, Session>| {
         let (work, known) = (work.clone(), known.clone());
         Box::pin(async move {
-            let mut supplied = context.arguments.unwrap_or_default();
-            if let Some(unknown) = supplied.keys().find(|name| !known.contains(name)) {
-                let taken = known.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")));
-                return Err(ErrorData::invalid_params(format!("`{}` takes no `{unknown}`. It takes {taken}", context.name), None));
-            }
-            let shared = ["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect();
-            let (scope, request) = (decoded(shared)?, decoded(supplied)?);
+            let (scope, request) = match read(&context.name, &known, context.arguments.unwrap_or_default()) {
+                Ok(asked) => asked,
+                Err(refused) => return Ok(CallToolResult::error(vec![ContentBlock::text(refused)]).into()),
+            };
             context.service.call(context.request_context, is_read, scope, Box::new(move |session, call| Box::pin(work(request, session, call)))).await
         })
     })
 }
 
-fn decoded<T: DeserializeOwned>(supplied: JsonObject) -> Result<T, ErrorData> {
-    serde_path_to_error::deserialize(Value::Object(supplied)).map_err(|refused| ErrorData::invalid_params(refused.to_string(), None))
+fn read<Asked: DeserializeOwned>(tool: &str, known: &[String], mut supplied: JsonObject) -> Result<(Scope, Asked), String> {
+    fn decoded<T: DeserializeOwned>(fields: JsonObject) -> Result<T, String> { serde_path_to_error::deserialize(Value::Object(fields)).map_err(|refused| refused.to_string()) }
+    let taken = known.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")));
+    supplied.keys().find(|name| !known.contains(name)).map_or(Ok(()), |unknown| Err(format!("`{tool}` takes no `{unknown}`. It takes {taken}")))?;
+    let shared = ["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect();
+    Ok((decoded(shared)?, decoded(supplied)?))
 }
 
 fn tool<O: Operation>() -> Tool {
