@@ -1,101 +1,197 @@
-#![feature(nonpoison_mutex, sync_nonpoison)]
+#![cfg(target_os = "linux")]
 
-use core::error::Error;
-use core::future::ready;
-use core::num::NonZero;
-use std::collections::BTreeSet;
-use std::sync::nonpoison::Mutex;
-use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 
-use axum::Router;
-use axum::http::{Method, Uri};
-use futures::TryStreamExt;
-use reqwest::Url;
+use async_trait::async_trait;
+use reqwest::{StatusCode, Url};
 use rstest::rstest;
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use secrecy::SecretString;
+use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{Declaration, Holder, Observation, Provider, Records, Refusal, Resource, Standing, Supplier, http};
-use zirbana_managed_databases::servers::{Capacity, Change, Engine, Origin, Request, Role, Server, Source, State};
+use zirbana_accounts::{
+    Declaration, Holder, Identity, Location, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Refusal, Resource, Standing, Supplier, aws, azure, digitalocean, google,
+};
+use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Reply, Request, Shelf, bought, census, google_key, keeps_the_contract, online, reply, swept};
+use zirbana_managed_databases::servers::{Change, Engine, Login, Role, Server, Source, State};
+
+use crate::laws::{Order, REMOVAL, capacity, changes_what_is_stated_alone, leaves_one_copy};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod laws;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn size(size: &str, nodes: Option<u32>, storage: Option<u64>) -> Capacity { Capacity { size: size.to_owned(), nodes: nodes.and_then(NonZero::new), storage_bytes: storage.and_then(NonZero::new) } }
+const OWNER: Uuid = Uuid::from_u128(1);
 
-fn cluster(id: Uuid, engine: &str, tags: &[String]) -> Value {
-    json!({ "id": id, "name": format!("{engine}-orders"), "engine": engine, "version": "18", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "fra1", "status": "online", "tags": tags, "rules": [] })
+#[derive(Debug)]
+struct Rds(Sender<[Option<String>; 3]>);
+
+#[async_trait]
+impl Cloud for Rds {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let form = str::from_utf8(request.body()).ok().and_then(|form| Url::parse(&format!("http://rds/?{form}")).ok());
+        let field = |name: &str| form.as_ref()?.query_pairs().find(|(field, _)| field == name).map(|(_, value)| value.into_owned());
+        let removed = field("DBInstanceIdentifier").map(|_| ["FinalDBSnapshotIdentifier", "SkipFinalSnapshot", "DeleteAutomatedBackups"].map(field));
+        removed.into_iter().for_each(|removal| drop(self.0.send(removal)));
+        let (action, state) = (field("Action").unwrap_or_default(), field("Filters.Filter.1.Values.Value.1").unwrap_or_default());
+        let source = if state == "replica" { "orders" } else { "" };
+        reply(
+            StatusCode::OK,
+            format!(
+                "<{action}Response><{action}Result><DBInstances><DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{state}</DbiResourceId><Engine>postgres</Engine>\
+                 <DBInstanceStatus>{state}</DBInstanceStatus><AvailabilityZone>us-east-1b</AvailabilityZone><ReadReplicaSourceDBInstanceIdentifier>{source}</ReadReplicaSourceDBInstanceIdentifier>\
+                 <TagList><Tag><Key>{}</Key><Value>{OWNER}</Value></Tag></TagList></DBInstance></DBInstances></{action}Result></{action}Response>",
+                Owner::KEY
+            ),
+        )
+    }
+
+    async fn reset(&self) -> Outcome { Ok(()) }
 }
 
-async fn team(answer: impl Fn(&str) -> Value + Clone + Send + Sync + 'static) -> Result<(Team, Arc<Mutex<Vec<Value>>>), Box<dyn Error>> {
-    let (listener, orders) = (TcpListener::bind("127.0.0.1:0").await?, Arc::<Mutex<Vec<Value>>>::default());
-    let address = Url::parse(&format!("http://{}/v2/", listener.local_addr()?))?;
-    let taken = Arc::clone(&orders);
-    let respond = move |method: Method, uri: Uri, body: String| {
-        if let (Method::POST, Ok(order)) = (method, http::parse(body.as_bytes())) {
-            taken.lock().push(order);
-        }
-        ready(answer(uri.path()).to_string())
-    };
-    drop(tokio::spawn(axum::serve(listener, Router::new().fallback(respond)).into_future()));
-    let client = Client::from(http::Client::new(Provider::Digitalocean, reqwest::Client::new(), address)?);
-    Ok((Team::new(client, Some("fra1".to_owned())), orders))
+fn clusters(objects: &mut Objects) {
+    const OTHER: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    objects.publish("databases", &json!({ "region": "fra1", "status": "online", "rules": [] }));
+    let rules = json!([{ "type": "ip_addr", "value": "203.0.113.0/24" }, { "type": "ip_addr", "value": "10.0.0.0/16" }]);
+    objects.stock(
+        "databases",
+        &format!("databases/{OTHER}"),
+        &json!({ "id": OTHER, "name": "other", "engine": "mysql", "size": "db-s-1vcpu-1gb", "num_nodes": 2, "storage_size_mib": 102_400, "rules": rules }),
+    );
+}
+
+fn team() -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()))) }
+
+fn held(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
+    let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
+    let server = Server { engine: Engine::Postgres, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
+    Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, false, server) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_survey_lists_servers_of_every_engine() -> Result<(), Box<dyn Error>> {
-    let (orders, legacy, owner) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let answer = move |path: &str| {
-        let held = [cluster(orders, "pg", &[format!("owning-request:{owner}")]), cluster(legacy, "mysql", &[])];
-        if path == "/v2/databases" { json!({ "databases": held }) } else { json!({ "database": held.first() }) }
-    };
-    let (account, _) = team(answer).await?;
-    let (servers, id, larger): (&dyn Supplier<Server>, _, _) = (&account, orders.to_string(), size("db-s-2vcpu-4gb", None, None));
-    let records = Records { requests: [owner].into(), ..Records::default() };
-    let survey = servers.survey(&records, &[Declaration { id: &id, changes: vec![Change::Resize(&larger)] }]).await;
-    let found = survey.resources.iter().map(|held| (held.found.observed.engine.clone(), held.holder.clone(), held.declared.clone())).collect::<Vec<_>>();
-    let resized = vec![("owner", Standing::Settled), ("capacity", Standing::Differs)];
-    assert_eq!(found, [(Engine::Postgres, Holder::Project, resized), (Engine::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);
-    let observed = serde_json::to_value(&survey.resources.first().ok_or("nothing was surveyed")?.found.observed)?;
-    assert!(Server::MANAGED.iter().all(|field| observed.get(field).is_some()), "{observed}");
-    Ok(())
+// --- [SUPPLIERS]
+
+#[test]
+fn cloud_sql_keeps_the_contract_and_never_restores_over_a_server_that_stands() -> Outcome {
+    const BACKUP: &str = "projects/shop/backups/1";
+    let shelf = Shelf::google(|objects| {
+        objects.publish("instances", &json!({ "state": "RUNNABLE", "instanceType": "CLOUD_SQL_INSTANCE", "databaseVersion": "POSTGRES_18", "region": "europe-west1", "gceZone": "europe-west1-c" }));
+        let access = json!({ "authorizedNetworks": [{ "name": "office", "value": "203.0.113.0/24" }, { "value": "10.0.0.0/16" }] });
+        let settings = json!({ "tier": "db-custom-2-7680", "availabilityType": "REGIONAL", "dataDiskSizeGb": "100", "ipConfiguration": access });
+        objects.stock("instances", "v1/projects/shop/instances/other", &json!({ "name": "other", "settings": settings }));
+        objects.stock("backups", &format!("v1/{BACKUP}"), &json!({ "name": BACKUP, "instance": "legacy", "databaseVersion": "POSTGRES_18" }));
+    });
+    online(shelf, async |internet| {
+        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
+        let project = &google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
+        let (servers, order): (&dyn Supplier<Server>, _) = (project, &Order::new("db-custom-2-7680", None));
+        let copy = &order.copy("legacy", BACKUP);
+        for &(fault, loss) in internet.losses() {
+            let restored = async |line: &_| {
+                internet.reset().await?;
+                let owner = Uuid::new_v4();
+                let answer = internet.losing(line, loss, servers.create(copy.request(), owner)).await;
+                let stands = servers.read(Lookup::Owner(owner)).await?.is_some();
+                internet.written();
+                servers.create(copy.request(), owner).await?;
+                let stranger = servers.create(copy.request(), Uuid::new_v4()).await;
+                assert_eq!((stranger.is_err(), internet.written()), (true, usize::from(!stands)), "{line} {loss}: a restore answered {answer:?}, sent again and by a stranger");
+                Ok(())
+            };
+            swept(fault, restored).await?;
+        }
+        keeps_the_contract::<Server, _>(internet, project, async || Ok(order.clone()), Order::request).await?;
+        keeps_the_contract::<Server, _>(internet, project, async || Ok(copy.clone()), Order::request).await?;
+        let sources = [json!([[{ "network": "10.0.0.0/16" }, { "network": "198.51.100.0/24" }], []]), json!([[{ "machine": "7" }]])];
+        changes_what_is_stated_alone(internet, project, order, "db-custom-4-15360", async || Ok(()), sources).await?;
+        leaves_one_copy(internet, project, order, "projects/shop/backups/2").await
+    })
 }
 
-#[tokio::test]
-async fn a_team_without_clusters_lists_none() -> Result<(), Box<dyn Error>> {
-    let (account, _) = team(|_| json!({ "databases": null })).await?;
-    let servers: &dyn Supplier<Server> = &account;
-    assert_eq!(servers.discover().try_collect::<Vec<_>>().await?, []);
-    Ok(())
+#[test]
+fn digitalocean_keeps_the_contract() -> Outcome {
+    online(Shelf::digitalocean(clusters), async |internet| {
+        let (team, order) = (&team()?, &Order::new("db-s-1vcpu-1gb", None));
+        keeps_the_contract::<Server, _>(internet, team, async || Ok(order.clone()), Order::request).await?;
+        let copied = async || Ok(order.copy(&bought::<Server>(team, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
+        keeps_the_contract::<Server, _>(internet, team, copied, Order::request).await?;
+        let admitted = json!([[{ "network": "10.0.0.0/16" }, { "network": "203.0.113.7/32" }, { "machine": "163973392" }, { "tag": "web" }], [{ "network": "0.0.0.0/0" }]]);
+        let refused = json!([[], [{ "network": "2001:db8::9/128" }], [{ "securityGroup": "sg-1" }]]);
+        changes_what_is_stated_alone(internet, team, order, "db-s-2vcpu-4gb", async || Ok(()), [admitted, refused]).await
+    })
 }
 
-#[tokio::test]
-async fn a_restore_names_its_source_and_a_cluster_never_opens_by_an_empty_set() -> Result<(), Box<dyn Error>> {
-    let source = Uuid::new_v4();
-    let (account, orders) = team(move |_| json!({ "database": cluster(source, "pg", &[]) })).await?;
-    let (servers, id, capacity, nobody): (&dyn Supplier<Server>, _, _, _) = (&account, source.to_string(), size("db-s-1vcpu-1gb", None, None), BTreeSet::new());
-    let origin = Origin::Backup { server: &id, backup: "2026-12-24T00:00:00Z" };
-    let request = Request { name: "copy", engine: Engine::Postgres, origin, capacity: &capacity, network: None, sources: None };
-    servers.create(request.clone(), Uuid::new_v4()).await?;
-    let sent = orders.lock().clone();
-    assert_eq!(sent.iter().map(|order| &order["backup_restore"]).collect::<Vec<_>>(), [&json!({ "database_name": "pg-orders", "backup_created_at": "2026-12-24T00:00:00Z" })]);
-
-    let refused = servers.create(Request { sources: Some(&nobody), ..request }, Uuid::new_v4()).await.map_err(|error| error.refusal());
-    assert!(matches!(refused, Err(Some(Refusal::Unsupported(_)))), "{refused:?}");
-    assert_eq!(orders.lock().len(), 1, "a refused order is not sent");
-    Ok(())
+#[test]
+fn azure_keeps_the_contract() -> Outcome {
+    let shelf = Shelf::azure(|objects| {
+        let place = "subscriptions/prod/resourcegroups/shop/providers/microsoft.dbforpostgresql/flexibleservers/other";
+        let properties = json!({ "highAvailability": { "mode": "ZoneRedundant" }, "storage": { "storageSizeGB": 100 } });
+        objects.stock("flexibleServers", place, &json!({ "id": format!("/{place}"), "name": "other", "location": "westus", "sku": { "name": "Standard_D2s_v3" }, "properties": properties }));
+        for (name, first, last) in [("office", "1.2.3.0", "1.2.3.2"), ("runners", "198.51.100.0", "198.51.100.255")] {
+            objects.stock("firewallRules", &format!("{place}/firewallrules/{name}"), &json!({ "name": name, "properties": { "startIpAddress": first, "endIpAddress": last } }));
+        }
+    });
+    online(shelf, async |internet| {
+        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
+        let order = &Order::new("Standard_D2s_v3", Some(Login { user: "deploy".to_owned(), password: SecretString::from("secret") }));
+        keeps_the_contract::<Server, _>(internet, subscription, async || Ok(order.clone()), Order::request).await?;
+        let copied = async || Ok(order.copy(&bought::<Server>(subscription, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
+        keeps_the_contract::<Server, _>(internet, subscription, copied, Order::request).await?;
+        let admitted = json!([[{ "network": "1.2.3.0/31" }, { "network": "203.0.113.0/24" }, { "tag": "AzureCloud" }], []]);
+        let refused = json!([[{ "network": "10.0.0.7/16" }], [{ "network": "2001:db8::/32" }], [{ "securityGroup": "sg-1" }]]);
+        changes_what_is_stated_alone(internet, subscription, order, "Standard_D4s_v3", async || Ok(()), [admitted, refused]).await
+    })
 }
 
-#[rstest]
-#[case::standby_not_stated(size("large", None, None), Standing::Settled)]
-#[case::one_node_stated(size("large", Some(1), None), Standing::Differs)]
-#[case::another_size(size("small", None, None), Standing::Differs)]
-#[case::less_storage(size("large", None, Some(50)), Standing::Settled)]
-#[case::more_storage(size("large", None, Some(200)), Standing::Differs)]
-fn a_capacity_changes_what_it_states_and_never_shrinks_storage(#[case] wanted: Capacity, #[case] expected: Standing) {
-    assert_eq!(Server::compare(&held(None, None, true), &Change::Resize(&wanted), Provider::Aws), expected);
+#[test]
+fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
+    const UNABLE: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
+    let (sent, removals) = channel();
+    online(Rds(sent), async |internet| {
+        let credential = aws::Credential::Key { id: "testing", secret: "testing", session_token: None };
+        let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(&internet.address).build();
+        let servers: &dyn Supplier<Server> = &aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) });
+        let copy = format!("final-{}", REMOVAL.simple());
+        for (states, removal) in
+            [(UNABLE, [None, Some("true"), Some("false")]), (&["available", "storage-full"][..], [Some(copy.as_str()), None, None]), (&["replica"][..], [None, Some("true"), None])]
+        {
+            for state in states {
+                let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
+                servers.remove(&Recorded { identity, owner: Some(OWNER) }, REMOVAL).await?;
+                assert_eq!(removals.try_recv()?, removal.map(|field| field.map(str::to_owned)), "{state}: the copy, no copy, and whether automated backups go");
+            }
+        }
+        Ok(())
+    })
+}
+
+// --- [OBSERVED]
+
+#[test]
+fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
+    online(Shelf::digitalocean(clusters), async |_| {
+        let (owner, larger, team) = (Uuid::new_v4(), capacity("db-s-2vcpu-4gb", None, None), &team()?);
+        let servers: &dyn Supplier<Server> = team;
+        let id = bought(servers, Order::new("db-s-1vcpu-1gb", None).request(), owner).await?.identity.id;
+        let survey = servers.survey(&Records { requests: [owner].into(), ..Records::default() }, &[Declaration { id: &id, changes: vec![Change::Resize(&larger)] }]).await;
+        let found = survey.resources.iter().map(|held| (held.found.observed.engine.clone(), held.holder.clone(), held.declared.clone())).collect::<Vec<_>>();
+        let resized = vec![("owner", Standing::Settled), ("capacity", Standing::Differs)];
+        assert_eq!(found, [(Engine::Postgres, Holder::Project, resized), (Engine::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);
+        let observed = serde_json::to_value(&survey.resources.first().ok_or("nothing was surveyed")?.found.observed)?;
+        assert!(Server::MANAGED.iter().all(|field| observed.get(field).is_some()), "{observed}");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_team_without_clusters_lists_none() -> Outcome {
+    online(Shelf::digitalocean(|_| ()), async |_| {
+        assert_eq!(census::<Server>(&team()?).await?, []);
+        Ok(())
+    })
 }
 
 #[rstest]
@@ -103,17 +199,10 @@ fn a_capacity_changes_what_it_states_and_never_shrinks_storage(#[case] wanted: C
 #[case::busy_server_waits(None, None, Standing::Refused(Refusal::State("it is not ready for a change")))]
 #[case::server_on_its_way_out(None, Some(State::Deleting), Standing::Refused(Refusal::State("it is being deleted")))]
 fn a_change_reaches_a_failed_server_and_no_busy_one(#[case] failure: Option<&str>, #[case] state: Option<State>, #[case] expected: Standing) {
-    assert_eq!(Server::compare(&held(failure, state, false), &Change::Resize(&size("large", None, Some(200))), Provider::Aws), expected);
+    assert_eq!(Server::compare(&held(failure, state), &Change::Resize(&capacity("large", None, Some(200))), Provider::Aws), expected);
 }
 
 #[test]
 fn a_repeated_removal_sends_nothing() {
-    assert_eq!([None, Some(State::Deleting)].map(|state| Server::removal(&held(None, state, false))), [Standing::Differs, Standing::Underway]);
-}
-
-fn held(failure: Option<&str>, state: Option<State>, ready: bool) -> Observation<Server> {
-    let capacity = Some(size("large", Some(2), Some(100)));
-    let sources = Some([Source::SecurityGroup("sg-1".to_owned())].into());
-    let server = Server { engine: Engine::Postgres, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
-    Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, ready, server) }
+    assert_eq!([None, Some(State::Deleting)].map(|state| Server::removal(&held(None, state))), [Standing::Differs, Standing::Underway]);
 }

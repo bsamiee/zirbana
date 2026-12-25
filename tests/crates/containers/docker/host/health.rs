@@ -1,13 +1,19 @@
 use core::assert_matches;
 use core::time::Duration;
+use std::sync::Arc;
 
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
+use tempfile::TempDir;
+use tokio::time::timeout;
 use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::is_running;
+use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, DockerError, NotReady};
+use zirbana_faults::{Fault, Line};
 
-use crate::{ENDING, Outcome, PORT, check, echoing, engine, project, refusal, shell, shown, stated};
+use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, project, refusal, shell, shown, stated};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -34,5 +40,28 @@ async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_
     engine.output(&id, shell("touch /tmp/broken")).await?;
     let refused = engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await;
     assert_matches!(refused, Err(DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_container_its_caller_saw_ready_is_asked_again_only_after_it_restarted() -> Outcome<()> {
+    let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
+    let script = format!("nc -lk -p {PORT} -e cat & until rm /tmp/end 2>/dev/null; do sleep 0.1; done");
+    let restarting = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
+    let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING }, ..restarting };
+    let id = engine.converge(&spec).await.map_err(shown)?;
+    let again = async |ready: &[&String]| {
+        let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+        let observed = Observation { ready: ready.iter().copied().cloned().collect(), ..engine.observe_project(&project, BOUND).await.map_err(shown)? };
+        Outcome::Ok(refusing.converge_from(&spec, &observed).await.is_ok())
+    };
+    assert_eq!((again(&[]).await?, again(&[&id]).await?), (false, true), "only a container nobody recorded needs a helper");
+    engine.output(&id, shell("touch /tmp/end")).await?;
+    let restarted = async {
+        while engine.container(&id).await?.is_none_or(|held| held.restart_count < Some(1) || !is_running(&held)) {}
+        Outcome::Ok(())
+    };
+    timeout(ENDING, restarted).await??;
+    assert!(!again(&[&id]).await?, "a container that restarted could still be starting");
     Ok(())
 }

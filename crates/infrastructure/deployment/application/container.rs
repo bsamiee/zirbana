@@ -8,7 +8,7 @@ use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, Host
 use nonempty_collections::nev;
 use url::Host;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Restart, Start, Supervision};
+use zirbana::app::process::{Process, Start};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
 use zirbana::errors::Site;
@@ -68,7 +68,7 @@ impl Workload<'_> {
         const FIRST: NonZero<usize> = NonZero::<usize>::MIN;
         let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities } } = *self;
         let (reference, once) = (ProcessReference { app: app.id.clone(), process: process.clone() }, stated.run.is_task());
-        let run = Run::local(app, process, stated)?;
+        let run = Run::of(app, process, stated, Start::Manual);
         let entrypoint = run.command(&app.source)?.map(|words| words.iter().cloned().collect());
         let port = run.port;
         let represented =
@@ -100,7 +100,10 @@ impl Workload<'_> {
             };
             let described = |service: &ServiceIdentity| {
                 let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
-                instrumentation(service, Some(&address), settings, &app.source).into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
+                instrumentation(service, Some(&address), settings, &app.source)
+                    .into_iter()
+                    .filter(|(variable, _)| !variables.contains_key(*variable))
+                    .map(|(variable, value)| (variable.to_owned(), value))
             };
             let revision = runtime.release.id.to_string();
             let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });
@@ -117,8 +120,7 @@ impl Workload<'_> {
             host_config: Some(HostConfig { memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready: run.keep.ready, stop: stated.keep.stop, .. };
-        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
+        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep: run.keep, port, on: (), .. };
         let bridge = project.network().name;
         let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
