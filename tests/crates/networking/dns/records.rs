@@ -1,5 +1,5 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::assert_matches;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -10,7 +10,6 @@ use hickory_resolver::proto::rr::rdata::svcb::{SvcParamKey, SvcParamValue};
 use hickory_resolver::proto::rr::rdata::{CNAME, HTTPS, MX, NS, PTR, SRV, SVCB};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::BinEncodable;
-use hickory_resolver::proto::serialize::txt::ParseError;
 use itertools::Itertools;
 use rstest::rstest;
 use serde::de::DeserializeOwned;
@@ -18,10 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Refusal, Scope, Supplier};
-use zirbana_dns::{DnsError, Publication};
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient, ZoneProvider};
+use zirbana_dns::{DnsError, Publication};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -301,7 +300,7 @@ fn one_more_octet_exceeds_a_txt_limit(#[case] full: usize, #[case] last: usize) 
     let data = Vec::<RData>::deserialize(json!([{"TXT": {"txt_data": octets}}]))?;
     let wire = document(RecordType::TXT, TTL, false, &[&text(last + 1)]);
     assert_matches!(RecordSet::deserialize(&wire), Err(error) if error.is_data(), "{full} full strings and one octet past {last}");
-    assert_matches!(RecordSet::new(Name::from_ascii(OWNER)?, TTL, data), Err(DnsError::Protocol { source, .. }) if source.is::<ParseError>(), "{full} full strings and one octet past {last}");
+    assert_matches!(RecordSet::new(Name::from_ascii(OWNER)?, TTL, data), Err(DnsError::Protocol { source, .. }) if source.is::<ProtoError>(), "{full} full strings and one octet past {last}");
     Ok(())
 }
 
