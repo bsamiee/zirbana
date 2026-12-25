@@ -125,4 +125,4 @@ function dns(...stated: unknown[]): unknown {
     return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
-export const azure: { readonly virtualMachine: typeof virtualMachine; readonly flexibleServer: typeof flexibleServer; readonly virtualNetwork: typeof virtualNetwork; readonly blob: typeof blob; readonly dns: typeof dns } = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };
+export const azure = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };

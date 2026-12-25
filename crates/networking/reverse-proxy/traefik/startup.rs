@@ -1,6 +1,8 @@
 use core::iter;
 use core::time::Duration;
 
+use nonempty_collections::NEVec;
+
 use super::Administration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -10,16 +12,18 @@ pub struct EntryPoint<'name> {
     pub name: &'name str,
     pub port: u16,
     pub sanitizes_path: bool = true,
-    pub read_timeout: Option<Duration> = None,
+    pub read_timeout: Option<Duration> = Some(Duration::from_mins(1)),
 }
 
 impl EntryPoint<'_> {
     pub fn arguments(self) -> impl Iterator<Item = String> {
         let entry = format!("--entryPoints.{}", self.name);
         let path = (!self.sanitizes_path).then(|| format!("{entry}.http.sanitizePath=false"));
-        let timeout = self.read_timeout.map(|timeout| format!("{entry}.transport.respondingTimeouts.readTimeout={}ns", timeout.as_nanos()));
-        iter::once(format!("{entry}.address=:{}", self.port)).chain(path).chain(timeout)
+        let timeout = format!("{entry}.transport.respondingTimeouts.readTimeout={}ns", self.read_timeout.unwrap_or_default().as_nanos());
+        [format!("{entry}.address=:{}", self.port), timeout].into_iter().chain(path)
     }
+
+    const fn is_administration(&self) -> bool { self.name.eq_ignore_ascii_case(Administration::ENTRY_POINT) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -27,8 +31,8 @@ pub struct Resolver<'names> {
     pub name: &'names str,
     pub email: &'names str,
     pub directory: Option<&'names str>,
-    pub http: EntryPoint<'names>,
-    pub https: EntryPoint<'names>,
+    pub http: &'names str,
+    pub https: &'names str,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,19 +57,27 @@ impl Startup<'_> {
             [
                 format!("{acme}.storage={routes}/{}", Self::CERTIFICATES),
                 format!("{acme}.email={email}"),
-                format!("{acme}.httpChallenge.entryPoint={}", http.name),
-                format!("--entryPoints.{}.http.redirections.entryPoint.to={}", http.name, https.name),
+                format!("{acme}.httpChallenge.entryPoint={http}"),
+                format!("--entryPoints.{http}.http.redirections.entryPoint.to={https}"),
             ]
             .into_iter()
             .chain(server)
         });
-        let entry_points = self.entry_points.iter().copied().chain(self.ping).filter(|entry| !entry.name.eq_ignore_ascii_case(Administration::ENTRY_POINT));
-        let ping = self.ping.into_iter().flat_map(|entry| ["--ping=true".to_owned(), format!("--ping.entryPoint={}", entry.name)]);
-        ["--global.checkNewVersion=false".to_owned(), format!("--providers.file.directory={routes}"), "--providers.providersThrottleDuration=0s".to_owned()]
+        let entry_points = self.entry_points.iter().copied().filter(|entry| !entry.is_administration());
+        ["--global.checkNewVersion=false".to_owned(), "--log.format=json".to_owned(), format!("--providers.file.directory={routes}"), "--providers.providersThrottleDuration=0s".to_owned()]
             .into_iter()
-            .chain(self.administration.arguments())
+            .chain(self.internal())
             .chain(entry_points.flat_map(EntryPoint::arguments))
-            .chain(ping)
             .chain(resolver)
+    }
+
+    #[must_use]
+    pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.internal()).collect())) }
+
+    fn internal(&self) -> impl Iterator<Item = String> + '_ {
+        let ping = self.ping.filter(|entry| !entry.is_administration());
+        let name = ping.map_or(Administration::ENTRY_POINT, |entry| entry.name);
+        let answers = ["--ping=true".to_owned(), format!("--ping.entryPoint={name}")];
+        self.administration.arguments().into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments)).chain(answers)
     }
 }

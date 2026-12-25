@@ -6,6 +6,7 @@ use std::env;
 use cargo_metadata::Metadata;
 use oci_spec::distribution::Reference;
 use toml_edit::{DocumentMut, Value};
+use zirbana_filesystem::existing;
 use zirbana_registry::{AuthConfig, Client};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -16,7 +17,7 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &BTreeSet<String>) -> Result
         .into_iter()
         .filter_map(|package| {
             let path = package.manifest_path.with_file_name("images.toml");
-            zirbana_filesystem::existing(fs_err::read_to_string(&path)).transpose().map(|source| {
+            existing(fs_err::read_to_string(&path)).transpose().map(|source| {
                 let source = source?;
                 let catalog = source.parse::<DocumentMut>().map_err(|error| format!("{path}: {error}"))?;
                 Ok::<_, Box<dyn Error>>((path, source, catalog))

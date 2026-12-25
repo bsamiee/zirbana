@@ -9,12 +9,15 @@
     "testing"
   ],
   "homepage": "https://github.com/bsamiee/zirbana",
+  "bugs": "https://github.com/bsamiee/zirbana/issues",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bsamiee/zirbana.git"
+    "url": "git+https://github.com/bsamiee/zirbana.git",
+    "directory": "sdks/typescript/zirbana"
   },
   "type": "module",
+  "sideEffects": false,
   "imports": {
     "#/*": "./*.ts",
     "#manifest": "./package.json"
@@ -28,7 +31,8 @@
     "./evaluation": "./evaluation.ts",
     "./jobs": "./jobs.ts",
     "./testing": "./testing.ts",
-    "./*": "./providers/*.ts"
+    "./*": "./providers/*.ts",
+    "./package.json": "./package.json"
   },
   "peerDependencies": {
     "@types/node": ">=26",

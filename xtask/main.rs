@@ -11,7 +11,6 @@ use tokio::runtime::Builder;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod files;
 mod images;
 mod packages;
 
