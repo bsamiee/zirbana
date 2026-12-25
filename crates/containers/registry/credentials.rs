@@ -53,9 +53,9 @@ impl FromStr for Host {
 #[error("`{0}` is no registry host")]
 pub struct InvalidHost(pub String);
 
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub enum Credential {
-    Password(String, SecretString),
+    Password(#[debug(skip)] String, SecretString),
     Identity(SecretString),
 }
 

@@ -1,10 +1,11 @@
+use core::cmp::Ordering;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
@@ -60,8 +61,13 @@ impl ImageDefinition {
     #[must_use]
     pub fn digest(&self) -> Digest { identity(self) }
 
-    pub(crate) fn on(self, mut platforms: NEVec<Platform>) -> Self {
-        platforms.sort_by_key(|platform| platforms::display(platform).to_string());
+    pub(crate) fn on(self, platforms: NEVec<Platform>) -> Self {
+        let spelled = |platform: Platform| match platforms::new(platform.os().clone(), platform.architecture().clone(), None) {
+            general if platforms::compare(&general, &platform) == Some(Ordering::Equal) => general,
+            _ => platform,
+        };
+        let mut platforms = platforms.into_nonempty_iter().map(spelled).sorted_by_key(|platform| platforms::display(platform).to_string()).collect::<NEVec<_>>();
+        platforms.dedup();
         Self { platforms, ..self }
     }
 
