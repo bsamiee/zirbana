@@ -53,25 +53,33 @@ zirbana daemon restart daemon:outbox-relay production
 
 ### [02.1]-[MESSAGES_SET_ASIDE]
 
-This concerns Rust handlers that send in `complete_in_transaction` or `step_in_transaction`. Their messages take their ID from the job, so the receiver recognizes them when the sending database was restored and the job runs again. If the handler builds other content that time, such as a new timestamp, the relay sets the message aside. The receiver keeps the first version, and the messages behind it go on.
+Relays set a message aside when the receiving database can never store it, and deliver those behind it. It stays in the outbox until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). These are the causes:
+- Receiving database refuses a value that the outbox took, such as a `key` too long for its index. No job was stored, and `refusal` holds the reason
+- Restored sending database ran a job again, and its handler built other content under the same ID, such as a new timestamp. `refusal` is empty
 
-Relays write `Outbox messages conflict with earlier receipts` to the journal of their machine once, and no command shows the message. It stays until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). Open the sending database with `zirbana connect app:shop/database:db production`:
+The second one concerns Rust handlers that send in `complete_in_transaction` or `step_in_transaction` alone. The receiver keeps the first version.
 
-```sql
-SELECT id, queue, key, signal, conflicted_at, message FROM jobs.outbox WHERE conflicted_at IS NOT NULL;
+No command shows these messages. The relay writes `Outbox messages conflict with earlier receipts or were refused` once to the journal of its machine. Open the sending database as administrator, as the login of a sending app cannot read this table:
+
+```sh
+zirbana connect instance:main-app-shop-db production -- psql -U postgres -d shop_db
 ```
 
-When the first version is enough, discard this one.
+```sql
+SELECT id, queue, key, signal, refusal, conflicted_at, message FROM jobs.outbox WHERE conflicted_at IS NOT NULL;
+```
+
+Send a corrected message from the app in place of a refused one. Then discard the old one, as you do when the first version is enough.
 
 ```sql
-UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL, acknowledged_at = clock_timestamp()
+UPDATE jobs.outbox SET conflicted_at = NULL, accepted_position = NULL, refusal = NULL, acknowledged_at = clock_timestamp()
 WHERE id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND conflicted_at IS NOT NULL;
 ```
 
-To deliver it as well, give it a new ID. The relay sends it within 30 seconds, and the receiver handles both versions.
+To deliver a second version as well, give it a new ID. The relay sends it within 30 seconds, and the receiver handles both.
 
 ```sql
-UPDATE jobs.outbox o SET conflicted_at = NULL, accepted_position = NULL, id = n.id,
+UPDATE jobs.outbox o SET conflicted_at = NULL, accepted_position = NULL, refusal = NULL, id = n.id,
     digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers)
 FROM (SELECT uuidv7() AS id) n
 WHERE o.id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND o.conflicted_at IS NOT NULL;
