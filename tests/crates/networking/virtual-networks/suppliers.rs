@@ -219,9 +219,8 @@ fn google_keeps_the_contract() -> Outcome {
 #[test]
 fn a_network_waits_for_the_work_a_provider_still_does_on_it() -> Outcome {
     let settles = async |networks: Arc<dyn Networks>| {
-        let place = |range: &str, peers: &[&str]| Ok::<_, Box<dyn Error>>((Arc::clone(&networks), NetworkSpec { peers: peers.iter().map(|peer| (*peer).to_owned()).collect(), ..spec(range)? }));
-        let specs = [("shop", place("10.20.0.0/16", &["warehouse"])?), ("warehouse", place("10.30.0.0/16", &[])?)];
-        let declared = Topology::new(specs.map(|(name, (networks, spec))| (name.to_owned(), networks, spec)), BTreeMap::new())?;
+        let specs = [("shop", NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..spec("10.20.0.0/16")? }), ("warehouse", spec("10.30.0.0/16")?)];
+        let declared = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
         declared.reconcile(None, SETTLES).await?;
         Topology::new([], BTreeMap::new())?.reconcile(Some(&declared), SETTLES).await?;
         Ok(())
