@@ -155,8 +155,16 @@ impl fmt::Display for Observation {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { machine: Host { cpus, memory, operating_system, kernel, architecture, pressure, .. }, docker, accelerators, bootstrap, .. } = self;
         write!(out, "{operating_system} {kernel} ({architecture})")?;
-        known(out, "CPU count", &cpus.0, |out, cpus| write!(out, ", {cpus} CPUs"))?;
-        known(out, "memory", &memory.0, |out, memory| write!(out, ", {} memory", ByteSize(memory.total.get())))?;
+        let limits = self.limits();
+        match (limits.cpus, &cpus.0) {
+            (Some(count), _) => write!(out, ", {count} CPUs")?,
+            (None, Err(error)) => write!(out, ", CPU count unknown ({})", Report::new(error))?,
+            (None, Ok(count)) => write!(out, ", {count} CPUs that Docker cannot limit")?,
+        }
+        match (limits.memory_bytes, &memory.0) {
+            (Some(bytes), _) => write!(out, ", {} memory", ByteSize(bytes))?,
+            (None, reading) => known(out, "memory", reading, |_, _| Ok(()))?,
+        }
         known(out, "Docker", docker, |out, Docker { name, version, filesystem, containers, .. }| {
             write!(out, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
             name.iter().try_for_each(|name| write!(out, " on {name}"))?;
