@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["unicorn", "typescript", "oxc", "import", "promise"],
+  "options": { "typeAware": true, "typeCheck": true, "reportUnusedDisableDirectives": "error" },
+  "categories": { "correctness": "error", "suspicious": "error", "pedantic": "error", "perf": "error", "nursery": "error" },
+  "rules": {
+    "max-lines": "off",
+    "max-lines-per-function": "off",
+    "no-empty": "error",
+    "no-undef": "off",
+    "no-underscore-dangle": "off",
+    "import/no-cycle": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "typescript/no-unsafe-type-assertion": "off",
+    "typescript/prefer-readonly-parameter-types": "off",
+    "typescript/strict-boolean-expressions": ["error", { "allowNullableBoolean": true }],
+    "typescript/unbound-method": "off",
+    "typescript/use-unknown-in-catch-callback-variable": "error"
+  },
+  "ignorePatterns": [
+    "examples/guestbook/api",
+    "sdks/typescript/zirbana/{database,definition}.ts",
+    "sdks/typescript/zirbana/providers",
+    "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
+  ],
+  "overrides": [
+    {
+      "files": ["crates/definition/configuration/typescript/reader.ts"],
+      "rules": {
+        "no-array-constructor": "off",
+        "typescript/no-explicit-any": "off",
+        "typescript/no-unnecessary-type-parameters": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-return": "off"
+      }
+    }
+  ]
+}

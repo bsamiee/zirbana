@@ -17,7 +17,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Segment};
-use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
+use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -135,7 +135,7 @@ impl Backups {
 
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.archives.iter().try_for_each(|Archive { subject, id, stored, bytes }| writeln!(out, "{subject}  {id}  {stored}  {}", bytesize::ByteSize(*bytes)))?;
+        self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, .. }| writeln!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes)))?;
         self.failures.iter().try_for_each(|failure| writeln!(out, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
     }
@@ -197,7 +197,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
 
 async fn saved(
     Coverage { databases, excluded }: Coverage,
-    storage: &Repository<Snapshot>,
+    storage: &Repository,
     schedule: Option<BackupSchedule>,
     bound: NonZero<usize>,
     mut save: impl AsyncFnMut(&Database) -> Result<Archive, DeploymentError>,
@@ -217,7 +217,7 @@ async fn saved(
     Ok(report)
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
+async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
     let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
     let pending = state.record(address).and_then(Record::open).map(|request| request.id);
     let archive = match OptionFuture::from(pending.map(|id| storage.find(&subject, id))).await.transpose()?.flatten() {
@@ -234,7 +234,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snaps
                 }
                 None => claim.record(address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
             };
-            storage.save(&subject, id, &captured, file.path(), None).await?
+            storage.save(Capture { subject: &subject, id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?
         }
     };
     let outputs = Outputs::default().with("archive", &storage.key(&subject, archive.id))?;
@@ -245,15 +245,15 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snaps
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
-    run.bounded(async || Ok(Backups { archives: storage(&operator, named).await?.list(selected.map(Database::subject).as_ref()).await?, ..Backups::default() })).await
+    run.bounded(async || Ok(Backups { archives: storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?, ..Backups::default() })).await
 }
 
-async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository<Snapshot>, DeploymentError> {
+async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
     let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
     repository(&operator.document.backend, named.id.name(), &backups.store, &operator.accounts).await
 }
 
-async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository<Snapshot>, DeploymentError> {
+async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository, DeploymentError> {
     let archives = accounts.open(store).await?.archives.ok_or_else(|| AccountError::Unavailable { target: store.to_string(), missing: "files, so it holds no archives" })?;
     Ok(Repository::new(archives, format!("{backend}/{environment}/backups/"), FORMAT))
 }
@@ -265,16 +265,17 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
         let (storage, subject) = (storage(&operator, named).await?, database.subject());
-        let id = match archive {
-            ArchiveId::Exact(id) => id,
-            ArchiveId::Latest => storage.list(Some(&subject)).await?.first().map(|latest| latest.id).ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
+        let archive = match archive {
+            ArchiveId::Exact(id) => storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?,
+            ArchiveId::Latest => storage.list(Some(&subject), run.parallel).await?.into_iter().next().ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
         };
+        let source = archive.read_description::<Snapshot>()?;
         let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();
         let docker = operator.docker(machine, &state).await?;
         let file = NamedTempFile::new()?;
-        let source = storage.open(&subject, id, file.reopen()?).await?;
+        storage.open(&archive, file.reopen()?).await?;
         let restored = restore(&docker, &source, &file, operator.registries()).await?;
-        Ok(Recovery { database: database.clone(), source, archive: Some(id), machine: machine.cloned(), restored })
+        Ok(Recovery { database: database.clone(), source, archive: Some(archive.id), machine: machine.cloned(), restored })
     })
     .await
 }

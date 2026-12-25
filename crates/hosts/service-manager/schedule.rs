@@ -1,5 +1,5 @@
 use core::iter;
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -10,9 +10,10 @@ use itertools::{Either, Itertools, iproduct};
 use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
 
-use crate::errors::{Field, ServiceError, duration};
+use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
 use crate::service::grouped;
+use crate::supervision::Field;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,31 +61,43 @@ pub(crate) struct Recurrence {
 
 impl Recurrence {
     fn of(Cron { pattern }: &Cron) -> Option<Vec<Self>> {
-        const COMMON_AND_LEAP: [i32; 2] = [2_023, 2_024];
+        const YEARS: RangeInclusive<u16> = 1_970..=2_199;
         let CronPattern { seconds, minutes, hours, months, years, .. } = pattern;
-        let years_values = years.values();
-        let sampled = COMMON_AND_LEAP.into_iter().filter(|&sample| years_values.iter().any(|&year| is_leap_year(year.into()) == is_leap_year(sample))).collect::<Vec<_>>();
-        let dates = iproduct!(sampled, months.values(), 1..=31, WEEKDAYS).filter_map(|(year, month, day, weekday)| {
-            let matched = pattern.day_match(year, month.into(), day.into(), Weekday::from_days_from_sunday(weekday.into())).ok()?;
-            let length = u16::try_from(days_in_month(year, month.into())).ok()?;
-            Some((matched, [(false, day, weekday), (true, length + 1 - day, weekday)]))
+        let is_leap = |year: u16| is_leap_year(year.into());
+        let (years, months) = (years.values().into_iter().filter(|year| YEARS.contains(year)).collect::<Vec<_>>(), months.values());
+        let lengths = years.iter().copied().unique_by(|&year| is_leap(year));
+        let dates = iproduct!(lengths, months.iter().copied(), 1_u16..=31, WEEKDAYS).filter_map(|(year, month, day, weekday)| {
+            let matched = pattern.day_match(year.into(), month.into(), day.into(), Weekday::from_days_from_sunday(weekday.into())).ok()?;
+            let length = u16::try_from(days_in_month(year.into(), month.into())).ok()?;
+            let places = [
+                (Anchor { .. }, day),
+                (Anchor { month: Some(month), .. }, day),
+                (Anchor { from_end: true, .. }, length + 1 - day),
+                (Anchor { month: Some(month), leap: Some(is_leap(year)), .. }, day),
+            ];
+            Some((matched, places.map(|(anchor, place)| (anchor, place, weekday))))
         });
         let (held, missed): (Vec<_>, Vec<_>) = dates.partition_map(|(matched, places)| if matched { Either::Left(places) } else { Either::Right(places) });
-        let steady = &held.iter().flatten().copied().collect::<BTreeSet<_>>() - &missed.iter().flatten().copied().collect();
-        let (ends, starts): (BTreeSet<_>, BTreeSet<_>) = steady.into_iter().partition(|&(from_end, ..)| from_end);
-        let loose = held.iter().filter(|[start, _]| !starts.contains(start)).map(|&[_, end]| end).filter(|end| ends.contains(end));
-        let both = iter::chain(starts.clone(), loose).collect();
-        let places = [starts, ends, both].into_iter().find(|places| held.iter().all(|date| date.iter().any(|place| places.contains(place))))?;
-        let days = grouped::<_, _, BTreeSet<_>>(places.into_iter().map(|(from_end, day, weekday)| ((from_end, day), [weekday])));
-        let longest = iter::chain(&held, &missed).flatten().map(|&(_, day, _)| day).max()?;
-        let [months, hours, minutes, seconds] = [months, hours, minutes, seconds].map(|unit| restricted(unit.values(), unit.min..=unit.max));
-        let clock = Self { years: restricted(years_values, years.min..=years.max), months, hours, minutes, seconds, ..Self::default() };
-        let shared = days.iter().map(|(&(from_end, _), weekdays)| (from_end, weekdays)).collect::<BTreeSet<_>>();
-        let recurrences = shared.into_iter().map(|(from_end, weekdays)| {
-            let common = days.iter().filter(|((end, _), on)| *end == from_end && on.is_superset(weekdays)).map(|(&(_, day), _)| day);
-            let span = restricted(common.collect(), 1..=longest);
-            let from_end = from_end && !span.is_empty();
-            Self { days: span, from_end, weekdays: restricted(weekdays.iter().copied().collect(), WEEKDAYS), ..clock.clone() }
+        let missed = missed.into_iter().flatten().collect::<BTreeSet<_>>();
+        let places = iter::chain((0..3).map(|anchor| anchor..=anchor), iter::once(0..=3))
+            .find_map(|anchors| held.iter().map(|date| date.get(anchors.clone())?.iter().find(|&place| !missed.contains(place))).collect::<Option<BTreeSet<_>>>())?;
+        let longest = iter::chain(held.iter().flatten(), &missed).map(|&(_, day, _)| day).max()?;
+        let days = grouped::<_, _, BTreeSet<_>>(places.into_iter().map(|&(anchor, day, weekday)| ((anchor, day), [weekday])));
+        let rows = grouped::<_, _, BTreeSet<_>>(days.iter().map(|(&(anchor, _), weekdays)| {
+            let shared = days.iter().filter(|((other, _), on)| *other == anchor && on.is_superset(weekdays)).map(|(&(_, day), _)| day);
+            let span = restricted(shared.collect(), 1..=longest);
+            let Anchor { month, leap, from_end } = anchor;
+            ((leap, from_end && !span.is_empty(), span, weekdays), month.map_or_else(|| months.clone(), |month| vec![month]))
+        }));
+        let [hours, minutes, seconds] = [hours, minutes, seconds].map(|unit| restricted(unit.values(), unit.min..=unit.max));
+        let clock = Self { hours, minutes, seconds, ..Self::default() };
+        let recurrences = rows.into_iter().map(|((leap, from_end, span, weekdays), within)| Self {
+            years: restricted(years.iter().copied().filter(|&year| leap.is_none_or(|leap| leap == is_leap(year))).collect(), YEARS),
+            months: restricted(within.into_iter().collect(), 1..=12),
+            days: span,
+            from_end,
+            weekdays: restricted(weekdays.iter().copied().collect(), WEEKDAYS),
+            ..clock.clone()
         });
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
     }
@@ -109,6 +122,13 @@ impl Recurrence {
         });
         Some(recurrences.collect())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Anchor {
+    month: Option<u16> = None,
+    leap: Option<bool> = None,
+    from_end: bool = false,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

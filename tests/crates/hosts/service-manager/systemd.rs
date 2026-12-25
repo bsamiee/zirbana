@@ -15,7 +15,7 @@ use super::fixtures::{home, sections, service, services, sync, unit};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n";
+const PATH: &str = "PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\"\n";
 
 fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn Error>> {
     let services = services(Manager::Systemd, Path::new(home));
@@ -32,7 +32,7 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
     "/home/dev/.example",
     PATH,
     &["StartLimitIntervalSec=0"],
-    &["ExecStart=:/opt/sync/sync --watch", "Restart=on-failure", "RestartMaxDelaySec=32s", "RestartSec=1s", "RestartSteps=5", "TimeoutStopSec=10", "Type=exec",
+    &[r#"ExecStart=:"/opt/sync/sync" "--watch""#, "Restart=on-failure", "RestartMaxDelaySec=32s", "RestartSec=1s", "RestartSteps=5", "TimeoutStopSec=10s", "Type=exec",
         "WorkingDirectory=/home/dev/.example"],
     &["WantedBy=default.target"],
 )]
@@ -51,10 +51,10 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
     },
     "/etc/systemd/system/example.sync.service",
     "/var/lib/example",
-    "LOG=warn\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n",
-    &["After=example.net.service", "StartLimitBurst=5", "StartLimitIntervalSec=infinity", "Wants=example.net.service"],
-    &["CPUQuota=200%", "ExecStart=:/opt/sync/sync --watch", "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always", "RestartMaxDelaySec=32s",
-        "RestartSec=1s", "RestartSteps=5", "TimeoutStartSec=60", "TimeoutStopSec=45", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
+    "LOG=\"warn\"\nPATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\"\n",
+    &["After=example.net.service", "After=network-online.target", "StartLimitBurst=5", "StartLimitIntervalSec=infinity", "Wants=example.net.service", "Wants=network-online.target"],
+    &["CPUQuota=200%", r#"ExecStart=:"/opt/sync/sync" "--watch""#, "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always", "RestartMaxDelaySec=32s",
+        "RestartSec=1s", "RestartSteps=5", "TimeoutStartSec=1m", "TimeoutStopSec=45s", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
     &["WantedBy=multi-user.target"],
 )]
 #[case::manual_service(
@@ -63,7 +63,7 @@ fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn
     "/home/dev/.example",
     PATH,
     &["StartLimitIntervalSec=0"],
-    &["ExecStart=:/opt/sync/sync --watch", "Restart=no", "TimeoutStopSec=2", "Type=exec", "WorkingDirectory=/home/dev/.example"],
+    &[r#"ExecStart=:"/opt/sync/sync" "--watch""#, "Restart=no", "TimeoutStopSec=1s 1µs", "Type=exec", "WorkingDirectory=/home/dev/.example"],
     &[],
 )]
 fn systemd_reads_each_setting_in_its_own_section(
@@ -95,10 +95,13 @@ fn systemd_reads_each_setting_in_its_own_section(
 #[case::arguments(
     service("sync", Scope::User, &["/opt/sync/sync", "AZaz09_./:@+,=-", "two words", "say\"hi\"", "a\\b", "$HOME", "100%", "", ";", "first\nsecond\rthird", "a\\nb"]),
     "/home/dev",
-    r#"ExecStart=:/opt/sync/sync AZaz09_./:@+,=- "two words" "say\"hi\"" "a\\b" "$HOME" "100%%" "" ";" "first\nsecond\rthird" "a\\nb""#
+    r#"ExecStart=:"/opt/sync/sync" "AZaz09_./:@+,=-" "two words" "say\"hi\"" "a\\b" "$HOME" "100%%" "" ";" "first\nsecond\rthird" "a\\nb""#
 )]
-#[case::program_of_a_space_a_dollar_and_a_percent(service("sync", Scope::User, &["/opt/my $dir/sync%1", "--watch"]), "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" --watch"#)]
+#[case::program_of_a_space_a_dollar_and_a_percent(service("sync", Scope::User, &["/opt/my $dir/sync%1", "--watch"]), "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" "--watch""#)]
 #[case::folder_ending_in_an_escaped_backslash(Service { working_directory: Some(PathBuf::from(r"/srv/100% a\\")), ..sync() }, "/home/dev", r"WorkingDirectory=/srv/100%% a\\")]
+#[case::home_of_a_pattern(sync(), "/home/ops[1]*", r"EnvironmentFile=/home/ops\[1]\*/.example/services/example.sync.env")]
+#[case::stop_at_once(Service { stop: Stop { signal: None, within: Duration::ZERO }, ..sync() }, "/home/dev", "TimeoutStopSec=1µs")]
+#[case::stop_without_end(Service { stop: Stop { signal: None, within: Duration::MAX }, ..sync() }, "/home/dev", "TimeoutStopSec=2562047788h 54s 775ms 807µs")]
 #[case::home_of_a_percent(sync(), "/home/ops%1", "EnvironmentFile=/home/ops%%1/.example/services/example.sync.env")]
 fn each_value_is_written_as_systemd_reads_it(#[case] stated: Service, #[case] home: &str, #[case] want: &str) -> Result<(), Box<dyn Error>> {
     let key = want.split_once('=').ok_or("a directive has a key")?.0;
@@ -116,8 +119,8 @@ fn a_runner_performs_the_check_after_each_start_within_one_deadline() -> Result<
         ..service("sync", Scope::System, &["/opt/sync/sync"])
     };
     let written = |key| directive(&stated, "/home/dev", key);
-    assert_eq!(written("ExecStartPost")?, r#"ExecStartPost=:/opt/example/current/example ready "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"]}""#);
-    assert_eq!((written("Type")?, written("TimeoutStartSec")?), ("Type=exec".to_owned(), "TimeoutStartSec=92125000us".to_owned()), "the check and the stop both fit the start deadline");
+    assert_eq!(written("ExecStartPost")?, r#"ExecStartPost=:"/opt/example/current/example" "ready" "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"]}""#);
+    assert_eq!((written("Type")?, written("TimeoutStartSec")?), ("Type=exec".to_owned(), "TimeoutStartSec=1m 32s 125ms".to_owned()), "the check and the stop both fit the start deadline");
     Ok(())
 }
 
@@ -125,6 +128,7 @@ fn a_runner_performs_the_check_after_each_start_within_one_deadline() -> Result<
 #[case::line_break("/srv/a\nExecStartPre=/bin/false")]
 #[case::carriage_return("/srv/a\rb")]
 #[case::trailing_backslash("/srv/a\\")]
+#[case::trailing_space("/srv/a ")]
 fn a_folder_no_unit_line_can_hold_is_refused(#[case] folder: &str) {
     let stated = Service { working_directory: Some(PathBuf::from(folder)), ..sync() };
     let refused = services(Manager::Systemd, Path::new("/home/dev")).files(&stated);
@@ -136,7 +140,7 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> R
     let variables = [("PATH", "/opt/my bin"), ("lower", ""), ("Zed", "AZaz09_./:@+,=-"), ("_under", "say \"hi\" a\\b $HOME 100%"), ("CR", "x\ny\rz")];
     let stated = Service { environment: variables.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..sync() };
     let files = services(Manager::Systemd, Path::new("/home/dev")).files(&stated)?;
-    let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=AZaz09_./:@+,=-\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\n");
+    let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=\"AZaz09_./:@+,=-\"\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\"\"\n");
     assert_eq!(unit(&files, Path::new("/home/dev/.example/services/example.sync.env"))?, want);
     Ok(())
 }

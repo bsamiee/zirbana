@@ -11,7 +11,12 @@ use crate::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Start, S
 // --- [TYPES] ---------------------------------------------------------------------------
 
 impl From<Scope> for Privilege {
-    fn from(scope: Scope) -> Self { if scope == Scope::System { Self::Root } else { Self::User } }
+    fn from(scope: Scope) -> Self {
+        match scope {
+            Scope::User => Self::User,
+            Scope::System => Self::Root,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize, derive_more::Display)]
@@ -46,7 +51,7 @@ pub struct Service {
     pub restart: Restart = Restart::Never,
     pub attempts: Attempts = Attempts::Unlimited,
     pub readiness: Option<Readiness> = None,
-    pub stop: Stop = Stop { signal: None, within: Duration::from_secs(10) },
+    pub stop: Stop = Stop { signal: None, within: <Stop>::GRACE },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
