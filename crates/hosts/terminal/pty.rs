@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::console::write;
 use crate::errors::{Operation, TerminalError};
-use crate::process::{ExitStatus, listen, start};
+use crate::process::{ExitStatus, is_closed, listen, start};
 use crate::raw_mode::{Terminal, attributes, resized, set, size, unrestored};
 use crate::standard_streams::{Writer, duplicate};
 
@@ -34,7 +34,6 @@ use crate::standard_streams::{Writer, duplicate};
 #[derive(Debug)]
 pub struct Pty {
     controller: Receiver,
-    peer: OwnedFd,
     terminal: Option<OwnedFd>,
 }
 
@@ -45,7 +44,7 @@ impl Pty {
         let mut settings = attributes(&peer)?;
         settings.make_raw();
         set(&peer, &settings)?;
-        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(opening)?, peer: duplicate(peer.as_fd()).map_err(opening)?, terminal };
+        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(opening)?, terminal };
         pty.terminal.as_ref().map(|fd| pty.resize(size(fd)?)).transpose()?;
         Ok((pty, peer))
     }
@@ -58,6 +57,7 @@ impl Pty {
 
     pub async fn relay(self, destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let mut exited = pin!(exited);
+        let ended = |delivered: io::Result<_>| delivered.map(drop).or_else(|error| is_closed(&error).ok_or_else(|| draining(error)));
         let mut relaying = pin!(async {
             let mut destination = Ok(destination);
             let mut deliver = async |bytes: Vec<u8>| {
@@ -72,10 +72,13 @@ impl Pty {
                 () = &mut exited => None,
                 read = self.read() => Some(read),
             } {
-                deliver(read.map_err(draining)?).await;
+                match read.map_err(draining)? {
+                    None => return ended(destination),
+                    Some(bytes) => deliver(bytes).await,
+                }
             }
             deliver(self.queued().map_err(draining)?).await;
-            destination.map(drop).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or_else(|| draining(error)))
+            ended(destination)
         });
         tokio::select! {
             relayed = &mut relaying => relayed,
@@ -94,26 +97,36 @@ impl Pty {
         }
     }
 
-    async fn read(&self) -> io::Result<Vec<u8>> {
+    async fn read(&self) -> io::Result<Option<Vec<u8>>> {
         let mut bytes = Vec::with_capacity(page_size());
         loop {
             poll_fn(|cx| self.controller.poll_read_ready(cx)).await?;
             match self.controller.try_read_buf(&mut bytes) {
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-                read => return read.map(|_| bytes),
+                Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => return Ok(None),
+                read => return read.map(|length| (length > 0).then_some(bytes)),
             }
         }
     }
 
     fn queued(&self) -> io::Result<Vec<u8>> {
-        let limit = cfg_select! {
-            target_os = "linux" => retry_on_intr(|| rustix::termios::tcflow(&self.peer, rustix::termios::Action::OOff)).map(|()| u64::MAX)?,
-            _ => u64::try_from(page_size()).map_err(io::Error::other)?,
+        let queued = |limit: u64| {
+            let mut bytes = Vec::new();
+            match File::from(duplicate(self.as_fd())?).take(limit).read_to_end(&mut bytes) {
+                Err(error) if error.kind() != ErrorKind::WouldBlock && Errno::from_io_error(&error) != Some(Errno::IO) => Err(error),
+                Ok(_) | Err(_) => Ok(bytes),
+            }
         };
-        let mut bytes = Vec::new();
-        match File::from(duplicate(self.as_fd())?).take(limit).read_to_end(&mut bytes) {
-            Err(error) if error.kind() != ErrorKind::WouldBlock => Err(error),
-            Ok(_) | Err(_) => Ok(bytes),
+        cfg_select! {
+            target_os = "linux" => {
+                let peer = retry_on_intr(|| peer(self))?;
+                let flow = |action| retry_on_intr(|| rustix::termios::tcflow(&peer, action));
+                flow(rustix::termios::Action::OOff)?;
+                let bytes = queued(u64::MAX);
+                flow(rustix::termios::Action::OOn)?;
+                bytes
+            }
+            _ => queued(u64::try_from(page_size()).map_err(io::Error::other)?),
         }
     }
 }
@@ -200,6 +213,7 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
             }
         }
     };
+    drop(command);
     let ended = match (ended.map_err(failed), reason) {
         (ended, None) => Ok(ended?.into()),
         (ended, Some(reason)) => {
@@ -248,16 +262,20 @@ fn send(process: u32, signal: Signal) -> rustix::io::Result<()> {
 // --- [DEVICES]
 
 fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
-    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let controller = openpt(OpenptFlags::from_bits_retain((access | OFlags::NONBLOCK).bits()))?;
+    let controller = openpt(OpenptFlags::from_bits_retain((OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK).bits()))?;
     grantpt(&controller)?;
     unlockpt(&controller)?;
+    let peer = peer(&controller)?;
+    Ok((controller, peer))
+}
+
+fn peer(controller: impl AsFd) -> rustix::io::Result<OwnedFd> {
+    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
     let named = || open(ptsname(&controller, Vec::new())?, access, Mode::empty());
-    let peer = cfg_select! {
+    cfg_select! {
         target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::from_bits_retain(access.bits())).or_else(|_| named()),
         _ => named(),
-    }?;
-    Ok((controller, peer))
+    }
 }
 
 fn draining(source: io::Error) -> TerminalError { Operation::Control("drain pseudoterminal output").failure(source) }
