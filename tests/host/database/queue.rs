@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use proptest::prelude::{ProptestConfig, TestCaseError};
 use proptest::test_runner::TestRunner;
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
@@ -14,7 +14,8 @@ use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_jobs::{DeadLetter, InitialPosition, JobStatus, JobsError, Lease, NewJob, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
 use zirbana_jobs_tests::{Counts, Store, commands, follows};
 
-use super::server::{Shared, until};
+use super::server::until;
+use crate::support::shared::{self, Shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,7 +31,8 @@ pub(super) fn remote(name: &str) -> QueueDefinition {
 }
 
 pub(super) async fn installed(server: &Shared, purpose: &str, queues: &[QueueDefinition]) -> Result<PgPool, Box<dyn Error>> {
-    let (pool, schema) = (server.database(purpose).await?, Schema::default());
+    let database = server.created(purpose).await?;
+    let (pool, schema) = (PgPoolOptions::new().max_connections(8).connect_lazy_with(server.login(&database)), Schema::default());
     schema.install(&mut *pool.acquire().await?).await?;
     for queue in queues {
         schema.define(&pool, queue).await?;
@@ -177,24 +179,23 @@ impl Store for Relayed {
     async fn counts(&self) -> Result<Option<Counts>, JobsError> { self.target.counts().await }
 }
 
-fn modelled<S: Store>(cases: u32, open: impl AsyncFn(&Shared) -> Result<PgPool, Box<dyn Error>>, store: impl AsyncFn(&Shared, Held) -> Result<S, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+fn modelled<S: Store>(cases: u32, store: impl AsyncFn(&Shared, Held) -> Result<S, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    let (server, pool) = runtime.block_on(async {
-        let server = Shared::open().await?;
-        let pool = open(&server).await?;
-        Ok::<_, Box<dyn Error>>((server, pool))
-    })?;
-    let (jobs, queues) = (runtime.block_on(async { Postgres::new(pool.clone(), Schema::default()) }), AtomicUsize::new(0));
-    let failed = |failure: Box<dyn Error>| TestCaseError::fail(failure.to_string());
+    let opening = runtime.block_on(async {
+        let server = shared::postgres().await?;
+        let pool = installed(&server, "model", &[]).await?;
+        Ok::<_, Box<dyn Error>>((server, Postgres::new(pool.clone(), Schema::default()), pool))
+    });
+    let ((server, jobs, pool), queues) = (opening?, AtomicUsize::new(0));
     TestRunner::new(ProptestConfig::with_cases(cases)).run(&commands(), |commands| {
-        let name = format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed));
+        let held = Held { pool: pool.clone(), jobs: jobs.clone(), name: format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed)) };
         runtime.block_on(async {
-            let store = store(&server, Held { pool: pool.clone(), jobs: jobs.clone(), name }).await.map_err(failed)?;
+            let store = store(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
             Ok(follows(&store, &commands).await?)
         })
     })?;
-    drop(jobs);
-    runtime.block_on(server.close())
+    let database = pool.connect_options().get_database().unwrap_or_default().to_owned();
+    Ok(runtime.block_on(server.dropped(&database))?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -203,7 +204,7 @@ fn modelled<S: Store>(cases: u32, open: impl AsyncFn(&Shared) -> Result<PgPool, 
 
 #[test]
 fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
-    modelled(64, async |server| installed(server, "queue", &[]).await, async |_, held| {
+    modelled(64, async |_, held| {
         Schema::default().define(&held.pool, &local(&held.name)).await?;
         Ok(held)
     })
@@ -211,7 +212,7 @@ fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
-    modelled(64, async |server| installed(server, "stream", &[]).await, async |_, held| {
+    modelled(64, async |_, held| {
         let storage = StreamStorage { partition_size: const { NonZero::new(4).unwrap() }, max_bytes: None };
         Schema::default().define(&held.pool, &QueueDefinition { stream: Some(storage), ..local(&held.name) }).await?;
         Ok(Streamed(held))
@@ -221,7 +222,7 @@ fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), B
 #[test]
 fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
     let sending = OnceCell::new();
-    modelled(24, async |server| installed(server, "relayed", &[]).await, async |server, held| {
+    modelled(24, async |server, held| {
         let schema = Schema::default();
         let source = sending.get_or_try_init(async || installed(server, "source", &[]).await).await?.clone();
         schema.define(&held.pool, &local(&held.name)).await?;

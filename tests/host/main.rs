@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused_features)]
 #![feature(default_field_values, deref_patterns, error_reporter, exit_status_error)]
 
 mod account;
