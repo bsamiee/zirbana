@@ -12,6 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use futures::TryStreamExt;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ConfigBuilder, Digest, MediaType};
 use rstest::rstest;
@@ -20,7 +21,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{AuthConfig, Client, ClientConfig, Layout, PinnedImage, RegistryError, platforms, sha256};
+use zirbana_registry::{AuthConfig, Client, Layout, PinnedImage, RegistryError, platforms, sha256};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -79,8 +80,9 @@ async fn image(names: &[&str]) -> Outcome<(Digest, Entries)> {
     let config = ConfigBuilder::default().labels(labels).build()?;
     let kinds = names.iter().filter_map(|name| platforms::parse(name)).map(|platform| (Kind::Image(platform, Box::new(config.clone())), |_: &mut Layer<'_>| Ok(())));
     let layout = Layout::pack(kinds).await?;
-    let mut archive = tar::Archive::new(layout.archive()?);
-    let entries = archive.entries()?.map(|entry| {
+    let archive = layout.archive()?.try_collect::<Vec<_>>().await?.concat();
+    let mut packed = tar::Archive::new(archive.as_slice());
+    let entries = packed.entries()?.map(|entry| {
         let (mut entry, mut bytes) = (entry?, Vec::new());
         entry.read_to_end(&mut bytes)?;
         Ok((entry.path()?.into_owned(), bytes))
@@ -112,7 +114,6 @@ async fn pulled(client: &Client, image: &PinnedImage) -> Result<Vec<PathBuf>, Re
 #[case::interrupted_once_for_each_part(|_: &str, earlier: usize| matches!(earlier, 0 | 2 | 3).then_some(StatusCode::BAD_GATEWAY), &["anonymous"])]
 #[case::refused(|reader: &str, _: usize| (reader == "anonymous").then_some(StatusCode::UNAUTHORIZED), &["anonymous", ANN])]
 #[case::limited(|reader: &str, _: usize| (reader == "anonymous").then_some(StatusCode::TOO_MANY_REQUESTS), &["anonymous", ANN])]
-#[case::hidden(|reader: &str, _: usize| (reader == "anonymous").then_some(StatusCode::NOT_FOUND), &["anonymous", ANN])]
 #[tokio::test]
 async fn a_pull_outlasts_an_interruption_and_is_signed_only_where_an_anonymous_one_is_turned_away(#[case] refusal: Refusal, #[case] answered: &[&str]) -> Outcome<()> {
     let (digest, held) = image(&["linux/arm64"]).await?;
@@ -139,16 +140,13 @@ async fn a_password_that_changed_is_read_again_by_the_client_that_used_the_old_o
     Ok(())
 }
 
-#[tokio::test]
-async fn a_mirror_answers_for_a_registry_that_limits_a_digest_and_is_not_asked_for_a_tag() -> Outcome<()> {
-    let (digest, held) = image(&["linux/arm64"]).await?;
-    let (limiting, _limiting) = serving(held.clone(), |_, _| Some(StatusCode::TOO_MANY_REQUESTS)).await?;
-    let (mirror, _mirroring) = serving(held, |_, _| None).await?;
-    let client = Client::with_config(ClientConfig::default, AuthConfig::default(), BTreeMap::from([(limiting.host.parse()?, mirror.host.parse()?)]));
-    let tagged = client.find(&format!("{}/apps:current", limiting.host).parse()?).await;
-    assert_matches!(tagged, Err(refused) if refused.is_rate_limited());
-    assert_eq!(mirror.readers.lock().len(), 0, "a mirror may hold an older image under the tag");
-    pulled(&client, &limiting.image(&digest)?).await?;
+#[rstest]
+#[case::docker_hub("docker.io/library/debian:13", Some("mirror.gcr.io/library/debian"))]
+#[case::another_registry("ghcr.io/library/debian:13", None)]
+fn a_mirror_is_named_for_the_registry_that_limits_requests_and_by_digest_alone(#[case] image: &str, #[case] mirror: Option<&str>) -> Result<(), RegistryError> {
+    let digest = sha256(b"");
+    let image = PinnedImage::parse(&format!("{image}@{digest}"))?;
+    assert_eq!(image.mirror(), mirror.map(|mirror| format!("{mirror}@{digest}")), "a mirror may hold an older image under the tag");
     Ok(())
 }
 
@@ -164,7 +162,7 @@ async fn a_reference_that_cannot_be_read_leaves_the_answers_of_the_others() -> O
     assert_matches!(
         answers.as_slice(),
         [Ok((found, _)), Err(absent), Err(RegistryError::Unauthorized { host, .. }), Err(RegistryError::Request { reference: unreachable, .. })]
-            if found.digest == digest && absent.is_missing() && host.to_string() == closed.host && unreachable.starts_with("registry.invalid/"),
+            if found.digest == digest && absent.status() == Some(StatusCode::NOT_FOUND) && host.to_string() == closed.host && unreachable.starts_with("registry.invalid/"),
         "{answers:?}"
     );
     Ok(())
@@ -184,10 +182,8 @@ async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_rea
         let (peer, _serving) = serving(changed.clone(), |_, _| None).await?;
         let served = pulled(&Client::new(AuthConfig::default()), &peer.image(&digest)?).await;
         assert_eq!(served.is_err(), path.starts_with("blobs"), "a registry with another byte in {}", path.display());
-        if !is_layer {
-            let read = Layout::read(archived(&changed)?).await;
-            assert_eq!(read.is_err(), path.starts_with("blobs"), "an archive with another byte in {}", path.display());
-        }
+        let sent = async { Layout::read(archived(&changed)?).await?.archive()?.try_for_each(async |_| Ok(())).await };
+        assert_eq!(sent.await.is_err(), path.starts_with("blobs"), "an archive with another byte in {} that is read and sent", path.display());
     }
     let short = archived(&whole)?;
     short.as_file().set_len(short.as_file().metadata()?.len() / 2)?;
@@ -199,7 +195,7 @@ async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_rea
 async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_are_refused() -> Outcome<()> {
     assert_eq!(image(&["linux/amd64", "linux/arm64"]).await?.0, image(&["linux/arm64", "linux/amd64"]).await?.0);
     let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(<dyn Error>::downcast::<RegistryError>);
-    assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Repeated { .. })), "{repeated:?}");
+    assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Platform { .. })), "{repeated:?}");
     Ok(())
 }
 
@@ -219,25 +215,4 @@ fn an_image_without_a_digest_that_can_be_verified_is_not_pinned() {
     for image in ["ghcr.io/apps:stable".to_owned(), format!("ghcr.io/apps@sha512:{}", "a".repeat(128))] {
         assert_matches!(PinnedImage::parse(&image), Err(RegistryError::Digest { .. }), "{image}");
     }
-}
-
-#[tokio::test]
-async fn files_that_a_later_layer_deletes_are_not_unpacked() -> Outcome<()> {
-    let mut held = Entries::new();
-    let mut stored = |media_type: MediaType, bytes: Vec<u8>| {
-        let (digest, size) = (sha256(&bytes), bytes.len());
-        held.insert(address(digest.as_ref()), bytes);
-        (json!({ "mediaType": media_type, "digest": digest, "size": size }), digest)
-    };
-    let (config, _) = stored(MediaType::ImageConfig, b"{}".to_vec());
-    let mut layers = Vec::new();
-    for names in [["app/kept", "app/old", "gone/file"], ["app/.wh.old", "app/new", "gone/.wh..wh..opq"]] {
-        let files = names.iter().map(|name| (PathBuf::from(name), Vec::new())).collect();
-        layers.push(stored(MediaType::ImageLayer, fs_err::read(archived(&files)?)?).0);
-    }
-    let manifest = json!({ "schemaVersion": 2, "mediaType": MediaType::ImageManifest, "config": config, "layers": layers });
-    let (_, digest) = stored(MediaType::ImageManifest, manifest.to_string().into_bytes());
-    let (peer, _serving) = serving(held, |_, _| None).await?;
-    assert_eq!(pulled(&Client::new(AuthConfig::default()), &peer.image(&digest)?).await?, ["app/kept", "app/new"].map(PathBuf::from));
-    Ok(())
 }

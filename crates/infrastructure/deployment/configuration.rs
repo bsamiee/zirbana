@@ -15,7 +15,7 @@ use zirbana_postgres::schema::read;
 
 use crate::development::checkouts::register;
 use crate::development::fixtures::describe;
-use crate::host::{Host, processors};
+use crate::host::Host;
 use crate::ownership::checkout;
 use crate::{DeploymentError, FailureClass};
 
@@ -25,14 +25,9 @@ pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: No
     SourceTree { root, toolchain: Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }, bound: Some(bound) }
 }
 
-pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host) -> Result<Vec<PathBuf>, DeploymentError> { write_bounded(backend, apps, host, processors()).await }
-
-pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
+pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
-    let located = tree.locate(apps).await?.into_iter().map(|(app, file)| match file {
-        Ok(file) => Ok((app, file)),
-        Err(error) => Err(DeploymentError::from((app.id.name().clone(), error))),
-    });
+    let located = tree.locate(apps).await?.into_iter().map(|(app, file)| file.map(|file| (app, file)).map_err(|error| DeploymentError::from((app.id.name().clone(), error))));
     let generated = render(host, &host.root, collected(located)?, bound).await?;
     let files = tree.write(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {
@@ -49,7 +44,8 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
         })
     });
     let read = join_all(databases.map(async |(app, key, database, directory)| {
-        let statements = statements(app, key, &directory).await?;
+        let refused = |reason: String| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse(format!("cannot be read from {}. {reason}", directory.display()));
+        let statements = statements(read(&directory).await?).map_err(refused)?;
         let subject = Request::Postgres(database.clone()).address(&app.id, key);
         Ok::<_, DeploymentError>(((app.id.name(), key, directory), (subject, app.fixture(database), statements)))
     }));
@@ -63,8 +59,7 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
     collected(located.into_iter().map(|(app, file)| {
         let statements = queries.get(app.id.name()).map_or(&[][..], Vec::as_slice);
         let text = file.target.render_with_queries(app, statements);
-        let text =
-            text.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
+        let text = text.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
         Ok((app, file.path, text))
     }))
 }
@@ -74,23 +69,12 @@ fn collected<T>(outcomes: impl IntoIterator<Item = Result<T, DeploymentError>>) 
     DeploymentError::all(failed).map(|()| values)
 }
 
-async fn statements(app: &App, resource: &Key, directory: &Path) -> Result<BTreeMap<String, String>, DeploymentError> {
-    let files = read(directory).await?;
-    let invalid =
-        |reason: String| DeploymentError::from(Site::from(&app.id).keys(&["resources", resource.as_ref(), "queries"]).refuse(format!("cannot be read from {}. {reason}", directory.display())));
-    if files.is_empty() {
-        return Err(invalid("Expected a SQL file for each named query".to_owned()));
-    }
-    files
-        .into_iter()
-        .map(|(path, bytes)| {
-            let name = path
-                .to_str()
-                .and_then(|file| file.strip_suffix(".sql"))
-                .and_then(|stem| stem.parse::<Key>().ok())
-                .ok_or_else(|| invalid(format!("Name {} with an app key followed by .sql", path.display())))?;
-            let text = String::from_utf8(bytes).map_err(|error| invalid(format!("Cannot decode {} as UTF-8. {error}", path.display())))?;
-            Ok((name.to_string(), text))
-        })
-        .collect()
+fn statements(files: BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeMap<String, String>, String> {
+    (!files.is_empty()).ok_or_else(|| "Expected a SQL file for each named query".to_owned())?;
+    let named = files.into_iter().map(|(path, bytes)| {
+        let name = path.to_str().and_then(|file| file.strip_suffix(".sql")?.parse::<Key>().ok()).ok_or_else(|| format!("Name {} with an app key followed by .sql", path.display()))?;
+        let text = String::from_utf8(bytes).map_err(|error| format!("Cannot decode {} as UTF-8. {error}", path.display()))?;
+        Ok((name.to_string(), text))
+    });
+    named.collect()
 }
