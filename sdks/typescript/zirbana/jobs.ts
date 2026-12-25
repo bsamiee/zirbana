@@ -4,6 +4,7 @@ import { format, inspect } from 'node:util';
 import type { Duration } from '#definition';
 import { Engine } from '#engine';
 import { exchange } from '#exchange';
+import { protocol } from '#protocol';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -175,7 +176,7 @@ const exact = (_key: string, value: unknown): unknown => {
 };
 
 const recordable = (value: unknown): unknown =>
-    JSON.parse(JSON.stringify(value, exact) ?? 'null', (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held));
+    (JSON.parse(JSON.stringify([value], exact), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as unknown[])[0];
 
 const explained = (error: unknown): string => {
     const causes = new Set([error]);
@@ -296,8 +297,8 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
 
     const handled = async (): Promise<Outcome | 'completed'> => {
         try {
-            const answer: unknown = await handler(job, over);
-            return isOutcome(answer) ? answer : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
+            const returned: unknown = await handler(job, over);
+            return isOutcome(returned) ? returned : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
         } finally {
             await Promise.allSettled([turns()]);
         }
@@ -346,7 +347,7 @@ const run = async (
 ): Promise<void> => {
     if (stop?.aborted === true) return;
     const { child, closed, messages, send: write } = exchange(engine, 'work');
-    write({ source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
+    write({ protocol, source: { url, pool_url: poolUrl, name, group }, slots, worker: { ...worker, grace_period: grace } });
 
     using _stopping = onStop(stop, () => { write('shutdown'); });
 

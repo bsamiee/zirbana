@@ -3,6 +3,7 @@ use aws_sdk_cloudwatch::types::{Dimension, Statistic};
 use aws_sdk_ec2::types::{CapacityReservationInstancePlatform, CapacityReservationState, CapacityReservationTenancy, CapacityReservationType, Filter, InstanceMatchCriteria};
 use aws_sdk_servicequotas::types::ServiceQuota;
 use aws_smithy_types::DateTime;
+use aws_smithy_types_convert::date_time::DateTimeExt;
 use jiff::{SignedDuration, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
 use zirbana_accounts::aws::{Account, read_error};
@@ -72,8 +73,8 @@ async fn used(account: &Account, quota: &ServiceQuota, at: Timestamp) -> Result<
     let dimensions = metric.metric_dimensions().into_iter().flatten().map(|(name, value)| Dimension::builder().name(name).value(value).build()).collect();
     let request = aws_sdk_cloudwatch::Client::new(account.config()).get_metric_statistics().set_namespace(metric.metric_namespace.clone()).set_metric_name(metric.metric_name.clone());
     let request = request.set_dimensions(Some(dimensions)).statistics(statistic).period(300);
-    let request = request.start_time(DateTime::from_secs((at - SignedDuration::from_hours(1)).as_second())).end_time(DateTime::from_secs(at.as_second()));
+    let request = request.start_time(DateTime::from_jiff(at - SignedDuration::from_hours(1))).end_time(DateTime::from_jiff(at));
     let answer = request.send().await.map_err(read_error("read EC2 quota usage"))?;
-    let latest = answer.datapoints().iter().max_by_key(|point| point.timestamp().map(DateTime::secs));
-    Ok(latest.and_then(|point| Some((point.maximum().or(point.sum()).or(point.average())?.ceil().to_u64()?, point.timestamp().and_then(|sampled| Timestamp::from_second(sampled.secs()).ok())))))
+    let latest = answer.datapoints().iter().max_by_key(|point| point.timestamp());
+    Ok(latest.and_then(|point| Some((point.maximum().or(point.sum()).or(point.average())?.ceil().to_u64()?, point.timestamp().and_then(|sampled| sampled.to_jiff().ok())))))
 }

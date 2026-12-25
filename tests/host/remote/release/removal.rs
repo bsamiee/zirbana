@@ -239,12 +239,20 @@ async fn protection_added_later_outlasts_a_backup() -> Result<(), Box<dyn Error>
         trial.converge().await?;
         succeeded(trial.run(&["backup", "create", trial.environment.as_ref()]).await?)?;
         let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;
-        trial.define(&[neighbor], &[], &[])?;
+        assert!(plan.contains("nothing to change"), "{plan}");
         trial.converge().await?;
-        let destroyed = trial.destroy(&["app:shop/database:db".to_owned()]).await?;
-        let (is_held, volumes) = (trial.holds("app:shop/database:db").await?, trial.volumes().await?);
-        let report = format!("{}{}", String::from_utf8_lossy(&destroyed.stdout), String::from_utf8_lossy(&destroyed.stderr));
-        assert!(plan.contains("nothing to change") && is_held && volumes.len() == 1, "{plan}\n{volumes:?}\n{report}");
+        let released: Value = guarded.to_string().replace(r#""protect":true"#, r#""protect":false"#).parse()?;
+        for (declared, is_kept) in [(None, true), (Some(guarded), true), (Some(released), false)] {
+            if let Some(shop) = declared {
+                trial.define(&[neighbor.clone(), shop], &[], &[])?;
+                trial.converge().await?;
+            }
+            trial.define(core::slice::from_ref(&neighbor), &[], &[])?;
+            trial.converge().await?;
+            let destroyed = trial.destroy(&["app:shop/database:db".to_owned()]).await?;
+            let held = (trial.holds("app:shop/database:db").await?, trial.volumes().await?.len());
+            assert_eq!(held, (is_kept, usize::from(is_kept)), "{}{}", String::from_utf8_lossy(&destroyed.stdout), String::from_utf8_lossy(&destroyed.stderr));
+        }
         Ok(())
     }))
     .await

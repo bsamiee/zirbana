@@ -14,6 +14,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value};
 use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
 
 use crate::statistics::ServerSample;
 
@@ -131,4 +132,4 @@ fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
     }
 }
 
-pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(hmac_sha256::Hash::hash(password.expose_secret().as_bytes())) }
+pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(Sha256::digest(password.expose_secret().as_bytes())) }

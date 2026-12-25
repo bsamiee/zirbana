@@ -38,6 +38,7 @@ impl program::Failure for CliError {
             Self::Worker(ServeError::Connection { source }) => source.into(),
             Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
             Self::Transport(_) => FailureClass::Unavailable,
+            Self::Worker(ServeError::Protocol { .. }) => FailureClass::Refused,
             Self::Worker(ServeError::Worker(failure)) => failure.into(),
             Self::Deployment(error) => error.class(),
         };
