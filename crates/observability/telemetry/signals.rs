@@ -129,8 +129,8 @@ pub struct ServiceIdentity {
 impl ServiceIdentity {
     #[must_use]
     pub fn new(namespace: &str, environment: &str, name: &str) -> Self {
-        let [namespace, environment, name] = [namespace, environment, name].map(|part| Some(part.to_owned()));
-        Self { namespace, environment, name, ..Self::default() }
+        let [namespace, name, environment] = [namespace, name, environment].map(|part| Some(part.to_owned()));
+        Self { namespace, name, environment, ..Self::default() }
     }
 
     pub fn attributes(&self) -> impl Iterator<Item = opentelemetry::KeyValue> {
