@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::error::Report;
 use std::io;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::quantities::Duration;
 use zirbana_deployment::requests::{self, Answers, Command, Effect, Operation, Reply, Request, Streams, Visitor};
-use zirbana_deployment::{Cancel, DeploymentError, FailureClass, Recovery};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
@@ -155,12 +156,8 @@ impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
         let next = error.recovery().map(|(recovery, environment)| {
-            let subject = match recovery {
-                Recovery::Unlock { address } => address.map(|address| ("addresses", json!([address]))),
-                Recovery::SettleRequest { request } => request.map(|request| ("request", json!(request))),
-                Recovery::Replan | Recovery::ResumeRetirement | Recovery::VerifyBackup | Recovery::InspectState | Recovery::RepairState => None,
-            };
-            let arguments = environment.map(|name| ("environment", json!(name))).into_iter().chain(subject).chain(directory.map(|directory| ("directory", json!(directory))));
+            let environment = environment.into_iter().flat_map(|name| iter::once(("environment", json!(name))).chain(error.contested().map(|address| ("addresses", json!([address])))));
+            let arguments = environment.chain(directory.map(|directory| ("directory", json!(directory))));
             Next { name: tool_name(recovery.request()), arguments: arguments.map(|(name, value)| (name.to_owned(), value)).collect() }
         });
         Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }

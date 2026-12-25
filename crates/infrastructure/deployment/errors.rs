@@ -9,7 +9,6 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use uuid::Uuid;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -183,14 +182,14 @@ pub enum DeploymentError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery<'error> {
-    Unlock { address: Option<&'error str> },
+pub enum Recovery {
+    Unlock,
     Replan,
     ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
-    SettleRequest { request: Option<Uuid> },
+    SettleRequest,
 }
 
 impl DeploymentError {
@@ -204,19 +203,21 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn recovery(&self) -> Option<(Recovery<'_>, Option<&str>)> {
+    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()).filter(|address| !address.is_empty()) } else { None }) }
+
+    #[must_use]
+    pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
         match self {
             Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
                 source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
             Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
             Self::Failed(failures) => failures.iter().find_map(Self::recovery),
             Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
-            Self::Store(StateFailure::Held { environment, address, .. }) =>
-                Some((Recovery::Unlock { address: Some(address.as_str()).filter(|address| !address.is_empty()) }, Some(environment.as_str()))),
+            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => Some((Recovery::SettleRequest { request: *request }, None)),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
                 RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),

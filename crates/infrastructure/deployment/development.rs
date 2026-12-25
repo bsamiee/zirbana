@@ -2,10 +2,11 @@ use core::fmt;
 use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
@@ -28,6 +29,7 @@ use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
+use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 
 use self::graph::{Reading, here};
@@ -300,6 +302,7 @@ impl<'run> LocalEnvironment<'run> {
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let (Self { host, resources, lifetime, bound, .. }, owner) = (self, self.owner()?);
         let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| &container.image), host, *bound).await?;
+        let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
@@ -313,7 +316,7 @@ impl<'run> LocalEnvironment<'run> {
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            resolved.as_ref().cloned().map_err(|error| DeploymentError::Reported(Report::new(error).to_string()))
+            resolved.clone().map_err(|error| RegistryError::from(error).into())
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
