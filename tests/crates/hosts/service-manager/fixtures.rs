@@ -15,12 +15,7 @@ pub(super) const PREFIX: &str = "example.";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) const fn home(manager: Manager) -> &'static str {
-    match manager {
-        Manager::Launchd => "/Users/dev",
-        Manager::Systemd => "/home/dev",
-    }
-}
+pub(super) const fn home(manager: Manager) -> &'static str { if matches!(manager, Manager::Launchd) { "/Users/dev" } else { "/home/dev" } }
 
 pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
     let folders = |root: PathBuf| Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root };
@@ -29,10 +24,7 @@ pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
 
 pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {
     let (program, arguments) = command.split_first().map_or((String::new(), Vec::new()), |(program, arguments)| ((*program).to_owned(), arguments.iter().map(|word| (*word).to_owned()).collect()));
-    let start = match scope {
-        Scope::User => Start::Login,
-        Scope::System => Start::Boot,
-    };
+    let start = if scope == Scope::User { Start::Login } else { Start::Boot };
     Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, start, restart: Restart::OnFailure, .. }
 }
 

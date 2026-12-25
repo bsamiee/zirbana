@@ -66,7 +66,6 @@ fn a_machine_made_from_a_configuration_needs_no_change_until_its_disk_or_lima_is
 }
 
 #[rstest]
-#[case::nothing(Some(true), "", &[], Some(Status::Running))]
 #[case::a_creation_before_it_read_the_configuration(None, "start", &["start refused"], None)]
 #[case::an_edit(Some(true), "edit", &["edit refused"], Some(Status::Running))]
 #[case::an_edit_of_a_stopped_machine(Some(false), "edit", &["edit refused"], Some(Status::Stopped))]

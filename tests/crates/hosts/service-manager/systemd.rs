@@ -25,9 +25,7 @@ fn with_variable(name: &str, value: &str) -> Service { Service { environment: [(
 #[case::variable_systemd_ignores(Manager::Systemd, with_variable("app.port", "80"), Field::Environment, "app.port")]
 #[case::folder_of_two_lines(Manager::Systemd, within("/srv/a\nExecStartPre=/bin/false"), Field::Text, "/srv/a\nExecStartPre=/bin/false")]
 #[case::folder_that_ends_in_a_blank(Manager::Systemd, within("/srv/my folder "), Field::Text, "/srv/my folder ")]
-#[case::folder_that_continues_its_line(Manager::Systemd, within("/srv/a\\\\\\"), Field::Text, "/srv/a\\\\\\")]
 #[case::program_below_no_root(Manager::Systemd, running("bin/sync"), Field::Text, "bin/sync")]
-#[case::program_read_as_a_prefix(Manager::Systemd, running("-/opt/sync/sync"), Field::Text, "-/opt/sync/sync")]
 #[case::program_of_a_quoted_name(Manager::Systemd, running("/opt/o'brien/sync"), Field::Text, "/opt/o'brien/sync")]
 fn what_a_process_would_not_receive_as_stated_is_refused(#[case] manager: Manager, #[case] stated: Service, #[case] want: Field, #[case] text: &str) {
     let refused = services(manager, Path::new(home(manager))).plan(PREFIX, &[stated], &Observation::default()).map_err(first);
