@@ -10443,6 +10443,7 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-registry",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]

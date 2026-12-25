@@ -24,6 +24,7 @@ use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_state::records::Fingerprint;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::AppHost;
 use super::configuration::Configuration;
@@ -55,7 +56,7 @@ pub(crate) struct Attempt {
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) name: Option<String>,
     pub(crate) container: Option<String>,
-    pub(crate) exit: Option<i64>,
+    pub(crate) exit: Option<u32>,
     pub(crate) ran: Option<String>,
 }
 
@@ -286,8 +287,8 @@ async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, exit: Exit
     }
     let cause = exit.cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
-    let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container: attempt.name.as_deref().unwrap_or(id).to_owned(), command: address.to_string(), status: exit.status, stderr }.into())
+    let diagnostic = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
+    Err(DockerError::exited(attempt.name.as_deref().unwrap_or(id))(CommandError { command: address.to_string(), status: ExitStatus::Exited(exit.status), diagnostic }).into())
 }
 
 fn lost(address: &Address) -> DeploymentError { refused(address, "was started, and its container is gone. Its effects are unknown") }
