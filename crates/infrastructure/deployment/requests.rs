@@ -2,7 +2,6 @@ use core::fmt::Display;
 use core::str::FromStr;
 
 use async_trait::async_trait;
-use futures::future::LocalBoxFuture;
 use jiff::Timestamp;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
@@ -16,10 +15,11 @@ use zirbana_terminal::process::ExitStatus;
 use self::access::{Connect, Exec, Logs};
 use self::backups::{BackupCreate, BackupList, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
-use self::development::{Config, Generate, Up};
+use self::development::{Config, Generate, Prune, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
 use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
+use crate::disclosure::Printable;
 use crate::host::{Host, Run};
 use crate::{Cancel, Definition, DeploymentError, Recovery};
 
@@ -41,10 +41,11 @@ pub trait Operation: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const EFFECT: Effect;
 }
 
+#[async_trait(?Send)]
 pub trait Request: Operation {
     const ANSWERS: Answers = Answers::Once;
 
-    fn answer<'run>(self, run: &'run Run, host: &'run Host, reply: &'run mut dyn Reply) -> LocalBoxFuture<'run, Result<(), DeploymentError>>;
+    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
 }
 
 #[async_trait(?Send)]
@@ -90,9 +91,9 @@ pub trait Visitor {
     fn command<C: Command>(&mut self);
 }
 
-pub trait Answer: erased_serde::Serialize + Display {}
+pub trait Answer: erased_serde::Serialize + Display + Printable {}
 
-impl<T: Serialize + Display> Answer for T {}
+impl<T: Serialize + Display + Printable> Answer for T {}
 
 erased_serde::serialize_trait_object!(Answer);
 
@@ -152,17 +153,16 @@ macro_rules! operations {
     ) => {
         operations!(@stated $($command $runs $words, $does;)+ $($name $effect $arguments, $about;)+);
 
-        $(impl Request for $arguments {
+        $(#[async_trait(?Send)]
+        impl Request for $arguments {
             $(const ANSWERS: Answers = $answers;)?
 
-            fn answer<'run>(self, run: &'run Run, host: &'run Host, reply: &'run mut dyn Reply) -> LocalBoxFuture<'run, Result<(), DeploymentError>> {
-                Box::pin($answer(self, run, host, reply))
-            }
+            async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> { $answer(self, run, host, reply).await }
         })+
 
         pub fn each(visitor: &mut impl Visitor) {
-            $(visitor.command::<$words>();)+
             $(visitor.request::<$arguments>();)+
+            $(visitor.command::<$words>();)+
         }
     };
     (@stated $($name:literal $effect:ident $arguments:ty, $about:literal;)+) => {
@@ -181,13 +181,14 @@ operations! {
         "logs" Read Logs, "Read the standard output and errors of every container of an app, process or service";
     }
     requests {
-        "up" Change Up => development::up, "Run apps and their services locally until interrupted", Answers::Held;
+        "up" Change Up => development::up, "Run the apps and their services locally", Answers::Held;
         "config" Read Config => development::config, "Print the evaluated definition as JSON", Answers::Stated(Document::schema);
         "generate" Change Generate => development::generate, "Write each app's typed interface and list the files";
-        "plan" Read Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
+        "prune" Replace Prune => development::prune, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left";
+        "plan" Change Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
         "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
-        "rollback" Read Rollback => releases::rollback, "Plan or restore an earlier release of the apps";
-        "destroy" Read Destroy => releases::destroy, "Plan or remove the resources an environment no longer declares";
+        "rollback" Change Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";
+        "destroy" Change Destroy => releases::destroy, "Plan the removal of what an environment holds, or remove it";
         "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, "Read the supervisor's state of an installed daemon";
         "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, "Ask the supervisor to restart an installed daemon";
         "state inspect" Read Inspect => state::inspect, "Read stored release identities, claims, assignments and operation receipts";
@@ -198,14 +199,14 @@ operations! {
         "state unlock" Replace Unlock => state::unlock, "Release the claim on an environment's state after the previous holder has stopped";
         "state move" Replace Move => state::transfer, "Move the state of every environment from the declared store to another one and close the old store";
         "state share" Replace Share => state::share, "Seal the state of every environment, and the plans saved after it, to the readers in a file";
-        "backup create" Create BackupCreate => backups::create, "Capture PostgreSQL databases and publish them to the declared backup bucket";
+        "backup create" Run BackupCreate => backups::create, "Capture PostgreSQL databases, publish them to the declared backup bucket and delete the archives its schedule no longer keeps";
         "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
         "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
         "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", Answers::Each;
-        "metrics" Change Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
+        "metrics" Create Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
         "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";
         "telemetry query" ReadLocal Query => telemetry::query, "Read retained OpenTelemetry evidence or project a service or error report";
-        "telemetry probe" Change Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
+        "telemetry probe" Create Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
         "telemetry slo" Change Objective => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
         "telemetry releases" Change ReleaseImport => telemetry::import, "Import recorded release operations from a named environment into observation history";
         "telemetry retention" Replace Retention => telemetry::retain, "Show or change how long the observation history keeps each signal and probe checks";

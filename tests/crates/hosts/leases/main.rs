@@ -5,4 +5,3 @@
 mod endpoint;
 mod exclusive;
 mod shared;
-mod wire;
