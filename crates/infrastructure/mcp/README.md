@@ -38,7 +38,7 @@ Each tool carries a hint, by which a client can decide whether to ask you:
 
 | [INDEX] | [HINT]      | [TOOLS]                                                                                                                                             |
 | :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Read-only   | `config`, `logs`, `cost`, and those that list, inspect or query, such as `backup-list`                                                              |
+|  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`                                             |
 |  [02]   | Destructive | `apply`, `delivery`, `backup-create`, `connect`, `exec`, `daemon-restart`, `prune`, `telemetry-retention`, and `state-unlock`, `-move` and `-share` |
 |  [03]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `up`, `down`, `generate` and `state-repair`                                                      |
 

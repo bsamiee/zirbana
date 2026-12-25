@@ -121,11 +121,11 @@ fn a_tool_that_only_plans_cannot_be_told_to_apply(#[case] tool: &str) -> io::Res
 fn a_plan_is_saved_over_nothing_but_a_plan(#[case] tool: &str) -> io::Result<()> {
     let project = Project::declaring(PRODUCTION)?;
     let definition = fs_err::read(project.path("backend.ts"))?;
-    fs_err::write(project.path("empty.json"), "")?;
+    [("empty.json", ""), ("settings.json", "{}")].into_iter().try_for_each(|(name, text)| fs_err::write(project.path(name), text))?;
     let mut client = Client::start(&project)?;
     let mut saved = |out: &str| client.call(tool, &json!({ "environment": "production", "out": out })).map(|answer| failure(&answer).map(|(class, _)| class.to_owned()));
-    let outcomes = ["backend.ts", "empty.json", "new.json", "new.json"].into_iter().map(&mut saved).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!((outcomes, fs_err::read(project.path("backend.ts"))?), (vec![Some("refused".to_owned()), None, None, None], definition));
+    let outcomes = ["backend.ts", "settings.json", "empty.json", "new.json", "new.json"].into_iter().map(&mut saved).collect::<io::Result<Vec<_>>>()?;
+    assert_eq!((outcomes, fs_err::read(project.path("backend.ts"))?), (vec![Some("refused".to_owned()), Some("refused".to_owned()), None, None, None], definition));
     Ok(())
 }
 
