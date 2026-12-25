@@ -188,6 +188,18 @@ snapshots:
     ])
 }
 
+fn locked(manager: &str, lockfile: &str, text: &str) -> BTreeMap<String, Vec<u8>> {
+    let files = snapshot([
+        (lockfile, text),
+        ("apps/portfolio/package.json", r#"{ "name": "portfolio", "version": "1.0.0" }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens", "version": "1.0.0" }"#),
+        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "version": "1.0.0" }"#),
+        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "version": "1.0.0" }"#),
+        ("vendor/foo/package.json", r#"{ "name": "foo", "version": "1.0.0" }"#),
+    ]);
+    stated(files, &[("package.json", &format!(r#"{{ "name": "studio", "private": true, "packageManager": "{manager}" }}"#))])
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -252,6 +264,36 @@ importers:
         set(&["package.json", "packages/tokens/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "schema.tgz"]),
         set(&["apps/portfolio/package.json", "packages/tokens", "packages/ui/package.json", "packages/unrelated/package.json"]),
         set(&["apps/portfolio", "packages/ui"]),
+    ],
+)]
+#[case::npm_links_folders_and_reads_archives_and_patches(
+    node("./apps/portfolio"),
+    locked("npm@12.2.3", "package-lock.json", include_str!("fixtures/node/package-lock.json")),
+    "",
+    [
+        set(&["package.json", "package-lock.json", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui", "vendor/foo"]),
+    ],
+)]
+#[case::yarn_binds_portals_and_archives_to_the_project_that_states_them(
+    node("./apps/portfolio"),
+    locked("yarn@4.19.0", "yarn.lock", include_str!("fixtures/node/yarn.lock")),
+    "",
+    [
+        set(&["package.json", "yarn.lock", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui", "vendor/foo"]),
+    ],
+)]
+#[case::bun_copies_folders_and_reads_archives_and_patches(
+    node("./apps/portfolio"),
+    locked("bun@1.5.0", "bun.lock", include_str!("fixtures/node/bun.lock")),
+    "",
+    [
+        set(&["package.json", "bun.lock", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz", "vendor/foo/package.json"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui"]),
     ],
 )]
 fn a_node_app_is_built_from_its_root_files_every_manifest_and_the_source_it_reaches(

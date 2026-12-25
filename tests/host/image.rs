@@ -6,7 +6,6 @@ use std::path::Path;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};

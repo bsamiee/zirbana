@@ -29,6 +29,30 @@ use crate::support::{own_project, unique};
     &["dist/server.js"],
     "ui 37\n"
 )]
+#[case::npm(
+    "npm",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["dist/server.js"],
+    "ui 37\n"
+)]
+#[case::yarn(
+    "yarn",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["dist/server.js"],
+    "ui 37\n"
+)]
+#[case::bun(
+    "bun",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["bun", "dist/server.js"],
+    "ui 37\n"
+)]
 #[case::node_outside_a_workspace("lone", Ecosystem::Node { folder: "./".into() }, &[""], ("zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "lone 37 on 24\n")]
 #[case::python(
     "python",
