@@ -34,7 +34,7 @@ serde_json.workspace = true
 strum.workspace = true
 syn.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync"] }
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true

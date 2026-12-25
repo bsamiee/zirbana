@@ -10,6 +10,7 @@ use std::process::Command;
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
+use tokio::io::empty;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
@@ -95,7 +96,7 @@ impl Workspace<'_> {
             ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let CommandOutput { status, stdout, stderr } = process.output(&[]).await.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(empty()).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
         (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
         read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))
