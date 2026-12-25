@@ -1,13 +1,15 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeSet, nebts};
-use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert, prop_assert_eq};
+use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::{select, subsequence};
 use zirbana::app::App;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
-use zirbana::reference::Address;
+use zirbana::names::Name;
+use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role as QueueRole;
 use zirbana_placement::PlanError;
@@ -16,7 +18,7 @@ use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::{Change, Role};
-use zirbana_placement::services::{Instance, ServicePlacement};
+use zirbana_placement::services::Instance;
 use zirbana_placement_tests::{Backend, backends, changed, deployed, observed, solved};
 
 use crate::Failure;
@@ -33,6 +35,7 @@ struct Release {
 
 struct Outcome {
     running: BTreeSet<Address>,
+    existing: BTreeSet<Address>,
     changing: BTreeSet<Address>,
     evidence: Evidence,
     after: Placement,
@@ -45,18 +48,16 @@ impl Release {
         let before = earlier.map(|chosen| reachable(changed(document, environment, Change { chosen: Some(chosen), .. }, observed(environment)))).transpose()?;
         let running = before.iter().flat_map(|before| &before.processes).map(|run| Address::from(&run.process.app)).collect::<BTreeSet<_>>();
         let mut evidence = before.map_or_else(|| observed(environment), |before| deployed(&before, observed(environment)));
+        let existing = evidence.present.iter().chain(evidence.running.keys()).cloned().collect();
         let is_implied = |address: &Address| self.apps(&running).any(|app| Address::from(&app.id).contains(address) || holds(app).any(|held| held == *address));
         evidence.present.retain(|address| self.lists_resources || !is_implied(address));
         let after = reachable(changed(document, environment, Change { chosen: Some(nebts![self.chosen.clone()]), .. }, evidence.clone()))?;
         let mut changing = BTreeSet::from([self.chosen.clone()]);
-        loop {
-            let absent = self.apps(&changing).flat_map(calls).filter(|called| !running.contains(called) && !changing.contains(called)).collect::<Vec<_>>();
-            if absent.is_empty() {
-                break;
-            }
-            changing.extend(absent);
+        let absent = |joined: &BTreeSet<Address>| self.apps(joined).flat_map(calls).find(|called| !running.contains(called) && !joined.contains(called));
+        while let Some(called) = absent(&changing) {
+            changing.insert(called);
         }
-        Ok(Outcome { running, changing, evidence, after })
+        Ok(Outcome { running, existing, changing, evidence, after })
     }
 
     fn removed(&self) -> Result<(Placement, Result<Placement, PlanError>), Failure> {
@@ -66,13 +67,11 @@ impl Release {
         Ok((before, changed(document, environment, Change { chosen: Some(nebts![self.chosen.clone()]), removed: true }, evidence)))
     }
 
-    fn apps<'release>(&'release self, named: &'release BTreeSet<Address>) -> impl Iterator<Item = &'release App> { self.backend.document.apps.iter().filter(|app| named.contains(&Address::from(&app.id))) }
+    fn apps(&self, named: &BTreeSet<Address>) -> impl Iterator<Item = &App> { self.backend.document.apps.iter().filter(|app| named.contains(&Address::from(&app.id))) }
 }
 
 impl Outcome {
     fn is_included(&self, address: &Address) -> bool { self.after.selection.role(address) == Some(Role::Included) }
-
-    fn neighbors<'outcome>(&'outcome self, release: &'outcome Release) -> impl Iterator<Item = &'outcome App> { release.apps(&self.running).filter(|app| !self.changing.contains(&Address::from(&app.id))) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -85,6 +84,17 @@ fn releases() -> impl Strategy<Value = Release> {
     })
 }
 
+fn departures() -> impl Strategy<Value = Release> {
+    releases().prop_map(|mut release| {
+        if let Some((last, others)) = release.backend.document.apps.split_last_mut() {
+            let receives = last.resources.values().any(|request| matches!(request, Request::Receive(_)));
+            others.iter_mut().for_each(|app| app.resources.retain(|_, request| !receives || request.queue_role() != Some(QueueRole::Sender)));
+            release.chosen = Address::from(&last.id);
+        }
+        release
+    })
+}
+
 fn reachable(placement: Result<Placement, PlanError>) -> Result<Placement, TestCaseError> {
     let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
     match placement {
@@ -93,95 +103,107 @@ fn reachable(placement: Result<Placement, PlanError>) -> Result<Placement, TestC
     }
 }
 
-fn calls(app: &App) -> impl Iterator<Item = Address> { app.resources.values().filter_map(|request| if let Request::Process(called) = request { Some(Address::from(&called.app)) } else { None }) }
+fn requests(app: &App) -> impl Iterator<Item = (Address, &Request)> { app.resources.iter().map(move |(key, request)| (request.address(&app.id, key), request)) }
+
+fn calls(app: &App) -> impl Iterator<Item = Address> { requests(app).filter(|(_, request)| matches!(request, Request::Process(_))).filter_map(|(process, _)| process.parent()) }
 
 fn holds(app: &App) -> impl Iterator<Item = Address> {
-    let held = app.resources.iter().filter(|(_, request)| !matches!(request, Request::Process(_)) && request.queue_role() != Some(QueueRole::Sender));
-    held.map(|(key, request)| request.address(&app.id, key))
+    requests(app).filter(|(_, request)| !matches!(request, Request::Process(_)) && request.queue_role() != Some(QueueRole::Sender)).map(|(address, _)| address)
 }
 
-fn reads(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> {
-    let bindings = Bindings::new(&placement.resources.instances);
-    let reached = app.resources.iter().map(|(key, request)| match bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? {
-        Binding::Process(called) => Ok(vec![called.into()]),
-        Binding::Service(service) => {
-            let address = request.address(&app.id, key);
-            let (home, stored) = bindings.work_database(&address).unwrap_or((service.instance, service.share));
-            Ok(vec![address, service.share.owner.clone(), service.instance.address(), stored.owner.clone(), home.address()])
-        }
+fn services(app: &App, placement: &Placement) -> Result<Vec<(Vec<Address>, Option<Address>)>, Failure> {
+    let instances = &placement.resources.instances;
+    let (bindings, relay) = (Bindings::new(instances), "daemon:outbox-relay".parse::<Address>()?);
+    let proxy = |machine| {
+        let beside = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy && instance.placed.machine() == Some(machine));
+        beside.map(Instance::address).ok_or(Failure::Missing("storage proxy"))
+    };
+    let services = app.resources.iter().map(|(key, request)| {
+        let address = request.address(&app.id, key);
+        let Binding::Service(service) = bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? else { return Ok((vec![address], None)) };
+        let home = bindings.work_database(&address);
+        let helper = match service.instance.category {
+            ServiceKind::ObjectStorage => service.instance.placed.machine().map(proxy).transpose()?,
+            _ => home.map(|_| relay.clone()),
+        };
+        let stores = iter::once((service.instance, service.share)).chain(home).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]);
+        Ok((stores.chain([address]).collect(), helper))
     });
-    Ok(reached.collect::<Result<Vec<_>, Failure>>()?.into_iter().flatten().collect())
+    services.collect()
 }
 
-fn helpers(app: &App, placement: &Placement) -> Result<BTreeSet<ServiceKind>, Failure> {
-    let bindings = Bindings::new(&placement.resources.instances);
-    let served = app.resources.keys().map(|key| bindings.get(app, key)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten();
-    let served = served.filter_map(|binding| if let Binding::Service(service) = binding { Some(service) } else { None }).filter(|service| service.instance.placed.engine().is_some());
-    let served = served.filter(|service| service.instance.category == ServiceKind::ObjectStorage || service.share.kind.messages().next().is_some());
-    Ok(served.map(|service| service.instance.category).collect())
+fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> {
+    let services = services(app, placement)?.into_iter();
+    Ok(services.flat_map(|(served, helper)| served.into_iter().chain(helper)).collect())
 }
 
-fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<String, usize>> {
-    grouped(placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.to_string(), allocation.copies)])))
+fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
+    grouped(placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.name().clone(), allocation.copies)])))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_change_deploys_the_chosen_app_and_whole_the_absent_apps_it_calls(#[strategy = releases()] release: Release) {
+fn a_change_deploys_every_process_of_the_chosen_app_and_of_each_absent_app_it_calls(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
-    let runs = outcome.after.processes.iter().map(|run| Address::from(&run.process)).chain(release.backend.document.apps.iter().map(|app| Address::from(&app.id)));
-    let (included, others): (Vec<_>, Vec<_>) = runs.partition(|address| outcome.changing.iter().any(|app| app.contains(address)));
-    prop_assert!(outcome.changing.iter().all(|app| included.iter().any(|run| run != app && app.contains(run))), "{:?} run", outcome.changing);
-    prop_assert!(included.iter().all(|address| outcome.is_included(address)), "{:?} in\n{}", included, outcome.after.selection);
-    prop_assert!(!others.iter().any(|address| outcome.is_included(address)), "{:?} outside\n{}", others, outcome.after.selection);
+    let processes = release.apps(&outcome.changing).flat_map(|app| app.processes().map(move |(name, _)| ProcessReference { app: app.id.clone(), process: name.clone() }));
+    let processes = processes.map(|process| Address::from(&process)).collect::<BTreeSet<_>>();
+    let selected = outcome.after.selection.0.keys().filter(|address| matches!(address.kind(), Kind::App | Kind::Process) && outcome.is_included(address));
+    prop_assert_eq!(selected.cloned().collect::<BTreeSet<_>>(), &outcome.changing | &processes, "for {}\n{}", release.chosen, outcome.after.selection);
+    let placed = hosts(&outcome.after);
+    prop_assert_eq!(processes.iter().filter(|process| !placed.contains_key(*process)).collect::<Vec<_>>(), Vec::<&Address>::new(), "processes without a machine");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_resource_joins_a_change_when_nobody_else_holds_it_or_it_does_not_exist(#[strategy = releases()] release: Release) {
+fn a_change_includes_the_resources_that_are_absent_or_that_no_other_app_holds(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
-    let apps = &release.backend.document.apps;
-    for held in release.apps(&outcome.changing).flat_map(holds) {
-        let holders = apps.iter().filter(|app| holds(app).any(|other| other == held)).map(|app| Address::from(&app.id)).collect::<BTreeSet<_>>();
-        let exists = outcome.evidence.present.contains(&held) || !holders.is_disjoint(&outcome.running);
-        prop_assert_eq!(outcome.is_included(&held), !exists || holders.is_subset(&outcome.changing), "{} held by {:?}\n{}", held, holders, outcome.after.selection);
+    for held in release.apps(&(&outcome.running | &outcome.changing)).flat_map(holds) {
+        let holders = release.backend.document.apps.iter().filter(|app| holds(app).any(|other| other == held)).map(|app| Address::from(&app.id)).collect::<BTreeSet<_>>();
+        let joins = !outcome.existing.contains(&held) || holders.is_subset(&outcome.changing);
+        prop_assert_eq!(outcome.is_included(&held), joins, "{} held by {:?}\n{}", held, holders, outcome.after.selection);
     }
-    let kept = outcome.neighbors(&release).flat_map(holds).filter(|held| outcome.is_included(held)).collect::<Vec<_>>();
-    prop_assert_eq!(kept, Vec::new(), "held by running apps outside the change of {:?}", outcome.changing);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn everything_a_changing_app_reads_is_there_after_the_change(#[strategy = releases()] release: Release) {
+fn whatever_a_changing_app_uses_exists_or_is_created_with_it(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
     prop_assert_eq!(&outcome.after.refused, &BTreeMap::new());
     for app in release.apps(&outcome.changing) {
-        let missing = reads(app, &outcome.after)?.into_iter().filter(|address| !matches!(outcome.after.selection.role(address), Some(Role::Included | Role::Required))).collect::<Vec<_>>();
-        prop_assert_eq!(missing, Vec::new(), "read by {}\n{}", app.id, outcome.after.selection);
+        let is_ready = |address: &Address| outcome.is_included(address) || outcome.existing.contains(address) && outcome.after.selection.role(address) == Some(Role::Required);
+        let missing = uses(app, &outcome.after)?.into_iter().filter(|address| !is_ready(address)).collect::<Vec<_>>();
+        prop_assert_eq!(missing, Vec::new(), "used by {}\n{}", app.id, outcome.after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_running_app_is_named_when_the_change_or_its_servers_hold_something_it_reads(#[strategy = releases()] release: Release) {
+fn a_relay_or_storage_proxy_is_included_exactly_with_a_share_or_instance_it_serves(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
-    let servers = outcome.after.resources.instances.iter().filter(|instance| instance.shares.iter().any(|share| outcome.is_included(&share.owner))).map(Instance::address).collect::<BTreeSet<_>>();
-    let helping = release.apps(&outcome.changing).map(|app| helpers(app, &outcome.after)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
-    for app in outcome.neighbors(&release) {
-        let (address, reads) = (Address::from(&app.id), reads(app, &outcome.after)?);
-        let is_touched = reads.iter().any(|read| outcome.is_included(read) || servers.contains(read));
-        let role = outcome.after.selection.role(&address);
-        prop_assert!(!is_touched || role == Some(Role::Affected), "{} reads what changes\n{}", address, outcome.after.selection);
-        let shares_a_helper = !helpers(app, &outcome.after)?.is_disjoint(&helping);
-        prop_assert!(is_touched || shares_a_helper || role.is_none(), "{} shares nothing with {:?}\n{}", address, outcome.changing, outcome.after.selection);
+    let deployed = release.apps(&(&outcome.running | &outcome.changing)).map(|app| services(app, &outcome.after)).collect::<Result<Vec<_>, _>>()?;
+    let served = deployed.into_iter().flatten().filter_map(|(used, helper)| Some((helper?, used)));
+    for (helper, used) in grouped::<_, _, BTreeSet<_>>(served) {
+        prop_assert_eq!(outcome.is_included(&helper), used.iter().any(|address| outcome.is_included(address)), "{} serves {:?}\n{}", helper, used, outcome.after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn nothing_outside_a_change_moves(#[strategy = releases()] release: Release) {
+fn a_running_app_is_affected_exactly_when_it_uses_something_the_change_or_its_server_includes(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
-    let after = hosts(&outcome.after);
-    let standing = outcome.evidence.running.iter().filter(|(workload, _)| !outcome.is_included(workload));
-    let moved = standing.filter(|(workload, on)| after.get(*workload) != Some(&on.iter().map(|(machine, copies)| (format!("machine:{machine}"), *copies)).collect())).collect::<Vec<_>>();
-    prop_assert_eq!(moved, Vec::new(), "beside {:?}", outcome.changing);
+    let shared = outcome.after.resources.instances.iter().filter(|instance| instance.shares.iter().any(|share| outcome.is_included(&share.owner)));
+    let servers = shared.map(Instance::address).collect::<BTreeSet<_>>();
+    for app in release.apps(&(&outcome.running - &outcome.changing)) {
+        let is_touched = uses(app, &outcome.after)?.iter().any(|used| outcome.is_included(used) || servers.contains(used));
+        prop_assert_eq!(outcome.after.selection.role(&Address::from(&app.id)), is_touched.then_some(Role::Affected), "{}\n{}", app.id, outcome.after.selection);
+    }
+}
+
+#[property_test(config = ProptestConfig::with_cases(64))]
+fn a_change_starts_moves_and_stops_nothing_outside_it(#[strategy = releases()] release: Release) {
+    let outcome = release.applied()?;
+    let [after, before] = [hosts(&outcome.after), outcome.evidence.running.clone()].map(|mut workloads| {
+        workloads.retain(|workload, _| !outcome.is_included(workload));
+        workloads
+    });
+    prop_assert_eq!(after, before, "beside {:?}", outcome.changing);
 }
 
 // --- [REMOVAL]
@@ -189,29 +211,29 @@ fn nothing_outside_a_change_moves(#[strategy = releases()] release: Release) {
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn an_app_can_go_unless_another_calls_it_or_sends_to_its_queue(#[strategy = releases()] release: Release) {
     let Release { backend: Backend { document, .. }, chosen, .. } = &release;
-    let sends = |app: &App| app.resources.iter().filter(|(_, request)| request.queue_role() == Some(QueueRole::Sender)).map(|(key, request)| request.address(&app.id, key)).collect::<Vec<_>>();
-    let held = document.apps.iter().filter(|app| Address::from(&app.id) == *chosen).flat_map(holds).collect::<BTreeSet<_>>();
-    let users = document.apps.iter().filter(|app| calls(app).any(|called| called == *chosen) || sends(app).iter().any(|queue| held.contains(queue)));
-    let users = users.map(|app| Address::from(&app.id)).filter(|app| app != chosen).collect::<BTreeSet<_>>();
+    let (going, staying): (Vec<_>, Vec<_>) = document.apps.iter().partition(|app| Address::from(&app.id) == *chosen);
+    let received = going.into_iter().flat_map(requests).filter(|(_, request)| matches!(request, Request::Receive(_))).map(|(queue, _)| queue).collect::<BTreeSet<_>>();
+    let users = staying.into_iter().filter(|app| requests(app).any(|(address, _)| chosen.contains(&address) || received.contains(&address)));
+    let user = |conflict| if let PlacementConflict::Stranded(link) = conflict { link.from.segments().first().cloned().map(Address::from) } else { None };
     let refused = match release.removed()?.1 {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().map(|conflict| if let PlacementConflict::Stranded(link) = conflict { link.from.segments().first().cloned().map(Address::from) } else { None }).collect(),
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().map(user).collect(),
         removed => removed.map(|_| Some(BTreeSet::new()))?,
     };
-    prop_assert_eq!(refused, Some(users), "apps that still use {}", chosen);
+    prop_assert_eq!(refused, Some(users.map(|app| Address::from(&app.id)).collect::<BTreeSet<_>>()), "apps that still use {}", chosen);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
-fn a_removal_takes_the_processes_and_caches_of_its_app_and_nothing_else(#[strategy = releases()] release: Release) {
-    let (before, Ok(after)) = release.removed()? else { return Ok(()) };
+fn a_removal_takes_the_processes_and_caches_of_its_app_and_nothing_else(#[strategy = departures()] release: Release) {
+    let (before, after) = release.removed()?;
+    let after = after?;
     let is_own = |address: &Address| release.chosen.contains(address);
-    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Cache && instance.declared.is_none() && instance.shares.iter().all(|share| is_own(&share.owner)));
-    let caches = caches.map(Instance::address).collect::<BTreeSet<_>>();
+    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Cache && instance.declared.is_none());
+    let caches = caches.filter(|instance| instance.shares.iter().all(|share| is_own(&share.owner))).map(Instance::address).collect::<BTreeSet<_>>();
     let mut kept = hosts(&before);
     kept.retain(|workload, _| !is_own(workload) && !caches.contains(workload));
     prop_assert_eq!(hosts(&after), kept, "workloads after {} is gone", release.chosen);
-    let stored = |placement: &Placement| {
-        let instances = placement.resources.instances.iter().filter(|instance| instance.category != ServiceKind::Cache);
-        instances.flat_map(|instance| instance.shares.iter().map(|share| (instance.address(), share.owner.clone()))).collect::<BTreeSet<_>>()
-    };
-    prop_assert_eq!(stored(&after), stored(&before), "data after {} is gone", release.chosen);
+    let resources = |placement: &Placement| placement.resources.instances.iter().flat_map(|instance| instance.shares.iter().map(|share| (instance.address(), share.owner.clone()))).collect();
+    let (mut stored, left): (BTreeSet<_>, BTreeSet<_>) = (resources(&before), resources(&after));
+    stored.retain(|(_, resource)| !is_own(resource) || resource.kind() != Kind::Cache);
+    prop_assert_eq!(left, stored, "resources after {} is gone", release.chosen);
 }
