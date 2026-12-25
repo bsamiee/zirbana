@@ -45,7 +45,7 @@ const submit = (id: string) => sql.begin(async transaction => {
 
 `key` suppresses duplicates only while a job with that key waits or runs. Once it ended, the same key adds a new job. `send` returns the job's ID, which stays the same in the receiving database unless `key` met a duplicate there.
 
-If the receiving database is down, messages wait in the outbox without a limit, and those for other databases continue. After a lost connection the relay retries at least every 30 seconds. After a refusal, such as a rejected login, its waits grow to an hour, so restart it once you fixed the cause.
+If the receiving database is down, messages wait in the outbox without a limit, and those for other databases continue. A single message that its queue refuses is set aside with the reason, and the ones behind it go on. After a lost connection the relay retries at least every 30 seconds. After a refusal, such as a rejected login, its waits grow to an hour, so restart it once you fixed the cause.
 
 ```sh
 zirbana daemon restart daemon:outbox-relay production
@@ -69,6 +69,7 @@ Jobs run at least once. A worker can die after the mail left and before the data
 - For your own rows, insert `job.id` into a unique column in the same transaction. A repeat then finds it there
 - In Rust, `complete_in_transaction` commits rows and completion together when the app's database holds the queue
 - For more than one effect, record each as a [step](#05-workflows)
+- Jobs that the handler sends are sent again, each with a new ID. Give them a `key`, or let their receiver look for the repeat
 
 Workers hold a job by a lease of 30 seconds and renew it as long as the handler runs.
 

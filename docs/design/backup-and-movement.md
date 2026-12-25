@@ -37,7 +37,7 @@ With `schedule`, `apply` installs a systemd timer on each machine that hosts a c
 - First run comes with the next slot of the timer. Run `zirbana backup create production` for an archive at once
 - State an interval that divides a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`. Its slots are fixed in UTC
 - Slots missed while the machine was off run once after it starts
-- Any other interval, such as `36h`, counts again from each start of the machine, which never archives if it restarts more often
+- Any other interval, such as `36h`, counts from the last run, and a run also follows 15 minutes after each start of the machine
 - Databases of a machine follow one another. Runs end after `every`, and a database they did not reach gets no archive
 - Each archive needs free disk for a compressed copy in Docker's storage and another in the temporary folder
 

@@ -6,7 +6,7 @@ Pass the information a decision needs as values. I/O, clocks and randomness belo
 
 - Compute a transition from current state, input and observations alone
 - Return the next decision or requested effect as a value. Execute it in the branch that establishes its prerequisites
-- Give each outcome a case with its own data, and match the cases of our own types exhaustively
+- Give each outcome a case with its own data, and match the enums this repository owns exhaustively
 - Keep identity when a representation changes. Keep the state or progress a failed transition needs for its retry
 - Write results as expressions, and bind a repeated calculation once
 - Defer work until a branch needs it. `then_some`, `and`, `or` and `unwrap_or` always evaluate their argument, so use the closure form for effects
@@ -18,7 +18,8 @@ Use the monotonic clock (`Instant`) for deadlines, so that a corrected system cl
 ## [02]-[TRAVERSAL]
 
 - Accept `IntoIterator` for one traversal, and a slice when indexed or repeated access matters
-- Build a collection with `collect` or `extend`. Use `fold` for a recurrence, `try_fold` when a result can end it, and `ControlFlow` to end it with success
+- Build a collection with `collect` or `extend`. Use `fold` for a recurrence, and `try_fold` when a result ends it
+- Return `ControlFlow` when a traversal can end early with success
 - Select one candidate in one pass with `min_by_key` or `max_by_key`. Add a stable identity to the key when order affects the result
 - Update a map through one entry lookup. Walk a graph of unbounded depth with a worklist in place of recursion
 - Decide over a graph in dependency order. Memoize a shared node by its identity, with the query inputs when they change its result

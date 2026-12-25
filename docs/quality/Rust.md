@@ -10,7 +10,7 @@
 - Declare a dependency feature in the package that uses it
 - Give packaged path dependencies registry versions. Include embedded assets, and name the toolchain a consumer needs
 
-A workspace build enables the features of all members together and hides one that a package forgot. To build each package with its own:
+Workspace builds enable the features of all members together, which hides one that a package forgot. To build each package with its own:
 
 ```sh
 cargo check --workspace --config 'resolver.feature-unification="package"'
@@ -46,7 +46,8 @@ cargo check --workspace --config 'resolver.feature-unification="package"'
 - In a `select!` loop, keep the partial request or read state that a future dropped by another branch needs to resume
 - Reserve channel capacity before you give up a pending value, when a cancelled send must leave it with its caller
 - Keep the original key on unordered futures. Stop waiting on independent effects only if each can be abandoned or recovered
-- Move blocking operations off the runtime workers. Bound work where its resource is held, and keep the permit as long as the work it limits
+- Bound independent work where its resource is held, and keep the permit through the request, stream or payload it limits
+- Move blocking operations off the runtime workers
 - Use fallible lazy initialization (`get_or_try_init`) for reads and repeatable creation. A failure leaves the cell empty for the next attempt
 
 [Ownership](API.md#03-ownership) has the rules on tasks, cancellation and release.

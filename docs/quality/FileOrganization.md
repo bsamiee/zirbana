@@ -38,7 +38,7 @@ Put the preamble and imports first, then each section that applies, in this orde
 |  [08]   | `[ENTRY_POINTS]` | Executable and host entry points                           |
 |  [09]   | `[EXPORTS]`      | Separate lists of public names                             |
 
-- Keep a value with the operation that defines it. Do the same with an error, or put it under `[TYPES]` when modules share it
+- Keep a dependent value with the operation that defines it. Do the same with an error, or put it under `[TYPES]` when modules share it
 - Order operations by lifecycle. Place constructors and derived properties before their users. Alphabetize interchangeable names
 
 Section dividers fill the line to column 90. Subsection dividers end at the bracket, with a subject name that tells the groups apart. Leave a blank line on both sides.

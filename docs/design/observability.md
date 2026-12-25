@@ -11,7 +11,7 @@ Zirbana samples machines, containers and databases, probes addresses and sends a
 |  [05]   | `telemetry probe`     | Checks one address, once or at an interval                                |
 |  [06]   | `telemetry slo`       | Judges stored checks and sends alerts to a webhook                        |
 |  [07]   | `telemetry retention` | Shows or changes how long the history keeps each signal                   |
-|  [08]   | `cost`                | Reads machine prices, and account charges for the dates you give          |
+|  [08]   | `cost`                | Reads prices, and account charges for the dates you give                  |
 
 Rust programs without a Zirbana project use the [telemetry](../../crates/observability/telemetry/README.md) and [monitoring](../../crates/observability/monitoring/README.md) packages.
 
@@ -64,7 +64,7 @@ Container output is not in the history. [`logs`](../../cli/README.md) reads it f
 
 `telemetry releases production` writes each release as a trace, with a log record for each change and a span for each finished one. Trace ID and `deployment.id` are the release ID, which joins them to the signals of the apps. `apply` does not write them.
 
-For most addresses, state holds the last request alone. Each run rewrites earlier releases from what state holds by then, so changes that a newer release replaced disappear from the history. Run the command with `--otlp` after each deployment to keep the full record in a collector.
+For most addresses, state holds the last request alone. Run the command after each deployment, as a release it has not seen shows only the changes that no later one replaced. What the history holds of a finished release stays.
 
 ## [03]-[COLLECTOR]
 
@@ -151,7 +151,7 @@ No command alerts on metrics. Rust programs can evaluate limits on stored series
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog prices of the machines in the environment, with the quota and reservations of their accounts. Identical machines share a line, which states the price of one. Machines declared with `existing` or `ssh` have no price, and Incus reports none. Disks, snapshots, addresses, gateways, traffic, buckets, backups and managed databases are left out. There is no total, and amounts keep the currency of the provider.
+`zirbana cost production` lists catalog prices of the machines and hosted databases that the environment declares or still runs, with the quota and reservations of their accounts. Identical machines share a line, which states the price of one. It names what has no known price, such as disks, snapshots, addresses and gateways, what does not exist yet, and what is `existing` and paid for elsewhere. Traffic, buckets and backups are left out. There is no total, and amounts keep the currency of the provider.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
@@ -167,7 +167,7 @@ With dates, `cost` also reads the charges of the provider accounts behind these 
 |  [04]   | Google Cloud | Whether billing is enabled. No charges, as a definition cannot name the billing export |
 |  [05]   | Hostinger    | Subscriptions with their price and next charge, without charges of the period          |
 
-When a catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#01-read_charges) it returns.
+When a price or catalog cannot be read or a statement is incomplete, the command prints the rest and exits with status 69. With dates, that is always the case for Google Cloud and Hostinger. AWS [bills each page](../../crates/cloud/costs/README.md#01-read_charges) it returns.
 
 ## [06]-[NOT_BUILT]
 

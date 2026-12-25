@@ -4,7 +4,7 @@ Run commands at the root of the checkout, in its shell. Select the packages you 
 
 ## [01]-[COMMANDS]
 
-Host suites use a real Docker Engine with API 1.57 or later. All other tests are portable.
+Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tests are portable.
 
 | [INDEX] | [SCOPE]                     | [COMMAND]                                                                       |
 | :-----: | :-------------------------- | :------------------------------------------------------------------------------ |
@@ -21,8 +21,8 @@ Host suites use a real Docker Engine with API 1.57 or later. All other tests are
 |  [11]   | TypeScript lint and types   | `oxlint` and `tsc -p tests/tsconfig.json`                                       |
 
 - Rows 01, 02 and 06 skip every host suite. Run rows 03, 05 and 07 as well, or a broken one stays unseen
-- The host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`
-- The `host` profile leaves out the cases of `remote::build`. Add `--ignore-default-filter` to run them
+- Host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`
+- Add `--ignore-default-filter` to run the cases of `remote::build`, which the `host` profile leaves out
 - Property tests draw more cases with `--config 'env.PROPTEST_CASES="3000"'` after `cargo nextest run`
 
 ## [02]-[SANDBOXES]
