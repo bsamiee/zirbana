@@ -1,4 +1,4 @@
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::slice;
 use std::borrow::Cow;
@@ -10,8 +10,7 @@ use itertools::Itertools;
 use oci_spec::image::Digest;
 use zirbana::app::App;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::is_running;
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::{is_running, ports};
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, DockerError};
@@ -115,14 +114,11 @@ impl AppHost<'_> {
             Some(held) => Cow::Borrowed(held),
             None => Cow::Owned(self.docker.container(id).await?.ok_or_else(|| missing(name))?),
         };
-        let key = format!("{target}/tcp");
-        let published = bindings(actual.network_settings.as_ref().and_then(|network| network.ports.as_ref()))
-            .find_map(|(inside, address, outside)| Some(SocketAddr::new(address.filter(|address| inside == key && address.is_loopback())?, outside?.get())));
-        Ok(published.ok_or_else(|| missing(name))?)
+        Ok(ports::endpoint(&actual, target, IpAddr::is_loopback).ok_or_else(|| missing(name))?)
     }
 
     fn port_holder(self, spec: &ContainerSpec, app: &App, desired: &BTreeSet<String>) -> Option<String> {
-        let fixed = bindings(spec.body.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())).filter_map(|(_, _, port)| port).collect::<BTreeSet<_>>();
+        let fixed = ports::requested(spec.body.host_config.as_ref()).filter_map(|published| published.port).collect::<BTreeSet<_>>();
         let owner = spec.project.labels();
         let is_holder = |held: &&ContainerSummary| {
             application(held).is_some_and(|running| app.names().any(|name| *name == running))

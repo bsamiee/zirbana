@@ -12,8 +12,10 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Strategy, prop_assert_eq};
 use proptest::sample::select;
 use proptest::{option, property_test};
+use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::task::yield_now;
+use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::{ContainerSpec, Label, Namespace, Project};
@@ -138,12 +140,33 @@ fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_leaves_w
             }
             _ => (),
         }
-        Ok::<_, NEVec<io::Error>>(resources.into_iter().map(|resource| (resource, String::new())).collect())
+        Ok::<_, NEVec<io::Error>>(resources.into_iter().map(|_| String::new()).collect())
     };
     let plan = Plan::new(&project(), &wanted, &[], &observed(&before)?)?;
     let progress = Builder::new_current_thread().build()?.block_on(plan.execute(const { NonZero::new(4).unwrap() }, apply));
-    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after.clone(), Vec::new(), Vec::new()));
+    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after.clone(), Vec::new(), BTreeMap::new()));
     let again = Plan::new(&project(), &wanted, &[], &observed(&after)?)?;
     let changed = again.steps.iter().filter(|step| !matches!(step.change, Change::Keep { update: None, run: None, .. })).collect::<Vec<_>>();
     prop_assert_eq!(changed, Vec::<&_>::new(), "a second plan");
+}
+
+#[rstest]
+#[case::docker_could_not_remove_it(|held: &mut ContainerInspectResponse| held.state.get_or_insert_default().status = Some(ContainerStateStatusEnum::DEAD), Difference::Dead)]
+#[case::its_network_was_made_again(
+    |held: &mut ContainerInspectResponse| {
+        let networks = held.network_settings.iter_mut().flat_map(|settings| settings.networks.iter_mut().flat_map(HashMap::values_mut));
+        networks.for_each(|endpoint| endpoint.network_id = Some("previous".to_owned()));
+    },
+    Difference::NETWORKS
+)]
+#[case::it_has_a_limit_nobody_states(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
+fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut ContainerInspectResponse), #[case] reason: Difference) -> Result<(), Box<dyn core::error::Error>> {
+    let services = Services::from([("web", Service { port: None, folder: None, revision: 0 })]);
+    let mut held = observed(&services)?;
+    held.containers.iter_mut().filter(|held| held.id.as_deref() == Some("web")).for_each(edit);
+    let wanted = services.iter().map(|(name, service)| spec(name, service)).collect::<io::Result<Vec<_>>>()?;
+    let changes = Plan::new(&project(), &wanted, &[], &held)?.steps.into_iter().map(|step| step.change);
+    let reasons = changes.filter_map(|change| if let Change::Install(members) = change { Some(members.first().reasons.clone()) } else { None }).collect::<Vec<_>>();
+    assert_eq!(reasons, [[reason]]);
+    Ok(())
 }

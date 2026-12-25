@@ -56,7 +56,7 @@ export class Engine {
 
     constructor({ directory, environment, executable }: EngineOptions = {}) {
         this.directory = directory;
-        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#/evaluation'), ...environment };
+        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#evaluation'), ...environment };
         this.#executable = executable;
     }
 
