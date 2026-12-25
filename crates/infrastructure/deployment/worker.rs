@@ -1,7 +1,7 @@
 use core::future::pending;
 use core::num::NonZero;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -53,6 +53,12 @@ pub(crate) enum Duty {
 
 impl Duty {
     pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Exchange {
+    pub(crate) draining: BTreeSet<String>,
+    pub(crate) partners: HashMap<String, usize>,
 }
 
 #[derive(Debug)]
@@ -160,12 +166,13 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
     work.queues.get(queue)?.destination.is_none().then_some(home)
 }
 
-pub(crate) async fn draining_receivers<'record>(
+pub(crate) async fn exchange<'record>(
+    server: &Name,
     runtime: (&Docker, &Project),
     instances: impl IntoIterator<Item = &'record Instance> + Clone,
     record: &'record Record,
     bound: NonZero<usize>,
-) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
+) -> Result<Exchange, DeploymentError> {
     let declared = databases(instances.clone()).flat_map(|(database, share)| messages(&share.kind).map(move |(queue, delivery)| (database.clone(), queue, delivery))).collect::<Vec<_>>();
     let names = instances.into_iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(Instance::name);
     let observed = &observed(runtime, historical(names, record), bound).await?;
@@ -182,9 +189,17 @@ pub(crate) async fn draining_receivers<'record>(
     let holders = holders.collect::<BTreeSet<_>>();
     match holders.first() {
         None => {
-            let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.publishing);
-            let homes = publishing.filter_map(|(queue, held)| receiver(observed, queue, held.destination.as_ref()?));
-            Ok(grouped(homes.map(|home| (home.instance.clone(), [home.name.clone()]))))
+            let sent = observed.iter().flat_map(|(source, work)| work.queues.iter().filter_map(move |(queue, held)| Some((source, receiver(observed, queue, held.destination.as_ref()?)?, held))));
+            let (stored, forwarded): (Vec<_>, Vec<_>) = declared.iter().partition(|(.., delivery)| matches!(delivery, DeliveryMode::Stored { .. }));
+            let homes = stored.into_iter().map(|(home, queue, _)| (queue, home)).collect::<BTreeMap<_, _>>();
+            let stated = forwarded.into_iter().filter_map(|(source, queue, _)| Some([source, homes.get(queue)?]));
+            let carried = sent.clone().filter(|(.., held)| held.retained || !held.retired).map(|(source, home, _)| [source, home]);
+            let transfers = stated.chain(carried).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
+            let here = |database: &&Database| database.instance == *server;
+            Ok(Exchange {
+                draining: sent.filter(|(.., held)| held.publishing).map(|(_, home, _)| home).filter(here).map(|home| home.name.clone()).collect(),
+                partners: transfers.into_iter().flatten().filter(here).map(|database| database.name.clone()).counts(),
+            })
         }
         Some((_, first)) => Err(DeploymentError::Unsupported {
             target: first.instance.clone(),

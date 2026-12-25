@@ -245,6 +245,8 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     let withdraw = || case.apply(json!({"api": {"db": postgres(), "events": events()}, "media": {"db": postgres()}}), shared(ResourceKind::Postgres, &[]));
     let held = case.stored(ServiceKind::RelationalDatabase).await?;
     let (api, media, stream) = (Database::open(&held, "api_db")?, Database::open(&held, "media_db")?, Database::open(&held, EVENTS)?);
+    let relays = async || sqlx::query_as::<_, (String, i32)>("SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolname LIKE '%\\_mover' ORDER BY 1").fetch_all(&api.admin).await;
+    let serving = relays().await?;
     for (queue, number) in [(UPLOADS, 1), (JOBS, 1), (JOBS, 2)] {
         api.send(queue, number).await?;
     }
@@ -255,6 +257,7 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
         withdraw().await?;
         let access = [api.access(UPLOADS).await?, api.access(JOBS).await?, media.access(UPLOADS).await?];
         assert_eq!(access, [["JB006", "JB005"], ["JB006", "00000"], ["JB006", "00000"]], "sending and leasing after {deployment}, with an upload still at api_db");
+        assert_eq!(relays().await?, serving, "sessions each relay may open after {deployment}, with an upload still to carry");
     }
     publisher.complete(running.lease.completion(Outcome::Completed)).await?;
     api.send(EVENTS, 1).await?;

@@ -39,7 +39,7 @@ use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::{draining_receivers, exchanges};
+use crate::worker::{exchange, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -92,12 +92,12 @@ struct ShareRequest<'definition> {
 }
 
 impl<'definition> ShareRequest<'definition> {
-    fn new(source: &Instance, share: &'definition Share, inputs: &SchemaInputs, bindings: &Bindings<'_, ServiceEngine>, relay_targets: usize) -> Result<Self, DeploymentError> {
+    fn new(source: &Instance, share: &'definition Share, inputs: &SchemaInputs, bindings: &Bindings<'_, ServiceEngine>) -> Result<Self, DeploymentError> {
         let (instance, owner) = (source.name(), &share.owner);
         match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } => {
                 let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
-                let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
+                let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings)?;
                 Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
             ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {}, which this engine cannot provision", source.category)).into()),
@@ -187,10 +187,8 @@ impl<'definition> Services<'definition> {
         memory: impl Fn(&Instance) -> Option<Size>,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
         let bindings = Bindings::new(instances);
-        let transfers = bindings.transfer_counts();
         let resolved = instances.iter().map(|source| {
-            let targets = |share: &Share| transfers.get(&share.owner).copied().unwrap_or_default();
-            let requested = source.shares.iter().map(|share| ShareRequest::new(source, share, inputs, &bindings, targets(share)).map_err(|error| Box::new((share.owner.clone(), error))));
+            let requested = source.shares.iter().map(|share| ShareRequest::new(source, share, inputs, &bindings).map_err(|error| Box::new((share.owner.clone(), error))));
             let (requests, refused): (Vec<_>, Vec<_>) = requested.partition_result();
             let is_run = matches!(source.placed, ServiceEngine::Postgres | ServiceEngine::Redis | ServiceEngine::Valkey | ServiceEngine::Seaweedfs | ServiceEngine::Traefik);
             let requirements = requirements(source.category, source.placed).filter(|_| is_run).ok_or_else(|| unsupported(source));
@@ -371,10 +369,10 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Postgres => {
                 let is_exchanging = exchanges(plan.source, record);
                 let consulted = self.instances.iter().filter(|instance| instance.name() == name || is_exchanging && exchanges(*instance, record));
-                let draining = draining_receivers((docker, self.project), consulted, record, self.bound).await?;
+                let exchange = exchange(name, (docker, self.project), consulted, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
-                postgres::reconcile(&store.postgres()?, store.stored, &databases, draining.get(name), created, async |_, _| Ok(()), settled).await
+                postgres::reconcile(&store.postgres()?, store.stored, &databases, &exchange, created, async |_, _| Ok(()), settled).await
             }
             ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
         };

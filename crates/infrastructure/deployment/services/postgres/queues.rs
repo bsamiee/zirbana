@@ -21,6 +21,7 @@ use zirbana_postgres::{PostgresError, Server};
 use super::DatabaseRequest;
 use crate::DeploymentError;
 use crate::record::Instance;
+use crate::worker::Exchange;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,7 +32,6 @@ pub(crate) const SCHEMA: &str = "jobs";
 #[derive(Debug, Default)]
 pub(crate) struct QueueRequest {
     pub(crate) definitions: Vec<QueueDefinition>,
-    pub(crate) relay_targets: usize,
     pub(crate) producers: BTreeMap<String, usize>,
 }
 
@@ -49,13 +49,7 @@ pub(super) struct QueueWork<'request> {
 // --- [DECLARATION]
 
 impl QueueRequest {
-    pub(crate) fn resolve(
-        database: &str,
-        queues: &BTreeSet<MessageBinding>,
-        streams: &BTreeSet<MessageBinding>,
-        bindings: &Bindings<'_, ServiceEngine>,
-        relay_targets: usize,
-    ) -> Result<Self, DeploymentError> {
+    pub(crate) fn resolve(database: &str, queues: &BTreeSet<MessageBinding>, streams: &BTreeSet<MessageBinding>, bindings: &Bindings<'_, ServiceEngine>) -> Result<Self, DeploymentError> {
         let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
@@ -80,7 +74,7 @@ impl QueueRequest {
                 Ok::<_, DeploymentError>((QueueDefinition { name: native_name.clone(), stream, location }, producers))
             })
             .process_results(|requests| requests.unzip())?;
-        Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })
+        Ok(Self { definitions, producers: producers.into_iter().flatten().collect() })
     }
 }
 
@@ -101,10 +95,9 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
     relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::RelationalDatabase))).unique()
 }
 
-pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
+pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], exchange: &Exchange) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let relays =
-        requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, OutboxRelay::connections(request.queues.relay_targets.max(1))));
+    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, exchange));
     let destinations = requests.iter().flat_map(|request| {
         producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
@@ -116,7 +109,8 @@ pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) 
     relays.chain(senders).collect()
 }
 
-fn relay_login(roles: &RoleNames, direct_connections: u64) -> Option<LoginSpec<'_>> {
+fn relay_login<'roles>(roles: &'roles RoleNames, exchange: &Exchange) -> Option<LoginSpec<'roles>> {
+    let direct_connections = OutboxRelay::connections(exchange.partners.get(&roles.writer).copied().unwrap_or_default());
     roles.additional.first().map(|role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
 }
 
@@ -127,7 +121,7 @@ pub(super) async fn review<'request>(
     (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
     stored: &Instance,
     live: &LiveState,
-    draining: Option<&BTreeSet<String>>,
+    exchange: &Exchange,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
@@ -146,7 +140,7 @@ pub(super) async fn review<'request>(
                     Installed::Absent | Installed::Behind => (false, true),
                     Installed::Current(work) => (true, is_retained(&work)),
                 };
-                Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), is_current, retains_relay })))
+                Ok(Some((database, QueueWork { roles, wanted, is_draining: exchange.draining.contains(database), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
         });
@@ -160,11 +154,8 @@ fn is_retained(relay: &RelayWork) -> bool { relay.local || relay.queues.values()
 
 fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |source| DeploymentError::Queues { database: database.to_owned(), source } }
 
-pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, live: &LiveState) -> impl Iterator<Item = LoginSpec<'request>> {
-    work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| {
-        let held = work.roles.additional.first().and_then(|role| live.roles.get(role)).and_then(|role| role.connection_limit).unwrap_or_default();
-        relay_login(work.roles, u64::try_from(held).unwrap_or_default().max(OutboxRelay::connections(1)))
-    })
+pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, exchange: &Exchange) -> impl Iterator<Item = LoginSpec<'request>> {
+    work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| relay_login(work.roles, exchange))
 }
 
 // --- [EXECUTION]

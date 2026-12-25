@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use proptest::prelude::{ProptestConfig, prop_assert_eq};
@@ -16,7 +16,6 @@ use zirbana::resource::queue::Role;
 use zirbana::route::Target;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::connection::Bindings;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
@@ -100,10 +99,6 @@ fn a_message_is_stored_with_its_receiver_and_forwarded_from_the_database_of_its_
     });
     let want = deliveries(&backend);
     prop_assert_eq!(&got.collect::<BTreeSet<_>>(), &want, "messages at each database, with their senders where they are stored");
-    let home = |sent: &str| want.iter().find(|(_, message, senders)| message == sent && senders.is_some()).map(|(home, ..)| home);
-    let pairs = want.iter().filter(|(.., senders)| senders.is_none()).filter_map(|(outbox, message, _)| Some([outbox, home(message)?])).collect::<BTreeSet<_>>();
-    let transfers = Bindings::new(&instances).transfer_counts().into_iter().map(|(owner, count)| (owner.to_string(), count)).collect::<HashMap<_, _>>();
-    prop_assert_eq!(transfers, pairs.into_iter().flatten().cloned().counts(), "databases that each one exchanges messages with");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]

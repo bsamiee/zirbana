@@ -32,6 +32,7 @@ use super::ServiceTarget;
 use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
+use crate::worker::Exchange;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -64,7 +65,7 @@ pub(crate) struct DatabaseRequest<'request> {
 
 impl<'request> DatabaseRequest<'request> {
     pub(crate) fn new(share: &'request Share, (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits) -> Self {
-        const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
+        const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), producers: BTreeMap::new() };
         let (extensions, settings) = (requested_extensions(extensions), written(settings));
         let acquisition = match share.origin {
             Origin::Create => Acquisition::Create,
@@ -297,17 +298,17 @@ pub(crate) async fn reconcile(
     server: &Server<'_>,
     stored: InstanceRecord<'_>,
     desired: &[DatabaseRequest<'_>],
-    draining: Option<&BTreeSet<String>>,
+    exchange: &Exchange,
     created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
     opened: impl AsyncFn(&str, Option<u64>) -> Result<(), DeploymentError>,
     settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
-    let (recorded, logins) = (recorded_roles(desired, stored.instance), queues::logins(desired));
+    let (recorded, logins) = (recorded_roles(desired, stored.instance), queues::logins(desired, exchange));
     let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
-    let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, draining).await;
-    let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
+    let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, exchange).await;
+    let logins = logins.iter().cloned().chain(queues::retained_logins(&work, exchange)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, unplanned) = server.plan(&spec, &observed, unread).await;
     let unplanned = unplanned.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
