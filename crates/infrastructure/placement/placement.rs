@@ -22,7 +22,7 @@ use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, duplicate_hosted_services, processes};
-use crate::scheduling::model::Workloads;
+use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
 use crate::services::{Instance, InstancePlacement, NativeNames, collisions, connection_copies, duplicate_self_hosted_services, instances};
 use crate::supervision::supervised;
@@ -38,6 +38,7 @@ pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id
     pub dependencies: Dependencies,
     pub selection: Selection,
     pub refused: BTreeMap<Address, NEVec<PlacementConflict>>,
+    pub choices: BTreeMap<Address, Choice>,
     pub paths: Routes,
     pub termination: Option<TerminationReason>,
     pub(crate) workloads: Workloads,
@@ -109,7 +110,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     let entered = routes.iter().filter_map(|routed| Some(Link::new(Segment::Route(routed.address.fqdn.clone()), Relation::RunsOn, ingress.as_ref()?)));
     dependencies.links.extend(answered.chain(entered));
     let (selection, refused, paths, workloads) = (Selection::default(), BTreeMap::new(), Routes::default(), Workloads::default());
-    Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, paths, termination: None, workloads })
+    Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, choices: BTreeMap::new(), paths, termination: None, workloads })
 }
 
 fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute>, Vec<Refusal>) {
