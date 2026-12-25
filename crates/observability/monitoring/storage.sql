@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS monitoring_check (
 
 CREATE TABLE IF NOT EXISTS monitoring_alert (
     identity TEXT PRIMARY KEY,
+    definition TEXT NOT NULL,
     firing INTEGER NOT NULL,
     since INTEGER NOT NULL,
     through INTEGER NOT NULL,

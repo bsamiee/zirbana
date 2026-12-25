@@ -1,25 +1,17 @@
 use core::fmt;
-use std::path::Path;
 
-use jiff::{SignedDuration, Timestamp};
-use serde::Serialize;
-use zirbana_telemetry::metrics::{Reading, points};
-use zirbana_telemetry::signals::{record_time, timestamp};
-use zirbana_telemetry::storage::{Latency, LatencyChange, Page, Query, QueryKind, QueryResult, Sample};
-use zirbana_telemetry::{Batch, TelemetryStore};
+use jiff::SignedDuration;
 
-use crate::DeploymentError;
+use super::{Latency, LatencyChange, Page, QueryResult, Sample};
+use crate::metrics::{Reading, points};
+use crate::signals::{Batch, record_time, timestamp};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-#[serde(transparent)]
-pub struct QueryReport(QueryResult);
-
-impl fmt::Display for QueryReport {
+impl fmt::Display for QueryResult {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            QueryResult::Services(page) => table(out, page, |out, row| {
+        match self {
+            Self::Services(page) => table(out, page, |out, row| {
                 let latency = |side: Option<Latency>| {
                     fmt::from_fn(move |text| match side {
                         Some(Latency { requests, failed, p50_ns, p95_ns, p99_ns }) =>
@@ -35,8 +27,8 @@ impl fmt::Display for QueryReport {
                 })?;
                 writeln!(out)
             }),
-            QueryResult::Errors(page) => table(out, page, |out, row| writeln!(out, "  {row}")),
-            QueryResult::Series(page) => table(out, page, |out, row| {
+            Self::Errors(page) => table(out, page, |out, row| writeln!(out, "  {row}")),
+            Self::Series(page) => table(out, page, |out, row| {
                 let service = row.resource.get("service.name").and_then(serde_json::Value::as_str).unwrap_or_default();
                 writeln!(out, "  {service} {row}")?;
                 row.samples.iter().try_for_each(|Sample { at, value, rate }| {
@@ -45,7 +37,7 @@ impl fmt::Display for QueryReport {
                     writeln!(out)
                 })
             }),
-            QueryResult::Batches(page) => table(out, page, |out, row| {
+            Self::Batches(page) => table(out, page, |out, row| {
                 writeln!(out, "  {} · {} · {}", row.sequence, row.received, row.batch.signal())?;
                 match &row.batch {
                     Batch::Logs(_) => row.batch.log_records().try_for_each(|(_, log)| {
@@ -68,16 +60,6 @@ impl fmt::Display for QueryReport {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn search(file: &Path, kind: QueryKind, query: &Query, now: Timestamp) -> Result<QueryReport, DeploymentError> {
-    let kind = match (kind, &query.baseline) {
-        (QueryKind::Batches, Some(_)) => QueryKind::Services,
-        _ => kind,
-    };
-    Ok(QueryReport(TelemetryStore::new(file).search(kind, query, now).await?))
-}
-
 fn number(value: Option<f64>) -> impl fmt::Display {
     fmt::from_fn(move |out| match value {
         Some(value) => write!(out, "{value}"),
@@ -94,5 +76,5 @@ fn table<T>(out: &mut fmt::Formatter<'_>, page: &Page<T>, row: impl Fn(&mut fmt:
     writeln!(out, "{} records from {} to {}", page.records.len(), page.since, page.until)?;
     page.records.iter().try_for_each(|record| row(out, record))?;
     page.omitted.iter().try_for_each(|omitted| writeln!(out, "{omitted} additional records omitted"))?;
-    page.before.map_or(Ok(()), |before| writeln!(out, "Earlier records: --before {before}"))
+    page.before.map_or(Ok(()), |before| writeln!(out, "Earlier records before {before}"))
 }

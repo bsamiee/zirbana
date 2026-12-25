@@ -31,7 +31,7 @@ use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
 use crate::plan::Planner;
-use crate::report::outcomes::ErrorReport;
+use crate::report::ErrorReport;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted, storage};
 
