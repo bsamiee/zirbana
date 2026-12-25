@@ -143,7 +143,8 @@ impl Role {
     const fn waits(self) -> (&'static [Self], &'static [Self]) {
         match self {
             Self::Gateway | Self::Daemons | Self::Share => (&[], &[]),
-            Self::Workloads | Self::Route => (&[Self::Gateway], &[]),
+            Self::Route => (&[Self::Gateway], &[]),
+            Self::Workloads => (&[Self::Gateway], &[Self::Route]),
             Self::Server => (&[Self::Workloads, Self::Daemons], &[]),
             Self::Services => (&[Self::Workloads, Self::Daemons], &[Self::Server]),
             Self::Networks => (&[], &[Self::Workloads, Self::Daemons, Self::Services]),

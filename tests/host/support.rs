@@ -34,6 +34,8 @@ pub(crate) mod endpoint;
 #[cfg(target_os = "linux")]
 pub(crate) mod machine;
 #[cfg(target_os = "linux")]
+pub(crate) mod names;
+#[cfg(target_os = "linux")]
 pub(crate) mod registry;
 pub(crate) mod services;
 pub(crate) mod shared;
