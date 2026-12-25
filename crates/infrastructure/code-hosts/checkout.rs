@@ -45,8 +45,8 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
                 git.env(format!("GIT_CONFIG_KEY_{index}"), key).env(format!("GIT_CONFIG_VALUE_{index}"), value.as_str());
             }
         }
-        let refused = move |source| GitHubError::Clone { commit, source };
-        Process::spawn(&mut git, line(iter::once(&"git").chain(arguments)), GitHubError::from, refused)?.success(empty()).await.map(drop)
+        let ended = Process::spawn(&mut git)?.output(empty()).await?;
+        ended.success(|| line(iter::once(&"git").chain(arguments))).map(drop).map_err(|source| GitHubError::Clone { commit, source })
     };
     let (id, format) = (commit.to_string(), format!("--object-format={}", commit.kind()));
     run(&["init", "--quiet", &format], false).await?;

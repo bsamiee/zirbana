@@ -18,6 +18,7 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Checkouts that declare the same process `port` cannot serve at once. `up` reports the taken port and starts the other processes
 - Each `secret()` comes from the shell that runs `up`, `stripeKey` of `app:shop` from `ZIRBANA_APP_SHOP__STRIPE_KEY`
 - Containers reach a program on this computer as `host.docker.internal`
+- Agents call the `up` tool of `zirbana mcp`, which answers with the addresses and holds the session until its server ends
 - `up` shows no logs, which `zirbana logs app:api --follow` does, and gives processes no `OTEL_` variables
 
 `up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. `up` refuses a schema change that loses data unless [`structure.allow`](postgresql.md#03-declarative_schema) permits it, as in a deployment.
@@ -50,7 +51,7 @@ zirbana up
 
 Deleting only the volume does not work. The record remembers it, and `up` refuses to put an empty server in place of missing data.
 
-To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers and daemons, and its images unless another checkout has the same backend. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
+To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
 
 To empty a checkout and keep the folder, end its sessions and delete containers, volumes and record together. The record holds the passwords, without which a volume left behind cannot be opened.
 
