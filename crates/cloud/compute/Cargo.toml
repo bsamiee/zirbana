@@ -15,6 +15,10 @@ doctest = false
 bench = false
 
 [[test]]
+name = "changes"
+path = "../../../tests/crates/cloud/compute/changes.rs"
+
+[[test]]
 name = "google"
 path = "../../../tests/crates/cloud/compute/google.rs"
 required-features = ["google"]
@@ -36,15 +40,14 @@ test = false
 required-features = ["aws"]
 
 [features]
-aws = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-compute", "zirbana-costs/aws-prices"]
+aws = ["dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "zirbana-accounts/aws-compute", "zirbana-costs/aws-prices"]
 azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute", "zirbana-costs/google"]
+google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "zirbana-accounts/google-compute", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["zirbana-accounts/incus"]
 
 [dependencies]
-aws-sdk-cloudwatch = { workspace = true, optional = true }
 aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-servicequotas = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
@@ -56,11 +59,9 @@ google-cloud-monitoring-v3 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 
 async-trait.workspace = true
-base64 = { workspace = true, optional = true }
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["display", "from", "try_into"] }
 futures = { workspace = true, features = ["alloc", "async-await"] }
-ipnet = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 oci-spec = { workspace = true, features = ["image"] }
@@ -70,7 +71,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
 strum.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-costs.workspace = true

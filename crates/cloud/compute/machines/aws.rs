@@ -5,19 +5,14 @@ use core::time::Duration;
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
-    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDevice, EbsInstanceBlockDeviceSpecification, Filter, HttpTokensState,
-    InstanceBlockDeviceMappingSpecification, InstanceIpv6Address, InstanceMetadataOptionsRequest, InstanceNetworkInterface, InstanceNetworkInterfaceSpecification, InstancePrivateIpAddress,
-    InstanceStateName, IpSource, Ipv6AddressAttribute, Placement, ResourceType, Subnet, SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, TagSpecification,
-    VolumeType,
+    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification,
+    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
 };
-use base64::Engine;
-use futures::TryStreamExt;
-use futures::future::{OptionFuture, join};
-use ipnet::Ipv6Net;
+use aws_smithy_types::base64;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Native, Regional, made, owner_tags, tag};
+use zirbana_accounts::ec2::{Regional, made, owner_tags, tag};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
@@ -29,7 +24,7 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Aws;
 
-pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(24) };
+pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(12) };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,22 +48,9 @@ impl Kind<Account> for Machine {
     const REPLAY: Replay = TOKEN;
 
     async fn observe(account: &Account, native: Regional<types::Instance>) -> Result<Observation<Self>, ProviderError> {
-        let missing = || ProviderError::incomplete(PROVIDER, native.instance_id().unwrap_or("an EC2 instance"));
-        let state = state(&native).ok_or_else(missing)?;
-        let ephemeral = (native.root_device_type() != Some(&DeviceType::Ebs)).then(MachineDisk::ephemeral);
-        let disks = native.block_device_mappings().iter().filter_map(|mapping| {
-            let volume = mapping.ebs()?;
-            Some(MachineDisk {
-                id: EbsInstanceBlockDevice::volume_id(volume).map(str::to_owned),
-                interface: mapping.device_name().map(str::to_owned),
-                retention: if volume.delete_on_termination() == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
-                boot: mapping.device_name() == native.root_device_name(),
-            })
-        });
-        let interfaces = native.network_interfaces().iter().filter_map(|interface| {
-            let primary = interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
-            Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
-        });
+        let instance = &native.native;
+        let missing = || ProviderError::incomplete(PROVIDER, instance.instance_id().unwrap_or("an EC2 instance"));
+        let state = instance.state().and_then(|state| state.name()).ok_or_else(missing)?;
         let power = match state {
             InstanceStateName::Pending => PowerState::Starting,
             InstanceStateName::Running => PowerState::Running,
@@ -78,13 +60,26 @@ impl Kind<Account> for Machine {
             InstanceStateName::Terminated => PowerState::Deleted,
             _ => PowerState::Unknown,
         };
-        let size = native.instance_type().ok_or_else(missing)?.as_str().to_owned();
-        let client = Client::new(&account.at(&Location { region: Some(native.region.clone()), zone: None }));
-        let (specification, public) = join(offers::aws::instance_type(account, &client, &native.region, &size), public_ranges(&client, &native)).await;
+        let size = instance.instance_type().ok_or_else(missing)?.as_str().to_owned();
+        let ephemeral = (instance.root_device_type() == Some(&DeviceType::InstanceStore)).then(MachineDisk::ephemeral);
+        let disks = instance.block_device_mappings().iter().filter_map(|mapping| {
+            let volume = mapping.ebs()?;
+            Some(MachineDisk {
+                id: volume.volume_id().map(str::to_owned),
+                interface: mapping.device_name().map(str::to_owned),
+                retention: if volume.delete_on_termination() == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
+                boot: mapping.device_name() == instance.root_device_name(),
+            })
+        });
+        let interfaces = instance.network_interfaces().iter().filter_map(|interface| {
+            let primary = interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
+            Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
+        });
+        let specification = offers::aws::instance_type(account, &native.region, &size).await;
         let specification = specification.as_ref().map_or_else(Hardware::unknown, |found| found.as_ref().map_or_else(Hardware::default, offers::aws::hardware));
-        let vcpus = native.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
-        let architectures = native.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
-        let (public, private) = addresses(&native, &public?)?;
+        let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
+        let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
+        let (public, private) = addresses(instance)?;
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
@@ -97,28 +92,24 @@ impl Kind<Account> for Machine {
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
-            location: Location { zone: native.placement().and_then(|placement| account.zone([placement.availability_zone_id(), Placement::availability_zone(placement)])), ..found.location },
-            failure: (power == PowerState::Deleted).then(|| native.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance ended while launching").to_owned()),
+            location: Location { zone: instance.placement().and_then(|placement| account.zone([placement.availability_zone_id(), placement.availability_zone()])), ..found.location },
+            failure: (power == PowerState::Deleted).then(|| instance.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance was terminated").to_owned()),
             ..found
         })
     }
 
     async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let client = account.writer(account.location());
         let launch = request.launch::<Launch>(PROVIDER)?;
         let subnet = request.joins(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
         let subnet = subnet.ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a subnet or a prepared network"))?;
-        let images = client.describe_images().image_ids(&launch.image).send().await.map_err(read_error("read the EC2 boot image"))?;
-        let image = images.images().first().filter(|image| image.root_device_type() == Some(&DeviceType::Ebs));
-        let root = image.and_then(|image| image.root_device_name()).ok_or_else(|| PROVIDER.refuse(&launch.image, "the image has no EBS root device"))?;
         let interface = InstanceNetworkInterfaceSpecification::builder()
             .device_index(0)
             .subnet_id(subnet)
             .set_associate_public_ip_address(launch.public_ip)
-            .set_groups((!launch.security_groups.is_empty()).then(|| launch.security_groups.clone()))
+            .set_groups(Some(launch.security_groups.clone()))
             .delete_on_termination(true)
             .build();
-        let ((kind, iops, throughput), (zone, zone_id)) = (performance(request.boot.kind), zone(account));
+        let (size, (zone, zone_id), (kind, iops, throughput)) = (request.size.name(PROVIDER)?, zone(account), performance(request.boot.kind));
         let boot = EbsBlockDevice::builder()
             .encrypted(true)
             .set_volume_size(request.boot.bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?)
@@ -127,11 +118,14 @@ impl Kind<Account> for Machine {
             .set_throughput(throughput)
             .delete_on_termination(false)
             .build();
-        let created = client
+        let images = Client::new(account.config()).describe_images().image_ids(&launch.image).send().await.map_err(read_error("read the EC2 boot image"))?;
+        let root = images.images().first().and_then(|image| image.root_device_name()).ok_or_else(|| PROVIDER.refuse(&launch.image, "the image names no root device"))?;
+        let launched = account
+            .writer(account.location())
             .run_instances()
             .client_token(owner)
             .image_id(&launch.image)
-            .instance_type(request.size.name(PROVIDER)?.into())
+            .instance_type(size.into())
             .min_count(1)
             .max_count(1)
             .network_interfaces(interface)
@@ -142,31 +136,33 @@ impl Kind<Account> for Machine {
             .tag_specifications(owner_tags(ResourceType::NetworkInterface, owner))
             .block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(boot).build())
             .set_key_name(launch.ssh_key.clone())
-            .user_data(base64::engine::general_purpose::STANDARD.encode(user_data(&launch.user, request.public_key)))
+            .user_data(base64::encode(user_data(&launch.user, request.public_key)))
             .send()
             .await
             .map_err(write_error("launch the EC2 instance"))?;
-        made(created.instances.into_iter().flatten().exactly_one().ok().and_then(|launched| launched.instance_id), owner)
+        made(launched.instances.into_iter().flatten().next().and_then(|instance| instance.instance_id), owner)
     }
 
     async fn apply(account: &Account, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
         match change {
             Change::Power(Power::On) => client.start_instances().instance_ids(id).send().await.map(drop).map_err(write_error("start the EC2 instance")),
-            Change::Power(stop) => client.stop_instances().instance_ids(id).force(*stop == Power::Cut).send().await.map(drop).map_err(write_error("stop the EC2 instance")),
+            Change::Power(stop) => {
+                let is_cut = *stop == Power::Cut;
+                client.stop_instances().instance_ids(id).force(is_cut).skip_os_shutdown(is_cut).send().await.map(drop).map_err(write_error("stop the EC2 instance"))
+            }
             Change::Resize(size) => {
                 let size = AttributeValue::builder().value(size.name(PROVIDER)?).build();
                 client.modify_instance_attribute().instance_id(id).instance_type(size).send().await.map(drop).map_err(write_error("resize the EC2 instance"))
             }
             Change::Retain(disposition) => {
-                check_exclusive(account, found, Some(*disposition)).await?;
-                let changed = found.observed.disks.iter().map(|disk| (disk, disposition.for_disk(disk))).filter(|(disk, wanted)| disk.retention != *wanted).map(|(disk, wanted)| {
-                    let kept = || PROVIDER.refuse(id, Refusal::Unsupported("the provider deletes its boot storage with it"));
-                    let device = disk.interface.clone().filter(|_| disk.id.is_some()).ok_or_else(kept)?;
-                    let ebs = EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(wanted == DiskRetention::Delete).build();
+                let changed = found.observed.disks.iter().filter(|disk| disk.retention != disposition.for_disk(disk)).map(|disk| {
+                    let device = disk.interface.clone().ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("the provider deletes its boot storage with it")))?;
+                    let ebs = EbsInstanceBlockDeviceSpecification::builder().delete_on_termination(disposition.for_disk(disk) == DiskRetention::Delete).build();
                     Ok(InstanceBlockDeviceMappingSpecification::builder().device_name(device).ebs(ebs).build())
                 });
                 let changed = changed.collect::<Result<Vec<_>, ProviderError>>()?;
+                check_exclusive(account, found, Some(*disposition)).await?;
                 let call = client.modify_instance_attribute().instance_id(id).set_block_device_mappings(Some(changed));
                 call.send().await.map(drop).map_err(write_error("change the EBS volumes' termination policy"))
             }
@@ -178,44 +174,23 @@ impl Kind<Account> for Machine {
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {
-    let region = account.config().region().map_or("", AsRef::as_ref);
     match account.location().zone.clone() {
-        Some(name) if name.starts_with(region) => (Some(name), None),
+        Some(name) if account.region().is_ok_and(|region| name.starts_with(region)) => (Some(name), None),
         id => (None, id),
     }
 }
 
 pub(crate) fn performance(kind: Option<&DiskKind>) -> (VolumeType, Option<i32>, Option<i32>) {
-    let count = |rate: Option<NonZero<u32>>| rate.and_then(|rate| rate.get().try_into().ok());
-    (kind.map_or(VolumeType::Gp3, |kind| kind.name.as_str().into()), count(kind.and_then(|kind| kind.iops)), count(kind.and_then(|kind| kind.throughput)))
+    let count = |rate: NonZero<u32>| rate.get().try_into().unwrap_or(i32::MAX);
+    (kind.map_or(VolumeType::Gp3, |kind| kind.name.as_str().into()), kind.and_then(|kind| kind.iops).map(count), kind.and_then(|kind| kind.throughput).map(count))
 }
 
-// --- [INSTANCES]
-
-fn state(native: &types::Instance) -> Option<&InstanceStateName> { native.state()?.name() }
-
-async fn public_ranges(client: &Client, native: &types::Instance) -> Result<Vec<Ipv6Net>, ProviderError> {
-    let interfaces = native.network_interfaces().iter().filter(|interface| !interface.ipv6_addresses().is_empty());
-    let ids = interfaces.filter_map(|interface| interface.subnet_id().map(str::to_owned)).unique().collect::<Vec<_>>();
-    let filters = (!ids.is_empty()).then(|| vec![Filter::builder().name("subnet-id").set_values(Some(ids)).build()]);
-    let subnets = OptionFuture::from(filters.map(|filters| Subnet::list(client, Some(filters)).try_collect::<Vec<_>>())).await.transpose()?;
-    let is_public = |block: &&SubnetIpv6CidrBlockAssociation| match (block.ipv6_address_attribute(), block.ip_source()) {
-        (Some(attribute), _) => *attribute == Ipv6AddressAttribute::Public,
-        (None, source) => matches!(source, Some(IpSource::Amazon | IpSource::Byoip)),
-    };
-    let blocks = subnets.iter().flatten().flat_map(Subnet::ipv6_cidr_block_association_set);
-    let associated = blocks.filter(|block| block.ipv6_cidr_block_state().and_then(|held| held.state()) == Some(&SubnetCidrBlockStateCode::Associated));
-    Ok(associated.filter(is_public).filter_map(|block| block.ipv6_cidr_block()?.parse().ok()).collect())
-}
-
-fn addresses(native: &types::Instance, reachable: &[Ipv6Net]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
-    let interfaces = native.network_interfaces();
-    let held = || interfaces.iter().flat_map(InstanceNetworkInterface::private_ip_addresses);
-    let public = native.public_ip_address().into_iter().chain(held().filter_map(|ip| ip.association()?.public_ip()));
-    let private = native.private_ip_address().into_iter().chain(held().filter_map(InstancePrivateIpAddress::private_ip_address));
-    let ipv6 = interfaces.iter().flat_map(InstanceNetworkInterface::ipv6_addresses).filter_map(InstanceIpv6Address::ipv6_address);
-    let is_reachable = |ip: &IpAddr| matches!(ip, IpAddr::V6(ip) if reachable.iter().any(|range| range.contains(ip)));
-    let placed = public.map(|ip| (true, ip)).chain(private.chain(ipv6).map(|ip| (false, ip))).unique_by(|(_, ip)| *ip).map(|(public, ip)| ip.parse().map(|ip| (public || is_reachable(&ip), ip)));
-    let placed = placed.collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode an EC2 address"))?;
-    Ok(placed.into_iter().partition_map(|(is_public, ip)| if is_public { Either::Left(ip) } else { Either::Right(ip) }))
+fn addresses(instance: &types::Instance) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
+    let held = instance.network_interfaces().iter().flat_map(|interface| {
+        let ipv4 = interface.private_ip_addresses().iter();
+        let ipv4 = ipv4.flat_map(|ip| [(Some(true), ip.association().and_then(|held| held.public_ip())), (Some(false), ip.private_ip_address())]);
+        ipv4.chain(interface.ipv6_addresses().iter().map(|ip| (None, ip.ipv6_address())))
+    });
+    let held = held.filter_map(|(is_public, ip)| Some(ip?.parse::<IpAddr>().map(|ip| if is_public.unwrap_or_else(|| ip.is_global()) { Either::Left(ip) } else { Either::Right(ip) })));
+    held.process_results(|parsed| parsed.partition_map(|ip| ip)).map_err(ProviderError::sdk(PROVIDER, "decode an EC2 address"))
 }

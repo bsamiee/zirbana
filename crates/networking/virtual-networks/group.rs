@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use derive_more::Deref;
 use futures::future::select_ok;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -15,7 +14,7 @@ use crate::topology::{Observed, ResourceKey, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Goal {
     Stated,
     Usable,
@@ -28,13 +27,12 @@ pub struct Group<'topology> {
     provider: Provider,
     keys: Vec<ResourceKey>,
     goal: Goal,
-    known: Option<Observed>,
+    pub(crate) known: Observed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deref)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Members {
-    #[deref]
     pub found: Observed,
     #[serde(skip)]
     around: Observed,
@@ -58,21 +56,19 @@ impl<'topology> Group<'topology> {
     #[must_use]
     pub fn new(topology: &'topology Topology, keys: impl IntoIterator<Item = ResourceKey>, goal: Goal) -> Option<Self> {
         let keys = keys.into_iter().collect_vec();
-        Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal, known: None })
+        Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal, known: Observed::default() })
     }
-
-    pub(crate) fn beside(self, known: Observed) -> Self { Self { known: Some(known), ..self } }
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
-        let held = held.unwrap_or_else(|| Recorded { identity: named(&self.name()), owner: None });
+        let held = held.unwrap_or_else(|| Recorded { identity: named(self.name()), owner: None });
         Recorded { owner: held.owner.or(Some(request)), ..held }
     }
 
     fn name(&self) -> String { self.keys.iter().join(" and ") }
 
     fn members(&self) -> impl Iterator<Item = ResourceKey> {
-        let enclosed = self.keys.iter().filter(|_| self.goal == Goal::Absent && self.known.is_none()).filter_map(ResourceKey::enclosed);
+        let enclosed = self.keys.iter().filter(|_| self.goal == Goal::Absent && self.known.is_empty()).filter_map(ResourceKey::enclosed);
         enclosed.chain(self.keys.iter().cloned())
     }
 
@@ -102,32 +98,28 @@ impl Supplier<Members> for Group<'_> {
     fn list(&self) -> Discovery<'_, Members> { stream::empty().boxed() }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Members>>, ProviderError> {
-        let around = self.topology.observe_beside(self.known.as_ref(), self.members()).await?;
+        let around = self.topology.observe_beside(self.known.clone(), self.members()).await?;
         let due = self.topology.actions(self.goal, self.members(), &around)?.into_iter().collect::<BTreeMap<_, _>>();
         let held = self.members().filter(|key| self.goal != Goal::Absent || due.contains_key(key));
         let found = Observed(held.filter_map(|key| around.get(&key).cloned().map(|found| (key, found))).collect());
-        if found.is_empty() && (self.goal == Goal::Absent || matches!(lookup, Lookup::Owner(_))) {
+        let (asked, owner) = (lookup.to_string(), if let Lookup::Owner(owner) = lookup { Some(Owner::Request(owner)) } else { None });
+        if found.is_empty() && (self.goal == Goal::Absent || owner.is_some()) {
             return Ok(None);
         }
         let is_usable = |key: &ResourceKey| around.get(key).is_some_and(|member| member.ready) && matches!(due.get(key), None | Some(Action::Update));
         let ready = match self.goal {
-            Goal::Stated => due.is_empty(),
             Goal::Usable => self.keys.iter().all(is_usable),
-            Goal::Absent => false,
+            Goal::Stated | Goal::Absent => due.is_empty(),
         };
-        let native = found.iter().filter(|(key, _)| self.keys.contains(key)).exactly_one().ok().map(|(_, member)| member.identity.clone());
-        let (identity, owner) = match lookup {
-            Lookup::Id(id) if id == self.name() => (named(&id), None),
-            Lookup::Id(id) => (native.unwrap_or_else(|| named(&id)), None),
-            Lookup::Owner(owner) => (native.unwrap_or_else(|| named(&owner)), Some(Owner::Request(owner))),
-        };
-        Ok(Some(Observation::new(identity.id, identity.immutable, owner, ready, Members { found, around })))
+        let native = found.iter().filter(|(key, _)| self.keys.contains(key)).exactly_one().ok().filter(|_| asked != self.name()).map(|(_, member)| member.identity.clone());
+        let Identity { id, immutable } = native.unwrap_or_else(|| named(asked));
+        Ok(Some(Observation::new(id, immutable, owner, ready, Members { found, around })))
     }
 
     fn replay(&self) -> Replay { Replay::Mark }
 
     async fn create(&self, (): <Members as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        self.advance(&self.topology.observe_beside(self.known.as_ref(), self.members()).await?, owner).await
+        self.advance(&self.topology.observe_beside(self.known.clone(), self.members()).await?, owner).await
     }
 
     fn marks(&self) -> bool { false }
@@ -139,4 +131,4 @@ impl Supplier<Members> for Group<'_> {
     async fn delete(&self, found: &Observation<Members>, request: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(self.advance(&found.observed.around, request).await?.operation) }
 }
 
-fn named(name: &impl ToString) -> Identity { Identity { id: name.to_string(), immutable: name.to_string() } }
+fn named(name: String) -> Identity { Identity { id: name.clone(), immutable: name } }

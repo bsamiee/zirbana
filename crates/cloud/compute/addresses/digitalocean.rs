@@ -18,7 +18,6 @@ struct Reserved {
     ip: IpAddr,
     region: Option<RegionSlug>,
     region_slug: Option<String>,
-    project_id: Option<String>,
     #[serde(rename = "reserved_at")]
     since: Option<String>,
     locked: Option<bool>,
@@ -44,12 +43,14 @@ impl Kind<Team> for Address {
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let address = PROVIDER.decode::<Reserved>(native)?;
         let id = address.ip.to_string();
-        let immutable = address.since.or(address.project_id).map_or_else(|| id.clone(), |mark| format!("{id}@{mark}"));
+        let immutable = address.since.map_or_else(|| id.clone(), |since| format!("{id}@{since}"));
         let assigned = address.droplet.map(|droplet| Attachment { machine: droplet.id.to_string(), interface: None });
         let location = Location { region: address.region_slug.or_else(|| address.region.map(|region| region.slug)), zone: None };
         let observed = Self { ip: Some(address.ip), assigned: assigned.into_iter().collect() };
         Ok(Observation { location, ..Observation::new(id, immutable, None, address.locked != Some(true), observed) })
     }
+
+    async fn recover(_: &Team, _: &Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
     async fn create(team: &Team, request: Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         let (path, body) = match (request.family, request.machine) {
