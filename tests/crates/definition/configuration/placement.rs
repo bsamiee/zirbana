@@ -1,4 +1,4 @@
-use core::assert_matches;
+use core::{assert_matches, iter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -92,7 +92,7 @@ async fn an_app_file_stands_where_the_project_that_compiles_it_keeps_its_source(
     let (statement, extension) = (stated.replace("<base>", base), if config == "jsconfig.json" { "js" } else { "ts" });
     let files = files.iter().map(|(file, text)| (*file, text.replace("<root>", &statement))).collect::<Vec<_>>();
     let (main, text) = (format!("{FOLDER}/{source}/main.ts"), format!("import {{ fixtures }} from './zirbana/resources.{extension}'; export const db = fixtures.db;"));
-    let (_temp, root) = project_tree(&files.iter().map(|(file, text)| (*file, text.as_str())).chain(stated.contains("files").then_some((main.as_str(), text.as_str()))).collect::<Vec<_>>())?;
+    let (_temp, root) = project_tree(&files.iter().map(|(file, held)| (*file, held.as_str())).chain(stated.contains("files").then_some((main.as_str(), text.as_str()))).collect::<Vec<_>>())?;
     let app = app("node", FOLDER)?;
     let GeneratedFile { path, target } = located(source_tree(&root), &app).await?;
     assert_eq!(path, Path::new(FOLDER).join(source).join("zirbana/resources").with_extension(extension), "{files:?}");
@@ -159,10 +159,10 @@ async fn one_folder_is_chosen_where_several_projects_or_none_state_it(#[case] fi
 #[tokio::test]
 async fn a_python_app_imports_its_resources_from_where_its_code_is(#[case] pyproject: &str, #[case] files: &[&str], #[case] roots: &[&str], #[case] package: &str) -> Result<(), Failure> {
     for import_root in roots {
-        let stated = [(PYPROJECT.to_owned(), pyproject.replace("<root>", import_root))].into_iter().filter(|(_, text)| !text.is_empty());
+        let stated = iter::once((PYPROJECT.to_owned(), pyproject.replace("<root>", import_root))).filter(|(_, text)| !text.is_empty());
         let code = files.iter().map(|file| (format!("{FOLDER}/{}", file.replace("<root>", import_root)), String::new()));
-        let files = stated.chain(code).collect::<Vec<_>>();
-        let (_temp, root) = project_tree(&files.iter().map(|(file, text)| (file.as_str(), text.as_str())).collect::<Vec<_>>())?;
+        let tree = stated.chain(code).collect::<Vec<_>>();
+        let (_temp, root) = project_tree(&tree.iter().map(|(file, text)| (file.as_str(), text.as_str())).collect::<Vec<_>>())?;
         let app = app("python", FOLDER)?;
         let GeneratedFile { path, target } = located(source_tree(&root), &app).await?;
         let imports = Path::new(FOLDER).join(import_root);

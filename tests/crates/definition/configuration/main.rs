@@ -70,7 +70,7 @@ fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
     apps.iter().try_for_each(|app| {
         let name = app.id.name().to_string();
         let target = match target {
-            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("3d.event.{name}"), library: *library },
+            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("3d.my-api.event.{name}"), library: *library },
             target => target.clone(),
         };
         fs_err::write(folder.join(name).with_extension(extension(&target)), target.render(app))
