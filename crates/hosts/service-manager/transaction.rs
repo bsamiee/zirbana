@@ -1,21 +1,23 @@
-use core::iter;
 use core::num::NonZero;
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::PathBuf;
 
-use futures::future::{LocalBoxFuture, OptionFuture, join_all};
+use futures::future::{LocalBoxFuture, join_all};
 use futures::{FutureExt, StreamExt, stream};
-use itertools::{Itertools, iproduct};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use zirbana_machine::files::{Content, Entry, Placement};
 
 use crate::errors::ServiceError;
-use crate::manager::{Control, ServiceManager, Supervisor};
-use crate::plan::{Action, Change, Plan, interruption};
+use crate::manager::{ServiceManager, Supervisor};
+use crate::plan::{Action, Change, Plan};
 use crate::readiness::wait_unless;
 use crate::service::{FileKind, Service, ServiceId, grouped};
-use crate::supervision::{Field, Scope};
+use crate::status::ServiceStatus;
+use crate::supervision::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,7 +25,6 @@ use crate::supervision::{Field, Scope};
 struct Journal {
     id: ServiceId,
     active: bool,
-    enabled: Option<bool>,
     paths: Vec<PathBuf>,
 }
 
@@ -32,6 +33,7 @@ struct Transaction<'manager> {
     supervisors: BTreeMap<Scope, Option<Box<dyn Supervisor + 'manager>>>,
     bound: NonZero<usize>,
     live: Vec<Journal>,
+    reached: BTreeSet<ServiceId>,
     failed: BTreeSet<String>,
     errors: Vec<ServiceError>,
 }
@@ -41,7 +43,7 @@ struct Transaction<'manager> {
 impl<'manager> Transaction<'manager> {
     async fn open(manager: &'manager ServiceManager, scopes: &BTreeSet<Scope>, bound: NonZero<usize>) -> Result<Self, ServiceError> {
         let connected = join_all(scopes.iter().map(|&scope| manager.connect(scope, scope.into()))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { manager, supervisors: iter::zip(scopes.iter().copied(), connected).collect(), bound, live: Vec::new(), failed: BTreeSet::new(), errors: Vec::new() })
+        Ok(Self { manager, supervisors: iter::zip(scopes.iter().copied(), connected).collect(), bound, live: Vec::new(), reached: BTreeSet::new(), failed: BTreeSet::new(), errors: Vec::new() })
     }
 
     fn supervisor(&self, scope: Scope) -> Option<&dyn Supervisor> { self.supervisors.get(&scope).and_then(Option::as_deref) }
@@ -56,12 +58,16 @@ impl<'manager> Transaction<'manager> {
         self.live.retain(|unit| !self.failed.contains(&unit.id.name));
     }
 
-    async fn observe(&mut self, ids: BTreeSet<&ServiceId>) {
+    async fn observe(&mut self, ids: impl IntoIterator<Item = &ServiceId>) {
         let observing = ids.into_iter().map(async |id| {
-            let status = OptionFuture::from(self.supervisor(id.scope).map(|supervisor| supervisor.status(&id.name))).await.transpose();
-            let status = status.map_err(|error| (vec![id.name.clone()], error))?.unwrap_or_default();
-            let paths = self.manager.owned_paths(id).into_iter().chain([self.manager.uploads(id)]).collect();
-            Ok::<_, (Vec<String>, ServiceError)>(Journal { id: id.clone(), active: status.is_active(), enabled: status.enabled, paths })
+            let status = match self.supervisor(id.scope) {
+                Some(supervisor) => supervisor.status(&id.name).await.map_err(|error| (vec![id.name.clone()], error))?,
+                None => ServiceStatus::default(),
+            };
+            match self.manager.overrides(id, Some(&status), &BTreeMap::new()) {
+                Some(paths) => Err((vec![id.name.clone()], ServiceError::Overridden { service: id.clone(), paths })),
+                None => Ok(Journal { id: id.clone(), active: status.is_active(), paths: self.manager.owned_paths(id).into_keys().collect() }),
+            }
         });
         let (live, failures): (Vec<_>, Vec<_>) = join_all(observing).await.into_iter().partition_result();
         self.live = live;
@@ -69,102 +75,98 @@ impl<'manager> Transaction<'manager> {
     }
 
     async fn each(&mut self, work: impl AsyncFn(&Journal, Option<&dyn Supervisor>) -> Result<(), ServiceError>) {
-        let outcomes = stream::iter(&self.live).map(async |unit| work(unit, self.supervisor(unit.id.scope)).await.map_err(|error| (vec![unit.id.name.clone()], error)));
-        let failures = outcomes.buffer_unordered(self.bound.get()).filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await;
-        self.fail(failures);
+        let outcomes = stream::iter(&self.live).map(async |unit| Some((vec![unit.id.name.clone()], work(unit, self.supervisor(unit.id.scope)).await.err()?)));
+        let failures = outcomes.buffer_unordered(self.bound.get()).collect::<Vec<_>>().await;
+        self.fail(failures.into_iter().flatten());
     }
 
     async fn place(&mut self, placements: impl Fn(&Journal) -> Result<Vec<Placement>, ServiceError>) {
-        let Self { manager, bound, .. } = *self;
         let attempt = async |scope: Scope, units: &[&Journal]| {
-            let stated = units.iter().map(|unit| placements(unit)).collect::<Result<Vec<_>, ServiceError>>()?;
-            manager.machine.place(stated.into_iter().flatten().collect(), scope.into()).await.map_err(ServiceError::from)
+            let wanted = units.iter().map(|unit| placements(unit)).collect::<Result<Vec<_>, ServiceError>>()?;
+            self.manager.machine.place(wanted.into_iter().flatten().collect(), scope.into()).await.map_err(ServiceError::from)
         };
         let scopes = grouped::<_, _, Vec<_>>(self.live.iter().map(|unit| (unit.id.scope, [unit])));
-        let placing = scopes.into_iter().map(async |(scope, units)| {
-            let together = attempt(scope, &units).await;
-            match together {
-                Ok(()) => Vec::new(),
-                Err(error) if units.len() == 1 || error.is_connection_lost() => vec![(units.iter().map(|unit| unit.id.name.clone()).collect::<Vec<_>>(), error)],
-                Err(_) => {
-                    let alone = stream::iter(units).map(async |unit| attempt(scope, &[unit]).await.map_err(|error| (vec![unit.id.name.clone()], error)));
-                    alone.buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).collect::<Vec<_>>().await
-                }
+        let placing = scopes.into_iter().map(async |(scope, units)| match attempt(scope, &units).await {
+            Ok(()) => Vec::new(),
+            Err(error) if units.len() == 1 || error.is_connection_lost() => vec![Some((units.iter().map(|unit| unit.id.name.clone()).collect(), error))],
+            Err(_) => {
+                let alone = stream::iter(&units).map(async |unit| Some((vec![unit.id.name.clone()], attempt(scope, slice::from_ref(unit)).await.err()?)));
+                alone.buffer_unordered(self.bound.get()).collect().await
             }
         });
         let failures = join_all(placing).await;
-        self.fail(failures.into_iter().flatten());
+        self.fail(failures.into_iter().flatten().flatten());
     }
 
     async fn reload(&mut self) {
         let scopes = grouped::<_, _, Vec<_>>(self.live.iter().map(|unit| (unit.id.scope, [unit.id.name.clone()])));
-        let reloading = scopes.into_iter().map(async |(scope, names)| {
-            let reloaded = OptionFuture::from(self.supervisor(scope).map(Supervisor::reload)).await.transpose();
-            reloaded.map_err(|error| (names, error))
-        });
-        let failures = join_all(reloading).await.into_iter().filter_map(Result::err).collect::<Vec<_>>();
-        self.fail(failures);
+        let reloading = scopes.into_iter().filter_map(|(scope, names)| Some((names, self.supervisor(scope)?))).map(async |(names, supervisor)| Some((names, supervisor.reload().await.err()?)));
+        let failures = join_all(reloading).await;
+        self.fail(failures.into_iter().flatten());
     }
 }
 
 // --- [SEQUENCES]
 
 impl Transaction<'_> {
-    async fn change(&mut self, stage: &[Change]) -> BTreeSet<ServiceId> {
+    async fn change(&mut self, plan: &Plan, stage: &[Change]) -> BTreeSet<ServiceId> {
         let Self { manager, .. } = *self;
-        let named = |is_named: fn(&Action) -> bool| stage.iter().filter(move |change| is_named(&change.action)).map(|change| change.service.clone()).collect::<BTreeSet<_>>();
-        let retired = &named(|action| matches!(action, Action::Remove(_))) - &named(|action| matches!(action, Action::Restart(_)));
+        let refused = stage.iter().filter_map(|Change { service, action, .. }| {
+            let dependencies = plan.after.get(&service.name).into_iter().flatten().filter(|before| self.failed.contains(*before)).cloned().collect();
+            let error = match (NEVec::try_from_vec(dependencies), action) {
+                (Some(dependencies), _) => ServiceError::FailedDependencies { service: service.name.clone(), dependencies },
+                (None, Action::Overridden(paths)) => ServiceError::Overridden { service: service.clone(), paths: paths.clone() },
+                (None, _) => return None,
+            };
+            Some((vec![service.name.clone()], error))
+        });
+        let refused = refused.unique_by(|(name, _)| name.clone()).collect::<Vec<_>>();
+        self.fail(refused);
+        let accepted = stage.iter().filter(|change| change.is_effective() && !self.failed.contains(&change.service.name)).map(|change| (&change.service, change)).collect::<BTreeMap<_, _>>();
+        let is_leaving = |id: &ServiceId| accepted.get(id).is_some_and(|change| matches!(change.action, Action::Remove(_)) || !change.removed.is_empty());
+        self.observe(accepted.keys().copied()).await;
+        let recorded = self.ids();
+        self.each(async |Journal { id, .. }, _| match accepted.get(id).and_then(|change| change.upload.as_ref()) {
+            Some((copy, source)) => Ok(manager.machine.upload(source, &manager.staged(id).join(copy.file_name().unwrap_or_default()), 0o755, id.scope.into()).await?),
+            None => Ok(()),
+        })
+        .await;
         self.place(|unit| manager.recorded(unit)).await;
-        self.each(async |Journal { id, .. }, _| {
-            let upload = stage.iter().filter(|change| change.service == *id).find_map(|change| change.upload.as_ref());
-            let uploading = upload.map(async |(copy, source)| {
-                let staged = manager.staged(id).join(copy.strip_prefix(manager.uploads(id)).unwrap_or(copy));
-                manager.machine.upload(source, &staged, 0o755, id.scope.into()).await
-            });
-            Ok(OptionFuture::from(uploading).await.transpose().map(drop)?)
+        self.reached = self.ids().into_iter().filter(is_leaving).collect();
+        self.each(async |Journal { id, .. }, supervisor| match supervisor {
+            Some(supervisor) if is_leaving(id) => supervisor.stop(&id.name, true).await,
+            _ => Ok(()),
         })
         .await;
-        let stopped = &self.ids() & &retired;
-        self.each(async |Journal { id, .. }, supervisor| {
-            let stopping = supervisor.filter(|_| retired.contains(id)).map(|supervisor| supervisor.stop(&id.name, true));
-            OptionFuture::from(stopping).await.transpose().map(drop)
-        })
-        .await;
-        self.place(|unit| Ok(manager.placements(unit, stage))).await;
+        self.place(|unit| Ok(accepted.get(&unit.id).map_or_default(|change| manager.placements(change)))).await;
         self.reload().await;
-        let started = self.ids();
-        self.each(async |Journal { id, .. }, supervisor| {
-            let start = stage.iter().filter(|change| change.service == *id).find_map(|change| match change.action {
-                Action::Start(_) => Some((false, &change.readiness)),
-                Action::Restart(_) => Some((true, &change.readiness)),
-                Action::Install(_) | Action::Unchanged | Action::Remove(_) | Action::Overridden(_) => None,
-            });
-            let starting = supervisor.zip(start).map(async |(native, (restart, readiness))| {
-                native.start(&id.name, restart).await?;
-                OptionFuture::from(readiness.as_ref().map(|readiness| wait_unless(native.ended(&id.name), &manager.machine, id.scope, &id.name, readiness))).await.transpose()
-            });
-            OptionFuture::from(starting).await.transpose().map(drop)
+        self.reached.extend(self.live.iter().map(|unit| unit.id.clone()));
+        self.each(async |Journal { id, .. }, supervisor| match (supervisor, accepted.get(id)) {
+            (Some(supervisor), Some(Change { action: action @ (Action::Start(_) | Action::Restart(_)), readiness, .. })) => {
+                supervisor.start(&id.name, matches!(action, Action::Restart(_))).await?;
+                match readiness {
+                    Some(readiness) => wait_unless(supervisor.ended(&id.name), &manager.machine, id.scope, &id.name, readiness).await,
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
         })
         .await;
-        &stopped | &started
+        recorded
     }
 
-    async fn revert(&mut self, touched: &BTreeSet<ServiceId>) {
+    async fn revert(&mut self, reached: &BTreeSet<ServiceId>) {
         let Self { manager, .. } = *self;
-        self.each(async |Journal { id, active, .. }, supervisor| {
-            let stopping = supervisor.filter(|_| touched.contains(id)).map(|supervisor| supervisor.stop(&id.name, !active));
-            OptionFuture::from(stopping).await.transpose().map(drop)
+        self.each(async |Journal { id, active, .. }, supervisor| match supervisor {
+            Some(supervisor) if reached.contains(id) => supervisor.stop(&id.name, !active).await,
+            _ => Ok(()),
         })
         .await;
         self.place(|unit| Ok(manager.copies(unit).map(|(path, copy)| Placement { path: path.clone(), content: Content::Copy(copy) }).collect())).await;
         self.reload().await;
-        self.each(async |Journal { id, active, enabled, .. }, supervisor| {
-            let returning = supervisor.filter(|_| touched.contains(id)).map(async |native| {
-                OptionFuture::from(active.then(|| native.start(&id.name, false))).await.transpose()?;
-                let is_reenabled = *enabled == Some(false) && native.status(&id.name).await?.enabled != Some(false);
-                OptionFuture::from(is_reenabled.then(|| native.control(&id.name, Control::Disable))).await.transpose()
-            });
-            OptionFuture::from(returning).await.transpose().map(drop)
+        self.each(async |Journal { id, active, .. }, supervisor| match supervisor {
+            Some(supervisor) if *active && reached.contains(id) => supervisor.start(&id.name, false).await,
+            _ => Ok(()),
         })
         .await;
     }
@@ -178,25 +180,20 @@ impl ServiceManager {
     pub async fn apply(&self, plan: &Plan, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
         let scopes = plan.stages().flatten().filter(|change| change.is_effective()).map(|change| change.service.scope).collect();
         let work = async {
-            self.uninterrupted(plan).await?;
-            let mut transaction = Transaction::open(self, &scopes, bound).await?;
+            let (held, transaction) = tokio::join!(self.journals(&plan.owner, &scopes), Transaction::open(self, &scopes, bound));
+            NEVec::try_from_vec(held?.into_keys().map(|service| ServiceError::Interrupted { service }).collect()).map_or(Ok(()), Err)?;
+            let mut transaction = transaction?;
             let mut stages = plan.stages.iter();
             while !transaction.errors.iter().any(ServiceError::is_connection_lost)
                 && let Some(stage) = stages.next()
             {
-                let refused = stage.iter().filter_map(|change| Some((vec![change.service.name.clone()], self.refusal(plan, change, &transaction.failed)?))).unique_by(|(name, _)| name.clone());
-                let refused = refused.collect::<Vec<_>>();
-                transaction.fail(refused);
-                let accepted = stage.iter().filter(|change| change.is_effective() && !transaction.failed.contains(&change.service.name)).map(|change| &change.service).collect();
-                transaction.observe(accepted).await;
-                let recorded = transaction.ids();
-                let touched = transaction.change(stage).await;
-                let (undone, done) = recorded.into_iter().partition::<BTreeSet<_>, _>(|id| transaction.failed.contains(&id.name));
-                transaction.errors.extend(self.settle(&done, &undone, &touched, bound).await);
+                let recorded = transaction.change(plan, stage).await;
+                let left = self.settle(&plan.owner, &transaction, recorded).await;
+                transaction.errors.extend(left);
             }
             NEVec::try_from_vec(transaction.errors).map_or(Ok(()), Err)
         };
-        self.exclusive(&plan.owners, &scopes, work.boxed_local()).await
+        self.exclusive(&plan.owner, &scopes, work.boxed_local()).await
     }
 
     pub async fn reconcile(&self, prefix: &str, services: &[Service], bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
@@ -205,38 +202,26 @@ impl ServiceManager {
         self.apply(&self.plan(prefix, services, &observation)?, bound).await
     }
 
-    fn refusal(&self, plan: &Plan, Change { service, action, .. }: &Change, failed: &BTreeSet<String>) -> Option<ServiceError> {
-        let name = &service.name;
-        let dependencies = plan.after.get(name).into_iter().flatten().filter(|before| failed.contains(*before)).cloned().collect();
-        match (NEVec::try_from_vec(dependencies), action) {
-            (Some(dependencies), _) => Some(ServiceError::FailedDependencies { service: name.clone(), dependencies }),
-            (None, _) if !ServiceId::is_label(name) => Some(self.unsupported(name, Field::Text, name.clone())),
-            (None, Action::Overridden(paths)) => Some(ServiceError::Overridden { service: service.clone(), paths: paths.clone() }),
-            (None, _) => None,
-        }
-    }
-
-    fn placements(&self, Journal { id, paths, .. }: &Journal, stage: &[Change]) -> Vec<Placement> {
-        let changes = || stage.iter().filter(|change| change.service == *id);
-        let files = || changes().filter_map(|change| change.action.files());
-        let uploads = self.uploads(id);
-        let owned = paths.iter().filter(|path| **path != uploads || files().next().is_none());
-        let removed = owned.chain(changes().flat_map(|change| change.action.removed())).map(|path| (path.clone(), Content::Absent));
-        let written = files().flatten().map(|(path, entry)| {
+    fn placements(&self, Change { service, action, removed, upload, .. }: &Change) -> Vec<Placement> {
+        let kinds = self.owned_paths(service);
+        let files = if let Action::Start(files) | Action::Restart(files) | Action::Install(files) = action { Some(files) } else { None };
+        let absent = kinds.iter().filter(|(path, kind)| **kind != FileKind::Programs || files.is_none() || removed.contains(*path)).map(|(path, _)| (path.clone(), Content::Absent));
+        let written = files.into_iter().flatten().map(|(path, entry)| {
             let content = match entry {
                 Entry::Link(target) => Content::Link(target.clone()),
-                Entry::File(bytes) => Content::File { bytes: bytes.clone(), mode: if matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Env)) { 0o600 } else { 0o644 } },
+                Entry::File(bytes) => Content::File { bytes: bytes.clone(), mode: if matches!(kinds.get(path), Some(FileKind::Plist | FileKind::Env)) { 0o600 } else { 0o644 } },
             };
             (path.clone(), content)
         });
-        let uploaded = changes().filter(|change| change.upload.is_some()).map(|_| (uploads.clone(), Content::Copy(self.staged(id))));
-        removed.chain(written).chain(uploaded).collect::<BTreeMap<_, _>>().into_iter().map(|(path, content)| Placement { path, content }).collect()
+        let uploaded = upload.as_ref().map(|_| (self.uploads(service), Content::Copy(self.staged(service))));
+        absent.chain(written).chain(uploaded).collect::<BTreeMap<_, _>>().into_iter().map(|(path, content)| Placement { path, content }).collect()
     }
 
-    async fn settle(&self, done: &BTreeSet<ServiceId>, undone: &BTreeSet<ServiceId>, touched: &BTreeSet<ServiceId>, bound: NonZero<usize>) -> Vec<ServiceError> {
+    async fn settle(&self, owner: &str, Transaction { reached, failed, bound, .. }: &Transaction<'_>, recorded: BTreeSet<ServiceId>) -> Vec<ServiceError> {
+        let (undone, done) = recorded.into_iter().partition::<BTreeSet<_>, _>(|id| failed.contains(&id.name));
         let settling = async |manager: &Self| {
-            let forgotten = manager.forget(done).await;
-            iter::chain(forgotten, manager.revert(undone, touched, bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
+            let forgotten = manager.forget(&done).await;
+            iter::chain(forgotten, manager.revert(owner, &undone, reached, *bound).await.err().into_iter().flatten()).collect::<Vec<_>>()
         };
         match settling(self).await {
             left if left.iter().any(ServiceError::is_connection_lost) => match self.machine.reconnect().await {
@@ -248,29 +233,29 @@ impl ServiceManager {
     }
 
     pub async fn recover(&self, prefix: &str, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let reading = join_all(Scope::ALL.map(|scope| self.machine.read_folders([self.folders(scope).state.as_path()], prefix, scope.into()))).await;
-        let held = reading.into_iter().collect::<Result<Vec<_>, _>>().map_err(ServiceError::from)?;
-        let interrupted = iter::zip(Scope::ALL, &held).flat_map(|(scope, held)| held.keys().filter_map(move |path| interruption(prefix, path)).map(move |name| ServiceId::new(name.to_owned(), scope)));
-        let interrupted = interrupted.collect::<BTreeSet<_>>();
+        let interrupted = self.journals(prefix, &Scope::ALL.into()).await?.into_keys().collect::<BTreeSet<_>>();
         let scopes = interrupted.iter().map(|id| id.scope).collect();
-        self.exclusive(&BTreeSet::from([prefix.to_owned()]), &scopes, self.revert(&interrupted, &interrupted, bound).boxed_local()).await
+        self.exclusive(prefix, &scopes, self.revert(prefix, &interrupted, &interrupted, bound).boxed_local()).await
     }
 
-    async fn revert(&self, ids: &BTreeSet<ServiceId>, touched: &BTreeSet<ServiceId>, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let held = self.journals(ids).await?;
-        let journals = held.iter().map(|(path, bytes)| self.machine.decode::<Journal>(&format!("journal `{}`", path.display()), bytes).map_err(ServiceError::from));
+    async fn revert(&self, owner: &str, ids: &BTreeSet<ServiceId>, reached: &BTreeSet<ServiceId>, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
+        let scopes = ids.iter().map(|id| id.scope).collect();
+        let mut held = self.journals(owner, &scopes).await?;
+        held.retain(|id, _| ids.contains(id));
+        let journals = held.iter().map(|(id, bytes)| self.machine.decode::<Journal>(&format!("journal of {id}"), bytes).map_err(ServiceError::from));
         let (live, errors): (Vec<_>, Vec<_>) = journals.partition_result();
-        let scopes = live.iter().map(|unit| unit.id.scope).collect();
         let mut transaction = Transaction { live, errors, ..Transaction::open(self, &scopes, bound).await? };
-        transaction.revert(touched).await;
+        transaction.revert(reached).await;
         let returned = transaction.ids();
-        let left = self.forget(ids.iter().filter(|id| returned.contains(*id) || !held.contains_key(&self.state_path(id, "journal")))).await;
+        let left = self.forget(ids.iter().filter(|id| returned.contains(*id) || !held.contains_key(*id))).await;
         NEVec::try_from_vec(iter::chain(transaction.errors, left).collect()).map_or(Ok(()), Err)
     }
 
-    async fn exclusive(&self, owners: &BTreeSet<String>, scopes: &BTreeSet<Scope>, work: LocalBoxFuture<'_, Result<(), NEVec<ServiceError>>>) -> Result<(), NEVec<ServiceError>> {
-        let locks = iproduct!(scopes, owners).map(|(&scope, owner)| (scope, self.state_path(&ServiceId::new(owner.clone(), scope), "lock"))).collect::<Vec<_>>();
-        let locked = locks.iter().rev().fold(work, |held, (scope, path)| self.machine.while_locked(path, (*scope).into(), held, |source| NEVec::new(ServiceError::from(source))).boxed_local());
+    async fn exclusive(&self, owner: &str, scopes: &BTreeSet<Scope>, work: LocalBoxFuture<'_, Result<(), NEVec<ServiceError>>>) -> Result<(), NEVec<ServiceError>> {
+        let locked = scopes.iter().rev().fold(work, |held, &scope| {
+            let lock = self.state_path(&ServiceId::new(owner.to_owned(), scope), "lock");
+            async move { self.machine.while_locked(&lock, scope.into(), held, |source| NEVec::new(ServiceError::from(source))).await }.boxed_local()
+        });
         locked.await
     }
 }
@@ -278,17 +263,14 @@ impl ServiceManager {
 // --- [JOURNAL]
 
 impl ServiceManager {
-    async fn journals(&self, ids: impl IntoIterator<Item = &ServiceId>) -> Result<BTreeMap<PathBuf, Vec<u8>>, ServiceError> {
-        let paths = grouped::<_, _, BTreeSet<_>>(ids.into_iter().map(|id| (id.scope, [self.state_path(id, "journal")])));
-        let reading = paths.iter().map(|(&scope, paths)| self.machine.read_all(paths.iter().map(PathBuf::as_path), scope.into()));
-        let held = join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(held.into_iter().flatten().collect())
-    }
-
-    async fn uninterrupted(&self, plan: &Plan) -> Result<(), NEVec<ServiceError>> {
-        let held = self.journals(plan.stages().flatten().filter(|change| change.is_effective()).map(|change| &change.service)).await?;
-        let interrupted = &plan.interrupted | &held.into_keys().collect::<BTreeSet<_>>();
-        NEVec::try_from_vec(interrupted.into_iter().map(|journal| ServiceError::Interrupted { journal }).collect()).map_or(Ok(()), Err)
+    async fn journals(&self, prefix: &str, scopes: &BTreeSet<Scope>) -> Result<BTreeMap<ServiceId, Vec<u8>>, ServiceError> {
+        let reading = scopes.iter().map(async |&scope| self.machine.read_folders([self.folders(scope).state.as_path()], prefix, scope.into()).await);
+        let held = join_all(reading).await.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()?;
+        let journal = |(path, entry): (PathBuf, Entry)| match (self.owner(prefix, &path)?, entry) {
+            ((id, FileKind::Journal), Entry::File(bytes)) => Some((id, bytes)),
+            _ => None,
+        };
+        Ok(held.into_iter().filter_map(journal).collect())
     }
 
     async fn forget(&self, ids: impl IntoIterator<Item = &ServiceId>) -> Vec<ServiceError> {
@@ -305,7 +287,7 @@ impl ServiceManager {
     }
 
     fn recorded(&self, unit: &Journal) -> Result<Vec<Placement>, ServiceError> {
-        let journal = Content::File { bytes: serde_json::to_vec(unit).map_err(std::io::Error::from)?, mode: 0o600 };
+        let journal = Content::File { bytes: serde_json::to_vec(unit).map_err(io::Error::from)?, mode: 0o600 };
         let copies = self.copies(unit).map(|(path, copy)| Placement { path: copy, content: Content::Copy(path.clone()) });
         Ok(copies.chain([Placement { path: self.state_path(&unit.id, "journal"), content: journal }]).collect())
     }

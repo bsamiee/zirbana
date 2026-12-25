@@ -41,7 +41,7 @@ use super::fixtures::{property_list, service, services};
     },
     "/var/lib/example/services/example.sync.plist",
     json!({
-        "Label": "example.sync", "ProgramArguments": ["/opt/sync/sync"], "UserName": "backup", "RunAtLoad": false, "StartInterval": 23,
+        "Label": "example.sync", "ProgramArguments": ["/opt/sync/sync"], "UserName": "backup", "RunAtLoad": true, "StartInterval": 23,
         "KeepAlive": {"SuccessfulExit": false, "AfterInitialDemand": true}, "ExitTimeOut": 1, "LimitLoadToSessionType": ["System"],
         "StandardOutPath": "/var/lib/example/logs/example.sync.log", "StandardErrorPath": "/var/lib/example/logs/example.sync.log",
     })

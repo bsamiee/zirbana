@@ -197,7 +197,6 @@ impl Recovery {
         match self {
             Self::Unlock => Unlock::NAME,
             Self::Replan => Plan::NAME,
-            Self::ResumeRetirement => Destroy::NAME,
             Self::VerifyBackup => BackupList::NAME,
             Self::InspectState => Inspect::NAME,
             Self::RepairState => Repair::NAME,

@@ -28,7 +28,7 @@ use super::fixtures::{PARALLEL, PREFIX, first, manager, sleeper};
 
 const USER: &str = "Type=exec\nRestart=no\nStartLimitIntervalUSec=0\nTimeoutStartUSec=1min 50s\nTimeoutStopUSec=10s\nUnitFileState=enabled";
 
-const SYSTEM: &str = "User=trial\nMemoryMax=1073741824\nCPUQuotaPerSecUSec=2s\nLimitNOFILE=4096\nNice=1\nIOSchedulingClass=3\nWants=network-online.target\nKillSignal=1\nTimeoutStartUSec=1min 40s
+const SYSTEM: &str = "User=trial\nMemoryMax=1073741824\nCPUQuotaPerSecUSec=2s\nLimitNOFILE=4096\nNice=1\nIOSchedulingClass=3\nWants=network-online.target\nKillSignal=1\nTimeoutStartUSec=1min 50s
 TimeoutStopUSec=1us\nRestart=always\nRestartUSec=1s\nRestartSteps=5\nRestartMaxDelayUSec=32s\nStartLimitBurst=5\nStartLimitIntervalUSec=infinity";
 
 fn started() -> impl Strategy<Value = Service> {

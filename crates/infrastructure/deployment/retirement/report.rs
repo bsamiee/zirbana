@@ -2,10 +2,11 @@ use core::fmt;
 use std::collections::BTreeSet;
 
 use bollard::models::ContainerStateStatusEnum;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::PowerState;
 use zirbana_dns::records::RecordSet;
@@ -60,6 +61,9 @@ impl Effect {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
             (Self::Machine(reviewed), Self::Machine(found)) => *found == ProviderImpact { power: found.power.and(reviewed.power), ..reviewed.clone() },
             (Self::Object(_), Self::Object(None)) => true,
+            (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
+            (Self::Container { owner, stage, status, before }, Self::Container { owner: held, stage: level, status: now, before: left }) =>
+                owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before),
             (reviewed, found) => reviewed == found,
         }
     }
@@ -70,24 +74,38 @@ impl Effect {
 pub enum Reason {
     #[display("currently declared")]
     Declared,
-    #[display("removing its containers keeps its data")]
-    Data,
+    #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
+    Data(BTreeSet<Address>),
+    #[display("no record names an owner of its data, so `docker volume rm` alone deletes it")]
+    Unrecorded,
     #[display("owned by a development session")]
     Session,
-    #[display("an ingress controller owns its traffic")]
+    #[display("an ingress controller owns its traffic. Apply a definition without its route first")]
     Ingress,
-    #[display("the ingress controller has its own lifecycle")]
+    #[display("the ingress controller goes with `destroy --workloads`, or when `apply` withdraws its last route")]
     IngressOwner,
     #[display("a rollback or an unfinished release needs it")]
     Recovery,
-    #[display("replacement or native ownership is incomplete")]
+    #[display("its replacement is unfinished. `apply` finishes it")]
     Transition,
-    #[display("Docker would remove its volumes on exit")]
+    #[display("its labels name no process, service or container of a definition. Remove it with Docker")]
+    Unidentified,
+    #[display("it was started with `--rm`, so Docker would delete its anonymous volumes when it stops")]
     AutoRemove,
-    #[display("an endpoint still uses it")]
-    Attached,
-    #[display("protected until an apply sets `protect` to `false`")]
-    Protected,
+    #[display("{} still uses it", _0.iter().format(", "))]
+    Attached(BTreeSet<String>),
+    #[display("{}", super::protected(_0))]
+    Protected(Address),
+    #[display("its provider no longer has its server. Drop it from `machines`, and list a server this environment created in `retireMachines` for `destroy` to forget it")]
+    Vanished,
+    #[display("the definition dropped it, so nothing on it was read. Declare it again to remove what still runs there")]
+    Undeclared,
+    #[display("the definition dropped it while it holds {}. Declare it again to move or delete them", _0.iter().format(", "))]
+    Holding(BTreeSet<Address>),
+    #[display("the definition dropped it and its server {_0} stays. List it in `retireMachines` for `destroy` to retire it")]
+    Unretired(String),
+    #[display("the definition dropped it and the order of its server has no result yet. Declare it again for `apply` to settle the order")]
+    Ordered,
     #[display("{_0}")]
     Unnamed(String),
     #[display("{_0}")]
@@ -103,8 +121,7 @@ pub enum Settlement {
     Unavailable(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[display("{}", self.stated())]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
     pub target: Target,
     pub settlement: Settlement,
@@ -114,23 +131,32 @@ pub struct Outcome {
 
 impl Outcome {
     pub(super) const fn blocks_retirement(&self) -> bool {
-        matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Ingress | Reason::Transition | Reason::AutoRemove | Reason::Attached))
+        matches!(
+            self.settlement,
+            Settlement::Unavailable(_)
+                | Settlement::Kept(
+                    Reason::Ingress | Reason::Transition | Reason::Unidentified | Reason::AutoRemove | Reason::Attached(_) | Reason::Holding(_) | Reason::Unretired(_) | Reason::Ordered
+                )
+        )
     }
 
     pub(super) const fn is_unresolved(&self) -> bool { self.blocks_retirement() || matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) }
 
     pub(super) fn blocks_provider(&self, retiring: &BTreeSet<Address>) -> bool {
-        let is_retiring = matches!(&self.target, Target::Resource(address @ Address { .. }) if matches!(address.segments(), [Segment::Machine(_)]) && retiring.contains(address));
+        let is_retiring = matches!(&self.target, Target::Resource(address) if retiring.contains(address));
         !is_retiring && self.blocks_retirement() || self.settlement == Settlement::Kept(Reason::Recovery)
     }
+}
 
-    fn stated(&self) -> impl fmt::Display {
-        fmt::from_fn(|out| match &self.settlement {
-            Settlement::Removed => write!(out, "removed {}", self.target),
-            Settlement::Absent => write!(out, "{} was already absent", self.target),
-            Settlement::Kept(reason) => write!(out, "kept {}: {reason}", self.target),
-            Settlement::Unavailable(error) => write!(out, "{}: {error}", self.target),
-        })
+impl fmt::Display for Outcome {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { target, settlement } = self;
+        match settlement {
+            Settlement::Removed => write!(out, "removed {target}"),
+            Settlement::Absent => write!(out, "{target} was already absent"),
+            Settlement::Kept(reason) => write!(out, "kept {target}: {reason}"),
+            Settlement::Unavailable(error) => write!(out, "{target}: {error}"),
+        }
     }
 }
 
@@ -152,7 +178,8 @@ impl fmt::Display for Effect {
                 };
                 write!(out, "retire {provider} instance {id} ({}) and {storage}", power.map_or_else(|| "absent".to_owned(), |power| power.to_string()))
             }
-            Self::Records(records) => write!(out, "withdraw {} DNS record sets", records.len()),
+            Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
+            Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
             Self::Object(None) => out.write_str("forget it, as its provider holds none"),
         }
