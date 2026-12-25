@@ -533,25 +533,30 @@ impl Server<'_> {
 
     pub async fn drop_database(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
         const HELD_ELSEWHERE: &str = "
-            SELECT coalesce(datname::text, current_database()), string_agg(DISTINCT quote_ident(rolname), ', '), deptype = 'o'
+            SELECT coalesce(datname::text, current_database()), array_agg(DISTINCT rolname::text),
+                   string_agg(DISTINCT format('%I owns %s', rolname, CASE dbid WHEN 0 THEN pg_describe_object(classid, objid, 0) ELSE format('objects in database %I', datname) END), ', ')
+                       FILTER (WHERE deptype = 'o' AND classid NOT IN ('pg_catalog.pg_default_acl'::regclass, 'pg_catalog.pg_user_mapping'::regclass))
             FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database held ON held.oid = dbid
             WHERE rolname = ANY($1) AND datname IS DISTINCT FROM $2
-              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND EXISTS (SELECT FROM pg_catalog.pg_database dropped WHERE dropped.oid = objid AND dropped.datname = $2)) GROUP BY 1, 3";
+              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = $2)) GROUP BY 1";
         let names = roles.iter().collect::<Vec<_>>();
         let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
             let cluster = Cluster::read(&mut *connection, false, (&[database], &names)).await?;
-            let is_used = |role: &str| roles.runtime().contains(&role) || cluster.databases.values().any(|held| held.owner == role);
+            let is_used = |role: &str| cluster.databases.values().any(|held| roles.runtime().contains(&role) || held.owner == role);
             let withheld = names.iter().filter(|role| is_used(role) && cluster.withholds_role(role, self.owner, const { &BTreeSet::new() })).map(|role| unowned("role", role));
             let refused = withheld.chain(cluster.withholds_database((database, roles), self.owner, Acquisition::Create).then(|| unowned("database", database)));
             NEVec::try_from_vec(refused.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
-            let owned = cluster.roles.keys().map(String::as_str).filter(|role| cluster.is_own(role, self.owner)).collect::<Vec<_>>();
-            let elsewhere = sqlx::query_as::<_, (String, String, bool)>(HELD_ELSEWHERE).bind(&owned).bind(database).fetch_all(&mut *connection).await?;
-            let owning = elsewhere.iter().filter(|(.., owns)| *owns).map(|(other, holders, _)| PostgresError::refused(format_args!("database `{other}`"), format_args!("holds objects of {holders}")));
-            NEVec::try_from_vec(owning.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
+            let owned = cluster.roles.iter().filter(|(_, held)| held.claim(self.owner) == Claim::Own).map(|(role, _)| role.as_str()).collect::<Vec<_>>();
+            let elsewhere = async |session: &mut PgConnection| sqlx::query_as::<_, (String, Vec<String>, Option<String>)>(HELD_ELSEWHERE).bind(&owned).bind(database).fetch_all(session).await;
+            let unless = |held: String| held.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot be dropped with its roles, as {held}")));
+            let granted = elsewhere(&mut *connection).await?;
+            unless(granted.iter().filter_map(|(.., objects)| objects.as_deref()).join(", "))?;
             roles::assume(&mut *connection, &owned).await?;
-            for (other, holders, _) in &elsewhere {
-                self.endpoints.with_session(other, async |session| Ok(execute(session, format!("DROP OWNED BY {holders}")).await?)).await?;
+            for (other, holders, _) in &granted {
+                let revoked = holders.iter().map(|role| format!("DROP OWNED BY {}", identifier(role))).join("; ");
+                self.endpoints.with_session(other, async |session| Ok(execute(session, revoked).await?)).await?;
             }
+            unless(elsewhere(&mut *connection).await?.iter().map(|(other, holders, _)| format!("{} hold privileges in database {other}", holders.iter().format(", "))).join(", "))?;
             for held in cluster.databases.keys() {
                 execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(held))).await?;
             }

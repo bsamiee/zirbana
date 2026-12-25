@@ -1,10 +1,12 @@
 use core::assert_matches;
 use core::error::Error;
 use core::iter::once;
+use std::process::Output;
 
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::process::Command;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
@@ -18,6 +20,8 @@ use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::server::{login, options, sqlstate, until};
+use crate::support::ENGINE;
+use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -274,6 +278,33 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     api.relay(&stream, EVENTS).await?;
     let reader = Postgres::new(stream.app.clone(), Schema::default()).stream(EVENTS.to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(handled(&reader, 2).await?, [1, 2], "events sent while the queues drained and afterwards");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_command_that_relays() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-dropped").await?;
+    let media = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    let (whole, left) = (json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": media}), json!({"media": media}));
+    for resources in [&whole, &left] {
+        case.apply(resources.clone(), shared(ResourceKind::Postgres, &[])).await?;
+    }
+    let definition = case.document(&left, &shared(ResourceKind::Postgres, &[]));
+    fs_err::write(case.host.root.join("backend.ts"), format!("export default {definition};\n"))?;
+    fs_err::create_dir(case.host.root.join("media"))?;
+    let relayed = async || -> Result<String, Box<dyn Error>> {
+        let mut command = Command::new(ENGINE);
+        command.args(["exec", "app:media", "--", "true"]).current_dir(&case.host.root).env("HOME", &case.host.home).env("DOCKER_HOST", docker_host()?).env("ZIRBANA_LOG", "warn");
+        let Output { status, stderr, .. } = command.output().await?;
+        let told = String::from_utf8(stderr)?;
+        Ok(status.success().then_some(told.clone()).ok_or(told)?)
+    };
+    let before = relayed().await?;
+    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let address = endpoints(&held)?;
+    sqlx::raw_sql("DROP DATABASE api_db WITH (FORCE)").execute(&mut login(address.server, "postgres", address.password, "postgres").await?).await?;
+    let after = relayed().await?;
+    assert_eq!([&before, &after].map(|told| [told.contains("api_db"), told.contains("media_db")]), [[false; 2], [true, false]], "{before}\n{after}");
     Ok(())
 }
 

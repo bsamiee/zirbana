@@ -141,15 +141,8 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 }
 
 pub(crate) async fn restrict(connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar(
-        "SELECT string_agg(action, '; ') FROM pg_catalog.pg_roles r CROSS JOIN LATERAL (
-             SELECT format('ALTER ROLE %I %s', rolname, attributes) FROM concat_ws(' ', CASE WHEN rolsuper THEN 'NOSUPERUSER' END, CASE WHEN rolcreatedb THEN 'NOCREATEDB' END,
-                 CASE WHEN rolcreaterole THEN 'NOCREATEROLE' END, CASE WHEN rolreplication THEN 'NOREPLICATION' END, CASE WHEN rolbypassrls THEN 'NOBYPASSRLS' END) attributes WHERE attributes <> ''
-             UNION ALL SELECT format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor))
-             FROM pg_catalog.pg_auth_members WHERE member = r.oid AND pg_has_role(grantor, 'USAGE')
-         ) widened(action) WHERE rolname = $1 HAVING count(*) > 0",
-    );
-    execute_formatted(connection, statement.bind(role)).await
+    const RESTRICTING: &str = concat!("WITH ", include_str!("roles/restrictions.sql"), " SELECT string_agg(action, '; ' ORDER BY action) FROM restrictions WHERE role = $1 HAVING count(*) > 0");
+    execute_formatted(connection, sqlx::query_scalar(RESTRICTING).bind(role)).await
 }
 
 impl Server<'_> {

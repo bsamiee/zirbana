@@ -110,7 +110,7 @@ impl Verifier {
 impl Cluster {
     pub(crate) async fn read(connection: &mut PgConnection, shows_verifiers: bool, (databases, roles): (&[&str], &[&str])) -> Result<Self, sqlx::Error> {
         let accounts = if shows_verifiers { "pg_authid" } else { "pg_roles" };
-        let query = format!("WITH accounts AS (SELECT * FROM pg_catalog.{accounts}) {}", include_str!("ownership.sql"));
+        let query = format!("WITH accounts AS (SELECT * FROM pg_catalog.{accounts}), {} {}", include_str!("roles/restrictions.sql"), include_str!("ownership.sql"));
         sqlx::query_as(AssertSqlSafe(query)).bind(databases).bind(roles).bind(extensions::PATHS).fetch_one(connection).await
     }
 

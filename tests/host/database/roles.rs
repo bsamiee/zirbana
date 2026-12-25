@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use itertools::iproduct;
 use rstest::rstest;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
@@ -260,6 +260,24 @@ async fn a_login_is_repaired_when_it_was_changed_left_alone_when_it_is_full_and_
 }
 
 #[tokio::test]
+async fn no_password_of_a_login_reaches_the_log_of_a_server_that_logs_statements() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let (declared, passwords) = (Declared::new(&shared, "tests", &password), ["first", "second"].map(|purpose| SecretString::from(unique(purpose))));
+    shared.administered("ALTER ROLE postgres SET log_statement = 'ddl'").await?;
+    for password in &passwords {
+        let credentials = declared.roles.iter().map(|role| (role.to_owned(), password)).collect();
+        Declared { credentials, ..declared.clone() }.reconcile(declared.spec()).await?;
+        login(shared.port, &declared.roles.writer, password, &declared.name).await?.close().await?;
+    }
+    shared.administered("ALTER ROLE postgres RESET log_statement").await?;
+    let log = shared.log().await?;
+    let is_logged = |verb: &str| log.contains(&format!("{verb} ROLE \"{}\" LOGIN PASSWORD 'SCRAM-SHA-256$", declared.roles.writer));
+    let shown = passwords.iter().map(|password| log.contains(password.expose_secret())).collect::<Vec<_>>();
+    assert_eq!((["CREATE", "ALTER"].map(is_logged), shown), ([true; 2], vec![false; 2]), "each statement in the log, and each password");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
 async fn a_retired_app_loses_its_sessions_and_keeps_its_rows_while_its_neighbor_stays_connected() -> Result<(), Box<dyn Error>> {
     const PORTFOLIO: &str = "portfolio_db";
     let case = LocalServices::new("host-retired").await?;
@@ -488,12 +506,15 @@ async fn a_database_adopted_from_a_role_named_as_our_owner_can_be_dropped() -> R
 #[tokio::test]
 async fn a_role_of_somebody_else_that_we_never_used_stays_and_blocks_no_drop() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "us", &password);
-    shared.administered(format!("CREATE ROLE {}", declared.roles.owner)).await?;
+    let [declared, absent] = ["us"; 2].map(|owner| Declared::new(&shared, owner, &password));
+    let (owner, writer) = (&declared.roles.owner, &absent.roles.writer);
+    shared.administered(format!("CREATE ROLE {owner}; CREATE ROLE {writer}")).await?;
     declared.reconcile(declared.spec()).await?;
-    let dropped = declared.dropped().await;
-    assert_eq!((dropped.map_err(|failure| failure.to_string()), remaining(&shared, &[&declared]).await?), (Ok(()), vec![declared.roles.owner.clone()]));
-    Ok(shared.administered(format!("DROP ROLE {}", declared.roles.owner)).await?)
+    for (dropped, theirs) in [(&declared, owner), (&absent, writer)] {
+        let outcome = dropped.dropped().await;
+        assert_eq!((outcome.map_err(|failure| failure.to_string()), remaining(&shared, &[dropped]).await?), (Ok(()), vec![theirs.clone()]));
+    }
+    Ok(shared.administered(format!("DROP ROLE {owner}, {writer}")).await?)
 }
 
 #[tokio::test]
@@ -529,7 +550,12 @@ async fn an_app_leaves_the_database_it_read_and_stays_whole_while_it_owns_a_tabl
     sqlx::raw_sql("CREATE TABLE note ()").execute(&mut login(shared.port, &host.roles.writer, &password, &host.name).await?).await?;
     guest.reconcile(DatabaseSpec { name: &host.name, acquisition: Acquisition::Read, ..guest.spec() }).await?;
     let pool = shared.connected(&host.name);
-    sqlx::raw_sql(AssertSqlSafe(format!("ALTER TABLE note OWNER TO {}", guest.roles.writer))).execute(&pool).await?;
+    let (writer, reader) = (&guest.roles.writer, &guest.roles.reader);
+    let held = format!(
+        "ALTER TABLE note OWNER TO {writer}; ALTER DEFAULT PRIVILEGES FOR ROLE {writer} GRANT SELECT ON TABLES TO {reader};
+         CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE USER MAPPING FOR {writer} SERVER other"
+    );
+    sqlx::raw_sql(AssertSqlSafe(held)).execute(&pool).await?;
     let before = remaining(&shared, &[&guest]).await?;
     assert!(guest.dropped().await.is_err_and(|refused| refused.query().is_none()), "a table of another database belongs to the app");
     assert_eq!(remaining(&shared, &[&guest]).await?, before, "after the refusal");
@@ -545,10 +571,33 @@ async fn an_app_leaves_the_database_it_read_and_stays_whole_while_it_owns_a_tabl
      CREATE FUNCTION near(int, int) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN abs($1 - $2) < 2; CREATE OPERATOR ~~~ (LEFTARG = int, RIGHTARG = int, FUNCTION = near)"
 )]
 #[case::a_publication_and_a_policy("CREATE TABLE sale (day int); CREATE POLICY mine ON sale TO CURRENT_USER USING (true); CREATE PUBLICATION sales FOR TABLE sale")]
-#[case::a_user_mapping(
-    "RESET ROLE; CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE SERVER plain FOREIGN DATA WRAPPER postgres_fdw;
-     CREATE USER MAPPING FOR FORMER SERVER plain; CREATE USER MAPPING FOR FORMER SERVER other OPTIONS (user 'a b', password 'x=''y')"
+#[case::grants_beyond_its_own_objects(
+    "RESET ROLE; CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE USER MAPPING FOR FORMER SERVER other;
+     GRANT USAGE ON FOREIGN SERVER other TO FORMER; GRANT USAGE ON FOREIGN DATA WRAPPER postgres_fdw TO FORMER; GRANT EXECUTE ON FUNCTION postgres_fdw_handler() TO FORMER;
+     CREATE TYPE mood AS ENUM ('good'); GRANT USAGE ON TYPE mood TO FORMER; SELECT lo_from_bytea(7, 'a photo'); GRANT SELECT ON LARGE OBJECT 7 TO FORMER;
+     GRANT EXECUTE ON FUNCTION pg_ls_waldir() TO FORMER"
 )]
 #[case::a_grant_on_a_type("CREATE TYPE mood AS ENUM ('good'); REVOKE ALL ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO CURRENT_USER; REVOKE USAGE ON LANGUAGE sql FROM PUBLIC")]
 #[tokio::test]
 async fn an_adopted_database_leaves_its_former_owner_nothing(#[case] objects: &str) -> Result<(), Box<dyn Error>> { adopted_from_an_owner_who_can_leave(objects).await }
+
+#[tokio::test]
+async fn a_user_mapping_goes_to_the_writer_with_its_password_whatever_its_server_is_called() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let (declared, former) = (Declared::new(&shared, "us", &password), unique("former").replace('-', "_"));
+    shared.administered(format!("CREATE ROLE {former}")).await?;
+    shared.administered(format!("CREATE DATABASE {} OWNER {former}", declared.name)).await?;
+    let pool = shared.connected(&declared.name);
+    let mapped = format!(
+        r#"CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE SERVER "it's $do$" FOREIGN DATA WRAPPER postgres_fdw;
+           CREATE USER MAPPING FOR {former} SERVER other OPTIONS (user 'a b', password E'x=\'y\\z'); CREATE USER MAPPING FOR {former} SERVER "it's $do$""#
+    );
+    sqlx::raw_sql(AssertSqlSafe(mapped)).execute(&pool).await?;
+    declared.reconcile(DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() }).await?;
+    shared.administered(format!("DROP ROLE {former}")).await?;
+    let mappings = "SELECT usename::text, umoptions FROM pg_user_mappings ORDER BY srvname = 'other'";
+    let held = sqlx::query_as::<_, (String, Option<Vec<String>>)>(mappings).fetch_all(&pool).await?;
+    let options = [None, Some(["user=a b", r"password=x='y\z"].map(str::to_owned).to_vec())];
+    assert_eq!(held, options.map(|stated| (declared.roles.writer.clone(), stated)), "the mapping of the oddly named server, and the one with a password");
+    Ok(declared.dropped().await?)
+}

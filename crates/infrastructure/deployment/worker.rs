@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -117,12 +117,16 @@ async fn observed<'record>(
     (docker, project): (&Docker, &Project),
     databases: impl Iterator<Item = (InstanceRecord<'record>, Vec<String>)>,
     bound: NonZero<usize>,
-) -> Result<BTreeMap<Database, RelayWork>, DeploymentError> {
+) -> Result<(BTreeMap<Database, RelayWork>, Vec<Database>), DeploymentError> {
     let read = async |(stored, names)| relay_work(ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints, stored.name, names).await;
-    Ok(stream::iter(databases).map(read).buffered(bound.get()).try_collect::<Vec<_>>().await?.into_iter().flatten().collect())
+    let read = stream::iter(databases).map(read).buffered(bound.get()).try_collect::<Vec<_>>().await?;
+    Ok(read.into_iter().flatten().partition_map(|(database, work)| match work {
+        Some(work) => Either::Left((database, work)),
+        None => Either::Right(database),
+    }))
 }
 
-async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, RelayWork)>, DeploymentError> {
+async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, Option<RelayWork>)>, DeploymentError> {
     let mut observed = Vec::new();
     for name in databases {
         let read = async || {
@@ -130,8 +134,8 @@ async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<St
             asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
         };
         match Box::pin(unblocked(read)).await {
-            Ok(work) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, work))),
-            Err(DeploymentError::Postgres(source)) if source.code() == Some("3D000") => {}
+            Ok(work) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, Some(work)))),
+            Err(DeploymentError::Postgres(source)) if source.code() == Some("3D000") => observed.push((Database { instance: instance.clone(), name }, None)),
             Err(source) => return Err(source),
         }
     }
@@ -168,7 +172,7 @@ pub(crate) async fn draining_receivers<'record>(
 ) -> Result<BTreeMap<Name, BTreeSet<String>>, DeploymentError> {
     let declared = databases(instances.clone()).flat_map(|(database, share)| messages(&share.kind).map(move |(queue, delivery)| (database.clone(), queue, delivery))).collect::<Vec<_>>();
     let names = instances.into_iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(Instance::name);
-    let observed = &observed(runtime, historical(names, record), bound).await?;
+    let (observed, _) = &observed(runtime, historical(names, record), bound).await?;
     let holders = declared.iter().flat_map(|(database, queue, delivery)| {
         let is_active = observed.get(database).and_then(|work| work.queues.get(queue)).is_some_and(|held| held.destination.is_none() && !held.retired);
         let holds = move |held: &QueueWork, holder: &Database| match (&held.destination, delivery) {
@@ -225,7 +229,10 @@ impl Routes {
     pub(crate) fn needs_engine(&self, record: &Record) -> bool { !self.bindings.is_empty() || historical(&self.postgres, record).next().is_some() }
 
     pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let observed = observed(runtime, historical(&self.postgres, record), bound).await?;
+        let (observed, missing) = observed(runtime, historical(&self.postgres, record), bound).await?;
+        for Database { instance, name } in missing.iter().filter(|database| !self.bindings.contains_key(database)) {
+            tracing::warn!(%instance, database = name, "A recorded database that exchanged messages is gone from its server, and what it still had to send went with it");
+        }
         for (source, work) in &observed {
             let outbound = work.queues.iter().filter_map(|(queue, held)| Some((queue, held.destination.as_ref().filter(|_| held.retained)?))).collect::<Vec<_>>();
             if work.local || !outbound.is_empty() {

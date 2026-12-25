@@ -97,7 +97,7 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
         let temp_file_limits = vec![disk.get(database.name).copied()];
         (database.name.to_owned(), Database { owner: owner.clone(), schema, claim: Claim::Own, privileges_current: true, temp_file_limits, ..Database::default() })
     });
-    let active = seats.into_iter().map(|(role, limit)| (role.to_owned(), Role { state: RoleState::Active, connection_limit: Some(limit) }));
+    let active = seats.into_iter().map(|(role, limit)| (role.to_owned(), Role { state: RoleState::Active, connection_limit: Some(limit), .. }));
     let settled = LiveState { databases: databases.collect(), roles: active.collect(), ..observed.clone() };
     let with = |role: &str, user: UserLimits| PoolerLimits { users: planned.users.clone().into_iter().chain(once((role.to_owned(), user))).collect(), ..planned.clone() };
     let users = planned.users.iter().collect::<Vec<_>>();

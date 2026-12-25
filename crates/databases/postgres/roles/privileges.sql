@@ -10,6 +10,8 @@ with recursive target as (
     where r.oid <> t.owner and ($5 = 'adopted' and not starts_with(rolname, 'pg_') or $5 = 'managed' and rolname::text in ($1, $2))
       and (not rolsuper or pg_has_role(r.oid, 'USAGE'))
       and (r.oid = 10 or exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = t.database))
+), leaving(oid, role, name, is_superuser) as (
+    select * from former where $5 = 'adopted' and role <> all($3 || array[$1, $2])
 ), owned(classid, oid, schema, owner) as (
     select 'pg_namespace'::regclass::oid, oid, oid, nspowner from pg_namespace
     union all select 'pg_class'::regclass, oid, relnamespace, relowner from pg_class where relkind in ('r', 'p', 'v', 'm', 'f', 'S')
@@ -27,6 +29,7 @@ with recursive target as (
     union all select 'pg_language'::regclass, oid, null, lanowner from pg_language where oid >= 16384
     union all select 'pg_foreign_server'::regclass, oid, null, srvowner from pg_foreign_server
     union all select 'pg_publication'::regclass, oid, null, pubowner from pg_publication
+    union all select 'pg_subscription'::regclass, s.oid, null, subowner from pg_subscription s join target on database = subdbid join pg_roles r on r.oid = subowner where not rolsuper
     union all select 'pg_largeobject'::regclass, oid, null, lomowner from pg_largeobject_metadata where $5 = 'adopted'
 ), moved(classid, oid, holder, successor) as materialized (
     select o.classid, o.oid, coalesce(a.refobjid, o.oid), s.oid
@@ -38,7 +41,7 @@ with recursive target as (
 ), roles(part, oid, name) as (
     select part, oid, quote_ident(rolname) from (values ('writer', $1), ('reader', $2)) given(part, role) join pg_roles on rolname::text = role
     union all select 'none', 0, 'PUBLIC' where $5 <> 'access'
-    union all select 'none', oid, name from former where $5 = 'adopted' and role <> all($3 || array[$1, $2])
+    union all select 'none', oid, name from leaving
 ), allowed(wish, type, kind, writer, reader) as (values
     ('database', 'd'::"char", 'DATABASE', '{CONNECT,TEMPORARY}'::text[], '{CONNECT}'::text[]),
     ('schema', 'n', 'SCHEMA', '{USAGE}', '{USAGE}'),
@@ -86,17 +89,30 @@ with recursive target as (
     where $5 = 'adopted' and not is_superuser and role <> $1 and exists (select from pg_extension where extowner = f.oid)
       and not exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = f.oid and deptype = 'o' and dbid = 0)
     union all
-    select 1, 'pg_policy'::regclass, p.oid, 0, format('ALTER POLICY %I ON %s TO %s', polname, polrelid::regclass, string_agg(distinct quote_ident(case when f.oid is null then pg_get_userbyid(held) else $1 end), ', '))
-    from pg_policy p cross join unnest(polroles) held left join former f on f.oid = held and not is_superuser and f.role <> all($3 || array[$1, $2])
-    where $5 = 'adopted' group by p.oid, polname, polrelid having count(f.oid) > 0
+    select 1, 0, p.oid, 0, format('ALTER POLICY %I ON %s TO %s', polname, polrelid::regclass, string_agg(distinct quote_ident(case when l.oid is null then pg_get_userbyid(held) else $1 end), ', '))
+    from pg_policy p cross join unnest(polroles) held left join leaving l on l.oid = held and not is_superuser group by p.oid, polname, polrelid having count(l.oid) > 0
     union all
-    select 4, 'pg_user_mapping'::regclass, m.umid, step, action from pg_user_mappings m join former f on f.oid = umuser cross join lateral (
-        select 0, format($move$DO $do$ BEGIN EXECUTE (
-            SELECT format('CREATE USER MAPPING IF NOT EXISTS FOR %%I SERVER %%I%%s', %L, srvname, (
-                SELECT ' OPTIONS (' || string_agg(format('%%I %%L', split_part(given, '=', 1), substring(given from strpos(given, '=') + 1)), ', ') || ')' FROM unnest(umoptions) given))
-            FROM pg_user_mappings WHERE umid = %s); END $do$$move$, $1, umid)
-        union all select 1, format('DROP USER MAPPING FOR %s SERVER %I', f.name, srvname)
-    ) given(step, action) where $5 = 'adopted' and not is_superuser and f.role <> all($3 || array[$1, $2])
+    select 1, 'pg_authid'::regclass, l.oid, step, action from leaving l cross join lateral (
+        select step, action from pg_user_mappings cross join lateral (values
+            (0, format('DO %L', format('DECLARE stated text; BEGIN
+                PERFORM set_config(''role'', %L, true);
+                SELECT format('' OPTIONS (%%s)'', string_agg(format(''%%I %%L'', option_name, option_value), '', '')) INTO stated
+                FROM pg_user_mappings, pg_options_to_table(umoptions) WHERE umid = %s HAVING count(*) > 0;
+                PERFORM set_config(''role'', ''none'', true);
+                EXECUTE concat(%L, stated);
+            EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION USING ERRCODE = SQLSTATE, MESSAGE = SQLERRM; END',
+                case when current_setting('is_superuser')::bool then 'none' else l.role end, umid, format('CREATE USER MAPPING IF NOT EXISTS FOR %I SERVER %I', $1, srvname)))),
+            (1, format('DROP USER MAPPING FOR %s SERVER %I', l.name, srvname))
+        ) given(step, action) where umuser = l.oid and (current_setting('is_superuser')::bool or has_server_privilege(l.oid, srvid, 'USAGE'))
+        union all
+        select distinct 2, format('REVOKE ALL ON %s %s FROM %s GRANTED BY %I CASCADE',
+                                  case when type in ('function', 'procedure', 'aggregate') then 'ROUTINE' when type in ('view', 'materialized view', 'foreign table') then 'TABLE'
+                                       when type = 'server' then 'FOREIGN SERVER' when type = 'foreign-data wrapper' then 'FOREIGN DATA WRAPPER' else upper(type) end,
+                                  identity, l.name, pg_get_userbyid(grantor))
+        from pg_shdepend d join target on database = dbid cross join pg_identify_object(classid, objid, 0) cross join aclexplode(pg_get_acl(classid, objid, objsubid))
+        where refclassid = 'pg_authid'::regclass and refobjid = l.oid and deptype = 'a' and classid <> 'pg_default_acl'::regclass and grantee = l.oid and pg_has_role(grantor, 'USAGE')
+          and not exists (select from granted g where g.classid = d.classid and g.oid = objid)
+    ) given(step, action) where not is_superuser
     union all
     select 5, 0, r.oid, 2, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', name, current_database()) from roles r cross join target t
     where part = 'reader' and not exists (select from pg_db_role_setting where setdatabase = t.database and setrole = r.oid and 'default_transaction_read_only=on' = any(setconfig))
