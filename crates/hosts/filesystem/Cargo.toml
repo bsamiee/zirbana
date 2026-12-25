@@ -21,7 +21,7 @@ required-features = ["cache", "downloads"]
 
 [features]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
-cache = ["async-locks", "dep:itertools", "dep:jiff", "fs-err/tokio"]
+cache = ["async-locks", "dep:hex", "dep:hmac-sha256", "dep:itertools", "dep:jiff", "fs-err/tokio"]
 downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:tokio", "dep:walkdir"]
 
 [dependencies]

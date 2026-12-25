@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
@@ -5,18 +6,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::sleep;
 use zirbana::app::App;
-use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
 use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::DockerError;
+use zirbana_docker::{Docker, DockerError};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
@@ -26,14 +26,14 @@ use zirbana_state::records::Fingerprint;
 
 use super::Deploying;
 use super::graph::Assignment;
-use super::hosts::Host;
+use super::hosts::{self, Host};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::{Mode, process_name};
+use crate::application::container::{Mode, Workload, process_name};
 use crate::application::image::{Engine, Runnable};
-use crate::application::process::{Launch, Launcher};
-use crate::application::task::{Attempt, Purpose};
-use crate::application::{Runtime, finish, seeds, task, withdraw};
+use crate::application::process::Launch;
+use crate::application::task::{Attempt, Task};
+use crate::application::{AppHost, Runtime};
 use crate::changes::within;
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
 use crate::release::{Contents, Replica, Running, is_resumed};
@@ -155,6 +155,10 @@ impl<'run> AppRelease<'run> {
 impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() }) }
 
+    const fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
+        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, bound: self.bound }
+    }
+
     // --- [ARTIFACTS]
 
     pub(super) async fn acquire(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -228,11 +232,13 @@ impl<'run> Deploying<'run> {
         let running = Runtime { is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
         let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
-        let launcher = Launcher { docker: &runtime.docker, observed: &runtime.settled, desired: &self.wanted().map(|(.., name)| name).collect() };
-        let (started, failed) = launcher.replicas((&self.operator.project, &runtime.daemon), (app, &reference.process, &replicas, mode), (image, &configuration)).await?;
+        let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
+        let workload = Workload { app, name, process, mode, image, configuration: &configuration };
+        let desired = self.wanted().map(|(.., name)| name).collect();
+        let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
         let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
         let advancing = held.advance(self.claim, |next| {
-            if placed.iter().any(|(name, replica)| next.containers.get(name) != Some(replica)) {
+            if placed.iter().any(|(unit, replica)| next.containers.get(unit) != Some(replica)) {
                 next.containers.extend(placed);
                 next.images = held.images();
             }
@@ -248,18 +254,12 @@ impl<'run> Deploying<'run> {
         let (name, process) = app.processes().find(|(declared, _)| *declared == name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
-        let due = match (&process.run, held.identity) {
-            (Trigger::Release, Some(identity)) => task::released(&runtime.docker, (Purpose::Release(identity), Some(on.clone())), step).await?,
-            (Trigger::Seed(key), _) => seeds::attempt((&runtime.docker, &self.operator.project), app, (name, key), (&host.target.instances, &self.claim.state().services), step).await?,
-            (Trigger::Continuous | Trigger::Release, _) => return Ok(Outputs::default()),
-        };
-        let attempt = match due {
-            Either::Left(outputs) => return Ok(outputs),
-            Either::Right(attempt) => attempt,
-        };
+        let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
+        let state = self.claim.state();
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device, instances: &host.target.instances, record: &state.services };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
-        let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN));
-        Box::pin(task::run((&runtime.docker, &runtime.daemon, &self.operator.project), app, (name, process), prepare, device, (attempt, step))).await
+        let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
+        Box::pin(task.run(ready(identity), prepare, step)).await
     }
 
     pub(super) fn wanted(&self) -> impl Iterator<Item = (&'run ProcessReference, &'run Id<{ Kind::Machine }>, String)> {
@@ -370,7 +370,7 @@ impl<'run> Deploying<'run> {
     async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], within: Option<Duration>) -> Result<(), DeploymentError> {
         let finishing = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
             let here = launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect::<Vec<_>>();
-            finish((&runtime.docker(within), &self.operator.project), names, &here, &runtime.settled, self.bound).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+            self.apps_on(runtime, &runtime.docker(within)).finish(names, &here).await.map_err(|error| error.at(Segment::Machine(on.clone())))
         });
         DeploymentError::all(join_all(finishing).await.into_iter().filter_map(Result::err))
     }
@@ -383,7 +383,7 @@ impl<'run> Deploying<'run> {
         let wanted = self.wanted().filter(|(process, ..)| process.app == app.id).collect::<Vec<_>>();
         let restoring = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
             let names = wanted.iter().filter(|(_, machine, _)| machine.name() == on).map(|(.., name)| name.clone()).collect::<Vec<_>>();
-            withdraw((&runtime.docker(within), &self.operator.project), &names, (&runtime.settled, is_serving)).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+            self.apps_on(runtime, &runtime.docker(within)).withdraw(&names, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
         });
         DeploymentError::all(join_all(restoring).await.into_iter().filter_map(Result::err))?;
         let processes = wanted.into_iter().map(|(process, ..)| Address::from(process)).collect::<BTreeSet<_>>();

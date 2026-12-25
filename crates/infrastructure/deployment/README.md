@@ -25,11 +25,12 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
 - `continuity` archives and restores data separately
-- `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
+- `requests` states each operation once, with its arguments and answer. The CLI and the MCP server read their commands and tools from `requests::each`
+- `requests::access::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 `Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
 
-After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
+`DeploymentError` has a case where a caller can act. Any other failure is `Foreign`, which keeps the error of its package for `downcast_ref`. `class()` says whether to retry, correct or report it. After an interruption, inspect `recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
 
 ## [01]-[NAMED_APPLY]
 
@@ -93,7 +94,7 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 |  [08]   | Tasks and processes of an app       | Image, own databases, called processes, tasks        | Local apply, tasks already done |
 |  [09]   | Release of an app, `machine:local`  | Processes of that app, then every app                | Nothing obsolete                |
 
-`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. It needs no running Docker.
+`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. Its interruption follows from those objects, so starting a stopped Mac guest interrupts nothing. It needs no running Docker.
 
 Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs, or when the last run failed or was interrupted. A seed runs once in each database that local apply or a session created. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
 

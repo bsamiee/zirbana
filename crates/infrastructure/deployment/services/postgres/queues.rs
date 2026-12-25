@@ -73,7 +73,9 @@ impl QueueRequest {
                         (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
                     }
                     DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings.work_database(name).ok_or_else(|| DeploymentError::MissingReceiver { queue: name.clone(), database: database.to_owned() })?;
+                        let (instance, share) = bindings
+                            .work_database(name)
+                            .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
                         let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
                         let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
                         (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
@@ -134,7 +136,7 @@ pub(super) async fn review<'request>(
     (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
     stored: &Instance,
     live: &LiveState,
-    draining: &BTreeSet<String>,
+    draining: Option<&BTreeSet<String>>,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
@@ -152,7 +154,7 @@ pub(super) async fn review<'request>(
                 };
                 let held = server.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
                 let retains_relay = !is_current || held.await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })?;
-                Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.contains(database), is_current, retains_relay })))
+                Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
         });

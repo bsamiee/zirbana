@@ -4,9 +4,7 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::str::FromStr;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
-use async_trait::async_trait;
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
 use futures::StreamExt;
 use futures::future::OptionFuture;
@@ -24,15 +22,15 @@ use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
 use zirbana_monitoring::alerts::BurnRateRule;
 use zirbana_monitoring::probes::{Check, HttpRequest, Target};
-use zirbana_monitoring::storage::Webhook;
+use zirbana_monitoring::storage::{Webhook, WebhookError};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
-use super::{Effect, HeaderArgument, Moment, ProbeArguments, Reply, Request, defined};
+use super::{HeaderArgument, History, Moment, ProbeArguments, Reply, declared};
+use crate::errors::class::FailureClass;
 use crate::host::{Host, Run};
-use crate::observation::{self, queries};
-use crate::{DeploymentError, metrics, plan};
+use crate::{DeploymentError, metrics, observation, plan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,30 +46,9 @@ pub struct Metrics {
     #[arg(long, help = "Store the sample in the local observation history")]
     #[serde(default)]
     pub retain: bool,
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
-}
-
-#[async_trait(?Send)]
-impl Request for Metrics {
-    const NAME: &'static str = "metrics";
-    const ABOUT: &'static str = "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
-    const EFFECT: Effect = Effect::Change;
-
-    fn environment(&self) -> Option<&Name> { self.environment.name() }
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let Self { environment, otlp, retain, history } = self;
-        defined(lifetime, host, async |run, definition| {
-            let document = definition.document();
-            let sampled = metrics::collect(run, document, &environment, host).await?;
-            let sent = reply.send(&sampled);
-            let publishing = (retain || otlp).then(|| observation::publish(run, &sampled, document, &environment, observation::history_path(host, history), otlp));
-            let published = OptionFuture::from(publishing).await.unwrap_or(Ok(()));
-            DeploymentError::all([sent, published].into_iter().filter_map(Result::err).chain(sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"))))
-        })
-        .await
-    }
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -94,53 +71,17 @@ pub struct BillingPeriod {
     pub until: Date,
 }
 
-#[async_trait(?Send)]
-impl Request for Cost {
-    const NAME: &'static str = "cost";
-    const ABOUT: &'static str = "Report provider catalog tariffs and optional account billing evidence";
-    const EFFECT: Effect = Effect::Read;
-
-    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let dates = self.billed.map(|BillingPeriod { from, until }| from..until);
-        defined(lifetime, host, async |run, definition| {
-            let costs = run.bounded(async || observation::cost::read(run, definition.document(), &self.environment, host, dates).await).await?;
-            reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
-        })
-        .await
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseImport {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
     #[arg(long, help = "Also export release signals using OpenTelemetry collector settings")]
     #[serde(default)]
     pub otlp: bool,
-}
-
-#[async_trait(?Send)]
-impl Request for ReleaseImport {
-    const NAME: &'static str = "telemetry releases";
-    const ABOUT: &'static str = "Import recorded release operations from a named environment into observation history";
-    const EFFECT: Effect = Effect::Change;
-
-    fn environment(&self) -> Option<&Name> { Some(&self.environment) }
-
-    async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        defined(lifetime, host, async |run, definition| {
-            let store = TelemetryStore::new(&observation::history_path(host, self.history));
-            let imported = observation::import_releases(run, &store, self.otlp, definition.document(), &self.environment, host).await?;
-            let partial = imported.exported.as_ref().is_some_and(|export| !export.is_complete());
-            reply.send_partial(imported, |_| partial.then(|| DeploymentError::Unresolved("telemetry exports")))
-        })
-        .await
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -154,8 +95,9 @@ pub struct Query {
     #[serde(default)]
     #[schemars(schema_with = "word_schema::<Signal>")]
     pub signal: Option<Signal>,
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
     #[arg(long, allow_negative_numbers = true, help = "First timestamp to include in RFC 3339 or Unix seconds. Defaults to one hour before --until")]
     pub since: Option<Moment>,
     #[arg(long, allow_negative_numbers = true, help = "Last timestamp to include in RFC 3339 or Unix seconds. Defaults to the current time")]
@@ -190,51 +132,13 @@ pub struct Query {
     pub baseline: Option<String>,
 }
 
-fn words<Word: VariantArray + Copy + Into<&'static str> + FromStr<Err: Into<Box<dyn Error + Send + Sync>> + Send + Sync + 'static> + Clone + Send + Sync + 'static>() -> ValueParser {
-    ValueParser::new(PossibleValuesParser::new(Word::VARIANTS.iter().map(|&word| word.into())).try_map(|word| word.parse::<Word>()))
-}
-
-fn word_schema<Word: VariantArray + Copy + Into<&'static str>>(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({ "type": "string", "enum": Word::VARIANTS.iter().map(|&word| word.into()).collect::<Vec<&'static str>>() })
-}
-
-#[async_trait(?Send)]
-impl Request for Query {
-    const NAME: &'static str = "telemetry query";
-    const ABOUT: &'static str = "Read retained OpenTelemetry evidence or project a service or error report";
-    const EFFECT: Effect = Effect::ReadLocal;
-
-    async fn answer(self, run: &Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let Self { kind, signal, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = self;
-        let filter = storage::Query {
-            signal,
-            since: since.map(|moment| moment.0),
-            until: until.map(|moment| moment.0),
-            namespace,
-            environment,
-            service,
-            host,
-            deployment,
-            baseline,
-            trace,
-            severity,
-            contains,
-            metric,
-            step: step.map(|step| SignedDuration::try_from(core::time::Duration::from(step)).unwrap_or(SignedDuration::MAX)),
-            before,
-            limit,
-        };
-        let file = observation::history_path(client, history);
-        run.bounded(async || reply.send(&queries::search(&file, kind, &filter, Timestamp::now()).await?)).await
-    }
-}
-
 #[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Probe {
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(help = "Address to probe, as http://, https://, tcp://host:port or tls://host:port")]
@@ -261,54 +165,13 @@ pub struct Probe {
     pub watch: bool,
 }
 
-#[async_trait(?Send)]
-impl Request for Probe {
-    const NAME: &'static str = "telemetry probe";
-    const ABOUT: &'static str = "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
-    const EFFECT: Effect = Effect::Change;
-
-    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let Self { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = self;
-        let is_http = method.is_some() || !headers.is_empty() || expect_from.is_some() || expect_to.is_some();
-        let target = match Target::try_from(endpoint)? {
-            Target::Http(request) => Target::Http(HttpRequest {
-                method: method.unwrap_or(request.method),
-                headers: headers.into_iter().map(|HeaderArgument(name, value)| (name, value)).collect(),
-                expected: expect_from.unwrap_or(*request.expected.start())..=expect_to.unwrap_or(*request.expected.end()),
-                ..request
-            }),
-            Target::Tcp(_) | Target::Tls(_) if is_http => return Err(InvalidSetting { setting: "endpoint", reason: "takes a method, headers and statuses over HTTP alone".to_owned() }.into()),
-            target => target,
-        };
-        let probe = zirbana_monitoring::Probe::new(identity.identity(), target, &[], identity.every.into())?;
-        let probe = timeout.into_iter().fold(probe, |probe, limit| probe.timeout(limit.into()));
-        let store = MonitoringStore::new(&observation::history_path(host, history));
-        let mut record = async |check: Check<'_>| {
-            store.record_check(&check).await?;
-            reply.send(&check)?;
-            Ok::<_, DeploymentError>(check.answer.failure.is_none())
-        };
-        if watch {
-            let mut results = pin!(probe.checks());
-            run.held(async || {
-                while let Some(check) = results.next().await {
-                    record(check).await?;
-                }
-                Ok(())
-            })
-            .await
-        } else {
-            run.bounded(async || record(probe.check().await).await?.ok_or_else(|| DeploymentError::ProbeUnavailable)).await
-        }
-    }
-}
-
 #[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Objective {
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
@@ -323,7 +186,7 @@ pub struct Objective {
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
     pub alerts: Vec<BurnRateRule>,
-    #[arg(long, requires = "alerts", help = "POST firing and recovery transitions to this URL")]
+    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert whose rule is no longer stated recovers")]
     pub webhook: Option<Url>,
     #[arg(long, default_value_t = Objective::webhook_limit())]
     #[serde(default = "Objective::webhook_limit")]
@@ -336,39 +199,12 @@ impl Objective {
     const fn webhook_limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
 }
 
-#[async_trait(?Send)]
-impl Request for Objective {
-    const NAME: &'static str = "telemetry slo";
-    const ABOUT: &'static str = "Evaluate a service level objective against stored independent probes";
-    const EFFECT: Effect = Effect::Change;
-
-    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let Self { history, identity, target, window, until, alerts, webhook, webhook_timeout } = self;
-        let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), alerts)?;
-        let webhook = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
-        let (path, receiver) = (observation::history_path(host, history), identity.identity().to_string());
-        run.bounded(async || {
-            let (store, now) = (MonitoringStore::new(&path), Timestamp::now());
-            let report = store.evaluate(identity.identity(), &objective, until.map_or(now, |moment| moment.0), now).await?;
-            let sent = reply.send(&report).err();
-            let undelivered = match &webhook {
-                Some(webhook) => {
-                    store.record_alerts(report.alerts(), &[&receiver], report.through).await?;
-                    store.deliver(&receiver, webhook).await?.failures
-                }
-                None => Vec::new(),
-            };
-            DeploymentError::all(sent.into_iter().chain(undelivered.into_iter().map(|(alert, source)| DeploymentError::Notification { alert: Box::new(alert), source })))
-        })
-        .await
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Retention {
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub history: Option<PathBuf>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub history: History,
     #[arg(value_parser = words::<Signal>(), help = "Signal whose limits change")]
     #[serde(default)]
     #[schemars(schema_with = "word_schema::<Signal>")]
@@ -387,26 +223,123 @@ impl fmt::Display for RetentionReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
 }
 
-#[async_trait(?Send)]
-impl Request for Retention {
-    const NAME: &'static str = "telemetry retention";
-    const ABOUT: &'static str = "Show or change how long the observation history keeps each signal and probe checks";
-    const EFFECT: Effect = Effect::Replace;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let Self { history, signal, age, checks } = self;
-        (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
-        let path = observation::history_path(host, history);
-        run.bounded(async || {
-            let telemetry = TelemetryStore::new(&path);
-            if let (Some(signal), Some(age)) = (signal, age) {
-                telemetry.retain(signal, age.into(), Timestamp::now()).await?;
+fn words<Word: VariantArray + Copy + Into<&'static str> + FromStr<Err: Into<Box<dyn Error + Send + Sync>> + Send + Sync + 'static> + Clone + Send + Sync + 'static>() -> ValueParser {
+    ValueParser::new(PossibleValuesParser::new(Word::VARIANTS.iter().map(|&word| word.into())).try_map(|word| word.parse::<Word>()))
+}
+
+fn word_schema<Word: VariantArray + Copy + Into<&'static str>>(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "enum": Word::VARIANTS.iter().map(|&word| word.into()).collect::<Vec<&'static str>>() })
+}
+
+pub(super) async fn sample(Metrics { environment, otlp, retain, history }: Metrics, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    declared(lifetime, host, environment.name(), async |run, document| {
+        let sampled = metrics::collect(run, document, &environment, host).await?;
+        let sent = reply.send(&sampled);
+        let published = OptionFuture::from((retain || otlp).then(|| observation::publish(run, &sampled, document, &environment, history.path(host), otlp))).await.unwrap_or(Ok(()));
+        DeploymentError::all([sent, published].into_iter().filter_map(Result::err).chain(sampled.has_failures().then_some(DeploymentError::Unresolved("metric samples"))))
+    })
+    .await
+}
+
+pub(super) async fn cost(Cost { environment, billed }: Cost, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let dates = billed.map(|BillingPeriod { from, until }| from..until);
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let costs = run.bounded(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
+        reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
+    })
+    .await
+}
+
+pub(super) async fn import(ReleaseImport { environment, history, otlp }: ReleaseImport, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let imported = observation::import_releases(run, &TelemetryStore::new(&history.path(host)), otlp, document, &environment, host).await?;
+        let partial = imported.exported.as_ref().is_some_and(|export| !export.is_complete());
+        reply.send_partial(imported, |_| partial.then(|| DeploymentError::Unresolved("telemetry exports")))
+    })
+    .await
+}
+
+pub(super) async fn query(request: Query, run: &Run, client: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let Query { kind, signal, history, since, until, namespace, environment, service, host, deployment, trace, severity, contains, metric, step, before, limit, baseline } = request;
+    let (since, until) = (since.map(|moment| moment.0), until.map(|moment| moment.0));
+    let step = step.map(|step| SignedDuration::try_from(core::time::Duration::from(step)).unwrap_or(SignedDuration::MAX));
+    let filter = storage::Query { signal, since, until, namespace, environment, service, host, deployment, baseline, trace, severity, contains, metric, step, before, limit };
+    let kind = if kind == QueryKind::Batches && filter.baseline.is_some() { QueryKind::Services } else { kind };
+    run.bounded(async || reply.send(&TelemetryStore::new(&history.path(client)).search(kind, &filter, Timestamp::now()).await?)).await
+}
+
+pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let Probe { history, identity, endpoint, method, headers, timeout, expect_from, expect_to, watch } = request;
+    let is_http = method.is_some() || !headers.is_empty() || expect_from.is_some() || expect_to.is_some();
+    let target = match Target::try_from(endpoint)? {
+        Target::Http(stated) => Target::Http(HttpRequest {
+            method: method.unwrap_or(stated.method),
+            headers: headers.into_iter().map(|HeaderArgument(name, value)| (name, value)).collect(),
+            expected: expect_from.unwrap_or(*stated.expected.start())..=expect_to.unwrap_or(*stated.expected.end()),
+            ..stated
+        }),
+        Target::Tcp(_) | Target::Tls(_) if is_http => return Err(InvalidSetting { setting: "endpoint", reason: "takes a method, headers and statuses over HTTP alone".to_owned() }.into()),
+        target => target,
+    };
+    let probe = zirbana_monitoring::Probe::new(identity.identity(), target, &[], identity.every.into())?;
+    let probe = timeout.into_iter().fold(probe, |probe, limit| probe.timeout(limit.into()));
+    let store = MonitoringStore::new(&history.path(host));
+    let mut record = async |check: Check<'_>| {
+        store.record_check(&check).await?;
+        reply.send(&check)?;
+        Ok::<_, DeploymentError>(check.answer.failure.is_none())
+    };
+    if watch {
+        let mut checks = pin!(probe.checks());
+        run.held(async || {
+            while let Some(check) = checks.next().await {
+                record(check).await?;
             }
-            if let Some(period) = checks {
-                MonitoringStore::new(&path).retain(period.into()).await?;
-            }
-            reply.send(&RetentionReport(telemetry.retention().await?))
+            Ok(())
         })
         .await
+    } else {
+        run.bounded(async || record(probe.check().await).await?.ok_or_else(|| DeploymentError::Reported("the endpoint did not answer as the probe expects".to_owned()))).await
     }
+}
+
+pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let Objective { history, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
+    let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), alerts)?;
+    let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
+    let (store, definition) = (MonitoringStore::new(&history.path(host)), identity.identity().to_string());
+    run.bounded(async || {
+        let now = Timestamp::now();
+        let report = store.evaluate(identity.identity(), &objective, until.map_or(now, |moment| moment.0), now).await?;
+        let sent = reply.send(&report);
+        let notifying = receiver.as_ref().map(async |held| {
+            store.record_alerts(&definition, &report.rules().collect::<Vec<_>>(), report.alerts(), &[&definition], report.through).await?;
+            store.deliver(&definition, held).await
+        });
+        let undelivered = OptionFuture::from(notifying).await.transpose()?.map_or_default(|deliveries| deliveries.failures);
+        let undelivered = undelivered.into_iter().map(|(alert, source)| {
+            let class = if let WebhookError::Status(status) = source { Some(status).into() } else { FailureClass::Unavailable };
+            DeploymentError::foreign(class, source).during(format!("deliver the {} alert", alert.rule))
+        });
+        DeploymentError::all(sent.err().into_iter().chain(undelivered))
+    })
+    .await
+}
+
+pub(super) async fn retain(Retention { history, signal, age, checks }: Retention, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    (signal.is_some() == age.is_some()).ok_or_else(|| InvalidSetting { setting: "signal", reason: "and its age are stated together".to_owned() })?;
+    let path = history.path(host);
+    run.bounded(async || {
+        let telemetry = TelemetryStore::new(&path);
+        if let (Some(signal), Some(age)) = (signal, age) {
+            telemetry.retain(signal, age.into(), Timestamp::now()).await?;
+        }
+        if let Some(period) = checks {
+            MonitoringStore::new(&path).retain(period.into()).await?;
+        }
+        reply.send(&RetentionReport(telemetry.retention().await?))
+    })
+    .await
 }

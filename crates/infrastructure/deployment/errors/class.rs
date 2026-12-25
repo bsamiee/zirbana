@@ -3,27 +3,17 @@ use std::io::{self, ErrorKind};
 use http::StatusCode;
 use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
-use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_configuration::ProjectError;
 use zirbana_docker::DockerError;
-use zirbana_leases::LeaseError;
 use zirbana_machine::MachineError;
-use zirbana_monitoring::storage::WebhookError;
 use zirbana_postgres::PostgresError;
 use zirbana_registry::RegistryError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
-use zirbana_telemetry::storage::StoreError;
-use zirbana_terminal::TerminalError;
-
-use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Settle, Unlock};
 use crate::accounts::AccountError;
 use crate::delivery::ReconcileError;
-use crate::development::checkouts::CheckoutError;
 use crate::retirement::RemovalError;
-use crate::{DefinitionError, DeploymentError, Exchange, Recovery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,91 +56,33 @@ impl From<Option<StatusCode>> for FailureClass {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Recovery {
-    #[must_use]
-    pub const fn request(self) -> &'static str {
-        match self {
-            Self::Unlock => Unlock::NAME,
-            Self::Replan => Plan::NAME,
-            Self::ResumeRetirement => Destroy::NAME,
-            Self::VerifyBackup => BackupList::NAME,
-            Self::InspectState => Inspect::NAME,
-            Self::RepairState => Repair::NAME,
-            Self::SettleRequest => Settle::NAME,
-        }
+pub(super) fn build(error: &BuildError) -> FailureClass {
+    match error {
+        BuildError::Io(source) | BuildError::Source(SourceError::Io(source)) => source.into(),
+        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. } => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
     }
 }
 
-impl DeploymentError {
-    #[must_use]
-    pub fn class(&self) -> FailureClass {
-        match self {
-            Self::Io { source, .. }
-            | Self::File(source)
-            | Self::Terminal(TerminalError { source, .. })
-            | Self::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
-            | Self::Machine(MachineError::Io(source)) => source.into(),
-            Self::Postgres(source) => postgres(source),
-            Self::Failed(errors) => most(errors.iter().map(Self::class)),
-            Self::At { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.class(),
-            Self::Definition(error) => match error.as_ref() {
-                DefinitionError::Read(source) | DefinitionError::Workspace(source) => source.into(),
-                DefinitionError::Start { .. } => FailureClass::Unavailable,
-                _ => FailureClass::Refused,
-            },
-            Self::Delivery(error) => delivery(error),
-            Self::Notification { source: WebhookError::Status(status), .. } => Some(*status).into(),
-            Self::Store(error) => state(error),
-            Self::Repository(RepositoryError::Storage(source)) => provider(source),
-            Self::Configuration(ProjectError::Unread { source, .. }) => source.as_ref().into(),
-            Self::Telemetry(StoreError::Query(_)) | Self::Image(BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. }) => FailureClass::Refused,
-            Self::Docker(source) => docker(source),
-            Self::Registry(source) => registry(source),
-            Self::Account(error) => account(error),
-            Self::Retirement(error) => match error.as_ref() {
-                RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-                RemovalError::Account(source) => account(source),
-                RemovalError::Docker(source) => docker(source),
-                _ => FailureClass::Refused,
-            },
-            Self::Ssh(error) | Self::Machine(MachineError::Ssh(error)) => ssh(error),
-            Self::Ended { .. } | Self::Machine(MachineError::Timeout { .. }) | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
-            Self::Encode(_) | Self::Undrawn { .. } => FailureClass::Defect,
-            Self::Checkout(CheckoutError::Volumes { .. })
-            | Self::Configuration(ProjectError::Unavailable { .. })
-            | Self::Device(_)
-            | Self::DockerPreparation(_)
-            | Self::Image(_)
-            | Self::Lima(_)
-            | Self::Machine(_)
-            | Self::Elapsed { .. }
-            | Self::Export(_)
-            | Self::IncompleteBackup
-            | Self::MissingReceiver { .. }
-            | Self::PartialPlan(_)
-            | Self::Private(_)
-            | Self::Queues { .. }
-            | Self::Regroup
-            | Self::ProbeUnavailable
-            | Self::Notification { .. }
-            | Self::RefusedBatch(_)
-            | Self::Repository(_)
-            | Self::ReverseProxy(_)
-            | Self::Service(_)
-            | Self::Session { .. }
-            | Self::Telemetry(_)
-            | Self::Reported(_)
-            | Self::Unreleased { .. }
-            | Self::Unresolved(_)
-            | Self::Valkey(_) => FailureClass::Unavailable,
-            _ => FailureClass::Refused,
-        }
+pub(super) fn machine(error: &MachineError) -> FailureClass {
+    match error {
+        MachineError::Io(source) => source.into(),
+        MachineError::Ssh(source) => ssh(source),
+        MachineError::Timeout { .. } => FailureClass::Retry,
+        _ => FailureClass::Unavailable,
     }
 }
 
-fn most(classes: impl Iterator<Item = FailureClass>) -> FailureClass { classes.max().unwrap_or(FailureClass::Unavailable) }
+pub(super) fn removal(error: &RemovalError) -> FailureClass {
+    match error {
+        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Account(source) => account(source),
+        RemovalError::Docker(source) => docker(source),
+        _ => FailureClass::Refused,
+    }
+}
 
-fn account(error: &AccountError) -> FailureClass {
+pub(super) fn account(error: &AccountError) -> FailureClass {
     match error {
         AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => FailureClass::Forbidden,
         AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
@@ -162,7 +94,7 @@ fn account(error: &AccountError) -> FailureClass {
     }
 }
 
-const fn delivery(error: &ReconcileError) -> FailureClass {
+pub(super) const fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
         ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
         ReconcileError::GitHub(GitHubError::Origin) => FailureClass::Refused,
@@ -171,7 +103,7 @@ const fn delivery(error: &ReconcileError) -> FailureClass {
     }
 }
 
-fn state(error: &StateFailure) -> FailureClass {
+pub(super) fn state(error: &StateFailure) -> FailureClass {
     match error {
         StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
         StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
@@ -182,9 +114,9 @@ fn state(error: &StateFailure) -> FailureClass {
     }
 }
 
-fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
+pub(super) fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
 
-const fn ssh(error: &SshError) -> FailureClass {
+pub(super) const fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
         SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
@@ -192,7 +124,7 @@ const fn ssh(error: &SshError) -> FailureClass {
     }
 }
 
-fn registry(error: &RegistryError) -> FailureClass {
+pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
         _ if error.is_unauthorized() => FailureClass::Forbidden,
@@ -202,7 +134,7 @@ fn registry(error: &RegistryError) -> FailureClass {
     }
 }
 
-fn docker(error: &DockerError) -> FailureClass {
+pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
         DockerError::Cleanup { failure, .. } => docker(failure),
         DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.into(),
@@ -220,9 +152,9 @@ fn docker(error: &DockerError) -> FailureClass {
     }
 }
 
-fn postgres(error: &PostgresError) -> FailureClass {
+pub(super) fn postgres(error: &PostgresError) -> FailureClass {
     match error {
-        PostgresError::Independent(errors) => most(errors.iter().map(postgres)),
+        PostgresError::Independent(errors) => errors.iter().map(postgres).max().unwrap_or(FailureClass::Unavailable),
         PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),

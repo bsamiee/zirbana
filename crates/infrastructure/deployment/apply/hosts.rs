@@ -28,8 +28,10 @@ use zirbana_ssh::forwarding::Forward;
 use super::Deploying;
 use super::graph::{Assignment, Planning};
 use crate::application::image::is_built_for;
-use crate::application::{application, launching, seeds};
+use crate::application::seeds::Contents;
+use crate::application::{application, launching};
 use crate::changes::{self, within};
+use crate::containers::ContainerHost;
 use crate::ingress::{ContainerScope, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
@@ -206,7 +208,7 @@ impl<'run> Deploying<'run> {
             let (record, operations) = self.drawn(host, &services, &connectivity, taken, owners).await?;
             Ok((record, operations.without_removals().of(|owner| self.includes(owner))))
         };
-        start((&host.ready()?.docker, &self.operator.project), self.bound, services.reserved_ports(), prepare, self.claim, step).await
+        start(&host.ready()?.docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
 
     async fn drawn(
@@ -262,9 +264,10 @@ impl<'run> Deploying<'run> {
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;
-            let declared = (host.target.containers.as_slice(), Some(scope), connectivity.publications(id));
+            let (declared, private) = (host.target.containers.as_slice(), connectivity.publications(id));
+            let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(scope), private, lifetime: ServiceLifetime::Durable };
             let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
-            let operations = services.changes((&record, refused), (self.host, docker, daemon), declared, observed, ServiceLifetime::Durable, image).await?;
+            let operations = services.changes(&machine, &record, refused, observed, image).await?;
             Ok((record, operations))
         }
         .await;
@@ -279,11 +282,8 @@ impl<'run> Deploying<'run> {
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
         let services = services.contents(instance, |owner| self.includes(owner));
-        let _writing = OptionFuture::from(services.shares_a_proxy().then(|| host.proxies.lock())).await;
-        let state = self.claim.state();
-        let target = (&host.ready()?.docker, &state.services);
-        let failures = seeds::reconcile(&services, target, (self.operator.document, &host.target.instances), Some((&apps, &host.machine.id)), retires, self.claim, settled).await?;
-        DeploymentError::all(failures.into_iter().map(|(_, error)| error))
+        let (docker, instances, assigned) = (&host.ready()?.docker, host.target.instances.as_slice(), Some((apps, &host.machine.id)));
+        Contents { docker, document: self.operator.document, instances, assigned, proxies: &host.proxies, claim: self.claim }.reconcile(&services, retires, settled).await
     }
 
     // --- [DATABASES]

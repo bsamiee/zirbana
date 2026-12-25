@@ -2,10 +2,9 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::io;
 
-use bollard::models::{ContainerSummary, ExecConfig};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum, ExecConfig};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::Either;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
@@ -24,7 +23,7 @@ use super::Sampling;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::record::{InstanceRecord, Record};
-use crate::report::outcomes::ErrorReport;
+use crate::report::ErrorReport;
 use crate::services::ServiceTarget;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,11 +44,18 @@ pub(super) struct ContainerSample {
     pub(super) name: Option<String>,
     #[serde(serialize_with = "hostname")]
     pub(super) application: Option<ProcessReference>,
-    postgres: Option<Box<PostgresSample>>,
-    redis: Option<Box<ValkeySample>>,
+    #[serde(flatten)]
+    server: Option<ServerSample>,
     pooler: Option<Box<PoolerSample>>,
     #[serde(flatten)]
     status: ContainerUsage,
+}
+
+#[derive(Debug, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+enum ServerSample {
+    Postgres(Box<PostgresSample>),
+    Redis(Box<ValkeySample>),
 }
 
 #[serde_as]
@@ -83,9 +89,12 @@ impl ContainerSamples {
 
 impl ContainerSample {
     pub(super) fn metrics(&self) -> impl Iterator<Item = Metric> {
-        let Self { status, postgres, redis, pooler, .. } = self;
-        let services = postgres.iter().flat_map(|server| server.metrics()).chain(redis.iter().flat_map(|server| server.metrics())).chain(pooler.iter().flat_map(|server| server.metrics()));
-        status.metrics().chain(services)
+        let Self { status, server, pooler, .. } = self;
+        let server = server.iter().flat_map(|server| match server {
+            ServerSample::Postgres(server) => server.metrics().collect::<Vec<_>>(),
+            ServerSample::Redis(server) => server.metrics().collect(),
+        });
+        status.metrics().chain(server).chain(pooler.iter().flat_map(|pooler| pooler.metrics()))
     }
 }
 
@@ -97,8 +106,7 @@ impl fmt::Display for ContainerSamples {
                 Some(name) => writeln!(out, "{name} ({id})"),
                 None => writeln!(out, "{id}"),
             }?;
-            sample.postgres.iter().try_for_each(|server| write!(out, "{server}"))?;
-            sample.redis.iter().try_for_each(|server| write!(out, "{server}"))?;
+            sample.server.iter().try_for_each(|server| write!(out, "{server}"))?;
             sample.pooler.iter().try_for_each(|server| write!(out, "{server}"))?;
             write!(out, "{}", sample.status)
         })?;
@@ -122,55 +130,34 @@ async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<Str
         Ok(slot) => slot,
         Err(error) => return (None, vec![failure("container", error)]),
     };
-    let running = container.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING);
+    let is_running = container.state == Some(ContainerSummaryStateEnum::RUNNING);
     let labels = container.labels.as_ref();
-    let application = labelled(labels, WorkloadLabel::Application).map(ProcessReference::from_hostname).transpose().map_err(|invalid| failure("application label of", PlanError::from(invalid).into()));
-    let selected =
-        [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&candidate| running && labelled(labels, WorkloadLabel::ServiceEngine) == Some(candidate.into()));
-    let server = OptionFuture::from(selected.map(async |engine| {
+    let application =
+        labelled(labels, WorkloadLabel::Application).map(|label| ProcessReference::from_hostname(label).map_err(|invalid| Box::new(failure("application label of", PlanError::from(invalid).into()))));
+    let run_engine =
+        [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&engine| is_running && labelled(labels, WorkloadLabel::ServiceEngine) == Some(engine.into()));
+    let server = OptionFuture::from(run_engine.map(async |engine| {
         let sampled = async {
-            match engine {
-                ServiceEngine::Postgres => Ok(Either::Left(zirbana_postgres::docker::sample(docker, id).await?)),
-                _ => valkey(docker, id, engine).await.map(Either::Right),
+            if engine == ServiceEngine::Postgres {
+                return Ok(ServerSample::Postgres(Box::new(zirbana_postgres::docker::sample(docker, id).await?)));
             }
+            let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
+            let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
+            Ok::<_, DeploymentError>(ServerSample::Redis(Box::new(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))))
         };
         sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));
-    let pooler = OptionFuture::from(
-        pool.filter(|_| running)
-            .map(async |(_, target)| sampling.within("sample PgBouncer", pool_sample(target)).await.map(|sample| sample.map(Box::new)).map_err(|error| failure("PgBouncer", error))),
-    );
+    let pooler = OptionFuture::from(pool.filter(|_| is_running).map(async |(_, target)| {
+        let sampled = async { Ok::<_, DeploymentError>(target.postgres()?.endpoints.with_pooler(async |connection| PoolerSample::observe(connection).await).await?.map(Box::new)) };
+        sampling.within("sample PgBouncer", sampled).await.map_err(|error| failure("PgBouncer", error))
+    }));
     let (status, server, pooler) = tokio::join!(docker.statistics(id, None, sampling.deadline()), server, pooler);
-    let (server, pooler) = (server.transpose(), pooler.transpose().map(Option::flatten));
-    let mut failures = Vec::new();
-    let mut answered = |failed| failures.push(failed);
-    let application = application.unwrap_or_else(|failed| {
-        answered(failed);
-        None
-    });
-    let (postgres, redis) = match server {
-        Ok(server) => server.map_or((None, None), |server| server.either(|postgres| (Some(Box::new(postgres)), None), |valkey| (None, Some(Box::new(valkey))))),
-        Err(failed) => {
-            answered(failed);
-            (None, None)
-        }
-    };
-    let pooler = pooler.unwrap_or_else(|failed| {
-        answered(failed);
-        None
-    });
-    (Some((id.clone(), ContainerSample { name, application, postgres, redis, pooler, status })), failures)
+    let ((application, unknown), (server, unserved), (pooler, unpooled)) = (separate(application), separate(server), separate(pooler));
+    let sample = ContainerSample { name, application, server, pooler: pooler.flatten(), status };
+    (Some((id.clone(), sample)), unknown.map(|unknown| *unknown).into_iter().chain(unserved).chain(unpooled).collect())
 }
 
-async fn valkey(docker: &Docker, id: &str, engine: ServiceEngine) -> Result<ValkeySample, DeploymentError> {
-    let command = [format!("{engine}-cli"), "-e".to_owned(), "--raw".to_owned(), "INFO".to_owned(), "ALL".to_owned()];
-    let output = docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
-    Ok(ValkeySample::from_info(core::str::from_utf8(&output).map_err(io::Error::other)?, Timestamp::now()))
-}
-
-async fn pool_sample(target: ServiceTarget<'_>) -> Result<Option<PoolerSample>, DeploymentError> {
-    Ok(target.postgres()?.endpoints.with_pooler(async |connection| PoolerSample::observe(connection).await).await?)
-}
+fn separate<T, E>(outcome: Option<Result<T, E>>) -> (Option<T>, Option<E>) { outcome.map_or((None, None), |outcome| outcome.map_or_else(|error| (None, Some(error)), |value| (Some(value), None))) }
 
 #[expect(clippy::ref_option, reason = "serde hands each field to its serializer by reference")]
 fn hostname<S: Serializer>(application: &Option<ProcessReference>, serializer: S) -> Result<S::Ok, S::Error> {

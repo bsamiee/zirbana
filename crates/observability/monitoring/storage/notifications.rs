@@ -49,21 +49,18 @@ pub enum WebhookError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
-    pub async fn record_alerts<E: Serialize>(&self, alerts: impl IntoIterator<Item = Alert<E>>, destinations: &[&str], through: Timestamp) -> Result<(), StoreError> {
-        const UNATTENDED: Duration = Duration::from_hours(48);
+    pub async fn record_alerts<E: Serialize>(&self, definition: &str, rules: &[&str], alerts: impl IntoIterator<Item = Alert<E>>, destinations: &[&str], through: Timestamp) -> Result<(), StoreError> {
         let mut transaction = self.database.writer().await?.begin().await?;
         sqlx::query(
             "
-            UPDATE monitoring_alert SET through = ?2
-            WHERE through < ?2 AND identity IN (SELECT value -> 'identity' FROM json_each(?1) WHERE value ->> 'firing' IS NULL);
-
-            INSERT INTO monitoring_alert (identity, firing, since, through, evidence)
-            SELECT value -> 'identity', value ->> 'firing', ?2, ?2, value -> 'evidence' FROM json_each(?1) WHERE value ->> 'firing' IS NOT NULL
+            INSERT INTO monitoring_alert (identity, definition, firing, since, through, evidence)
+            SELECT value -> 'identity', ?4, value ->> 'firing', ?2, ?2, value -> 'evidence' FROM json_each(?1) WHERE value ->> 'firing' IS NOT NULL
             ON CONFLICT (identity) DO UPDATE SET
-                firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
+                definition = excluded.definition, firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
             WHERE excluded.through > through;
 
-            UPDATE monitoring_alert SET firing = FALSE, since = ?2 WHERE firing AND through < ?2 - ?4;
+            UPDATE monitoring_alert SET firing = FALSE, since = ?2, through = ?2
+            WHERE firing AND definition = ?4 AND through <= ?2 AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?5));
 
             INSERT INTO delivery (topic, destination, item)
             SELECT 'alerts', receiver.destination, json_object(
@@ -78,13 +75,15 @@ impl MonitoringStore {
                 SELECT item ->> 'firing' FROM delivery WHERE (topic, destination, item -> 'alert') = ('alerts', receiver.destination, identity) ORDER BY sequence DESC LIMIT 1
             ), FALSE);
 
-            DELETE FROM monitoring_alert WHERE NOT firing AND through < ?2 - ?4 AND identity NOT IN (SELECT item -> 'alert' FROM delivery WHERE topic = 'alerts');
+            DELETE FROM monitoring_alert
+            WHERE NOT firing AND definition = ?4 AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?5)) AND identity NOT IN (SELECT item -> 'alert' FROM delivery WHERE topic = 'alerts');
             ",
         )
         .bind(Json(alerts.into_iter().collect::<Vec<_>>()))
         .bind(UnixNanos::from(through))
         .bind(Json(destinations))
-        .bind(i64::try_from(UNATTENDED.as_nanos()).unwrap_or(i64::MAX))
+        .bind(definition)
+        .bind(Json(rules))
         .execute(&mut *transaction)
         .await?;
         Ok(transaction.commit().await?)

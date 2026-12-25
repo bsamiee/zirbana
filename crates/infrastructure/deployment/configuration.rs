@@ -10,11 +10,11 @@ use zirbana_configuration::queries::Query;
 use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
 use zirbana_postgres::schema::read;
 
-use crate::DeploymentError;
 use crate::development::checkouts::register;
-use crate::development::queries::describe;
+use crate::development::fixtures::describe;
 use crate::host::{Host, processors};
 use crate::ownership::checkout;
+use crate::{DeploymentError, FailureClass};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -53,7 +53,8 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
             })?;
             prepared.extend(described.into_iter().map(|(statement, description)| Query { resource: key.as_ref(), statement, description }));
         }
-        let text = file.target.render_with_queries(app, &prepared).map_err(|source| DeploymentError::Queries { app: app.id.name().clone(), source: Box::new(source) })?;
+        let text =
+            file.target.render_with_queries(app, &prepared).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
         files.push((app, file.path, text));
     }
     Ok(files)

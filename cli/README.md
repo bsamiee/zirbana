@@ -44,7 +44,8 @@ Every change of a named environment can be saved, including machines, networks, 
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect` or `exec` session outlives it
 - Failures print causes and recovery commands on standard error and return the exit status below
 - `zirbana mcp` serves the same operations to an agent over standard input and output
-- `zirbana prune` removes what ended sessions, expired containers, unused engines and old build inputs left in this home, and `--system` on a machine
+- `zirbana prune` removes what ended sessions, expired containers and unused engines left in this home, and on a machine with `--system`
+- `zirbana prune` also removes the build inputs no existing checkout needs
 - `zirbana internal` holds the commands a service or library starts
 
 | [INDEX] | [STATUS] | [FAILURE]                                                                       |

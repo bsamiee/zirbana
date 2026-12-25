@@ -14,7 +14,6 @@ use zirbana_provisioning::graph::Graph;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 
-use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
@@ -24,6 +23,7 @@ use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
 use crate::state::{Snapshot, claimed, environment};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,7 +81,7 @@ pub enum RestoreError {
 }
 
 impl From<RestoreError> for DeploymentError {
-    fn from(error: RestoreError) -> Self { Self::Rollback(Box::new(error)) }
+    fn from(error: RestoreError) -> Self { Self::foreign(FailureClass::Refused, error) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
