@@ -25,7 +25,7 @@ use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
-use crate::placement::{Candidates, Placement};
+use crate::placement::{Candidates, Intent, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
@@ -55,7 +55,7 @@ pub struct Allocation<'placement> {
 
 #[derive(Debug)]
 pub struct Schedule {
-    candidates: Placement<Candidates, Candidates>,
+    candidates: Intent,
     gateway: Option<Demand>,
     settings: BTreeMap<String, Setting>,
     within: Subject,
@@ -228,7 +228,7 @@ impl Schedule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Placement<Candidates, Candidates> {
+impl Intent {
     #[must_use]
     pub fn schedule(&self, document: &Document, environment: &Environment, change: Change, evidence: Evidence) -> Schedule {
         let mut candidates = self.clone();

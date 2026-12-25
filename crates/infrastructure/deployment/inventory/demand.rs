@@ -18,7 +18,7 @@ use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::PlanError;
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
 
@@ -166,7 +166,7 @@ impl Inventory {
     pub(crate) async fn assign(
         &mut self,
         planner: &Planner<'_>,
-        requested: &Placement<Candidates, Candidates>,
+        requested: &Intent,
         state: Option<&Snapshot>,
         reached: &BTreeMap<Name, Reached>,
         deadline: Option<Instant>,

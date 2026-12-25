@@ -14,7 +14,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use super::evidence::{Compute, Evidence, Limits, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
 use crate::dependencies::Relation;
-use crate::placement::{Candidates, Placement};
+use crate::placement::{Candidates, Intent};
 use crate::services::{Hosting, Instance};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -112,7 +112,7 @@ impl Workloads {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Placement<Candidates, Candidates> {
+impl Intent {
     pub(super) fn demands(&self) -> impl Iterator<Item = Demand> {
         let spread = |workload: Address, on: &Candidates, compute: Compute| {
             let bounds = match on.replicas {

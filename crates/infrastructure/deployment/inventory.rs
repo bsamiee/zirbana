@@ -26,7 +26,7 @@ use zirbana_docker::Project;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::services::{BucketPolicy, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Action;
 
@@ -285,7 +285,7 @@ pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subj
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
 }
 
-async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Placement<Candidates, Candidates>, missing: Vec<Refusal>) -> Inventory {
+async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Intent, missing: Vec<Refusal>) -> Inventory {
     let (document, accounts, bound) = (operator.document, &operator.accounts, *bound);
     let (at, instances) = (Timestamp::now(), &placement.resources.instances);
     let is_offered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
@@ -403,7 +403,7 @@ impl Inventory {
 
     pub(crate) async fn observe(
         planner: &Planner<'_>,
-        requested: &Placement<Candidates, Candidates>,
+        requested: &Intent,
         missing: Vec<Refusal>,
         stored: Result<Snapshot, DeploymentError>,
     ) -> Result<(Self, Observed), DeploymentError> {
@@ -562,7 +562,7 @@ struct Seen {
 
 async fn observe_machine(
     project: &Project,
-    requested: &Placement<Candidates, Candidates>,
+    requested: &Intent,
     connections: &Connections<'_>,
     machine: &zirbana::machine::Machine,
     state: &Snapshot,

@@ -25,7 +25,8 @@ use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::network::Routes;
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run, runs};
 use zirbana_placement::scheduling::Choice;
@@ -102,7 +103,7 @@ pub enum Scope {
         schemas: Vec<Schema>,
         ingress: Option<Box<zirbana::route::Ingress>>,
         #[serde(rename = "privatePaths")]
-        private_paths: Box<zirbana_placement::network::Routes>,
+        private_paths: Box<Routes>,
         #[serde(skip_serializing_if = "Option::is_none")]
         backup: Option<Box<Backups>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
@@ -272,42 +273,38 @@ impl Plan {
 
     #[must_use]
     pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
-        Self::project(document, environment, placement, images, inventory, |on| Some(on.clone()), |on| on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect())
+        let runs = placement.processes.iter().map(|run| Run { on: run.on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect(), ..run.clone() });
+        let decided = (placement.choices.clone(), placement.paths.clone());
+        Self::project((document, environment), (&placement.resources, &placement.routes), runs, decided, images, inventory, |on| Some(on.clone()))
     }
 
-    pub(crate) fn unplaced<'image>(
-        document: &Document,
-        environment: &Environment,
-        placement: &Placement<Candidates, Candidates>,
-        images: impl IntoIterator<Item = &'image PinnedImage>,
-        inventory: Inventory,
-    ) -> Self {
-        Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
+    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, intent: &Intent, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
+        let runs = intent.processes.iter().map(|run| Run { on: BTreeMap::new(), ..run.clone() });
+        Self::project((document, environment), (&intent.resources, &intent.routes), runs, <_>::default(), images, inventory, |_| None)
     }
 
-    fn project<'image, M: Clone, P: Clone>(
-        document: &Document,
-        environment: &Environment,
-        placement: &Placement<M, P>,
+    fn project<'image, M: Clone>(
+        (document, environment): (&Document, &Environment),
+        (resources, routes): (&Resources<M, InstancePlacement<M>>, &[Addressed]),
+        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
+        (choices, paths): (BTreeMap<Address, Choice>, Routes),
         images: impl IntoIterator<Item = &'image PinnedImage>,
         inventory: Inventory,
         machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
-        copies: impl Fn(&P) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>,
     ) -> Self {
         let scope = Scope::Named {
             selection: Selection::default(),
-            choices: placement.choices.clone(),
-            routes: placement.routes.clone(),
+            choices,
+            routes: routes.to_vec(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).collect(),
             inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(Box::new),
-            private_paths: Box::new(placement.paths.clone()),
+            private_paths: Box::new(paths),
             basis: None,
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),
-            backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
+            backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&resources.instances)),
         };
-        let runs = placement.processes.iter().map(|run| Run { on: copies(&run.on), ..run.clone() });
         let placed = |InstancePlacement { hosting, major }: &_| {
             let hosting = match hosting {
                 Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
@@ -315,7 +312,7 @@ impl Plan {
             };
             InstancePlacement { hosting, major: *major }
         };
-        Self::new((document, Some(environment)), &placement.resources, runs, &machine, placed, scope)
+        Self::new((document, Some(environment)), resources, runs, &machine, placed, scope)
     }
 
     fn new<M: Clone, P: Clone>(

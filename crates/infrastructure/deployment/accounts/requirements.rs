@@ -14,8 +14,7 @@ use zirbana::machine::{Identity, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
-use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{ServicePlacement, hosted_service};
+use zirbana_placement::services::{Instance, ServicePlacement, hosted_service};
 use zirbana_registry::AuthConfig;
 use zirbana_secret_stores::doppler;
 
@@ -64,8 +63,8 @@ pub enum Scope<'placement> {
 
 impl<'placement> Scope<'placement> {
     #[must_use]
-    pub fn deploy<Machines, Processes>(placement: &'placement Placement<Machines, Processes>) -> Self {
-        Self::Deploy(placement.resources.instances.iter().filter_map(|instance| Some((instance.name(), instance.placed.provider()?))).collect())
+    pub fn deploy(instances: &'placement [Instance<impl ServicePlacement>]) -> Self {
+        Self::Deploy(instances.iter().filter_map(|instance| Some((instance.name(), instance.placed.provider()?))).collect())
     }
 }
 
