@@ -150,6 +150,7 @@ pub struct Observation {
     pub containers: Vec<ContainerInspectResponse>,
     pub networks: Vec<Network>,
     pub network_members: BTreeMap<String, BTreeSet<String>>,
+    pub helpers: BTreeSet<String>,
     pub listed: Vec<ContainerSummary>,
     pub volumes: Vec<Volume>,
     pub volumes_complete: bool,
@@ -183,16 +184,19 @@ impl Docker {
             })
         };
         let networks = async {
+            let helping = Project::helper(project.namespace.clone());
+            let before = self.project_containers(&helping).await?;
             let networks = self.api().list_networks(None::<ListNetworksOptions>).await.map_err(DockerError::from)?;
             let members = self.network_members(&networks, project, bound).await?;
+            let helpers = before.into_iter().chain(self.project_containers(&helping).await?).filter_map(|held| held.id).collect();
             let visible = networks.into_iter().filter(|network| !project.owns(network.labels.as_ref()) || network.id.as_ref().is_some_and(|id| members.contains_key(id)));
-            Ok::<_, NEVec<DockerError>>((visible.collect(), members))
+            Ok::<_, NEVec<DockerError>>((visible.collect(), members, helpers))
         };
         let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
         inspections
             .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks.map_or_else(Validated::Fail, Validated::Good), volumes, |containers, listed, (networks, network_members), (volumes, volumes_complete)| {
-                Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
+            .map4(Validated::from(listed), networks.map_or_else(Validated::Fail, Validated::Good), volumes, |containers, listed, (networks, network_members, helpers), (volumes, volumes_complete)| {
+                Observation { containers, networks, network_members, helpers, listed, volumes, volumes_complete, ..Observation::default() }
             })
             .ok()
     }
