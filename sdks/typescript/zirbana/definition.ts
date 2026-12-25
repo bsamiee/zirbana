@@ -495,6 +495,9 @@ export type Ipv4Net = string;
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
 
+/** Type of a JSON value. */
+export type JsonType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null";
+
 /** Readiness and shutdown settings for an application process or container. */
 export type Lifecycle = {
     /** Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs. */
@@ -622,6 +625,27 @@ export type Mesh = {
         /** Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
         readonly endpoint: string;
     };
+};
+
+/** JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`. */
+export type Message = {
+    /** Types it can have. */
+    readonly anyOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** The one value it can have. */
+    readonly const?: SettingValue;
+    /** Comment that the generated type carries. */
+    readonly description?: string;
+    /** Every value it can have. */
+    readonly enum?: readonly [SettingValue, ...ReadonlyArray<SettingValue>];
+    /** Type of each item of an array. */
+    readonly items?: Message;
+    /** Types it can have, exactly one at a time. */
+    readonly oneOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** Fields of an object by name. */
+    readonly properties?: { readonly [key: string]: Message };
+    /** Names of the fields that every object has. The others can be absent. */
+    readonly required?: ReadonlyArray<string>;
+    readonly type?: JsonType;
 };
 
 /** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
@@ -798,6 +822,8 @@ export type Queue = {
     readonly database?: string | {
         readonly postgres: Postgres;
     };
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -828,10 +854,12 @@ export type Receive = {
     readonly queue: ReceivedQueue;
 };
 
-/** Named queue as its receiver states it. Name, retention and options match those of the apps that send to it. */
+/** Named queue as its receiver states it. Name, message, retention and options match those of the apps that send to it. */
 export type ReceivedQueue = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -1076,6 +1104,8 @@ export type Stream = {
     };
     /** Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000. */
     readonly entriesPerPartition?: number;
+    /** Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Retention for unread entries. Defaults to 7 days. */
@@ -1692,6 +1722,7 @@ export function stream(...stated: unknown[]): unknown {
 export function queue(name: string, options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): { readonly queue: Queue & { readonly name: string } };
@@ -1699,6 +1730,7 @@ export function queue(name: string, options?: Pick<Queue,
 export function queue(options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): {

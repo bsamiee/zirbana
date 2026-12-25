@@ -6,6 +6,7 @@ use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
 use crate::resource::identity::Identity;
+use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received, Role};
 use crate::resource::stream::Stream;
@@ -16,6 +17,7 @@ use crate::schema::{builder, record};
 pub mod bucket;
 pub mod connection;
 pub mod identity;
+pub mod message;
 pub mod postgres;
 pub mod queue;
 pub mod stream;
@@ -102,9 +104,18 @@ impl Request {
         }
     }
 
+    #[must_use]
+    pub const fn message(&self) -> Option<&Message> {
+        match self {
+            Self::Queue(Queue { message, .. }) | Self::Receive(Receive { queue: Received { message, .. }, .. }) | Self::Stream(Stream { message, .. }) => message.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn sharing(&self) -> Option<Sharing<'_>> {
         match self {
-            Self::Queue(Queue { name: Some(_), retention, options, .. }) | Self::Receive(Receive { queue: Received { retention, options, .. }, .. }) => Some(Sharing::Queue(*retention, options)),
+            Self::Queue(Queue { name: Some(_), retention, message, options, .. }) | Self::Receive(Receive { queue: Received { retention, message, options, .. }, .. }) =>
+                Some(Sharing::Queue(*retention, message.as_ref(), options)),
             Self::Bucket(options @ Bucket { name: Some(_), .. }) => Some(Sharing::Bucket(options)),
             _ => None,
         }
@@ -128,7 +139,7 @@ impl From<&Request> for ServiceKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sharing<'request> {
-    Queue(Duration, &'request ResourceOptions),
+    Queue(Duration, Option<&'request Message>, &'request ResourceOptions),
     Bucket(&'request Bucket),
 }
 

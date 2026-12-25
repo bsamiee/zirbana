@@ -148,8 +148,8 @@ fn arrivals() -> impl Strategy<Value = Release> {
                 let received = others.iter().flat_map(|app| app.resources.iter()).find(|(_, request)| request.queue_role() == Some(QueueRole::Receiver));
                 let sent = received.into_iter().filter_map(|(key, request)| {
                     let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
-                    let Received { name, retention, options } = receive.queue.clone();
-                    let queue = Queue { name: Some(name), retention, options, database: Some(database.clone()) };
+                    let Received { name, retention, message, options } = receive.queue.clone();
+                    let queue = Queue { name: Some(name), retention, message, options, database: Some(database.clone()) };
                     Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
                 });
                 last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));
@@ -273,6 +273,37 @@ fn a_database_outside_the_change_keeps_the_messages_it_holds(#[case] held: Optio
     let placement = choosing(&document, "app:api", Evidence { messages, ..before })??;
     let shares = placement.resources.instances.iter().flat_map(|instance| &instance.shares).filter(|share| share.owner == owner);
     assert_eq!(shares.flat_map(|share| share.kind.messages()).map(|message| message.name.to_string()).collect::<Vec<_>>(), Vec::from_iter(forwards), "{held:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::beside_a_sender("desk", None)]
+#[case::away_from_a_sender("office", Some("app:blog/database:db"))]
+fn a_queue_moves_only_to_a_database_beside_the_senders_that_stay(#[case] next: &str, #[case] before: Option<&str>) -> Result<(), Failure> {
+    let instances =
+        r#""instances":[{"service":"postgres","id":"instance:near","serves":["app:shop","app:blog","app:desk"]},{"service":"postgres","id":"instance:far","serves":["app:api","app:office"]}]"#;
+    let place = r#""place":[{"workload":"instance:near","on":"machine:box"},{"workload":"instance:far","on":"machine:away"}]"#;
+    let stated = |receiver: &str| {
+        let apps = ["api", "blog", "desk", "office", "shop"].map(|name| match name {
+            "shop" => app(name, r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#),
+            _ if name == receiver => app(name, r#""db":{"postgres":{}},"mail":{"receive":{"queue":{"name":"mail"}}}"#),
+            _ => app(name, r#""db":{"postgres":{}}"#),
+        });
+        decode(&backend("", &["box", "away"], &apps, &format!(",{instances},{place}")))
+    };
+    let (earlier, moved) = (stated("blog")?, stated(next)?);
+    let environment = earlier.environments.first().ok_or(Failure::Missing("environment"))?;
+    let standing = deployed(&solved(&earlier, environment, observed(environment))?, observed(environment));
+    let [sender, former, after] = ["app:shop/database:db", "app:blog/database:db", &format!("app:{next}/database:db")].map(str::parse::<Address>);
+    let (sender, former) = (sender?, former?);
+    let messages = [sender.clone(), former].map(|holder| (holder, BTreeSet::from(["mail".to_owned()])));
+    let refused = match choosing(&moved, &format!("app:{next}"), Evidence { messages: messages.into(), ..standing })? {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect(),
+        placement => placement.map(|_| Vec::new())?,
+    };
+    let before = before.map(str::parse::<Address>).transpose()?;
+    let wanted = before.map(|before| Ok::<_, Failure>(PlacementConflict::Parted { queue: "queue:mail".parse()?, sender, machine: "box".parse()?, before: Some(before), after: after? }));
+    assert_eq!(refused, Vec::from_iter(wanted.transpose()?), "{next} receives the queue in place of blog, and the shop stays on box");
     Ok(())
 }
 

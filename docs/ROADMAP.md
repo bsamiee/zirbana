@@ -133,7 +133,7 @@ Missing:
 - Restores onto a new machine after the old one is gone
 - Archives of `kv()`, declared volumes and buckets, and a warning for durable data without any
 - Retention by age, manual archives counted apart, a lock, and a credential for deletion that writers do not hold
-- Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
+- Refusal of an archive older than the receipts of relayed messages, which last the `retention` of their queue. It can repeat or lose messages
 - Environments whose state is lost, taken back from the marks of their objects and from volumes without a known password
 
 Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
@@ -263,7 +263,7 @@ Done when an operator finds a failed payout by its order, reads the cause and re
 
 Shop, marketplace and ledger may charge a card once, whatever crashes in between.
 
-Works: every SDK sends a job inside the app's transaction. In TypeScript, Python and Rust recorded steps are read back after a crash (`messaging/jobs/workflow.rs`). Keys prevent a second job only while the first one is unfinished.
+Works: every SDK sends a job inside the app's transaction. Recorded steps are read back by name after a crash, also side by side and inside one another (`messaging/jobs/workflow.rs`). Steps, signals, schedules and streams are the same in TypeScript, Python, .NET and Rust. Keys prevent a second job only while the first one is unfinished.
 
 Within reach: `Delivery::complete_in_transaction`, `step_in_transaction` and `idempotency_key` commit app data with a job and name an outside effect alike on every attempt. Rust alone offers them, over SQL that workers of every language may call.
 
@@ -271,7 +271,7 @@ Missing:
 - Those operations in TypeScript, Python and .NET
 - Keys that stay taken for a stated time after their job ended
 - Unknown outcome for a step whose reply was lost, with the supplier's receipt and a lookup before any repeat
-- Steps, signals, schedules and streams in .NET, and steps that run side by side
+- Records that name the enclosing step, so that an inner step can share its name with a later one
 
 Done when a worker is killed at each point between a charge and its record, and the supplier's test account shows one charge per order.
 
@@ -395,14 +395,15 @@ Done when the suite of an app with a queue, a bucket and a cache runs in paralle
 
 TypeScript, Python, C# and Rust are the target languages of the brief. No company depends on one of them, so this entry waits for the others.
 
-Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. Payloads arrive without a type outside Rust.
+Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. `message` on a queue or stream states its type as a JSON Schema, and the readers of TypeScript, Python and C# apps give it to `send` and `job.payload` (`definition/configuration/messages.rs`).
 
 Within reach: `Project::from_json` compiles a document from any program, and no command accepts one. `statements::describe` in `databases/postgres` returns the types of a query without a language. `zirbana-resources` and the .NET package read a connection in a library that has no definition.
 
 Missing:
 - Definitions in C# and Rust, and a document as input for programs that create tenants or cells
 - Named queries in Rust and .NET
-- Message types on a queue, checked by sender and receiver
+- Messages checked against their declared type as they are sent and received. Today the type checker of an app alone refuses a wrong one
+- Message schemas with `$ref` and `additionalProperties`, and typed connections for Rust, JavaScript and browser apps
 - Shared connection types for TypeScript and Python libraries
 
 Done when a C# team declares, deploys and tests a backend with a typed queue without a file in another language.
@@ -515,11 +516,10 @@ Done when a table dropped at 14:03 is back as of 14:02, and a killed primary is 
 
 ### [04.7]-[QUEUES_ACROSS_MACHINES]
 
-Works: the relay moves committed messages between databases of one machine. `OutboxRelay::with_destination` in `messaging/jobs` accepts any PostgreSQL server with TLS, and `Binding` in `deployment/worker.rs` gives it a port without a host.
+Works: the relay moves committed messages between databases of one machine. It reads its routes from the queues of its source and follows a changed destination without a restart. `OutboxRelay::with_destination` in `messaging/jobs` accepts the login of any PostgreSQL server with TLS, and `Login` in `deployment/worker.rs` gives it a port without a host. A plan that parts a queue from a sender that stays is refused (`Schedule::parted` in `infrastructure/placement`).
 
 Missing:
 - Delivery between machines and to a hosted database
-- Routes that a relay reads from the queues of its databases, which already state them
 - Queues moved to another database with their receipts, steps, delays and positions
 
 Needs [private paths](#041-private_paths).

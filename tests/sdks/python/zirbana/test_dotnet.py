@@ -4,7 +4,6 @@ from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from textwrap import dedent
@@ -15,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[4]
 CONTRACT: Final[Mapping[str, Any]] = json.loads((ROOT / "tests/sdks/jobs.json").read_text(encoding="utf-8"))
-PLAYED: Final = [row for row in (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"]) if not re.search(r'"(step|sleep|wait)"', json.dumps(row))]
+PLAYED: Final = (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"])
 
 PROJECT = f"""\
 <Project Sdk="Microsoft.NET.Sdk">
@@ -47,7 +46,7 @@ try
         JsonElement retry = worker.GetProperty("retry");
         QueueReceiverConnection queue = new("postgres", source.GetProperty("url").GetString()!, source.GetProperty("pool_url").GetString()!, source.GetProperty("name").GetString()!, false);
         using CancellationTokenSource stop = new();
-        WorkerOptions options = new()
+        WorkOptions options = new()
         {
             Slots = contract.RootElement.GetProperty("opening").GetProperty("slots").GetUInt16(),
             Timeout = Span(worker.GetProperty("timeout")),
@@ -59,6 +58,49 @@ try
         {
             foreach (JsonElement word in job.Payload[job.Attempt - 1].EnumerateArray())
             {
+                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("step", out JsonElement step))
+                {
+                    try
+                    {
+                        JsonElement result = await job.StepAsync(step.GetString()!, async () =>
+                        {
+                            lock (seen) seen.Add($"effect {step}");
+                            await Task.Yield();
+                            return word.TryGetProperty("returns", out JsonElement returned) ? returned : throw new IOException(failure);
+                        });
+                        lock (seen) seen.Add($"result {JsonSerializer.Serialize(result)}");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        lock (seen) seen.Add("cancelled");
+                        throw;
+                    }
+
+                    continue;
+                }
+
+                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("sleep", out JsonElement duration))
+                {
+                    await job.SleepAsync(Span(duration));
+                    continue;
+                }
+
+                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("wait", out JsonElement name))
+                {
+                    string answer;
+                    try
+                    {
+                        answer = JsonSerializer.Serialize(new { signal = await job.WaitAsync<JsonElement>(name.GetString()!, Span(word.GetProperty("timeout"))) });
+                    }
+                    catch (TimeoutException)
+                    {
+                        answer = "\\"timeout\\"";
+                    }
+
+                    lock (seen) seen.Add($"result {answer}");
+                    continue;
+                }
+
                 if (word.ValueKind is JsonValueKind.Object)
                 {
                     JsonElement stated = outcomes.GetProperty(word.GetProperty("answers").GetString()!);
@@ -91,13 +133,64 @@ try
         }, options, stop.Token);
         static TimeSpan Span(JsonElement text) => TimeSpan.FromMicroseconds(long.Parse(text.GetString()!.AsSpan()[..^2]));
     }
+    else if (args[1] is "schedule" or "subscribe" or "decode")
+    {
+        using CancellationTokenSource stop = new();
+        Task handle(Job<Order> job, CancellationToken cancelled)
+        {
+            lock (seen) seen.Add($"{job.Position} {job.Payload.Card}");
+            return Task.CompletedTask;
+        }
+
+        Action<Job<JsonElement>, Exception> failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.GetType().Name}"); };
+        await (args[1] is "subscribe"
+            ? engine.SubscribeAsync(
+                new StreamConnection<Order>(new("postgres", "postgresql://direct", "postgresql://pool", "shop_events", "shop", false)), "thumbnails", handle, new() { From = InitialPosition.At(12), Json = JsonSerializerOptions.Web }, stop.Token)
+            : engine.WorkAsync(
+                new QueueReceiverConnection<Order>(new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false)),
+                handle,
+                new() { Json = JsonSerializerOptions.Web, Failed = failed, Schedules = args[1] is "schedule" ? [new("0 4 * * * [Europe/Vienna]", "digest", MissedTimes.Skip), new("@hourly")] : [] },
+                stop.Token));
+    }
+    else if (args[1] is "together")
+    {
+        QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
+        await engine.WorkAsync(queue, async (job, cancelled) =>
+        {
+            TaskCompletionSource met = new();
+            string[] taken = await Task.WhenAll(
+                job.StepAsync("outer", async () =>
+                {
+                    await met.Task;
+                    return await job.StepAsync("inner", () => Task.FromResult("nested"));
+                }),
+                job.StepAsync("beside", () =>
+                {
+                    met.SetResult();
+                    return Task.FromResult("passed");
+                }));
+            lock (seen) seen.AddRange(taken);
+            await job.StepAsync("mail", async () =>
+            {
+                try
+                {
+                    await job.SleepAsync(TimeSpan.FromHours(1));
+                }
+                catch (InvalidOperationException error)
+                {
+                    lock (seen) seen.Add(error.Message);
+                }
+            });
+            await job.SleepAsync(TimeSpan.FromHours(1));
+        });
+    }
     else
     {
         QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
         using CancellationTokenSource stop = new();
         TaskCompletionSource stopped = new();
         SafeWaitHandle? kept = null;
-        WorkerOptions options = new()
+        WorkOptions options = new()
         {
             Slots = (ushort)(args[1] == "work" ? 4 : 1),
             Timeout = TimeSpan.FromMinutes(2),
@@ -127,6 +220,8 @@ catch (Exception error)
 }
 
 Console.WriteLine(JsonSerializer.Serialize(seen));
+
+internal sealed record Order(string Card);
 """
 
 VALUES = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "app", "PASSWORD": "hush", "DATABASE": "leased", "URL": "a", "POOL_URL": "b", "READ_URL": "c", "TLS": "false"}
@@ -220,10 +315,18 @@ def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mappin
     answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
 
     failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] == "failed"]
+    refusals = [event["refused"] for turn in row["turns"] for event in turn["engine"] if isinstance(event, dict) and "refused" in event]
+    delivered = {event["work"]["delivery"]: event["work"]["id"] for turn in row["turns"] for event in turn["engine"] if isinstance(event, dict) and "work" in event}
     failure = seen.pop() if "fails" in row else "EngineException"
     assert failure.startswith("EngineException")
     assert str(row.get("status") or "") in failure
-    assert seen == [*(f"{job} {CONTRACT['failure']}" for job in failures), *("cancelled" for _ in row.get("reasons", []))]
+    assert sorted(seen) == sorted((
+        *(f"{job} {CONTRACT['failure']}" for job in failures),
+        *(f"{delivered[refused['delivery']]} The engine refused an operation of the job: {refused['code']}" for refused in refusals),
+        *("cancelled" for _ in row.get("reasons", [])),
+        *(f"effect {name}" for name in row.get("effects", [])),
+        *(f"result {json.dumps(result, separators=(',', ':'))}" for result in row.get("results", [])),
+    ))
     assert f'"{answers[0][0].pop("protocol")}"' in (ROOT / "sdks/dotnet/Zirbana.Engine/Protocol.g.cs").read_text(encoding="utf-8")
     assert [told(turn) for turn in answers] == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
 
@@ -287,7 +390,7 @@ def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[
 @pytest.mark.parametrize(
     "line",
     [
-        pytest.param('{"refused":{"delivery":"wait","code":"invalid-argument"}}', id="refusal"),
+        pytest.param('{"refused":{"code":"invalid-argument"}}', id="unaddressed-refusal"),
         pytest.param('{"work":{"id":"next","attempt":1}}', id="incomplete-work"),
         pytest.param('{"cancel":{"id":"wait"}}', id="unaddressed-cancellation"),
         pytest.param('{"work":{"id":"ne', id="cut-off"),
@@ -311,3 +414,63 @@ def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[
     (failure,) = seen
     assert failure.startswith("EngineException")
     assert line in failure
+
+
+@pytest.mark.parametrize(
+    ("subject", "payload", "seen", "opened"),
+    [
+        pytest.param("decode", {"card": "4242"}, ["7 4242"], {}, id="typed"),
+        pytest.param("decode", ["4242"], ["wait JsonException"], {}, id="another-type"),
+        pytest.param(
+            "schedule",
+            {"card": "4242"},
+            ["7 4242"],
+            {"schedules": [{"cron": "0 4 * * * [Europe/Vienna]", "name": "digest", "missed": "skip"}, {"cron": "@hourly", "missed": "newest"}]},
+            id="scheduled",
+        ),
+        pytest.param("subscribe", {"card": "4242"}, ["7 4242"], {"group": {"name": "shop/thumbnails", "from": {"at": 12}}}, id="record"),
+    ],
+)
+def test_a_typed_connection_opens_its_worker_and_hands_over_its_type(
+    exchange: Callable[[str, str], tuple[list[str], list[Any]]], subject: str, payload: object, seen: list[str], opened: Mapping[str, Any]
+) -> None:
+    """Deliver the declared type and another one to a queue, one with schedules and a stream."""
+    work = {"id": "wait", "delivery": "wait", "attempt": 1, "enqueued": "2026-12-23T08:00:00Z", "position": 7, "headers": {}, "payload": payload}
+    found, received = exchange(
+        subject,
+        f"""\
+        read()
+        emit({{"work": {work!r}}})
+        read()
+        emit("shutdown")
+        read()
+        """,
+    )
+
+    opening = received[0]
+    assert found == seen
+    assert {name: stated[name] for stated in (opening["source"], opening["worker"]) for name in ("schedules", "group") if name in stated} == opened
+    assert (received[1]["complete"]["outcome"] == "completed") == (seen == ["7 4242"])
+
+
+def test_steps_run_side_by_side_and_a_sleep_waits_for_them(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+    """Let one step wait for the other and take a step of its own, and refuse a sleep in the effect of a step."""
+    seen, received = exchange(
+        "together",
+        """\
+        read()
+        deliver("a")
+        while (line := json.loads(read())) and "sleep" not in line:
+            step = line["step"]
+            emit({"recorded": {name: step[name] for name in ("delivery", "request", "result") if name in step}})
+        emit({"recorded": {"delivery": "a", "request": line["sleep"]["request"]}})
+        emit("shutdown")
+        read()
+        """,
+    )
+
+    steps = [line["step"] for line in received if isinstance(line, dict) and "step" in line]
+    assert seen == ["nested", "passed", "The effect of step mail asks for sleep 3600000000us. Ask for it after the step"]
+    assert [(step["request"], step["name"]) for step in steps if "result" not in step] == [(1, "outer"), (2, "beside"), (3, "inner"), (4, "mail")]
+    assert {step["name"]: step["result"] for step in steps if "result" in step} == {"beside": "passed", "inner": "nested", "outer": "nested", "mail": None}
+    assert received[-2:] == [{"sleep": {"delivery": "a", "request": 5, "duration": "3600000000us"}}, "closed"]

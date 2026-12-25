@@ -138,7 +138,7 @@ begin
     end loop;
     return query
     with claimed as (
-        update jobs.job j set attempt = j.attempt + 1, delivery = c.delivery, visible_at = observed + lease.lease, replayed = 0, lease_version = lease.version
+        update jobs.job j set attempt = j.attempt + 1, delivery = c.delivery, visible_at = observed + lease.lease, lease_version = lease.version
         from unnest(due, lease.deliveries) with ordinality c (id, delivery, turn) where j.id = c.id and j.id = any(due) returning j.*, c.turn
     )
     select c.id, c.delivery, c.attempt, c.enqueued_at, c.headers::jsonb, c.message, c.stream_position from claimed c order by c.stream_position, c.turn;
@@ -180,7 +180,7 @@ create or replace function jobs.update_deliveries(ids uuid[], deliveries uuid[],
         select j.id, a.delay, a.reason,
                case when a.change in ('renew', 'retry', 'release') then a.change
                     when j.ordering_key is not null and not pg_try_advisory_xact_lock(jobs.ordering_lock(j.queue, j.stream_group, j.ordering_key)) then 'busy'
-                    when a.change = 'done' and exists (select from jobs.workflow_step o where o.job = j.id and o.position > j.replayed) then 'diverged'
+                    when a.change = 'done' and exists (select from jobs.workflow_step o where o.job = j.id and o.delivery <> j.delivery and not o.is_concurrent) then 'diverged'
                     else a.change end as change
         from jobs.job j join asked a on a.id = j.id and a.delivery = j.delivery for update of j skip locked
     ), kept as (
@@ -219,7 +219,7 @@ begin
         return false;
     end if;
     perform jobs.open_operation(complete.id, complete.delivery);
-    if exists (select from jobs.job j join jobs.workflow_step o on o.job = j.id and o.position > j.replayed where j.id = complete.id) then
+    if exists (select from jobs.job j join jobs.workflow_step o on o.job = j.id and o.delivery <> j.delivery and not o.is_concurrent where j.id = complete.id) then
         raise exception 'job % completes before it replayed all of its recorded operations', complete.id using errcode = 'JB004';
     end if;
     perform jobs.finish(array[complete.id], '{done}', null);
@@ -237,8 +237,16 @@ create or replace function jobs.replay(id uuid) returns text language plpgsql as
 declare
     replayed text;
 begin
-    update jobs.job j set attempt = 0, replayed = 0, visible_at = jobs.now(), finished_at = null, outcome = null, failure = null from jobs.queue q
-        where j.id = replay.id and q.name = j.queue and q.remote_app is null and j.outcome >= 'failed' and j.finished_at > statement_timestamp() - q.retention returning j.queue into replayed;
+    perform from jobs.job j join jobs.consumer_group g on g.stream = j.queue and g.name = j.stream_group where j.id = replay.id for update of g;
+    with reopened as (
+        update jobs.job j set attempt = 0, visible_at = jobs.now(), finished_at = null, outcome = null, failure = null from jobs.queue q
+            where j.id = replay.id and q.name = j.queue and q.remote_app is null and j.outcome >= 'failed' and j.finished_at > statement_timestamp() - q.retention
+            returning j.queue, j.stream_group, j.stream_position
+    ), behind as (
+        update jobs.consumer_group g set unfinished_from = r.stream_position from reopened r
+            where g.stream = r.queue and g.name = r.stream_group and g.unfinished_from > r.stream_position
+    )
+    select r.queue into replayed from reopened r;
     perform jobs.notify_workers(replayed) where found;
     return case when replayed is null then 'unavailable' else 'queued' end;
 exception when unique_violation then

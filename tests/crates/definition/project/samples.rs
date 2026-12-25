@@ -13,8 +13,10 @@ struct Sampler<'schema> {
 impl<'schema> Sampler<'schema> {
     fn samples(&self, node: &'schema Value, name: &str) -> Vec<Value> {
         let each = |item| self.samples(item, name);
-        if let Some((defined, target)) = definition(self.schema, node) {
-            return self.samples(target, defined);
+        match definition(self.schema, node) {
+            Some(("Message", _)) => return messages(),
+            Some((defined, target)) => return self.samples(target, defined),
+            None => {}
         }
         if let Some(forms) = forms(node) {
             return forms.iter().flat_map(each).collect();
@@ -71,6 +73,14 @@ pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter
 
 #[must_use]
 pub fn is_entry(key: &str) -> bool { key.strip_prefix('k').is_some_and(|index| index.parse::<usize>().is_ok()) }
+
+fn messages() -> Vec<Value> {
+    let line = json!({ "type": "object", "description": "One article", "properties": { "k0": { "type": "string" }, "k1": { "type": "number" } }, "required": ["k0"] });
+    let state = json!({ "enum": ["open", 7, true] });
+    let whole =
+        json!({ "type": "object", "properties": { "k0": { "type": "integer" }, "k1": { "type": "array", "items": line }, "k2": state, "k3": { "type": "boolean" } }, "required": ["k0", "k1"] });
+    vec![whole, json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })]
+}
 
 fn text(node: &Value, name: &str) -> String {
     let word = name.to_ascii_lowercase();

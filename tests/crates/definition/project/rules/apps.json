@@ -24,6 +24,7 @@
                 "history": { "stream": {} },
                 "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
                 "jobs": { "queue": { "refused": {} } },
+                "letters": { "related": { "queue": { "name": "letters", "message": { "type": "string" }, "database": "db" } } },
                 "uploads": { "refused": { "related": { "queue": { "name": "uploads", "retention": "3d", "database": "db" } } } },
                 "images": { "related": { "bucket": { "name": "images", "public": true } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } }
@@ -53,6 +54,7 @@
             "resources": {
                 "db": { "postgres": {} },
                 "thumbs": { "refused": { "receive": { "queue": { "name": "thumbs" } } } },
+                "letters": { "refused": { "receive": { "queue": { "name": "letters", "message": { "type": "integer" } } } } },
                 "shop": { "process": "app:shop/process:web" },
                 "ghost": { "refused": { "process": "app:ghost/process:web" } },
                 "worker": { "refused": { "process": "app:shop/process:worker" } },

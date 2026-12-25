@@ -72,8 +72,8 @@ impl Worker {
                         })),
                         Command::EnqueueScheduled { schedule, name, due } => requests.push(Box::pin(async move { Input::Scheduled { schedule, result: store.enqueue_scheduled(&name, due).await } })),
                         Command::RecordStep(request, reply) => requests.push(Box::pin(async move {
-                            let delivery = request.lease.delivery;
-                            Input::StepRecorded { delivery, recorded: store.record_step(request).await, reply }
+                            let (delivery, operation, number) = (request.lease.delivery, request.operation.clone(), request.number);
+                            Input::StepRecorded { delivery, operation, number, recorded: store.record_step(request).await, reply }
                         })),
                     }
                 }
