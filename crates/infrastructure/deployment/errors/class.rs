@@ -128,8 +128,7 @@ pub(super) const fn route(error: &RouteError) -> FailureClass {
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) => source.into(),
-        LimaError::Machine(source) => machine(source),
-        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::Busy { .. } => FailureClass::Retry,
         LimaError::UnsupportedPlatform => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
@@ -199,9 +198,10 @@ pub(super) fn provider(error: &ProviderError) -> FailureClass {
     }
 }
 
-pub(super) const fn ssh(error: &SshError) -> FailureClass {
+pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
+        SshError::Disconnected { source, .. } => ssh(source),
         SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }

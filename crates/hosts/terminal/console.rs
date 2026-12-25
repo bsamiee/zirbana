@@ -8,6 +8,7 @@ use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::errors::{Operation, TerminalError};
+use crate::process::is_closed;
 use crate::raw_mode::{RawGuard, Terminal, unrestored};
 use crate::standard_streams::{Reader, Writer};
 
@@ -47,7 +48,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
         let mut raw = terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
         let sending = async {
             match send_input(input, destination).await {
-                Err(TerminalError { operation: Operation::SendInput, source }) if matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected) => (),
+                Err(TerminalError { operation: Operation::SendInput, source }) if is_closed(&source) => (),
                 sent => sent.map_err(&failed)?,
             }
             pending().await
@@ -112,7 +113,7 @@ async fn send_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Resu
 async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: Operation, bytes: &[u8]) -> Result<(), TerminalError> {
     let Some(writer) = destination else { return Ok(()) };
     let written = write(writer, bytes).await.inspect_err(|_| *destination = None);
-    written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or_else(|| writing.failure(source)))
+    written.or_else(|source| is_closed(&source).ok_or_else(|| writing.failure(source)))
 }
 
 pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {

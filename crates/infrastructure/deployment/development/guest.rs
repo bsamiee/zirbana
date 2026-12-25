@@ -194,7 +194,7 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
         None => Ok(Change::Create),
         Some(held) => provisioned(&document.local.docker, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held)),
     };
-    let change = match reading.retry(waits()).when(|failure| matches!(failure, LimaError::Installing { .. })).await {
+    let change = match reading.retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
         Err(LimaError::NotInstalled { .. }) => None,
         found => Some(found?).filter(|change| !matches!(change, Change::Unchanged)),
     };
@@ -229,7 +229,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
 }
 
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
-    if !change.is_some_and(Change::restarts) {
+    if !matches!(change, Some(Change::Restart(_))) {
         return Ok(Vec::new());
     }
     let listed = match connect(home).await {

@@ -10,7 +10,7 @@ use serde_with::DeserializeFromStr;
 use tokio::io::AsyncWrite;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_terminal::process::{ExitStatus, Output};
+use zirbana_terminal::process::ExitStatus;
 
 use self::access::{Connect, Exec, Logs};
 use self::backups::{BackupCreate, BackupList, BackupTest};
@@ -52,7 +52,7 @@ pub trait Request: Operation {
 pub trait Command: Operation {
     async fn attach(self, run: &Run, host: &Host) -> Result<ExitStatus, DeploymentError>;
 
-    async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Output<Cancel>, DeploymentError>;
+    async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
 }
 
 #[derive(Debug, Clone, Copy)]

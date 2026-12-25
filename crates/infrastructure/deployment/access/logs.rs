@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use tokio::time::sleep;
 use zirbana::reference::Segment;
 use zirbana_docker::DockerError;
-use zirbana_terminal::process::{ExitStatus, Output};
+use zirbana_terminal::process::ExitStatus;
 
 use super::{Container, Lookup, terminal, unavailable};
 use crate::host::{Host, Run};
@@ -37,8 +37,8 @@ impl Command for Logs {
         self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
-        self.read(lifetime, host, streams).await.map(|()| Output::new(Some(ExitStatus::Exited(0)), None))
+    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        self.read(lifetime, host, streams).await.map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 
