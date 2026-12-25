@@ -353,7 +353,7 @@ impl<'plan> Index<'plan> {
 
     fn is_known_ready(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
         let started = instant("start of a container", held.state.as_ref().and_then(|state| state.started_at.as_deref()))?;
-        let is_past_starting = |started: Timestamp| Duration::try_from(self.observed.time.duration_since(started)).is_ok_and(|running| running > spec.probe.within);
+        let is_past_starting = |at: Timestamp| Duration::try_from(self.observed.time.duration_since(at)).is_ok_and(|running| running > spec.probe.within);
         let has_restarted = held.restart_count.is_some_and(|count| count > 0);
         Ok(held.id.as_ref().is_some_and(|id| self.observed.ready.contains(id)) && (!has_restarted || started.is_some_and(is_past_starting)))
     }

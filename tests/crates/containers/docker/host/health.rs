@@ -48,8 +48,8 @@ async fn a_container_its_caller_saw_ready_is_asked_again_only_after_it_restarted
     let body = ContainerCreateBody { entrypoint, host_config: Some(HostConfig { restart_policy, ..HostConfig::default() }), ..echo.body.clone() };
     let spec = ContainerSpec { body, probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING }, ..echo };
     let id = engine.converge(&spec).await.map_err(shown)?;
-    let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
     let again = async |ready: &[&String]| {
+        let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
         let observed = Observation { ready: ready.iter().copied().cloned().collect(), ..engine.observe_project(&project, BOUND).await.map_err(shown)? };
         Outcome::Ok(refusing.converge_from(&spec, &observed).await.is_ok())
     };
