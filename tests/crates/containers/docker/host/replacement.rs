@@ -198,7 +198,7 @@ async fn a_container_that_removes_itself_comes_back_with_the_file_it_mounts_wher
         spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
     }
     for spec in &mut second {
-        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     }
     trial.apply(&trial.engine, &first, BTreeSet::new()).await.map_err(shown)?;
     assert_matches!(refusal(trial.apply(&trial.engine, &second, BTreeSet::new()).await)?, DockerError::NotReady { .. });

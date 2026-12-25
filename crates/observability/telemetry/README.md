@@ -117,7 +117,7 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 
 This needs the feature `receive`, and `tokio` with `net`. One listener accepts OTLP over HTTP, as protobuf or JSON, and over gRPC. It has no login and no TLS, and answers queries at `/query/<kind>`: whoever reaches the address reads and writes the store. For another address than loopback, put `OtlpReceiver::router` behind a login in your own `axum` server.
 
-Senders get a success once their batch is stored. Text that is not UTF-8 is repaired with U+FFFD. Records that cannot be read, such as one with `NaN` for a number in JSON, are left out, and the answer tells the sender how many and why. Any other failure refuses the whole batch, and OTLP states what the sender does then:
+Senders get a success once their batch is stored. Text that is not UTF-8 is repaired with U+FFFD. Records that cannot be read are left out, and the answer tells the sender how many and why. Any other failure refuses the whole batch, and OTLP states what the sender does then:
 
 | [INDEX] | [HTTP] | [GRPC]               | [CAUSE]                                                             | [SENDER]        |
 | :-----: | :----: | :------------------- | :------------------------------------------------------------------ | :-------------- |

@@ -125,7 +125,7 @@ async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_agai
     settled().await?;
     define("true")?;
     applied((true, 1, false), "the corrected task runs, and its app is released").await?;
-    applied((true, 0, false), "it does not run again").await?;
+    applied((false, 0, false), "nothing is left to do, and it does not run again").await?;
     Ok(())
 }
 

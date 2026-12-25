@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use core::time::Duration;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use http_body_util::Collected;
@@ -20,7 +21,7 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{SERVICE_INSTANCE_ID, SERVICE_NAME};
 use prometheus_scraper::borrowed::{self, BucketCount, LabelPair, MetricFamily, MetricValue, NativeHistogram};
 use prometheus_scraper::owned::{self, BucketSpan, MetricType, NativeCounts, Number, UnsignedNumber};
-use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload};
+use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload, text_parse_family};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
@@ -134,7 +135,8 @@ fn exposition_format(header: &HeaderValue) -> Result<Format, ScrapeError> {
 
 fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
     let format = announced.unwrap_or_else(|| Format::Text(if exposition.trim_ascii_end().ends_with(b"# EOF") { TextFormat::OpenMetrics } else { TextFormat::Prometheus }));
-    let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(exposition, format).partition_result();
+    let typed = if let Format::Text(dialect) = format { declared(exposition, dialect) } else { exposition.into() };
+    let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(&typed, format).partition_result();
     let (targets, families): (Vec<_>, Vec<_>) = families.into_iter().partition(|family| family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info));
     let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| origin(sample, resource)).map(|(origin, labels)| (origin.target, labels)).into_group_map();
     let (metrics, lost): (Vec<_>, Vec<_>) = families.iter().map(|family| family_metrics(family, format, received, resource)).unzip();
@@ -148,6 +150,35 @@ fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resour
     });
     let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: resource_metrics.collect() });
     Scrape { batch, refused: malformed.into_iter().map(FamilyError::Syntax).chain(lost.into_iter().flatten()).collect() }
+}
+
+fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
+    let mut family = (Cow::Borrowed(""), MetricType::Untyped);
+    let lines = exposition.split_inclusive(|byte| *byte == b'\n').flat_map(|line| {
+        let read = str::from_utf8(line).ok().and_then(|text| text_parse_family(text, dialect).ok()).filter(|read| !read.name.is_empty());
+        let unstated = read.and_then(|MetricFamily { name, r#type, metric, .. }| {
+            let is_sample = !metric.is_empty();
+            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| suffixes(family.1).contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
+            let stated = (is_sample && !is_known).then(|| format!("# TYPE {} unknown\n", serde_json::Value::from(&*name)));
+            if !is_known {
+                family = (name, r#type);
+            }
+            stated
+        });
+        [unstated.map_or_default(String::into_bytes).into(), Cow::Borrowed(line)]
+    });
+    lines.collect::<Vec<_>>().concat().into()
+}
+
+const fn suffixes(kind: MetricType) -> &'static [&'static str] {
+    match kind {
+        MetricType::Counter => &["", "_total", "_created"],
+        MetricType::Gauge | MetricType::StateSet | MetricType::Untyped => &[""],
+        MetricType::GaugeHistogram => &["_bucket", "_gcount", "_gsum"],
+        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => &["_bucket", "_count", "_sum", "_created"],
+        MetricType::Info => &["", "_info"],
+        MetricType::Summary => &["", "_count", "_sum", "_created"],
+    }
 }
 
 fn scope_metrics(mut labels: BTreeMap<&str, &str>, metrics: Vec<Metric>) -> ScopeMetrics {
