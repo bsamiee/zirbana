@@ -315,7 +315,7 @@ impl Delivery<'_> {
                 is_same.ok_or(ReconcileError::RevisionAdvanced)?;
                 let host = Host { root: source.path().to_owned(), ..trusted.host };
                 let staged = Active { template: template.clone(), preview, declaration: trusted.document };
-                deployed(Ok(Box::pin(observed.apply(&trusted.run, trusted.definition.into_document(), &self.environment, &host, staged)).await?), reply)
+                deployed(Box::pin(observed.apply(&trusted.run, trusted.definition.into_document(), &self.environment, &host, staged)).await, reply)
             }
             (Pull::OtherBranch | Pull::OpenWithoutPreview | Pull::Stage(_), _) => Ok(()),
             (Pull::Retire(promotion), _) => {
