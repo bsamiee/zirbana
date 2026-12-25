@@ -217,7 +217,8 @@ fn consumer(state: &Snapshot, removed: &Address, leaving: &BTreeSet<Address>) ->
     };
     let is_left = |address: &Address| leaving.contains(address) || !is_tracked(address) && leaving.iter().any(|held| held.contains(address));
     let is_served = |needed: &BTreeSet<Address>| matches!(removed.segments(), [Segment::Instance(_), Segment::Runtime]) && removed.parent().is_some_and(|server| needed.contains(&server));
-    let mut staying = state.records.iter().filter(|(address, _)| !matches!(address.segments(), [.., Segment::Attachment] | [Segment::Route(_)]) && !is_left(address));
+    let mut staying =
+        state.records.iter().filter(|(address, _)| !matches!(address.segments(), [.., Segment::Attachment] | [Segment::Network(_), Segment::Ingress] | [Segment::Route(_)]) && !is_left(address));
     staying.find(|(_, record)| record.live().any(|request| request.dependencies.contains(removed) || is_served(&request.dependencies))).map(|(address, _)| address.clone())
 }
 

@@ -157,7 +157,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts)?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin, sources) = (&step.change.address.clone(), &configuration.origin, admitted(&configuration.provider));
+    let (address, origin, sources) = (&step.change.address, &configuration.origin, admitted(&configuration.provider));
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let wanted = servers::Request {
             name: &configuration.resource,
@@ -169,7 +169,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
+    let (held, _) = obtain(servers, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
         OptionFuture::from(sources.as_ref().map(|wanted| step.change(servers, &held, servers::Change::Admit(wanted), None))).await.transpose()?;
@@ -337,7 +337,7 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
 }
 
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
     step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, &held).await?;
     Ok(Outputs::default())
