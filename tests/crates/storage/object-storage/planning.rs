@@ -283,7 +283,7 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
         }
         1 => {
             observed.public_access_block = Err(failure);
-            spec.public && !is_lacking
+            spec.public && !is_lacking && held.switch.is_none()
         }
         2 => {
             observed.versioning = Err(failure);
