@@ -1,0 +1,24 @@
+[package]
+name = "zirbana-code-hosts-tests"
+version.workspace = true
+edition.workspace = true
+description = "GitHub on loopback, over the repositories of a folder and Git's own server"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+async-trait.workspace = true
+fs-err.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+zirbana-accounts-tests.workspace = true
+
+[lints]
+workspace = true
