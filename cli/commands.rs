@@ -1,21 +1,20 @@
 use core::iter;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
 use jiff::Timestamp;
 use secrecy::SecretString;
-use zirbana::project::Document;
+use tracing_subscriber::filter::LevelFilter;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::development::Session;
 use zirbana_deployment::host::{Engine, Host, Run, STARTED};
-use zirbana_deployment::requests::{self, Request, defined};
+use zirbana_deployment::requests::{self, Request};
 use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
 
 use crate::arguments::{Arguments, Command, Project, Report, Requested};
 use crate::errors::CliError;
-use crate::output::{Output, print};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -47,15 +46,18 @@ impl Project {
         })
     }
 
-    pub(crate) fn answer<R: Request>(self, Report { request, format }: Report<R>) -> Result<ExitCode, CliError> {
-        self.run(R::NAME, async |run, host| request.answer(run, host, &mut Output::from(format)).await.map(|()| ExitCode::SUCCESS))
+    pub(crate) fn answer<R: Request>(self, Report { request, mut output }: Report<R>) -> Result<ExitCode, CliError> {
+        self.run(R::NAME, async |run, host| request.answer(run, host, &mut output).await.map(|()| ExitCode::SUCCESS))
     }
 
     pub(crate) fn attach<C: requests::Command>(self, command: C) -> Result<ExitCode, CliError> { self.run(C::NAME, async |run, host| command.attach(run, host).await.map(Into::into)) }
 }
 
 pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, CliError> {
-    log(verbosity.tracing_level_filter(), directives.as_deref())?;
+    let level = verbosity.tracing_level_filter();
+    let own = format!("{}={level}", env!("CARGO_BIN_NAME"));
+    log(level.min(LevelFilter::WARN), Some(directives.as_deref().unwrap_or(&own)))?;
+    stage_on_disk();
     let started = project.started.unwrap_or_else(Timestamp::now);
     match dispatch(command, Project { started: Some(started), ..project }) {
         Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::during("restart under the Docker group")(regroup(started))),
@@ -63,27 +65,19 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
     }
 }
 
+fn stage_on_disk() {
+    const DISK: &str = "/var/tmp";
+    let is_memory = cfg!(target_os = "linux") && env::var_os("TMPDIR").is_none();
+    Some(Path::new(DISK)).filter(|disk| is_memory && fs_err::metadata(disk).is_ok_and(|held| held.is_dir())).into_iter().for_each(|disk| drop(tempfile::env::override_temp_dir(disk)));
+}
+
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
     match command {
         Command::Request(Requested(request)) => request(project),
-        Command::Up => up(project),
-        Command::Config { schema: true } => Ok(print(format!("{}\n", serde_json::json!(Document::schema())).as_bytes())?).map(|()| ExitCode::SUCCESS),
-        Command::Config { schema: false } => project.run("config", async |run, host| defined(run, host, async |_, definition| print(definition.bytes()).map(|()| ExitCode::SUCCESS)).await),
         Command::Mcp => serve::mcp(project),
         Command::Prune { system } => internal::prune(project, system),
         Command::Internal(command) => internal::execute(project, command),
     }
-}
-
-fn up(project: Project) -> Result<ExitCode, CliError> {
-    project.run("up", async |lifetime, host| {
-        defined(lifetime, host, async |run, definition| {
-            let session = Box::pin(Session::start(run, definition.document(), host)).await?;
-            print(session.to_string().as_bytes())?;
-            session.hold(run).await.map(|()| ExitCode::SUCCESS)
-        })
-        .await
-    })
 }
 
 fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(CliError::during("start a runtime"))? }

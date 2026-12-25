@@ -56,7 +56,7 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
         Internal::Maintain { encoded } => blocked(async {
             let run = Run::new("maintain", Timestamp::now()).with_signals()?.within(project.within);
             let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
-            Output::Text.send(&backups)?;
+            Output::default().send(&backups)?;
             backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
         }),
     }
@@ -66,7 +66,11 @@ pub(super) fn execute(project: Project, command: Internal) -> Result<ExitCode, C
 pub(super) fn prune(project: Project, system: bool) -> Result<ExitCode, CliError> {
     let home = (!system).then(|| project.home.ok_or(CliError::MissingHome)).transpose()?;
     let home = home.as_ref().map_or(EngineHome::System, |home: &PathBuf| EngineHome::User(home));
-    blocked(async { Ok(cleanup::collect(home).await?) }).map(|()| ExitCode::SUCCESS)
+    blocked(async {
+        let run = Run::new("prune", project.started.unwrap_or_else(Timestamp::now)).with_signals()?.within(project.within);
+        Ok(run.bounded(async || cleanup::collect(home).await).await?)
+    })
+    .map(|()| ExitCode::SUCCESS)
 }
 
 fn unready(error: &CliError) { report_ready(io::stdout(), Err(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }
