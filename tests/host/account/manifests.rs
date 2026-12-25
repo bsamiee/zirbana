@@ -100,7 +100,7 @@ async fn a_batch_keeps_its_public_read_when_private_reads_cannot_be_signed(#[cas
         let expected = Host::from(reference);
         match written {
             None => assert_matches!(result, Err(RegistryError::Unauthorized { reference: named, host }) if named == reference.whole() && host == expected, "{reference}"),
-            Some(_) => assert_matches!(result, Err(RegistryError::Credential { host, .. }) if host == expected, "{reference}"),
+            Some(_) => assert_matches!(result, Err(RegistryError::Shared(unread)) if matches!(&*unread, RegistryError::Credential { host, .. } if *host == expected), "{reference}"),
         }
     }
     Ok(())
