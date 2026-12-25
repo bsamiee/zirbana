@@ -216,7 +216,7 @@ async fn observe<'project>(
     let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await;
+    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect(), review).await;
     let (access, state) = inventory.settle(&named.id, access).unzip();
     let machines = inventory.observe(&planner, &mut candidates, access.unwrap_or_default(), state.as_ref()).await?;
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
@@ -286,15 +286,19 @@ impl<'project> Planner<'project> {
         candidates: &Placement<Candidates, Candidates>,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
+        review: Review<'_>,
     ) -> (Inventory, Artifacts<'project>, Result<(BTreeMap<Name, Result<Access, DeploymentError>>, Snapshot), DeploymentError>) {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
-        let (mut inventory, discovered, access, (schemas, unread_schemas)) = tokio::join!(
-            inventory(self, candidates, missing),
-            registry.resolve_all(users.iter().map(|(_, image)| *image)),
-            crate::apply::access(operator, self.named, stored, self.bound),
-            SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound)
-        );
+        let applied = if let (Review::Restore(_), Ok(state)) = (review, &stored) { Some(SchemaInputs::applied(&candidates.resources.instances, state)) } else { None };
+        let schemas = async {
+            match applied {
+                Some(applied) => (applied, Vec::new()),
+                None => SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound).await,
+            }
+        };
+        let (mut inventory, discovered, access, (schemas, unread_schemas)) =
+            tokio::join!(inventory(self, candidates, missing), registry.resolve_all(users.iter().map(|(_, image)| *image)), crate::apply::access(operator, self.named, stored, self.bound), schemas);
         let (found, failed): (Vec<_>, Vec<_>) = discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, answer)| match answer {
             Ok((image, platforms)) => Either::Left(((reference.clone(), image), (reference.whole(), linux_architectures(&platforms)))),
             Err(error) => Either::Right((reference, Report::new(error).to_string())),
