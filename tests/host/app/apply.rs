@@ -1,7 +1,6 @@
 use core::error::Error;
 use std::collections::BTreeSet;
 
-use bollard::query_parameters::RemoveContainerOptions;
 use serde_json::json;
 use zirbana_docker::DockerError;
 use zirbana_docker::projects::plan::Change;
@@ -36,8 +35,8 @@ async fn a_stale_plan_recreates_a_container_that_is_gone_and_leaves_its_deleted_
         let (changed_id, dropped_id) = (id(&changed)?, id(&dropped)?);
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Install(members) if members.first().predecessor.as_deref() == Some(changed_id))), "{plan:?}");
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Remove { id, .. } if id == dropped_id)), "{plan:?}");
-        let forced = || Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() });
-        tokio::try_join!(case.docker.api().remove_container(changed_id, forced()), case.docker.api().remove_container(dropped_id, forced()))?;
+        case.docker.remove(changed_id).await?;
+        case.docker.remove(dropped_id).await?;
 
         case.execute(plan).await.map_err(|errors| format!("apply with both predecessors removed: {errors:?}"))?;
         let held = case.inspect("changed").await?;
