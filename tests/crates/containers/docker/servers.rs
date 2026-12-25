@@ -22,17 +22,11 @@ pub enum Store {
 pub fn cloud() -> io::Result<String> { Ok(format!("http://{}", serving("zirbana-cloud", 5000, &[CLOUD], "Running on")?)) }
 
 pub fn registry(users: Option<&str>) -> io::Result<String> {
-    const LISTENING: &str = "listening on";
     const SERVE: &str = r#"printf '%s\n' "$USERS" > /users && exec registry serve /etc/distribution/config.yml"#;
-    match users {
-        None => serving("zirbana-registry", 5000, &[REGISTRY], LISTENING),
-        Some(users) => {
-            let stated = format!("USERS={users}");
-            let options =
-                ["--env", &stated, "--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=apps", "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", "--entrypoint=sh", REGISTRY, "-c", SERVE];
-            serving("zirbana-registry", 5000, &options, LISTENING)
-        }
-    }
+    const PASSWORDS: [&str; 4] = ["--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=apps", "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", "--entrypoint=sh"];
+    let stated = users.map(|users| format!("--env=USERS={users}"));
+    let options = stated.as_ref().map_or_else(|| vec![REGISTRY], |stated| [&[stated.as_str()], &PASSWORDS[..], &[REGISTRY, "-c", SERVE]].concat());
+    serving("zirbana-registry", 5000, &options, "listening on")
 }
 
 pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
