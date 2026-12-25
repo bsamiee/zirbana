@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use hmac_sha256::Hash;
 use itertools::Itertools;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
@@ -81,7 +81,7 @@ pub fn home_identity(home: EngineHome<'_>) -> io::Result<String> {
         }
     }
     let path = canonical(&std::path::absolute(home.path(Location::Directory(Directory::Session)))?)?;
-    Ok(hex::encode(Hash::hash(path.as_os_str().as_encoded_bytes())))
+    Ok(hex::encode(Sha256::digest(path.as_os_str().as_encoded_bytes())))
 }
 
 pub fn session(home: EngineHome<'_>, engine: &str, session: &str) -> io::Result<Owner> { Ok(Owner { home: home_identity(home)?, session: session.to_owned(), engine: engine.to_owned() }) }

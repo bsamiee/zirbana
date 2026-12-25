@@ -31,7 +31,7 @@ use crate::development::cleanup::entries;
 use crate::development::{guest, sessions};
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
-use crate::services::postgres::schemas::SchemaInput;
+use crate::services::postgres::schemas::CapturedSchema;
 use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
 use crate::{DeploymentError, Exchange, ownership};
 
@@ -49,11 +49,11 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
 }
 
 async fn schema(root: &Path, postgres: &Postgres) -> Result<Option<SchemaInput>, DeploymentError> {
-    let reading = postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| SchemaInput::new(Arc::new(files), structure)));
+    let reading = postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| CapturedSchema::new(Arc::new(files), structure)));
     Ok(OptionFuture::from(reading).await.transpose()?)
 }
 
-async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, postgres: &Postgres, schema: Option<&SchemaInput>, instance: Isolation) -> Result<Fixture, DeploymentError> {
+ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, postgres: &Postgres, schema: Option<&SchemaInput>, instance: Isolation) -> Result<Fixture, DeploymentError> {
     let name = self::instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
@@ -69,7 +69,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner
         name: DATABASE,
         extensions: &extensions,
         settings: &settings,
-        schema: schema.map(SchemaInput::declared),
+        schema: schema.map(CapturedSchema::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
         temp_file_percent: postgres.limits.temp_file_percent,
