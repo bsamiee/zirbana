@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
 use futures::stream::{self, StreamExt};
@@ -21,8 +21,8 @@ use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
-use crate::schema::Declaration;
-use crate::schema::changes::{Catalog, HazardKind};
+use crate::schema::changes::HazardKind;
+use crate::schema::{Comparison, Declaration};
 use crate::server::{LiveState, Server};
 use crate::{database_settings, extensions};
 
@@ -128,7 +128,7 @@ pub enum DatabaseChange {
     SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
     UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
     Configure { database: String, settings: BTreeMap<String, String> },
-    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, desired: Option<Catalog> },
+    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, compared: Option<Result<Box<Comparison>, String>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -293,7 +293,7 @@ impl DatabaseSpec<'_> {
                 allowed_hazards: declared.allowed_hazards.clone(),
                 digest: declared.digest(),
                 lock_timeout: declared.lock_timeout,
-                desired: None,
+                compared: None,
             }),
         ];
         (changes.into_iter().flatten().collect(), refusals)
@@ -312,8 +312,8 @@ impl Server<'_> {
         let changing = changes.iter().filter(|change| prepares(change)).filter_map(|change| change.database().map(str::to_owned)).collect::<BTreeSet<_>>();
         let comparing = stream::iter(changes).map(async |change| {
             let database = change.database().unwrap_or_default().to_owned();
-            let held = observed.databases.get(&database).filter(|_| !changing.contains(&database));
-            Box::pin(self.compared(change, (held.is_some(), held.and_then(|held| held.schema.digest())))).await.map_err(|failure| (database, Box::new(failure)))
+            let extensions = observed.extension_changes.get(&database).map_or_default(Vec::as_slice);
+            Box::pin(self.compared(change, observed.databases.get(&database), extensions, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
         });
         let (compared, uncompared): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         failures.extend(uncompared.into_iter().map(|(database, failure)| (database, *failure)));
@@ -326,10 +326,10 @@ impl Server<'_> {
         let (plan, refused) = self.plan(spec, &observed, unread).await;
         let failed = Mutex::new(refused);
         let settled = async |database: &str, result: Result<(), PostgresError>| {
-            drop(result.err().and_then(|failure| failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure)));
+            drop(result.err().and_then(|failure| failed.lock().insert(database.to_owned(), failure)));
         };
         let left = self.apply(&plan, &BTreeSet::new(), &|role| credentials.get(role).copied(), async |_, _| Ok(()), settled).await;
-        let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let failed = failed.into_inner();
         let created = plan.created().into_iter().filter(|database| !failed.contains_key(database)).collect();
         NEVec::try_from_vec(failed.into_values().chain(left).collect()).map_or(Ok(created), |failures| Err(PostgresError::independent(failures)))
     }
@@ -556,7 +556,7 @@ impl Server<'_> {
         let settling = stream::iter(targets).map(async |(database, steps)| {
             let applied = async {
                 steps.iter().flat_map(|change| change.required_roles()).find_map(|role| Some((role, failed.get(role)?))).map_or(Ok(()), |(role, failure)| {
-                    let failure = failure.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let failure = failure.lock().take();
                     Err(failure.unwrap_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "could not be prepared for another database")))
                 })?;
                 self.apply_target(&steps, credential).await?;
@@ -570,7 +570,7 @@ impl Server<'_> {
             settled(database, applied).await;
         });
         settling.buffer_unordered(limit).collect::<()>().await;
-        let unclaimed = failed.into_values().filter_map(|failure| failure.into_inner().unwrap_or_else(PoisonError::into_inner));
+        let unclaimed = failed.into_values().filter_map(Mutex::into_inner);
         unretired.into_iter().chain(unclaimed).chain(pooled).map(E::from).collect()
     }
 

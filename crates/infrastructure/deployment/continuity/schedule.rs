@@ -19,8 +19,9 @@ use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::{POOLER_PORT, PORT};
 use zirbana_placement::services::Instance;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
 
@@ -62,6 +63,44 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
     Some((&backups.store, backups.schedule?, databases)).filter(|(.., databases)| !databases.is_empty())
 }
 
+pub(crate) fn name(project: &Project) -> String { service_name(&format!("{TIMER}-{project}")) }
+
+pub(crate) fn service(
+    backend: &Name,
+    named: &Environment,
+    instances: &[Instance],
+    record: &Record,
+    held: &BTreeMap<String, SecretString>,
+) -> Result<Option<Service>, DeploymentError> {
+    let wanted = required(named, instances).map(|(store, schedule, databases)| {
+        let secret = Secret::from(store);
+        let variables = secret.variables().chain(secret.ancillary_variables());
+        let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|instance| {
+            let stored = record.stored(instance)?;
+            let source = record::Instance {
+                secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
+                ports: [(PORT, stored.port(PORT)?), (pgbouncer::PORT, stored.port(pgbouncer::PORT)?)].into(),
+                system_identifier: Some(stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(instance))?),
+                ..record::Instance::default()
+            };
+            Ok::<_, DeploymentError>((instance.clone(), source))
+        });
+        let sources = Record { instances: sources.collect::<Result<_, _>>()? };
+        let credentials = variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect();
+        let scheduled = Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials };
+        Ok::<_, DeploymentError>(Service {
+            id: ServiceId::new(name(&project(backend, named.id.name())), Scope::System),
+            program: engine_path(EngineHome::System).display().to_string(),
+            arguments: Duty::command(),
+            environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
+            schedule: Some(Schedule::Interval(schedule.every.into())),
+            stop: Stop { signal: None, within: Duration::from_secs(90) },
+            ..
+        })
+    });
+    wanted.transpose()
+}
+
 pub(crate) async fn schedule(
     machine: &Machine,
     home: &Path,
@@ -71,50 +110,18 @@ pub(crate) async fn schedule(
     record: &Record,
     held: &BTreeMap<String, SecretString>,
 ) -> Result<(), DeploymentError> {
-    let scheduled = required(named, instances).map(|(store, schedule, databases)| {
-        let secret = Secret::from(store);
-        let variables = secret.variables().chain(secret.ancillary_variables());
-        let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|name| {
-            let stored = record.stored(name)?;
-            let source = record::Instance {
-                secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
-                system_identifier: Some(stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?),
-                ..record::Instance::default()
-            };
-            Ok::<_, DeploymentError>((name.clone(), source))
-        });
-        let sources = Record { instances: sources.collect::<Result<_, _>>()? };
-        let credentials = variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect();
-        Ok::<_, DeploymentError>(Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials })
-    });
-    arrange(machine, home, &project(backend, named.id.name()), scheduled.transpose()?).await
+    arrange(machine, home, &project(backend, named.id.name()), service(backend, named, instances, record, held)?).await
 }
 
 pub(crate) async fn unschedule(machine: &Machine, home: &Path, project: &Project) -> Result<(), DeploymentError> { arrange(machine, home, project, None).await }
 
-async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
-    let name = service_name(&format!("{TIMER}-{project}"));
-    let wanted = wanted.map(|scheduled| {
-        let every = scheduled.schedule.every;
-        Ok::<_, DeploymentError>(Service {
-            id: ServiceId::new(name.clone(), Scope::System),
-            program: engine_path(EngineHome::System).display().to_string(),
-            arguments: Duty::command(),
-            environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(every.into())),
-            stop: Stop { signal: None, within: Duration::from_secs(90) },
-            ..
-        })
-    });
-    Ok(manager(machine.clone(), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
+async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Option<Service>) -> Result<(), DeploymentError> {
+    Ok(manager(machine.clone(), home).reconcile(&name(project), wanted.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
-    let started = Timestamp::now();
-    let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
+    let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let archiving = async || {
         let socket = Path::new(SYSTEM_SOCKET);
         let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
@@ -122,7 +129,6 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {
             let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            storage.discard_unfinished(&database.subject(), |_, received| received < abandoned).await?;
             let (captured, file) = capture(target, &database.name).await?;
             Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
         };

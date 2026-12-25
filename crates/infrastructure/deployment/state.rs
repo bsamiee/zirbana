@@ -15,18 +15,17 @@ use zirbana::route::Route;
 use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
-use zirbana_placement::postgres::POOLER;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{Exposed, Outputs};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
-use crate::DeploymentError;
 use crate::development::checkouts::Checkout;
 use crate::ownership::unit;
-use crate::record;
 use crate::storage::refused;
+use crate::{DeploymentError, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -168,7 +167,8 @@ impl Snapshot {
 
     pub(crate) fn redacted(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held })).collect();
-        Self { services: record::Record { instances }, release_key: None, ..self }
+        let records = self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect();
+        Self { records, services: record::Record { instances }, release_key: None, ..self }
     }
 
     // --- [PROTECTION]
@@ -176,6 +176,11 @@ impl Snapshot {
     pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
         let holds = |held: &Address| address.contains(held) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address));
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
+    }
+
+    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
+        let guarded = self.records.iter_mut().filter(|(address, _)| is_written(address) && protected.iter().any(|held| held.contains(address)));
+        guarded.for_each(|(_, record)| record.protect(true));
     }
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
@@ -188,7 +193,7 @@ impl Snapshot {
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
         let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
         let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
-        let units = instances.flat_map(|name| [None, Some(POOLER)].into_iter().filter_map(|part| unit(project, name, part).ok()));
+        let units = instances.flat_map(|name| [None, Some(pgbouncer::NAME)].into_iter().filter_map(|part| unit(project, name, part).ok()));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }
 

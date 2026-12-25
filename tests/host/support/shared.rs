@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NonEmptyArrayExt;
@@ -22,8 +22,8 @@ use zirbana_docker::{ContainerSpec, Docker, Project};
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::postgres::PORT;
 use zirbana_postgres::docker::Container;
+use zirbana_postgres::server::PORT;
 use zirbana_postgres::{Endpoints, Server};
 use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::{self, ServerConfig, Storage};
@@ -52,7 +52,7 @@ impl Shared {
         let endpoint =
             Endpoint { socket: home.path(Location::Socket { version }), socket_lock: home.path(Location::SocketLock { version }), session_lock: home.path(Location::SessionLock { version }) };
         let held = endpoint.hold_or_start(&key, Ready::within().into(), async |report| leases(&folder)?.stdout(report).stderr(Stdio::null()).spawn()).await?;
-        HELD.lock().unwrap_or_else(PoisonError::into_inner).push(held);
+        HELD.lock().push(held);
 
         let project = Project::new(NAMESPACE, format!("host-{name}-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };

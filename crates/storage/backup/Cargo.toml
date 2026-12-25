@@ -16,13 +16,13 @@ bench = false
 
 [dependencies]
 async-trait.workspace = true
-aws-lc-rs.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-types-convert = { workspace = true, features = ["convert-jiff-1-x"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 http.workspace = true
+itertools.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 object_store.workspace = true
 serde.workspace = true
@@ -30,8 +30,9 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
-uuid = { workspace = true, features = ["serde", "std"] }
+uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
+zirbana-filesystem = { workspace = true, features = ["digests"] }
 zirbana-object-storage = { workspace = true, features = ["transfers"] }
 
 [lints]
