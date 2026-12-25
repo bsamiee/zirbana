@@ -310,7 +310,9 @@ async fn failed_cleanup_refuses_its_waiter_and_retry_releases_only_live_holders(
         assert_eq!(retry_cleanup.label, fixture);
         let mut cancelled = waiting_for_hold(listener, "cancelled", &fixture).await?;
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 2 }));
-        assert_eq!(disconnect(&mut cancelled).await?, 0, "a disconnected waiter receives no admission");
+        cancelled.get_mut().shutdown().await?;
+        assert_eq!(response(&mut cancelled).await?, json!({"jsonrpc":"2.0", "id":"cancelled", "error":{"code":-32800, "message":"Request cancelled"}}), "a waiter that leaves receives no admission");
+        assert_eq!(cancelled.read_line(&mut String::new()).await?, 0);
         assert_eq!(independent.status().await?.leases.get(&fixture), Some(&LeaseState::Cleaning { waiters: 1 }));
 
         retry_cleanup.settle(Ok(()))?;

@@ -28,7 +28,7 @@ async fn an_idle_server_serves_the_client_that_holds_its_lock_and_stops_once_the
     let endpoint = endpoint(folder.path());
     let listener = endpoint.claim()?.bind()?;
     let starting = Lock::acquire(&endpoint.socket_lock, Access::Shared)?;
-    let policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), .. };
+    let policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), connection_timeout: Some(DEADLINE), .. };
     let mut serving = pin!(listener.serve(policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), pending()));
     assert_matches!(timeout(WAITING, &mut serving).await, Err(_), "a client between its lock and its first hold keeps the server");
     let late = async {
