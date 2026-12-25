@@ -12,8 +12,8 @@ use zirbana_jobs::{JobsError, NewJob, Outcome, PositiveDuration, Postgres, Worke
 async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
     let schema = Schema::default();
     schema.install(&mut *pool.acquire().await?).await?;
-    let location = QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() };
-    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), stream: None, location }).await?;
+    let location = QueueLocation::Local { retention: PositiveDuration::week(), stream: None };
+    schema.define(&pool, &QueueDefinition { name: "receipts".to_owned(), senders: Vec::new(), location }).await?;
 
     let mut transaction = pool.begin().await?;
     sqlx::query("INSERT INTO orders (id) VALUES (42)").execute(&mut *transaction).await?;
@@ -43,6 +43,7 @@ Jobs run at least once. Write each handler so that it can run again for the same
 - `complete_in_transaction` and `step_in_transaction` commit your rows in the same database with the record, so those are written once
 - Recorded steps are read back on a later attempt. Steps that ended before their result was recorded run again
 - `idempotency_key` gives an outside service the same key on every attempt
+- Handlers that run again also send their messages again, each with an ID of its own
 
 Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends streams, removes finished work past its retention and stops when its pool closes. The program runs nothing else.
 
@@ -54,6 +55,7 @@ Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends stream
 - `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version, schedules and the grace period of a shutdown
 - `Worker::run` renews leases, retries with backoff and releases interrupted jobs during shutdown. A handler that panics is retried
 - Handlers answer an `Outcome` or a `Result<(), E>`, whose error asks for a retry. `RetryPolicy` never waits longer than its `cap`
+- `Outcome::Retry` can state its own delay, zero included
 - Its future stays on the task that polls it. Join workers of different queues with `tokio::join!`
 - Leases whose reply was lost are asked for again by name, so no attempt is spent on a job that no handler saw
 - Workers ride out a lost connection, a restart or a restore of their database, and end with an error the database will keep giving
@@ -112,8 +114,10 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 
 ## [02]-[WORKFLOWS]
 
-- `Delivery::step` records a result once. Later attempts read it back. Return a retry when its effect fails, as no run passes an unfinished step
+- `Delivery::step` records a result once. Later attempts read it back. Return a retry when its effect fails
+- `JobsError::UnfinishedStep` refuses a run that goes past a step which did not finish. Completing such a job retries it and names the step
 - `Delivery::sleep` and `Delivery::wait` suspend the job and release the slot. Return from the handler when they report a suspended job
+- Sleeping for zero passes at once
 - `Schema::signal` resumes the jobs waiting for a name and keeps the signal for a later wait. The first signal of a name stands
 - Signals outlive the queue's retention while an earlier job is unfinished. A wait stays suspended while its signal's transaction is open
 - `idempotency_key` names an outside effect the same way on every attempt
@@ -127,9 +131,10 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `Postgres::stream` gives each consumer group its own position and every record of a stream
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
 - Failing records hold back their key alone, until they succeed or become dead letters
-- `seek` moves a group with no record in hand, including to a position future appends have yet to reach
+- `seek` moves a group, including to a position future appends have yet to reach
+- It answers `Busy` while a worker holds one of the group's records, and `Absent` when there is no such group
 - Records that a group reads again after `seek` start without their earlier steps
-- `delete_group` removes a group with its waiting records and dead letters
+- `delete_group` removes a group with its waiting records and dead letters, and answers like `seek`
 - `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
 
 ## [04]-[POSTGRESQL]
@@ -182,7 +187,10 @@ async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Fu
 - Relays retry with backoff, up to 30 seconds apart after a lost connection and up to an hour apart after a refusal such as a rejected login
 - `RelayGroup::failures` holds the current failure of each source and database, and drops it on recovery
 - Second relays of one source wait on their connection and take over when the first one ends
-- Each source has its own receipt position for restoring lost messages. `conflicts` lists repeated messages with changed content
+- Each source has its own receipt position for restoring lost messages
+- `conflicts` lists the messages a relay set aside, and those behind them go on. They repeat an ID with changed content, or were refused
+- Refused messages carry the words of their destination in `refusal`
+- `forget_destination` drops the receipts of a queue whose destination no longer exists. `define` then takes a new one
 
 ## [05]-[OTHER_LANGUAGES]
 
@@ -202,7 +210,7 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 |  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Settles the delivery, cancelled ones included           |
 |  [05]   | `{"step":{"delivery":…,"name":…}}`                                   | Client | Asks for the recorded result of a step                  |
 |  [06]   | `{"step":{"delivery":…,"name":…,"result":…}}`                        | Client | Records one. `null` is a result                         |
-|  [07]   | `{"sleep":{"delivery":…,"duration":"PT1H"}}`                         | Client | Suspends the job                                        |
+|  [07]   | `{"sleep":{"delivery":…,"duration":"PT1H"}}`                         | Client | Suspends the job, unless the time is over or zero       |
 |  [08]   | `{"wait":{"delivery":…,"name":…,"timeout":"PT1H"}}`                  | Client | Waits for a signal                                      |
 |  [09]   | `{"recorded":{"delivery":…,"result":…}}`                             | Worker | Answers lines 05 to 08                                  |
 |  [10]   | `{"refused":{"delivery":…,"code":"non-deterministic"}}`              | Worker | Ends the handler, with a code of the table in 04        |
@@ -218,7 +226,9 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 - `result` is `true` after a sleep, and `{"signal":…}` or `"timeout"` after a wait
 - `slots` is 1 unless stated. A `group` with a `name` and a `from` position under `source` reads a stream
 - Answer a cancelled delivery too. Its slot is taken until then, for the length of the grace period
-- Closing the input counts each open delivery as a failed attempt
+- Closing the input or the output counts each open delivery as a failed attempt
+- Unreadable lines that name a delivery are refused with `invalid-argument`. The job fails for good, with the decode error as reason
+- Unreadable lines that name none end the exchange with the error
 - `WorkerOptions`, `Request` and `Response` derive the JSON Schema of each line
 
 ## [06]-[FEATURES]

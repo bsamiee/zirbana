@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::fmt::Debug;
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use proptest::collection::vec;
@@ -11,7 +12,7 @@ use proptest::test_runner::TestRunner;
 use proptest::{prop_assert, prop_oneof};
 use rstest::rstest;
 use serde_json::json;
-use sqlx::{AssertSqlSafe, PgConnection, Row, ValueRef};
+use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, Row, ValueRef};
 use sysexits::ExitCode;
 use tokio::process::Command;
 use tokio::runtime::Builder;
@@ -24,12 +25,14 @@ use zirbana_deployment::host::{Host, Run, processors};
 use zirbana_deployment::requests::defined;
 use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::LeaseKey;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::statements::{DescribeError, Position, describe};
 
+use super::server::options;
+use super::settings::Own;
 use crate::support::services::LocalServices;
-use crate::support::shared::{self, PASSWORD};
-use crate::support::{home, own_home, session};
+use crate::support::{home, own_home, session, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -63,6 +66,8 @@ const WRAPS: &[(&str, bool)] = &[
     ("(WITH w AS MATERIALIZED (SELECT * FROM @ s) SELECT * FROM w)", true),
     ("(SELECT * FROM @ s UNION ALL SELECT * FROM sold)", false),
     ("(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY CUBE (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY GROUPING SETS ((required), (optional)))", false),
 ];
 const CHANGES: &[(&str, bool)] = &[
     ("INSERT INTO ruled VALUES ('c') RETURNING required, optional", false),
@@ -144,13 +149,12 @@ fn a_refused_statement_is_placed_at_the_character_postgresql_refuses() -> Result
 #[tokio::test]
 async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[case] target: Target, #[case] module: &str, #[case] commands: &[&[&str]]) -> Result<(), Box<dyn Error>> {
     const IMPORT: &str = include_str!("../fixtures/queries/import.sql");
-    let (server, folder) = (shared::postgres().await?, tempfile::tempdir()?);
-    let database = server.created("queries").await?;
-    let pool = server.connected(&database);
-    sqlx::raw_sql(include_str!("../fixtures/queries/tables.sql")).execute(&pool).await?;
+    let (own, folder) = (Own::start("host-queries", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?, tempfile::tempdir()?);
+    let mut observer = own.login(own.ports[0], "postgres").await?;
+    sqlx::raw_sql(include_str!("../fixtures/queries/tables.sql")).execute(&mut observer).await?;
     let mut queries = Vec::new();
     for (name, statement) in [("import", IMPORT), ("writeSample", include_str!("../fixtures/queries/writeSample.sql"))] {
-        let description = describe(&mut *pool.acquire().await?, name, statement).await?;
+        let description = describe(&mut observer, name, statement).await?;
         queries.push(Query { resource: "db", statement: statement.to_owned(), description });
     }
     let app = serde_path_to_error::deserialize::<_, App>(json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": {}}}}))?;
@@ -161,17 +165,19 @@ async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[cas
     files.into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
     ["carry.ts", "carry.py"].into_iter().try_for_each(|file| fs_err::copy(format!("{ROOT}/tests/host/fixtures/queries/{file}"), folder.path().join(file)).map(drop))?;
 
-    let url = format!("postgres://postgres:{PASSWORD}@127.0.0.1:{}/{database}", server.port);
+    let [direct, pooled] = own.ports.map(|port| {
+        let mut url = options(port, "postgres", own.server().endpoints.password, "postgres").to_url_lossy();
+        url.set_query(None);
+        url
+    });
     for (program, arguments) in commands.iter().filter_map(|command| command.split_first()) {
-        let ran = Command::new(program).args(arguments).current_dir(&folder).env("DATABASE_URL", &url).kill_on_drop(true).output().await?;
+        let ran = Command::new(program).args(arguments).current_dir(&folder).env("DATABASE_URL", direct.as_str()).env("POOL_URL", pooled.as_str()).kill_on_drop(true).output().await?;
         assert!(ran.status.success(), "{program}: {}\n{}\n{}", ran.status, String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
     }
-    let rows = async |source: &str| {
-        let ordered = format!("SELECT jsonb_agg(to_jsonb(held) ORDER BY held.id)::text FROM ({source}) held");
-        sqlx::query_scalar::<_, String>(AssertSqlSafe(ordered)).fetch_one(&pool).await
-    };
-    assert_eq!(rows("TABLE carried").await?, rows(IMPORT).await?, "rows the program wrote, beside the rows it read");
-    Ok(server.dropped(&pool).await?)
+    let ordered = format!("SELECT (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM carried c)::text, (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM ({IMPORT}) s)::text");
+    let (written, read) = sqlx::query_as::<_, (String, String)>(AssertSqlSafe(ordered)).fetch_one(&mut observer).await?;
+    assert_eq!(written, read, "rows the program wrote, beside the rows it read");
+    Ok(())
 }
 
 // --- [GENERATION]
