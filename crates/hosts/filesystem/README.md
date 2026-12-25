@@ -21,9 +21,9 @@ Locks end with the value or the process holding them. The lock file stays in pla
 
 `Cache::new` takes the folder of the entries and the folder that needs them, such as a checkout. Each purpose of that folder keeps the entry it read last. `Cache::prune` removes the entries no existing folder keeps. A key and a purpose are any text. Beside its folder a cache holds `.links`, `.locks` and `.lock`.
 
-| [INDEX] | [FEATURE]   | [ADDS]                                                                                                               |
-| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar      |
-|  [02]   | `cache`     | `Cache` runs one producer per key and keeps what a folder needs.                                                      |
+| [INDEX] | [FEATURE]   | [ADDS]                                                                                                          |
+| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar |
+|  [02]   | `cache`     | `Cache` runs one producer per key and keeps what a folder needs                                                 |
 
 A download ends after 15 seconds without a connection or 30 without a byte, and starts again up to three times. Archives own their installation directories, with `<folder>.lock` and `<folder>.staged` beside them. Each receipt is published with its archive contents. Keep configuration and runtime data outside that directory.
