@@ -32,7 +32,7 @@ pub enum LeaseError {
     Encode(#[from] serde_json::Error),
     #[error("the shared lease behind these exclusive ones was lost")]
     LeaseLost(#[source] Box<Self>),
-    #[error("the server refused the first hold")]
+    #[error("the lease server did not admit this client")]
     Admission(#[source] Box<Self>),
     #[error("{operation} did not finish within {}", SpanPrinter::new().unsigned_duration_to_string(limit))]
     Timeout { operation: &'static str, limit: Duration },
