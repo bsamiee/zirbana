@@ -151,7 +151,7 @@ impl<'environment> Connections<'environment> {
     }
 
     async fn through(&self, jump: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Client, Arc<DeploymentError>> {
-        let Jump { machine, attempt, .. } = self.jumps.get(jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
+        let Jump { machine, attempt, .. } = self.jumps.get(jump).ok_or_else(|| DeploymentError::Unplanned { name: jump.name().clone() })?;
         let shared = {
             let mut held = attempt.lock().await;
             drop(held.take_if(|earlier| earlier.get().is_some_and(|ended| ended.as_ref().ok().is_none_or(Client::is_closed))));
