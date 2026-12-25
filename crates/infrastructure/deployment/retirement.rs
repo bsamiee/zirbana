@@ -312,7 +312,11 @@ impl Removing<'_> {
                     let asking = server.map(|server| record_unrecorded(&runtime.docker, self.suppliers.project, server, self.suppliers.claim, processors()));
                     OptionFuture::from(asking).await.transpose()?;
                 }
-                runtime.docker.remove_owned(self.suppliers.project, id).await.map_err(RemovalError::from)?;
+                let removing = match target {
+                    Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.project, id).await,
+                    _ => runtime.docker.remove_owned(self.suppliers.project, id).await,
+                };
+                removing.map_err(RemovalError::from)?;
                 Ok::<_, DeploymentError>(Settlement::Removed)
             };
             let settlement = DeploymentError::contained(removed.await)?.unwrap_or_else(|error| {

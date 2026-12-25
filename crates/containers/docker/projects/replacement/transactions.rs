@@ -6,7 +6,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 
 use crate::client::Docker;
-use crate::containers::{labels, name_of};
+use crate::containers::{labels, name_of, names};
 use crate::errors::{Conflict, ConflictOwner, DockerError};
 use crate::projects::replacement::{Handover, Retention};
 use crate::projects::{Label, Observation, Project};
@@ -21,9 +21,7 @@ pub(crate) struct Named<'held> {
 }
 
 impl<'held> Named<'held> {
-    pub(crate) fn listed(held: &'held ContainerSummary) -> impl Iterator<Item = Self> {
-        held.names.iter().flatten().map(|name| Self { name: name.trim_start_matches('/'), id: held.id.as_deref(), labels: held.labels.as_ref() })
-    }
+    pub(crate) fn listed(held: &'held ContainerSummary) -> impl Iterator<Item = Self> { names(held).map(|name| Self { name, id: held.id.as_deref(), labels: held.labels.as_ref() }) }
 
     pub(crate) fn inspected(held: &'held ContainerInspectResponse) -> Option<Self> { Some(Self { name: name_of(held)?, id: held.id.as_deref(), labels: labels(held) }) }
 }
@@ -137,9 +135,17 @@ impl Transaction {
 
     pub(crate) fn name(&self) -> &str { self.candidates().chain(self.predecessors()).next().map_or(&self.id, |record| &record.name) }
 
-    fn survives(&self, record: &Record, handover: Handover) -> bool { record.is_candidate() == (handover != Handover::RollBack && self.phase() != Phase::Preparing) }
+    fn survives(&self, record: &Record, handover: Handover) -> bool {
+        match (self.phase(), handover) {
+            (Phase::Preparing, _) | (_, Handover::RollBack) => !record.is_candidate(),
+            (Phase::Installed | Phase::Kept, Handover::Resume) if self.keeps_predecessors() => true,
+            _ => record.is_candidate(),
+        }
+    }
 
-    pub(crate) fn holder(&self, name: &str, handover: Handover) -> Option<&Record> { self.records.iter().find(|record| record.name == name && self.survives(record, handover)) }
+    pub(crate) fn holder(&self, name: &str, handover: Handover) -> Option<&Record> {
+        self.records.iter().filter(|record| record.name == name && self.survives(record, handover)).max_by_key(|record| record.is_candidate())
+    }
 
     pub(crate) fn released(&self, handover: Handover) -> impl Iterator<Item = &str> { self.records.iter().filter(move |record| !self.survives(record, handover)).map(|record| record.id.as_str()) }
 
@@ -179,11 +185,11 @@ impl Project {
     #[must_use]
     pub fn runs_currently(&self, held: &ContainerSummary) -> bool {
         let aside = [staged_prefix(self), retained_address(self, "")];
-        self.owns(held.labels.as_ref()) && Named::listed(held).any(|Named { name, .. }| !aside.iter().any(|prefix| name.starts_with(prefix)))
+        self.owns(held.labels.as_ref()) && names(held).any(|name| !aside.iter().any(|prefix| name.starts_with(prefix)))
     }
 
     #[must_use]
-    pub fn retains(&self, held: &ContainerSummary) -> bool { self.owns(held.labels.as_ref()) && Named::listed(held).any(|Named { name, .. }| name.starts_with(&retained_address(self, ""))) }
+    pub fn retains(&self, held: &ContainerSummary) -> bool { self.owns(held.labels.as_ref()) && names(held).any(|name| name.starts_with(&retained_address(self, ""))) }
 }
 
 impl Observation {

@@ -133,7 +133,7 @@ impl Docker {
         closed.unwrap_or_else(|error| tracing::warn!(container = name, error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection"));
         match outcome {
             Err(DockerError::NotReady { name, reason: NotReady::Failed { command, status, output: None } }) => {
-                let output = self.tail_logs(&id, 8, 8192, probe.longest_pause()).await.ok();
+                let output = self.tail_logs(&id, 8, probe.longest_pause()).await.ok();
                 Err(DockerError::NotReady { name, reason: NotReady::Failed { command, status, output } })
             }
             outcome => outcome,

@@ -143,9 +143,9 @@ impl<'run> Observing<'run> {
     }
 
     fn is_routed(&self, held: &ContainerInspectResponse, id: &str) -> bool {
-        let is_reached = |network: &bollard::models::NetworkSettings| {
+        let is_reached = |network: &NetworkSettings| {
             let endpoints = network.networks.iter().flat_map(HashMap::values).flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address));
-            let mut published = ports::bindings(network.ports.as_ref()).filter(|(key, ..)| key.ends_with("/tcp")).filter_map(|(_, address, port)| Some(SocketAddr::new(address?, port?.get())));
+            let mut published = ports::served(held).filter(|published| published.container.protocol == PortSummaryTypeEnum::TCP).filter_map(|published| published.socket());
             let mut addresses = endpoints.filter_map(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
             addresses.any(|address| self.runtime.upstreams.iter().any(|socket| socket.ip() == address)) || published.any(|socket| self.upstreams.contains(&socket))
         };

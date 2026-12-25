@@ -1,6 +1,7 @@
 use core::fmt;
 use core::iter;
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::error::Report;
 use std::io;
 use std::path::PathBuf;
@@ -107,8 +108,8 @@ pub enum DockerError {
     Conflict(NEVec<Conflict>),
     #[error("{resource} changed since it was observed")]
     InputChanged { resource: Resource },
-    #[error("{resource} stays as it was, as a change it needs failed")]
-    Withheld { resource: Resource },
+    #[error("{resource} stays as it was, as it needs {}", needs.iter().format(", "))]
+    Withheld { resource: Resource, needs: BTreeSet<Resource> },
     #[error("Docker could not publish host port {port} because it is already allocated")]
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]

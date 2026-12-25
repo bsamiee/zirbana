@@ -364,7 +364,7 @@ impl Docker {
         let previous = future::join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let overlaps = !previous.is_empty() && previous.iter().all(|(_, held)| is_running(held));
         if !overlaps {
-            self.discard(project, transaction, false).await?;
+            self.remove_candidates(project, transaction, false).await?;
         }
         let mut failures = Vec::new();
         for (record, held) in &previous {
@@ -377,12 +377,12 @@ impl Docker {
             }
         }
         if overlaps && failures.is_empty() {
-            self.discard(project, transaction, true).await?;
+            self.remove_candidates(project, transaction, true).await?;
         }
         all(failures)
     }
 
-    async fn discard(&self, project: &Project, transaction: &Transaction, drains: bool) -> Result<(), DockerError> {
+    async fn remove_candidates(&self, project: &Project, transaction: &Transaction, drains: bool) -> Result<(), DockerError> {
         for record in transaction.candidates().rev() {
             if drains && record.stage.is_none() {
                 self.drain_and_stop(project, &record.id).await?;

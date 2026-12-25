@@ -106,7 +106,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await;
+    let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }).await;
     let pruning = async {
         let EngineHome::User(_) = home else { return Ok(()) };
         let (built, recent) = (NAMESPACE.key(WorkloadLabel::Build), now - CLEANUP_INTERVAL);

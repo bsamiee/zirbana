@@ -16,6 +16,7 @@ use serde::{Serialize, Serializer};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::client::{Docker, within};
+use crate::containers::instant;
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -156,18 +157,20 @@ impl Cores {
 
 impl Docker {
     pub fn usage(&self, id: &str, every: Duration) -> impl Stream<Item = ContainerUsage> {
-        stream::unfold((Instant::now(), None), move |(due, previous): (Instant, Option<Measurements>)| async move {
-            sleep_until(due).await;
-            let next = Instant::now() + every;
-            let usage = self.statistics(id, previous.as_ref(), next).await;
-            let latest = usage.sample.as_ref().ok().cloned().flatten().or(previous);
-            Some((usage, (next, latest)))
-        })
+        stream::unfold((Instant::now(), None), move |(due, previous)| self.sampled(id, every, due, previous))
+    }
+
+    async fn sampled(&self, id: &str, every: Duration, due: Instant, previous: Option<Measurements>) -> Option<(ContainerUsage, (Instant, Option<Measurements>))> {
+        sleep_until(due).await;
+        let next = Instant::now() + every;
+        let usage = self.statistics(id, previous.as_ref(), next).await;
+        let latest = usage.sample.as_ref().ok().cloned().flatten().or(previous);
+        Some((usage, (next, latest)))
     }
 
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
         const WINDOW: Duration = Duration::from_secs(1);
-        let (container, frame) = future::join(self.inspected(id, deadline), self.frame(id, deadline)).await;
+        let (container, frame) = future::join(self.inspected_state(id, deadline), self.frame(id, deadline)).await;
         let held = container.as_ref().ok();
         let sample = match (frame.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
             (Ok(Some(first)), None) if held.is_some() && Instant::now() + WINDOW < deadline => {
@@ -180,7 +183,7 @@ impl Docker {
         ContainerUsage { container, sample }
     }
 
-    async fn inspected(&self, id: &str, deadline: Instant) -> Result<ContainerState, DockerError> {
+    async fn inspected_state(&self, id: &str, deadline: Instant) -> Result<ContainerState, DockerError> {
         let inspection = within(deadline.saturating_duration_since(Instant::now()), id, self.api().inspect_container(id, None)).await?;
         ContainerState::new(inspection, Timestamp::now())
     }
@@ -193,11 +196,6 @@ impl Docker {
 }
 
 // --- [DECODING]
-
-fn instant(subject: &str, text: Option<&str>) -> Result<Option<Timestamp>, DockerError> {
-    let stated = text.filter(|text| !text.is_empty()).map(str::parse::<Timestamp>).transpose();
-    Ok(stated.map_err(|source| DockerError::malformed(subject, source))?.filter(|at| *at > Timestamp::UNIX_EPOCH))
-}
 
 fn limit(value: Option<i64>) -> Option<u64> { u64::try_from(value?).ok().filter(|value| *value > 0) }
 

@@ -233,7 +233,7 @@ impl<'deployment> Ingress<'deployment> {
             }
         };
         let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
-        let switched = match self.gateway.probe(proxy, &publication.routes, self.bound).await {
+        let switched = match self.gateway.probe(proxy, &publication.routes).await {
             Ok(()) => handed_over(&serving, &publication.change, &publication.routes, drain_for).await,
             Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, &publication.routes, LOADS_WITHIN).await),
         };

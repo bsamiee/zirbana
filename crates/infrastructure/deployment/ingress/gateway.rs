@@ -74,7 +74,7 @@ impl ProxyContainer<'_> {
 impl Host for ProxyContainer<'_> {
     type Error = DeploymentError;
 
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(read_file(self.docker, &self.container, path).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(self.docker.read_file(&self.container, path, Limits { .. }).await?) }
 
     async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DeploymentError> {
         match contents {
@@ -199,10 +199,9 @@ impl<'deployment> Gateway<'deployment> {
         }
     }
 
-    pub(super) async fn probe(&self, proxy: &str, routes: &Routes, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let reached = self.docker.reachable_from(proxy, &routes.upstreams().collect(), bound, LOADS_WITHIN).await;
-        let failed = reached.into_iter().find_map(|(endpoint, result)| Some((endpoint, result.err()?)));
-        failed.map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
+    pub(super) async fn probe(&self, proxy: &str, routes: &Routes) -> Result<(), DeploymentError> {
+        let unreached = self.docker.unreachable_from(proxy, &routes.upstreams().collect(), LOADS_WITHIN).await?;
+        unreached.into_iter().next().map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
     }
 
     pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, (Name, String)), DeploymentError> {
@@ -212,15 +211,9 @@ impl<'deployment> Gateway<'deployment> {
     }
 
     fn address(&self, held: &ContainerInspectResponse, origin: Option<IpAddr>, port: NonZero<u16>) -> Option<SocketAddr> {
-        let state = held.state.as_ref()?;
-        let running = self.project.owns(held.config.as_ref()?.labels.as_ref()) && state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true);
-        let network = held.network_settings.as_ref().filter(|_| running)?;
+        let network = held.network_settings.as_ref().filter(|_| self.project.owns(labels(held)) && is_running(held))?;
         match origin {
-            Some(ip) => {
-                let target = format!("{port}/tcp");
-                zirbana_docker::containers::ports::bindings(network.ports.as_ref())
-                    .find_map(|(key, address, published)| (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get())))
-            }
+            Some(ip) => ports::endpoint(held, port, |address| *address == ip.to_canonical()),
             None => {
                 let attached = network.networks.as_ref()?.get(&self.bridge)?;
                 let ip = attached.ip_address.iter().chain(&attached.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok())?;
@@ -235,7 +228,7 @@ impl<'deployment> Gateway<'deployment> {
 fn account_file() -> String { format!("{DIRECTORY}/{}", Startup::CERTIFICATES) }
 
 pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option<Vec<u8>>, DeploymentError> {
-    Ok(OptionFuture::from(retained_proxy(docker, project).await?.map(async |proxy| read_file(docker, &proxy, &account_file()).await)).await.transpose()?.flatten())
+    Ok(OptionFuture::from(retained_proxy(docker, project).await?.map(async |proxy| docker.read_file(&proxy, &account_file(), Limits { .. }).await)).await.transpose()?.flatten())
 }
 
 pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {

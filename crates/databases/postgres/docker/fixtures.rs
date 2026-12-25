@@ -14,7 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::runtime::Handle;
 use zirbana_docker::containers::name_of;
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::ports::endpoint;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_filesystem::locks::{Access, Lock};
@@ -188,8 +188,7 @@ async fn start(docker: &Docker, project: &Project, configuration: &Configuration
     docker.apply_plan(project, plan, CONCURRENCY).await?;
     let published = async |name: &str, inside: NonZero<u16>| {
         let started = docker.container(name).await?;
-        let ports = started.as_ref().and_then(|started| started.network_settings.as_ref()?.ports.as_ref());
-        let port = bindings(ports).find_map(|(target, _, port)| port.filter(|_| target == format!("{inside}/tcp")));
+        let port = started.and_then(|started| NonZero::new(endpoint(&started, inside, |_| true)?.port()));
         port.ok_or_else(|| DockerError::Missing { subject: format!("published port {inside} of container {name}") })
     };
     let [server, pooler] = &names;

@@ -115,8 +115,7 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
     let archiving = async || {
-        let socket = Path::new(SYSTEM_SOCKET);
-        let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
+        let docker = Host::socket(SYSTEM_SOCKET.as_ref()).answer().await?;
         let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {
