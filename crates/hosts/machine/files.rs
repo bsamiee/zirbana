@@ -9,8 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use itertools::Itertools;
 use tokio::io::AsyncRead;
 use tokio::task::spawn_blocking;
@@ -20,7 +18,7 @@ use zirbana_filesystem::{Download, DownloadError, digest, existing, replacement}
 #[cfg(feature = "ssh")]
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
-use crate::commands::{Privilege, shell};
+use crate::commands::{Privilege, decoded, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
@@ -168,8 +166,6 @@ impl Machine {
         }
     }
 }
-
-fn decoded(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> { STANDARD.decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>()) }
 
 // --- [WRITING]
 
