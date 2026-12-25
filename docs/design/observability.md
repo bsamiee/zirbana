@@ -101,7 +101,8 @@ Processes of a named environment receive endpoint and protocol in the standard `
 `metrics` gives the samples of an app container the first six and adds `container.id`, so both join in your collector. Releases that leave a container unchanged also leave its `service.version`.
 
 - Tasks and the processes of `zirbana up` receive none of these variables
-- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable. Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
+- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
+- Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
 - For a collector with a login, declare a `secret()` setting and pass it to the exporter in app code
 
