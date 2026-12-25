@@ -412,7 +412,7 @@ fn adopted<'work>(address: &Address, work: &'work Value) -> Option<&'work str> {
     work.get("name").filter(|_| address.kind() == Kind::Database && matches!(origin(work), Some(Origin::Adopt(_))))?.as_str()
 }
 
-fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
+pub(crate) fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
     match (held, work) {
         (Value::Object(held), Value::Object(work)) => held.keys().chain(work.keys()).filter(|field| held.get(*field) != work.get(*field)).cloned().collect(),
         (held, work) => (held != work).then(|| "its settings".to_owned()).into_iter().collect(),

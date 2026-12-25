@@ -114,7 +114,11 @@ pub struct Delivery {
 #[strum_discriminants(name(SavedKind), derive(PartialOrd, Ord, Deserialize), serde(rename_all = "lowercase"))]
 pub(super) enum Saved {
     Deployment(Box<Executable>),
-    Rollback(rollback::Rollback),
+    #[from(skip)]
+    Rollback {
+        returning: rollback::Rollback,
+        reviewed: Option<Box<Executable>>,
+    },
     Removal(Retirement),
     Archive(removal::Removal),
     #[from(skip)]
@@ -232,6 +236,10 @@ impl SavedFile {
     }
 }
 
+impl From<rollback::Rollback> for Saved {
+    fn from(mut returning: rollback::Rollback) -> Self { Self::Rollback { reviewed: returning.reviewed.0.take(), returning } }
+}
+
 impl Saved {
     async fn write(self, SavedFile(file): SavedFile, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
         let plain = serde_json::to_vec_pretty(&self)?;
@@ -253,14 +261,17 @@ impl Saved {
             Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, crate::retirement::Applied::unresolved),
             Self::Archive(plan) => reply.send(&plan.apply(run, document, host).await?),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
-            Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
+            Self::Rollback { mut returning, reviewed } => {
+                returning.reviewed = Kept(reviewed);
+                deployed(Box::pin(returning.restore(&run.with_parallel(parallel), document, host)).await, reply)
+            }
         }
     }
 
     const fn environment(&self) -> &Name {
         match self {
             Self::Deployment(plan) => &plan.environment,
-            Self::Rollback(plan) => &plan.environment,
+            Self::Rollback { returning, .. } => &returning.environment,
             Self::Removal(plan) => &plan.environment,
             Self::Archive(plan) => &plan.environment,
             Self::Sealed { environment, .. } => environment,
