@@ -1,5 +1,6 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,10 +11,11 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use walkdir::WalkDir;
 
-use self::changes::{Catalog, Changes, HazardKind};
+use self::changes::{Catalog, Changes, HazardKind, Lock};
 use crate::connection::LOCK_TIMEOUT;
-use crate::databases::DatabaseChange;
+use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
+use crate::extensions::ExtensionChange;
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -45,6 +47,13 @@ impl<'files> Declaration<'files> {
     }
 
     fn sql(self) -> impl Iterator<Item = (&'files PathBuf, &'files Vec<u8>)> { self.files.iter().filter(|(path, _)| is_sql(path)) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    pub changes: Changes,
+    pub locks: Result<Vec<Lock>, String>,
+    pub(crate) desired: Catalog,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -103,41 +112,43 @@ impl Catalog {
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
     #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
-    fn declared(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)]) -> core::future::Ready<Result<Catalog, PostgresError>> {
+    fn compare(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)], _: &[ExtensionChange], _: &BTreeSet<HazardKind>) -> core::future::Ready<Result<Comparison, PostgresError>> {
         core::future::ready(Err(PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone")))
     }
 }
 
 impl Server<'_> {
-    async fn schema_changes(&self, database: &str, desired: &Catalog, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
-        let live = self.endpoints.with_session(database, async |connection| Ok(Catalog::read(connection, self.reserved_schemas, None).await?));
-        live.await?.changes(desired, database, allowed)
+    pub(crate) async fn catalog(&self, database: &str) -> Result<Catalog, PostgresError> {
+        self.endpoints.with_session(database, async |connection| Ok(Catalog::read(connection, self.reserved_schemas, None).await?)).await
     }
 
-    pub(crate) async fn compared(&self, change: DatabaseChange, (is_ready, recorded): (bool, Option<&str>)) -> Result<Option<DatabaseChange>, PostgresError> {
-        match change {
-            DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired: None } if is_ready => {
-                let desired = self.declared((&database, &roles.owner), &files).await?;
-                let is_current = self.schema_changes(&database, &desired, &allowed_hazards).await?.is_empty() && recorded == Some(&digest);
-                Ok((!is_current).then_some(DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired: Some(desired) }))
+    pub(crate) async fn compared(&self, change: DatabaseChange, held: Option<&Database>, extensions: &[ExtensionChange], is_changing: bool) -> Result<Option<DatabaseChange>, PostgresError> {
+        match (change, held) {
+            (DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: None }, Some(held)) => {
+                let compared = match self.compare((&database, &roles.owner), &files, extensions, &allowed_hazards).await {
+                    Ok(found) if found.changes.is_empty() && held.schema.digest() == Some(&digest) => return Ok(None),
+                    Err(failure) if is_changing && !matches!(failure, PostgresError::Hazards { .. }) => Err(Report::new(failure).to_string()),
+                    compared => Ok(Box::new(compared?)),
+                };
+                Ok(Some(DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: Some(compared) }))
             }
-            settled => Ok(Some(settled)),
+            (settled, _) => Ok(Some(settled)),
         }
     }
 
     pub(crate) async fn apply_schema<'credentials>(&self, change: &DatabaseChange, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> Result<(), PostgresError> {
-        let DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, desired } = change else { return Ok(()) };
+        let DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared } = change else { return Ok(()) };
         let owner = roles.owner.as_str();
         let password = credential(owner).ok_or_else(|| PostgresError::refused(format_args!("role `{owner}`"), "has no recorded password"))?;
-        let compared;
-        let wanted = match desired {
-            Some(wanted) => wanted,
-            None => {
-                compared = Box::pin(self.declared((database, owner), files)).await?;
-                &compared
+        let read;
+        let wanted = match compared {
+            Some(Ok(compared)) => &compared.desired,
+            Some(Err(_)) | None => {
+                read = Box::pin(self.compare((database, owner), files, &[], allowed_hazards)).await?;
+                &read.desired
             }
         };
-        let Changes { before, together, online } = self.schema_changes(database, wanted, allowed_hazards).await?;
+        let Changes { before, together, online, .. } = self.catalog(database).await?.changes(wanted, database, allowed_hazards)?;
         let options = self.endpoints.maintaining(owner, password, (database, *lock_timeout))?.options([("check_function_bodies", "off")]);
         let applied = self.endpoints.opened((self.endpoints.server, options), (owner, database), async |connection| {
             let run = async |held: &mut PgConnection, statement: &String| {
@@ -158,7 +169,7 @@ impl Server<'_> {
             Ok(())
         });
         applied.await?;
-        let remaining = self.schema_changes(database, wanted, allowed_hazards).await?;
+        let remaining = self.catalog(database).await?.changes(wanted, database, allowed_hazards)?;
         remaining.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))?;
         self.record_schema_digest(database, roles, digest).await
     }

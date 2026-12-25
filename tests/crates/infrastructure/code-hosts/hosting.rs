@@ -1,5 +1,4 @@
 use core::iter;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -146,7 +145,7 @@ impl Hosted<'_> {
     pub(crate) fn commit(&self, repository: &str, revision: &str) -> Outcome<Commit> { Ok(self.github.commit(&git(&self.repository(repository), &["rev-parse", revision])?)?) }
 
     pub(crate) async fn checkout(&self, source: Commit, token: Option<&str>) -> Result<TempDir, GitHubError> {
-        self.github.checkout(source, token.map(SecretString::from).as_ref(), self.scratch, Duration::from_secs(5)).await
+        self.github.checkout(source, token.map(SecretString::from).as_ref(), self.scratch).await
     }
 }
 

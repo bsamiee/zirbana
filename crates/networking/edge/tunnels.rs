@@ -33,7 +33,7 @@ impl Resource for Tunnel {
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, _: Provider) -> Standing {
         match &found.observed.routes {
             None => Standing::Refused(Refusal::State("its routes are configured where its connector runs")),
-            Some(routes) if change.iter().all(|(host, origin)| hostname(host).is_ok_and(|host| routes.get(&host) == origin.as_ref().map(service).as_ref())) => Standing::Settled,
+            Some(routes) if holds(routes, change) => Standing::Settled,
             Some(_) => Standing::Differs,
         }
     }
@@ -53,6 +53,10 @@ pub(crate) fn hostname(name: &str) -> Result<String, ProviderError> {
         Ok(Host::Domain(domain)) if !domain.contains('*') => Ok(format!("{wildcard}{domain}")),
         _ => Err(Provider::Cloudflare.refuse(name, "a hostname is a domain name, with `*` as its first label alone")),
     }
+}
+
+pub(crate) fn holds(routes: &BTreeMap<String, String>, change: &BTreeMap<String, Option<Url>>) -> bool {
+    change.iter().all(|(host, origin)| hostname(host).is_ok_and(|host| routes.get(&host) == origin.as_ref().map(service).as_ref()))
 }
 
 pub(crate) fn service(origin: &Url) -> String { origin.as_str().trim_end_matches('/').to_owned() }

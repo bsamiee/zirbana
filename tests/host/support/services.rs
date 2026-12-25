@@ -21,8 +21,8 @@ use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, rollout};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, instance};
-use zirbana_placement::postgres::{POOLER_PORT, PORT};
-use zirbana_postgres::Endpoints;
+use zirbana_postgres::server::PORT;
+use zirbana_postgres::{Endpoints, pgbouncer};
 use zirbana_state::Files;
 
 use super::endpoint::local_docker;
@@ -95,7 +95,7 @@ pub(crate) fn credential<'record>(held: &'record Instance, share: &str, word: Ge
 }
 
 pub(crate) fn endpoints(held: &Instance) -> io::Result<Endpoints<'_>> {
-    Ok(Endpoints { server: recorded_port(held, PORT)?, pooler: Some(recorded_port(held, POOLER_PORT)?), password: secret(held, Generated::Password)?, .. })
+    Ok(Endpoints { server: recorded_port(held, PORT)?, pooler: Some(recorded_port(held, pgbouncer::PORT)?), password: secret(held, Generated::Password)?, .. })
 }
 
 pub(crate) fn deployment_failure(outcome: Result<(), Box<dyn Error>>) -> Option<DeploymentError> { outcome.err()?.downcast::<DeploymentError>().ok().map(|failure| *failure) }

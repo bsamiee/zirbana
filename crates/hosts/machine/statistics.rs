@@ -2,8 +2,7 @@ use core::fmt::Display;
 use core::iter;
 use core::time::Duration;
 
-use itertools::Itertools;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use oci_spec::image::Os;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
@@ -17,7 +16,7 @@ use opentelemetry_semantic_conventions::metric::{
     SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_NETWORK_ERRORS, SYSTEM_NETWORK_IO, SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_UPTIME,
 };
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
-use zirbana_telemetry::metrics::{Series, number};
+use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::facts::{Fact, Host, Memory, PressureResource};
 
@@ -79,13 +78,11 @@ impl Host {
             read(pressure).flat_map(move |pressure| iter::once((some, &pressure.some)).chain(full.zip(pressure.full.as_ref())))
         });
         let pressure = pressure.map(|(name, record)| (name, "s", Counter, Value::AsDouble(Duration::from_micros(record.total).as_secs_f64()), Vec::new()));
-        let points = uptime.chain(cpus).chain(modes).chain(load).chain(memory).chain(disks).chain(interfaces).chain(filesystems).chain(pressure).collect::<Vec<_>>();
-        let metrics = points.iter().map(|&(name, unit, instrument, ..)| (Series { time: observed, start: None, name, unit }, instrument)).unique_by(|(series, _)| series.name);
-        let metrics = metrics.filter_map(|(series, instrument)| {
-            let named = points.iter().filter(|(name, ..)| *name == series.name);
-            series.metric(named.map(|(.., value, attributes)| series.point(*value, attributes.iter().cloned())).collect(), instrument)
-        });
-        metrics.collect::<Vec<_>>().into_iter()
+        let booted = read(&self.activity.uptime_seconds).find_map(|&elapsed| observed.checked_sub(SignedDuration::try_from_secs_f64(elapsed).ok()?).ok());
+        let points = uptime.chain(cpus).chain(modes).chain(load).chain(memory).chain(disks).chain(interfaces).chain(filesystems).chain(pressure);
+        let points =
+            points.map(|(name, unit, instrument, value, attributes)| Series { time: observed, start: booted.filter(|_| instrument == Counter), name, unit, instrument }.point(value, attributes));
+        metrics(points).into_iter()
     }
 }
 

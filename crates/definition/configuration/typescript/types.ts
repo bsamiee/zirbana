@@ -20,9 +20,12 @@ type Parsed<Of> = Of extends keyof Scalars
 
 type Parser<Held> = readonly [expected: string, parse: (text: string) => Held | undefined];
 
+type Decoded = { readonly value?: any; readonly shown?: any; readonly faults: readonly string[] };
+
 type Reader = {
     readonly parsers: { readonly [Name in keyof Scalars]: Parser<Scalars[Name]> };
-    readonly faults: (values: Values, entry: Entry) => readonly string[];
-    readonly value: (values: Values, entry: Entry) => any;
+    readonly decode: (values: Values, entry: Entry) => Decoded;
     readonly read: <Of extends Form>(values: Values, entry: Entry<Of>) => Parsed<Of>;
 };
+
+declare const process: { readonly env: Values };

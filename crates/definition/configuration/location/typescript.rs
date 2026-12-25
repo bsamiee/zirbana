@@ -1,15 +1,16 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use futures::future::join_all;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
+use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Target, Workspace, present};
+use super::{GeneratedFile, Target, Workspace};
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -59,18 +60,17 @@ pub(super) fn script(folder: &Path, javascript: bool) -> GeneratedFile {
 }
 
 pub(super) async fn locate(workspace: &Workspace<'_>, folders: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, Result<Option<GeneratedFile>, ProjectError>> {
-    let discovered = join_all(folders.into_iter().map(async |folder| {
-        let (at, root) = (folder.clone(), workspace.root.clone());
-        let configs = spawn_blocking(move || discover(&at, &root)).await.map_err(io::Error::from).flatten().map_err(unread(&folder));
-        (folder, configs)
-    }));
-    let (projects, settled): (Vec<_>, BTreeMap<_, _>) = discovered.await.into_iter().partition_map(|(folder, configs)| match configs {
-        Ok(Some(configs)) if !configs.is_empty() => Either::Left(Project::new(folder, configs)),
-        configs => {
-            let file = configs.map(|found| found.map(|_| script(&folder, false)));
-            Either::Right((folder, file))
-        }
+    let root = workspace.root.clone();
+    let discovery = spawn_blocking(move || {
+        folders.into_iter().map(|folder| folder.components().collect::<PathBuf>()).partition_map(|folder| match discover(&folder, &root) {
+            Ok(Some(configs)) if !configs.is_empty() => Either::Left(Project::new(folder, configs)),
+            found => {
+                let file = found.map(|configs| configs.map(|_| script(&folder, false))).map_err(unread(&folder));
+                Either::Right((folder, file))
+            }
+        })
     });
+    let (projects, settled): (Vec<_>, BTreeMap<_, _>) = discovery.await.unwrap_or_else(|stopped| resume_unwind(stopped.into_panic()));
     let replies = if projects.is_empty() { Ok(Vec::new()) } else { compiled(workspace, &projects).await };
     let located = match replies {
         Ok(replies) => Either::Left(iter::zip(projects, replies).map(|(project, reply)| project.located(reply))),
@@ -85,9 +85,8 @@ fn discover(folder: &Path, root: &Path) -> io::Result<Option<BTreeSet<PathBuf>>>
         let entries = fs_err::read_dir(location)?.map_ok(|entry| entry.path());
         entries.filter_ok(|path| path.file_name().and_then(|name| name.to_str()?.strip_suffix(".json")).is_some_and(is_config)).collect::<io::Result<BTreeSet<_>>>()
     };
-    let Some(own) = present(configs(folder))? else { return Ok(None) };
-    let inherited = folder.ancestors().skip(1).take_while(|location| location.starts_with(root)).map(configs);
-    iter::chain([Ok(own)], inherited).find(|found| !found.as_ref().is_ok_and(BTreeSet::is_empty)).unwrap_or_else(|| Ok(BTreeSet::new())).map(Some)
+    let searched = folder.ancestors().take_while(|location| location.starts_with(root)).map(configs);
+    existing(searched.find_or_last(|found| !found.as_ref().is_ok_and(BTreeSet::is_empty)).unwrap_or_else(|| Ok(BTreeSet::new())))
 }
 
 async fn compiled(workspace: &Workspace<'_>, projects: &[Project]) -> Result<Vec<Reply>, ProjectError> {
