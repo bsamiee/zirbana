@@ -1,27 +1,36 @@
 use core::num::NonZero;
 
-use derive_more::Deref;
+use async_trait::async_trait;
+use derive_more::{Deref, Display, From};
 use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::errors::{ProviderError, present};
-use crate::http;
+use crate::http::{self, Response};
 use crate::provider::Provider;
+use crate::supplier::Scope;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PROVIDER: Provider = Provider::Cloudflare;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deref)]
+// --- [CLIENTS]
+
+#[derive(Debug, Clone, Deref, From)]
 pub struct Client(http::Client);
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Cloudflare, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        self.answered(request).await.map(|(value, _)| value)
+        let (response, envelope) = self.answered(request).await?;
+        envelope.result.ok_or_else(|| response.refused())
     }
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
@@ -34,11 +43,16 @@ impl Client {
         self.read(request).await.map_err(ProviderError::mutation)
     }
 
+    pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> {
+        present(self.answered::<IgnoredAny>(self.request(Method::DELETE, path)?).await.map_err(ProviderError::mutation)).map(drop)
+    }
+
     pub async fn list<T>(&self, request: impl Fn() -> Result<RequestBuilder, ProviderError>) -> Result<Vec<T>, ProviderError>
     where T: DeserializeOwned {
-        http::pages(Provider::Cloudflare, 1_u64, async |page| {
-            let (rows, pagination) = self.answered::<Vec<T>>(request()?.query(&[("page", page)])).await?;
-            let next = pagination.and_then(|info| info.next(page, rows.len()));
+        http::pages(PROVIDER, 1_u64, async |page| {
+            let (response, Envelope { result, result_info, .. }) = self.answered::<Vec<T>>(request()?.query(&[("page", page)])).await?;
+            let rows = result.ok_or_else(|| response.refused())?;
+            let next = result_info.and_then(|info| info.next(page, rows.len()));
             Ok((rows, Ok(next)))
         })
         .map_ok(|rows| stream::iter(rows.into_iter().map(Ok)))
@@ -47,11 +61,11 @@ impl Client {
         .await
     }
 
-    async fn answered<T>(&self, request: RequestBuilder) -> Result<(T, Option<Pagination>), ProviderError>
+    async fn answered<T>(&self, request: RequestBuilder) -> Result<(Response, Envelope<T>), ProviderError>
     where T: DeserializeOwned {
         let response = self.0.send(request).await?;
         match (response.status.is_success(), http::parse::<Envelope<T>>(&response.body)) {
-            (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
+            (true, Ok(envelope @ Envelope { success: true, .. })) => Ok((response, envelope)),
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
                 let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");
@@ -61,6 +75,8 @@ impl Client {
         }
     }
 }
+
+// --- [ANSWERS]
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -89,4 +105,40 @@ impl Pagination {
 struct Problem {
     code: Option<u64>,
     message: String,
+}
+
+// --- [ACCOUNTS]
+
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub client: Client,
+    pub id: Option<String>,
+}
+
+impl Account {
+    pub async fn id(&self) -> Result<String, ProviderError> {
+        #[derive(Deserialize, Display)]
+        #[display("{name} ({id})")]
+        struct Reached {
+            id: String,
+            name: String,
+        }
+
+        match &self.id {
+            Some(id) => Ok(id.clone()),
+            None => {
+                let reached = self.client.list::<Reached>(|| self.client.request(Method::GET, ["accounts"])).await?.into_iter().exactly_one();
+                reached.map(|account| account.id).map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID"))
+            }
+        }
+    }
+
+    pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path).map(Client) }
+}
+
+#[async_trait]
+impl Scope for Account {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.id().await.map(Some) }
 }

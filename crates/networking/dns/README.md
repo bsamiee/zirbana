@@ -2,7 +2,7 @@
 
 `zirbana-dns` manages public zones and their records. It publishes a set of records, follows the provider's change and proves the answer on every authoritative name server.
 
-Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. A feature implements `ZoneProvider` for the account type of `zirbana-accounts`, and `cloudflare` for `cloudflare::Zones`. Implement it for a type of your own to add another provider. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
+Providers are features: `aws` (Route 53), `azure` (Azure DNS), `cloudflare`, `digitalocean` and `google` (Cloud DNS). No feature is on by default. A feature implements `ZoneProvider` for the account type of `zirbana-accounts`. Implement it for a type of your own to add another provider. `ZoneClient::external` proves propagation for a zone whose records are managed elsewhere.
 
 ## [01]-[USE]
 
@@ -39,6 +39,7 @@ pub async fn point(token: &str, owner: Uuid) -> Result<Publication, DnsError> {
 - Cloudflare and DigitalOcean record no owner. Record the zone yourself after `create`
 - `ZoneClient::open` finds the public zone serving a domain, or the one with the given ID. Keep the client for further records of the zone
 - On Cloudflare a zone found by domain has a full setup
+- `cloudflare::Account` without an ID covers every zone its token reads. With one it refuses a zone of another account
 - `Zone::delegation` returns the `NS` records its parent zone needs, and `Zone::is_delegated` tells whether the parent points at it
 - `remove` refuses a zone its parent still delegates to, and one with records other than its own `NS` and `SOA`
 - `zones::made` and `zones::unused` hold the rules for creating and removing, for a provider of your own

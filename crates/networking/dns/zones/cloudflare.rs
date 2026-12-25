@@ -9,9 +9,9 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, bare_name, unused};
 use crate::changes::{Capabilities, Record, RecordChange, batched, row_changes, sequence};
@@ -30,24 +30,11 @@ const QUERY_NAMES: usize = 50;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Zones {
-    pub client: Client,
-    pub account: Option<String>,
-}
-
-#[async_trait]
-impl Scope for Zones {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.clone()) }
-}
-
 #[derive(Deserialize)]
 struct Native {
     id: String,
     name: String,
-    account: Account,
+    account: AccountAnswer,
     #[serde(rename = "type")]
     setup: Option<String>,
     status: Option<String>,
@@ -65,7 +52,7 @@ impl Native {
 }
 
 #[derive(Deserialize)]
-struct Account {
+struct AccountAnswer {
     id: String,
 }
 
@@ -99,13 +86,13 @@ impl NativeRecord {
 // --- [ZONES]
 
 #[async_trait]
-impl Supplier<Zone> for Zones {
-    fn list(&self) -> Discovery<'_, Zone> { observed(self.native(None, "full,partial,secondary,internal")) }
+impl Supplier<Zone> for Account {
+    fn list(&self) -> Discovery<'_, Zone> { observed(native(self, None, "full,partial,secondary,internal")) }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
         let Lookup::Id(id) = lookup else { return Ok(None) };
         let found = self.client.find::<Native>(["zones", id]).await?;
-        let is_selected = found.iter().all(|zone| self.account.as_ref().is_none_or(|account| *account == zone.account.id));
+        let is_selected = found.iter().all(|zone| self.id.as_ref().is_none_or(|selected| *selected == zone.account.id));
         is_selected.ok_or_else(|| PROVIDER.refuse(id, "it belongs to another account than the selected one"))?;
         found.map(Native::observe).transpose()
     }
@@ -113,8 +100,7 @@ impl Supplier<Zone> for Zones {
     fn replay(&self) -> Replay { Replay::Never }
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
-        let account = self.account.as_deref().ok_or_else(|| PROVIDER.refuse(domain, "creating a zone needs the account ID"))?;
-        let body = json!({ "name": bare_name(PROVIDER, domain)?, "account": { "id": account }, "type": "full" });
+        let body = json!({ "name": bare_name(PROVIDER, domain)?, "account": { "id": self.id().await? }, "type": "full" });
         self.client.write::<Native>(self.client.request(Method::POST, ["zones"])?.json(&body)).await.map(|zone| Submission::new(zone.id, None))
     }
 
@@ -126,11 +112,9 @@ impl Supplier<Zone> for Zones {
     }
 }
 
-impl Zones {
-    async fn native(&self, name: Option<&str>, setups: &str) -> Result<Vec<Native>, ProviderError> {
-        let query = [("account.id", self.account.as_deref()), ("name", name), ("type", Some(setups)), ("per_page", Some("50"))];
-        self.client.list(|| Ok(self.client.request(Method::GET, ["zones"])?.query(&query))).await
-    }
+async fn native(Account { client, id }: &Account, name: Option<&str>, setups: &str) -> Result<Vec<Native>, ProviderError> {
+    let query = [("account.id", id.as_deref()), ("name", name), ("type", Some(setups)), ("per_page", Some("50"))];
+    client.list(|| Ok(client.request(Method::GET, ["zones"])?.query(&query))).await
 }
 
 fn observed<'zones>(zones: impl Future<Output = Result<Vec<Native>, ProviderError>> + Send + 'zones) -> Discovery<'zones, Zone> {
@@ -140,13 +124,13 @@ fn observed<'zones>(zones: impl Future<Output = Result<Vec<Native>, ProviderErro
 // --- [RECORDS]
 
 #[async_trait]
-impl ZoneProvider for Zones {
+impl ZoneProvider for Account {
     fn capabilities(&self) -> Capabilities { Capabilities { proxies: true, marks_records: true, minimum_ttl: 30, ..Capabilities::default() } }
 
     fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
         observed(async move {
             let name = absolute(domain).map_or_else(|_| domain.to_owned(), |name| name.to_utf8());
-            let zones = self.native(Some(bare(&name)), "full").await?;
+            let zones = native(self, Some(bare(&name)), "full").await?;
             Ok(zones.into_iter().max_set_by_key(|zone| zone.status.as_deref() == Some("active")))
         })
     }

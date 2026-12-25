@@ -7,7 +7,7 @@ use futures::future::join;
 use futures::lock::Mutex;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use reqwest::{Method, RequestBuilder};
+use reqwest::Method;
 use secrecy::SecretString;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep};
 use url::{Position, Url};
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Discovery, Looks, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
 
 use super::PROVIDER;
@@ -34,36 +34,17 @@ static WRITING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub struct Tunnels {
-    client: Client,
-    account: String,
+    api: Client,
+    account: Account,
 }
 
 impl Tunnels {
-    #[must_use]
-    pub fn new(client: Client, account: Uuid) -> Self { Self { client, account: account.simple().to_string() } }
-
-    pub async fn connect(client: Client) -> Result<Self, ProviderError> {
-        #[derive(Deserialize)]
-        struct Account {
-            id: Uuid,
-            name: String,
-        }
-
-        let accounts = client.list::<Account>(|| client.request(Method::GET, ["accounts"])).await?;
-        match accounts.as_slice() {
-            [account] => Ok(Self::new(client, account.id)),
-            [] => Err(PROVIDER.refuse("the token", "it reaches no account")),
-            [..] => {
-                let reached = accounts.iter().format_with(", ", |account, line| line(&format_args!("{} ({})", account.name, account.id.simple())));
-                Err(PROVIDER.refuse(format_args!("a token reaching {reached}"), "a tunnel needs one account"))
-            }
-        }
-    }
+    pub async fn open(account: Account) -> Result<Self, ProviderError> { Ok(Self { api: account.at(["cfd_tunnel"]).await?, account }) }
 
     pub async fn serve<E>(&self, held: &Recorded, routes: &BTreeMap<String, Option<Url>>, within: Duration, run: impl AsyncFnOnce(Connector) -> Result<(), E>) -> Result<String, E>
     where E: From<ProviderError> {
-        let (started, id) = (Instant::now(), &held.identity.id);
-        let token = async { self.client.read::<String>(self.request(Method::GET, &[id, "token"])?).await };
+        let (started, id) = (Instant::now(), held.identity.id.as_str());
+        let token = async { self.api.read::<String>(self.api.request(Method::GET, [id, "token"])?).await };
         let (changed, token) = join(self.change(held, routes, Uuid::nil()), token).await;
         changed?;
         let arguments = ["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into();
@@ -84,7 +65,7 @@ impl Tunnels {
     }
 
     async fn look(&self, id: &str, routes: &BTreeMap<String, Option<Url>>) -> Result<Option<ProviderError>, ProviderError> {
-        let replicas = self.client.find::<Vec<Replica>>(["accounts", &self.account, "cfd_tunnel", id, "connections"]).await?;
+        let replicas = self.api.find::<Vec<Replica>>([id, "connections"]).await?;
         let connected = replicas.into_iter().flatten().filter(|replica| replica.conns.as_ref().is_some_and(|held| !held.is_empty())).collect::<Vec<_>>();
         if connected.is_empty() {
             self.native(id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
@@ -106,26 +87,20 @@ impl Tunnels {
             config => {
                 let latest = config.as_ref().map_or(i64::MAX, |_| version + 1);
                 let next = config.unwrap_or_default().routing(wanted);
-                let written = self.client.write::<Versioned>(self.request(Method::PUT, &[id, "configurations"])?.json(&json!({ "config": next }))).await?.version;
+                let written = self.api.write::<Versioned>(self.api.request(Method::PUT, [id, "configurations"])?.json(&json!({ "config": next }))).await?.version;
                 let replaced = "it holds this change, which replaced another one written at the same moment. Apply the other one again";
                 (written <= latest).then_some(written).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
             }
         }
     }
 
-    fn request(&self, method: Method, path: &[&str]) -> Result<RequestBuilder, ProviderError> {
-        self.client.request(method, ["accounts", &self.account, "cfd_tunnel"].into_iter().chain(path.iter().copied()))
-    }
-
-    async fn native(&self, id: &str) -> Result<Option<Native>, ProviderError> {
-        Ok(self.client.find::<Native>(["accounts", &self.account, "cfd_tunnel", id]).await?.filter(|found| found.deleted_at.is_none()))
-    }
+    async fn native(&self, id: &str) -> Result<Option<Native>, ProviderError> { Ok(self.api.find::<Native>([id]).await?.filter(|found| found.deleted_at.is_none())) }
 
     async fn natives(&self, name: Option<&str>) -> Result<Vec<Native>, ProviderError> {
-        self.client.list(|| Ok(self.request(Method::GET, &[])?.query(&[("is_deleted", Some("false")), ("name", name)]))).await
+        self.api.list(|| Ok(self.api.request(Method::GET, [])?.query(&[("is_deleted", Some("false")), ("name", name)]))).await
     }
 
-    async fn configuration(&self, id: &str) -> Result<Versioned, ProviderError> { self.client.read(self.request(Method::GET, &[id, "configurations"])?).await }
+    async fn configuration(&self, id: &str) -> Result<Versioned, ProviderError> { self.api.read(self.api.request(Method::GET, [id, "configurations"])?).await }
 
     async fn observe(&self, native: Native) -> Result<Observation<Tunnel>, ProviderError> {
         let Native { id, name, config_src, remote_config, status, .. } = native;
@@ -149,7 +124,7 @@ impl Deref for Tunnels {
 impl Scope for Tunnels {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.account.account().await }
 }
 
 #[async_trait]
@@ -177,7 +152,7 @@ impl Supplier<Tunnel> for Tunnels {
 
     async fn create(&self, (): <Tunnel as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let name = Owner::name("tunnel", owner);
-        let created = self.client.write::<Native>(self.request(Method::POST, &[])?.json(&json!({ "name": name, "config_src": MANAGED }))).await?;
+        let created = self.api.write::<Native>(self.api.request(Method::POST, [])?.json(&json!({ "name": name, "config_src": MANAGED }))).await?;
         Ok(Submission::new(created.id, None))
     }
 
@@ -188,9 +163,9 @@ impl Supplier<Tunnel> for Tunnels {
     }
 
     async fn delete(&self, found: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let path = ["accounts", &self.account, "cfd_tunnel", &found.identity.id];
-        self.client.delete(path.into_iter().chain(["connections"])).await?;
-        self.client.delete(path).await.map(|()| None).map_err(ProviderError::unconfirmed)
+        let id = found.identity.id.as_str();
+        self.api.delete([id, "connections"]).await?;
+        self.api.delete([id]).await.map(|()| None).map_err(ProviderError::unconfirmed)
     }
 }
 

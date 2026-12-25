@@ -20,13 +20,13 @@ use std::collections::BTreeMap;
 
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Lookup, ProviderError, Recorded, Refusal, Supplier};
 use zirbana_edge::Connector;
 use zirbana_edge::cloudflare::Tunnels;
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnce(Connector) -> Result<(), ProviderError>) -> Result<String, ProviderError> {
-    let tunnels = Tunnels::connect(Client::connect(token)?).await?;
+    let tunnels = Tunnels::open(Account { client: Client::connect(token)?, id: None }).await?;
     if tunnels.read(Lookup::Owner(owner)).await?.is_none() {
         tunnels.create((), owner).await?;
     }
@@ -43,7 +43,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
 
 `Tunnels` follows the `Supplier` contract of [`zirbana-accounts`](../../cloud/accounts/README.md): `discover`, `read`, `adopt`, `change` and `remove`.
 
-- `Tunnels::connect` finds the one account the token reaches and refuses a token reaching more. `Tunnels::new` takes the account ID
+- `Tunnels::open` takes a `cloudflare::Account`. Without an ID it finds the one account the token reaches
 - Tunnels take their name from the owner, so `Lookup::Owner` finds one after a lost reply
 - Routes map a hostname to its origin, and every other route stays. `None` withdraws the hostname. Remove its DNS record first
 - New routes go ahead of the first rule that would answer all their requests

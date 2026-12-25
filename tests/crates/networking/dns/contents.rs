@@ -8,7 +8,6 @@ use uuid::Uuid;
 use zirbana_accounts::{Location, azure, cloudflare, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, google_key, online, swept};
 use zirbana_dns::records::RecordKey;
-use zirbana_dns::zones::cloudflare::Zones;
 use zirbana_dns::{DnsError, ZoneClient, ZoneProvider};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -68,8 +67,8 @@ fn cloudflare_zone_names_every_other_record() -> Outcome {
         }
     });
     online(shelf, async |internet| {
-        let zones = Zones { client: cloudflare::Client::connect("token")?, account: Some("023e105f4ecef8ad9ca31a8372d0c353".to_owned()) };
-        names_every_other_record(internet, Arc::new(zones)).await
+        let account = cloudflare::Account { client: cloudflare::Client::connect("token")?, id: Some("023e105f4ecef8ad9ca31a8372d0c353".to_owned()) };
+        names_every_other_record(internet, Arc::new(account)).await
     })
 }
 

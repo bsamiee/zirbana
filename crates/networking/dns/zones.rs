@@ -28,7 +28,7 @@ pub mod azure_dns;
 #[cfg(feature = "google")]
 pub mod cloud_dns;
 #[cfg(feature = "cloudflare")]
-pub mod cloudflare;
+mod cloudflare;
 #[cfg(feature = "digitalocean")]
 pub mod digitalocean;
 #[cfg(feature = "aws")]

@@ -45,13 +45,16 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [03]   | `google::Project`     | `google::Credential`: service account, external account or application default credentials |
 |  [04]   | `digitalocean::Team`  | API token                                                                                  |
 |  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
+|  [06]   | `cloudflare::Account` | API token                                                                                  |
 
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
 - `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login
 - `AZURE_CLIENT_ID` alone names a user-assigned identity
 - Set `AZURE_TOKEN_CREDENTIALS` to `prod` on a virtual machine that has a managed identity, or to `dev` to use the login alone
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
-- `cloudflare::Client` and `hostinger::Client` take an API token
+- `hostinger::Client` takes an API token
+- `cloudflare::Account` can leave its ID out. A request that needs one takes the only account the token lists, and is refused when the token lists none or more
+- `cloudflare::Account::at` returns the client for a path below the account
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
 - `http::Client::request` starts a request. Pass it to `send`, `query` or `ask`, which add the credential
 - `http::Client::issued` takes an `Issuer` for a credential that ends. It is renewed in time, and once more when the provider answers 401
@@ -61,16 +64,16 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 
 `Supplier<T>` is what a provider implements for one kind of resource. The operations below are methods of `dyn Supplier<T>`, so their rules hold for every provider.
 
-| [INDEX] | [OPERATION] | [RESULT]                                                                                                      |
-| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest |
-|  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
-|  [03]   | `made`      | Resource an earlier `create` made for its owner, also after a lost answer                                     |
-|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
-|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
-|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
-|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
-|  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
+| [INDEX] | [OPERATION] | [RESULT]                                                                                                         |
+| :-----: | :---------- | :--------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `discover`  | Every resource in the scope, foreign ones included. A region that cannot be read is a failure beside the rest    |
+|  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                        |
+|  [03]   | `made`      | Resource an earlier `create` made for its owner, also after a lost answer                                        |
+|  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                           |
+|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                    |
+|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                                  |
+|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                                  |
+|  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                                  |
 |  [09]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches

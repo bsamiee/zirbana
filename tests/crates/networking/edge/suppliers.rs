@@ -17,7 +17,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{ProviderError, Recorded, Refusal};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
 use zirbana_edge::Tunnel;
@@ -81,6 +81,8 @@ impl Cloud for Connectors {
 
 async fn nothing() -> Outcome { Ok(()) }
 
+async fn tunnels() -> Outcome<Tunnels> { Ok(Tunnels::open(Account { client: Client::connect("token")?, id: Some(ACCOUNT.to_owned()) }).await?) }
+
 fn shelf() -> Shelf { Shelf::cloudflare(|objects| objects.stock("cfd_tunnel", &format!("accounts/{ACCOUNT}/cfd_tunnel/other"), &json!({ "id": "other" }))) }
 
 fn origins() -> impl Strategy<Value = u16> + Clone { 8000_u16..8006 }
@@ -103,8 +105,7 @@ fn narrowest(routes: &BTreeMap<&str, u16>, host: &str) -> Option<String> {
 
 async fn is_routed(internet: &Internet, held: BTreeMap<&'static str, u16>, change: BTreeMap<&'static str, Option<u16>>) -> Outcome {
     internet.reset().await?;
-    let client = Client::connect("token")?;
-    let tunnels = Tunnels::new(client.clone(), Uuid::from_u128(4));
+    let (client, tunnels) = (Client::connect("token")?, tunnels().await?);
     let recorded = Recorded { identity: bought::<Tunnel>(&*tunnels, (), Uuid::from_u128(7)).await?.identity, owner: Some(Uuid::from_u128(7)) };
     let at = |method| client.request(method, ["accounts", ACCOUNT, "cfd_tunnel", &recorded.identity.id, "configurations"]);
     let rule = |host: &str, port: u16| json!({ "hostname": host, "service": origin(port), "originRequest": { "connectTimeout": 10 } });
@@ -138,7 +139,7 @@ async fn is_routed(internet: &Internet, held: BTreeMap<&'static str, u16>, chang
 #[test]
 fn a_tunnel_keeps_the_contract() -> Outcome {
     online(shelf(), async |internet| {
-        let tunnels = Tunnels::new(Client::connect("token")?, Uuid::from_u128(4));
+        let tunnels = tunnels().await?;
         keeps_the_contract::<Tunnel, _>(internet, &tunnels, nothing, |()| ()).await?;
         let opened = async || {
             let (owner, first) = (Uuid::new_v4(), changed([("shop.example.com", Some(8000)), ("old.example.com", Some(8001))])?);
@@ -164,7 +165,7 @@ fn every_hostname_reaches_its_narrowest_route_after_a_change() -> Outcome {
 #[test]
 fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
     online(shelf(), async |_| {
-        let tunnels = Tunnels::new(Client::connect("token")?, Uuid::from_u128(4));
+        let tunnels = tunnels().await?;
         let owner = Uuid::new_v4();
         let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
         let (shop, api) = (changed([("shop.example.com", Some(8000))])?, changed([("api.example.com", Some(8001))])?);
@@ -184,7 +185,7 @@ fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
 #[case::one_never_follows(&[Look::OneBehind], Some(Refusal::State("the connector does not run its current routes")))]
 fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'static [Look], #[case] refused: Option<Refusal>) -> Outcome {
     online(Connectors { shelf: shelf(), seen: AtomicUsize::new(0), looks }, async |_| {
-        let (tunnels, owner) = (Tunnels::new(Client::connect("token")?, Uuid::from_u128(4)), Uuid::new_v4());
+        let (tunnels, owner) = (tunnels().await?, Uuid::new_v4());
         let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
         let routes = changed([("shop.example.com", Some(8000))])?;
         let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;

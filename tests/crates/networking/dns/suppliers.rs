@@ -6,10 +6,9 @@ use std::sync::Arc;
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Location, azure, cloudflare, digitalocean, google};
+use zirbana_accounts::{Location, Lookup, ProviderError, Refusal, Supplier, azure, cloudflare, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, converges, google_key, online, orders_once};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::cloudflare::Zones;
 use zirbana_dns::zones::{Zone, ZoneProvider};
 use zirbana_dns::{DnsError, Publication, ZoneClient};
 
@@ -68,8 +67,23 @@ fn digitalocean_orders_and_publishes_once() -> Outcome {
 fn cloudflare_orders_and_publishes_once() -> Outcome {
     let shelf = Shelf::cloudflare(|objects| objects.stock("zones", "zones/other", &json!({ "id": "other", "name": "example.org" })));
     online(shelf, async |internet| {
-        let zones = Zones { client: cloudflare::Client::connect("token")?, account: Some("023e105f4ecef8ad9ca31a8372d0c353".to_owned()) };
-        orders_and_publishes_once(internet, Arc::new(zones)).await
+        let account = cloudflare::Account { client: cloudflare::Client::connect("token")?, id: None };
+        orders_and_publishes_once(internet, Arc::new(account)).await
+    })
+}
+
+#[test]
+fn a_cloudflare_zone_is_read_in_the_selected_account_alone() -> Outcome {
+    let shelf = Shelf::cloudflare(|objects| objects.stock("zones", "zones/held", &json!({ "id": "held", "account": { "id": "ours" } })));
+    online(shelf, async |_| {
+        let client = cloudflare::Client::connect("token")?;
+        let read = async |id: Option<&str>| {
+            let zones: &dyn Supplier<Zone> = &cloudflare::Account { client: client.clone(), id: id.map(str::to_owned) };
+            zones.read(Lookup::Id("held")).await.map(|found| found.is_some())
+        };
+        assert_eq!((read(None).await?, read(Some("ours")).await?), (true, true));
+        assert!(read(Some("theirs")).await.is_err_and(|error: ProviderError| matches!(error.refusal(), Some(Refusal::Invalid(_)))), "a zone of another account counts as ours");
+        Ok(())
     })
 }
 
