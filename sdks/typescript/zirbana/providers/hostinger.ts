@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** Purchase and set up a prepaid VPS in the selected data center. */
 export type Order = {
