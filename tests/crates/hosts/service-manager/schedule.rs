@@ -74,6 +74,13 @@ fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()]
     prop_assert_eq!(started, stated);
 }
 
+#[test]
+fn launchd_starts_a_job_on_every_day_of_a_month_that_february_is_part_of() -> Result<(), Box<dyn Error>> {
+    let [started, stated] = compared(&["0 9 * 2 *".to_owned()], date(2024, 2, 25).at(0, 0, 0, 0))?;
+    assert_eq!(started, stated);
+    Ok(())
+}
+
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn an_interval_passes_between_any_two_starts(#[strategy = prop_oneof![select(vec![1_u32, 5, 45, 90, 420, 1_440, 10_080]), 1..10_081_u32]] minutes: u32) {
     let gaps = || -> Result<_, Box<dyn Error>> {
