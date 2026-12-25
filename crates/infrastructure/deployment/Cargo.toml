@@ -108,6 +108,7 @@ proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+zirbana-accounts-tests.workspace = true
 zirbana-placement-tests.workspace = true
 
 [lints]
