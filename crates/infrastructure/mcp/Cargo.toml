@@ -29,13 +29,7 @@ schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-<<<<<<< HEAD
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
-||||||| 4ca1be785
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
-=======
-tokio = { workspace = true, features = ["macros", "rt"] }
->>>>>>> origin/main
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 zirbana.workspace = true
