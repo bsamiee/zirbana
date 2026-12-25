@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use microlp::SolveOptions;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Kind;
@@ -29,7 +29,7 @@ pub fn observed(environment: &Environment) -> Evidence {
 pub fn deployed(placement: &Placement, observed: Evidence) -> Evidence {
     let running = placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.name().clone(), allocation.copies)]));
     let instances = &placement.resources.instances;
-    let stored = instances.iter().filter(|instance| !matches!(instance.category, ServiceKind::Cache | ServiceKind::ReverseProxy)).filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone())));
+    let stored = instances.iter().filter(|instance| !matches!(instance.category, ServiceKind::Resource(ResourceKind::Cache) | ServiceKind::ReverseProxy)).filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone())));
     let hosted = instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(Instance::address);
     let shares = instances.iter().flat_map(|instance| &instance.shares).flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).cloned();
     let present = hosted.chain(shares).collect::<BTreeSet<_>>();

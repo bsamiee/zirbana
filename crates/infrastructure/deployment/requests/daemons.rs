@@ -9,6 +9,7 @@ use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
@@ -118,7 +119,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let recorded = state.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
         let machines = recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect();
         let deployment = Environment { machines, ..named.clone() };
-        let eligible = deployment.machines.iter().filter(|machine| machine.uses_ssh() && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));
+        let eligible = deployment.machines.iter().filter(|machine| machine.reach() != Reach::Priced && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));
         let targets = NEVec::try_from_vec(eligible.collect()).ok_or_else(|| self.refused(format!("{} has no SSH machine{}", named.id, on(self.machine.as_ref().map(Id::name)))))?;
         let widened = (deployment.machines != named.machines).then(|| Operator::open(run, operator.document, Some(&deployment), operator.host, requirements::Scope::Access));
         let widened = OptionFuture::from(widened).await.transpose()?;
@@ -182,7 +183,7 @@ impl Unit {
         let operating = async {
             let status = services.status(id.scope, &id.name).await?.unwrap_or_default();
             match (&status.fragment, action) {
-                (Some(loaded), _) if !status.masked && *loaded != path =>
+                (Some(loaded), _) if !status.masked && !services.owned_paths(&id).contains_key(loaded) =>
                     Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it loads `{}`, and the project installed `{}`", loaded.display(), path.display()) }),
                 (_, DaemonAction::Status) => Ok(Some(status)),
                 (_, DaemonAction::Restart) => Ok(services.control(&id, Control::Restart).await.map(|()| None)?),

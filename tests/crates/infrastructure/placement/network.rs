@@ -67,7 +67,7 @@ impl Topology {
         evidence.addresses.extend(read::<BTreeMap<Name, BTreeSet<IpAddr>>>(self.addresses.as_bytes())?);
         evidence.addresses.retain(|name, _| !self.starting.contains(&name.as_ref()));
         evidence.overlay_addresses = read(self.overlay.as_bytes())?;
-        evidence.pending_network = self.starting.iter().map(|name| name.parse::<Name>()).collect::<Result<_, InvalidValue>>()?;
+        evidence.allocating = self.starting.iter().map(|name| name.parse::<Name>()).collect::<Result<_, InvalidValue>>()?;
         evidence.machines.iter_mut().filter(|(name, _)| self.unavailable.contains(&name.as_ref())).for_each(|(_, limits)| limits.available = false);
         Ok((document, environment, evidence))
     }

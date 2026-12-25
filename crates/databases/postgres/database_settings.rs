@@ -10,6 +10,8 @@ use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub(crate) const CHANGES: &str = include_str!("database_settings.sql");
+
 const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
     FOR library IN SELECT DISTINCT regexp_replace(probin, '^\$libdir/([^/]+)$', '\1')
         FROM pg_catalog.pg_proc JOIN pg_catalog.pg_depend ON classid = 'pg_catalog.pg_proc'::regclass AND objid = pg_proc.oid
@@ -40,7 +42,7 @@ async fn load_libraries(connection: &mut PgConnection, settings: &BTreeMap<Strin
 }
 
 async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
-    let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(include_str!("database_settings.sql")).bind(Json(settings));
+    let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(CHANGES).bind(Json(settings));
     let (unusable, changes) = query.fetch_one(connection).await?;
     unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
 }

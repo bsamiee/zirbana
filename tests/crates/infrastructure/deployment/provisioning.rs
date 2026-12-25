@@ -130,7 +130,7 @@ impl Studio {
     fn machine(home: &Path, id: &str) -> Value {
         json!({
             "id": id,
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
             "connection": {"identity": {"sshAgent": {}}},
         })
     }

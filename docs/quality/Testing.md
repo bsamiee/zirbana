@@ -31,6 +31,7 @@ When an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
+- `docker` is the exception. It goes to the sandbox that holds the checkout's containers, also while another command runs there
 - Variables set in front of a command never reach the sandbox
 - Run a whole shell line in the sandbox with `boatparty run sh -c '<line>'`
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine

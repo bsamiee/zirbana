@@ -8,7 +8,7 @@ use proptest::property_test;
 use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Url};
 use zirbana::app::App;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::Address;
@@ -48,7 +48,7 @@ impl Kept {
 
     fn serving<P: ServicePlacement>(&self, instances: &[Instance<P>]) -> BTreeMap<Name, Serving<'_>> {
         let serving = instances.iter().filter_map(|instance| {
-            let credential = |secret| if instance.category == ServiceKind::ObjectStorage { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
+            let credential = |secret| if instance.category == ServiceKind::Resource(ResourceKind::Bucket) { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
             let credentials = self.secrets.get(&instance.name)?.iter().map(|(login, secret)| (login.as_str(), credential(secret))).collect();
             let endpoint = if instance.placed.engine().is_some() { ServiceEndpoint::Machine(&self.ports) } else { ServiceEndpoint::Hosted(&self.objects) };
             Some((instance.name.clone(), Serving { endpoint, credentials }))
@@ -74,7 +74,7 @@ fn read(document: &Document, app: &App, instances: &[Instance<impl ServicePlacem
 fn logins<P>(instance: &Instance<P>) -> Vec<(String, Reached)> {
     let logins = instance.shares.iter().flat_map(|share| {
         let senders = share.kind.messages().filter_map(|message| if let DeliveryMode::Stored { senders, .. } = &message.delivery { Some(senders.keys()) } else { None });
-        let senders = senders.flatten().map(|sender| (resource_name(sender, ServiceKind::RelationalDatabase), sender));
+        let senders = senders.flatten().map(|sender| (resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)), sender));
         let owned = [share.native_name.clone(), format!("{}_read", share.native_name)].map(|login| (login, &share.owner));
         senders.chain(owned).map(move |(login, holder)| (login, Reached { server: instance.declared.as_ref().map(Address::from), resource: share.owner.clone(), login: holder.clone() }))
     });
@@ -173,8 +173,8 @@ fn a_program_on_this_computer_reads_every_value_of_its_requests() -> Result<(), 
         ("FILES_ENDPOINT", "http://127.0.0.1:40004"),
         ("FILES_REGION", "us-east-1"),
         ("FILES_BUCKET", "shop-files"),
-        ("FILES_ACCESS_KEY_ID", "object-storage-app-shop-files/shop-files"),
-        ("FILES_SECRET_ACCESS_KEY", "object-storage-app-shop-files/shop-files"),
+        ("FILES_ACCESS_KEY_ID", "bucket-app-shop-files/shop-files"),
+        ("FILES_SECRET_ACCESS_KEY", "bucket-app-shop-files/shop-files"),
         ("FILES_FORCE_PATH_STYLE", "true"),
         ("FILES_REQUEST_CHECKSUM_CALCULATION", "WHEN_REQUIRED"),
         ("FILES_TLS", "false"),
