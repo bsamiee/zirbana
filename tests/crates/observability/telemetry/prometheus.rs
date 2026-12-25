@@ -238,7 +238,7 @@ async fn a_classic_histogram_keeps_its_scope_labels_exemplars_and_the_count_of_e
     let text = r#"# TYPE wait_seconds histogram
 # UNIT wait_seconds seconds
 wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="0.25"} 2 25.5 # {trace_id="0af7651916cd43dd8448eb211c80319c",user="7"} 0.2 9.5
-wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="1.0"} 7 25.5 # {trace_id="abc"} 0.7
+wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="1.0"} 7 25.5 # {trace_id="abcd"} 0.7
 wait_seconds_bucket{route="/cart",otel_scope_name="checkout",otel_scope_version="2",le="+Inf"} 11 25.5
 wait_seconds_count{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 11 25.5
 wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"} 17.5 25.5
@@ -256,7 +256,7 @@ wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"
     assert_eq!((&point.attributes, &*point.explicit_bounds, &*point.bucket_counts), (&attributes(&[("route", "/cart")]), &[0.25, 1.0][..], &[2, 5, 4][..]));
     let exemplars = point.exemplars.iter().map(|held| (hex::encode(&held.trace_id), text_of(&held.filtered_attributes), held.time_unix_nano));
     let traced = ("0af7651916cd43dd8448eb211c80319c".to_owned(), stated(&[("user", "7")]), 9_500_000_000);
-    assert_eq!(exemplars.collect::<Vec<_>>(), [traced, (String::new(), stated(&[("trace_id", "abc")]), 25_500_000_000)], "an identifier that is none stays a label");
+    assert_eq!(exemplars.collect::<Vec<_>>(), [traced, (String::new(), stated(&[("trace_id", "abcd")]), 25_500_000_000)], "an identifier that is none stays a label");
     Ok(())
 }
 
