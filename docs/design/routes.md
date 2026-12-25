@@ -31,7 +31,7 @@ After `zirbana apply production`, `web` answers at `https://example.com` and `ap
 
 Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone.
 
-If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches.
+If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches. Environments with routes need an `ingress`, and evaluation refuses them without one.
 
 Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
 
