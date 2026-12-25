@@ -67,8 +67,8 @@ impl Login {
 pub struct Client {
     provider: Provider,
     http: reqwest::Client,
-    pub(crate) endpoint: Url,
     pub(crate) host: String,
+    pub(crate) endpoint: Url,
     login: Arc<Login>,
 }
 

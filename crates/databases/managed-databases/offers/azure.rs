@@ -7,7 +7,7 @@ use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
 
-use super::{Catalog, Offer, Terms};
+use super::{Catalog, Doubt, Offer, Terms};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -59,7 +59,8 @@ impl Catalog for Subscription {
                 memory_bytes: sku.supported_memory_per_vcore_mb.zip(sku.v_cores).and_then(|(mebibytes, cores)| mebibytes.checked_mul(MIB)?.checked_mul(cores.into())),
                 vcpus: sku.v_cores,
                 prices,
-                warnings: restriction.into_iter().chain(unpriced).collect(),
+                notes: unpriced,
+                doubts: restriction.map(|reason| Doubt::Restricted { reason }).into_iter().collect(),
                 ..
             }
         }))

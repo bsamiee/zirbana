@@ -148,8 +148,13 @@ impl Environment {
 
     pub fn public_ssh_ports<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = NonZero<u16>> + 'environment { self.public_ssh(network).map(|(_, port)| port) }
 
+    pub fn ingress_ports(&self, network: &Vpc, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
+        let is_guarded = |gateway: &Id<{ Kind::Machine }>| self.machines.iter().any(|machine| machine.id == *gateway && !machine.capacity.security_groups().is_empty());
+        ingress.filter(|gateway| network.contains(&gateway.machine) && !is_guarded(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
+    }
+
     pub(crate) fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
-        self.machines.iter().filter(|machine| network.contains(&machine.id)).filter_map(|machine| {
+        self.machines.iter().filter(|machine| network.contains(&machine.id) && machine.capacity.security_groups().is_empty()).filter_map(|machine| {
             let connection = machine.server_connection()?;
             (!connection.private).then_some((machine, connection.port))
         })

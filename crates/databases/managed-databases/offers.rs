@@ -49,12 +49,12 @@ impl dyn Catalog + '_ {
         let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
         let offer = listed.ok_or_else(unsupported)?;
         let versions = match major {
-            _ if offer.versions.is_empty() => Some(format!("No available {engine} versions confirmed")),
-            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(*major)) => Some(format!("{engine} {major} is not listed for {size}")),
+            _ if offer.versions.is_empty() => Some(Doubt::Unversioned),
+            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Doubt::Unlisted { major: *major }),
             _ => None,
         };
-        let unknown = [versions, offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"))];
-        Ok(Offer { warnings: offer.warnings.into_iter().chain(unknown.into_iter().flatten()).collect(), ..offer })
+        let unreported = offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
+        Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), doubts: offer.doubts.into_iter().chain(versions).collect(), ..offer })
     }
 }
 
@@ -73,7 +73,21 @@ pub struct Offer {
     pub extensions: Option<BTreeSet<String>> = None,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prices: Vec<Price> = Vec::new(),
-    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String> = Vec::new(),
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub doubts: Vec<Doubt> = Vec::new(),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Doubt {
+    #[display("no version of the engine is available")]
+    Unversioned,
+    #[display("version {major} is not listed for this size")]
+    Unlisted { major: NonZero<u16> },
+    #[display("{reason}")]
+    Restricted { reason: String },
 }
 
 impl Offer {
@@ -94,7 +108,8 @@ impl fmt::Display for Offer {
         self.replicas.iter().try_for_each(|enabled| write!(formatter, ", read replicas {enabled}"))?;
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
         self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
-        self.warnings.iter().try_for_each(|warning| write!(formatter, "\n  warning: {warning}"))
+        self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;
+        self.doubts.iter().try_for_each(|doubt| write!(formatter, "\n  doubt: {doubt}"))
     }
 }
 

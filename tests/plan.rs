@@ -150,7 +150,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 
 // --- [SUPPLIERS]
 
-fn planned(machines: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
+fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
     let home = TempDir::new_in("/tmp")?;
     let host = Host {
         root: home.path().to_owned(),
@@ -161,13 +161,8 @@ fn planned(machines: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan
         doppler_token: None,
         started: Timestamp::now(),
     };
-    let production = json!({
-        "id": "environment:production",
-        "machines": machines,
-        "instances": [{ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb" } } }]
-    });
     let document = decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [production] }).to_string())?;
-    temp_env::with_var("DIGITALOCEAN_TOKEN", Some("trial"), || {
+    temp_env::with_vars(["DIGITALOCEAN_TOKEN", "HOSTINGER_API_TOKEN", "ZIRBANA_MACHINE_EDGE_KEY", "ZIRBANA_MACHINE_VPS_KEY"].map(|name| (name, Some("trial"))), || {
         online(peer, async |_| {
             let (run, began) = (Run::new("plan", Timestamp::now()), Instant::now());
             let plan = inspect(&run, &document, &Target::Named(literal!(Name, "production")), &Apps::new(), &host, false).await?;
@@ -176,8 +171,15 @@ fn planned(machines: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan
     })
 }
 
-fn sold(request: &Request<Bytes>) -> Option<Value> {
-    let size = json!({ "sku": "1-DO-PG", "attributes": [("cpu_type", "Shared"), ("vcpu", "2"), ("memory_gb", "4")].map(|(name, value)| json!({ "name": name, "value": value })),
+fn hosting(existing: Option<&str>) -> Value {
+    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb" } } });
+    server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
+    server
+}
+
+fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
+    let attributes = [("cpu_type", "Shared"), ("vcpu", "2"), ("memory_gb", "4")].map(|(name, value)| json!({ "name": name, "value": value }));
+    let size = json!({ "sku": "1-DO-PG", "attributes": attributes,
         "prices": [{ "currency": "USD", "rate": "0.08", "unit": "ITEM_PER_HOUR" }] });
     match request.uri().path() {
         "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
@@ -187,16 +189,44 @@ fn sold(request: &Request<Bytes>) -> Option<Value> {
             "version_availability": { "pg": [] }
         })),
         "/v2/catalog/product-groups/pg/skus" => Some(json!({ "skus": [size], "next_page_token": "" })),
+        path => {
+            let id = path.strip_prefix("/v2/databases/").filter(|id| ["open", "closed"].contains(id))?;
+            let rules = if id == "open" { json!([]) } else { json!([{ "type": "ip_addr", "value": "203.0.113.7" }]) };
+            Some(json!({ "database": { "id": id, "name": "ledger", "engine": "pg", "version": "18", "size": "db-s-2vcpu-4gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": rules } }))
+        }
+    }
+}
+
+fn hostinger(request: &Request<Bytes>) -> Option<Value> {
+    let price = json!({ "id": "kvm-2-usd-1m", "currency": "USD", "price": 1099, "first_period_price": 1099, "period": 1, "period_unit": "month" });
+    match request.uri().path() {
+        "/api/billing/v1/catalog" => Some(json!([{ "id": "kvm-2", "name": "KVM 2", "category": "VPS", "prices": [price], "metadata": { "cpus": "2", "memory": "8192", "disk_space": "102400" } }])),
+        "/api/vps/v1/data-centers" => Some(json!([{ "id": 9, "name": "phx", "location": "us", "city": "Phoenix", "continent": "North America" }])),
+        "/api/vps/v1/virtual-machines" => Some(json!([])),
         _ => None,
     }
 }
 
+#[rstest]
+#[case::ordered(None, "  accepts: connections from every address", 1)]
+#[case::standing_without_a_rule(Some("open"), "note: instance:main accepts connections from every address", 1)]
+#[case::standing_with_a_rule(Some("closed"), "", 0)]
+fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] want: &str, #[case] times: usize) -> Outcome {
+    planned(&json!({ "id": "environment:production", "instances": [hosting(existing)] }), Answers(digitalocean), |plan, _| {
+        let shown = plan.to_string();
+        let told = shown.lines().filter(|line| line.contains("every address")).collect::<Vec<_>>();
+        assert_eq!((told.len(), told.iter().all(|line| line.starts_with(want))), (times, true), "{shown}");
+        Ok(())
+    })
+}
+
 #[test]
-fn an_order_of_a_database_says_who_can_connect_to_it() -> Outcome {
-    planned(&json!([]), Answers(sold), |plan, _| {
-        let changes = plan.changes.iter().flat_map(Graph::changes).map(ToString::to_string).collect::<Vec<_>>();
-        let order = changes.iter().find(|change| change.starts_with("create instance:main/runtime")).ok_or_else(|| plan.to_string())?;
-        assert!(order.contains("accepts: connections from every address, 0.0.0.0/0"), "{order}");
+fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
+    let vps = json!({ "id": "machine:vps", "capacity": { "hostinger.vps": { "plan": "kvm-2", "dataCenter": 9, "order": { "price": "kvm-2-usd-1m", "template": 1 } } } });
+    planned(&json!({ "id": "environment:production", "machines": [vps] }), Answers(hostinger), |plan, _| {
+        let orders = plan.changes.iter().flat_map(Graph::changes).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
+        assert_eq!((plan.partial(), orders), (false, vec![Action::Create]), "{plan}");
+        assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
         Ok(())
     })
 }
@@ -204,9 +234,9 @@ fn an_order_of_a_database_says_who_can_connect_to_it() -> Outcome {
 #[test]
 fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outcome {
     let edge = json!({ "id": "machine:edge", "adopt": "7", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
-    planned(&json!([edge]), Unplugged, |plan, waited| {
+    planned(&json!({ "id": "environment:production", "machines": [edge], "instances": [hosting(None)] }), Unplugged, |plan, waited| {
         let shown = plan.to_string();
-        let told = shown.lines().filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
+        let told = shown.lines().skip_while(|line| *line != "Inventory").filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
         let once = ["machine:edge", "instance:main"].map(|subject| told.iter().filter(|line| line.contains(subject)).count());
         assert_eq!((once, told.len()), ([1, 1], 2), "{shown}");
         assert!(waited < Duration::from_secs(20), "the plan waited {waited:?} for one supplier");

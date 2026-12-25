@@ -53,7 +53,7 @@ Rules somebody else made are never closed. `plan` lists each one, and says when 
 
 Nothing compares `operators` with your own address. If you leave yourself out, the next `apply` cannot log in. State the right range and run `apply` again. When a machine does not answer and its network does not admit `operators`, `apply` first opens SSH through the supplier's API and then connects. `plan` opens nothing.
 
-EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and `operators` has no effect there. Networks under `existing` or `adopt` keep their firewall as it is. `operators` is refused on them, and you open the ports for SSH and the proxy yourself.
+EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and `operators` and the ports of the proxy have no effect there. `plan` names each such machine with its groups. Networks under `existing` or `adopt` keep their firewall as it is. `operators` is refused on them, and you open the ports for SSH and the proxy yourself.
 
 ## [03]-[PROVIDER_NETWORKS]
 

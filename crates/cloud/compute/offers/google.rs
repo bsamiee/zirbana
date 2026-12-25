@@ -74,7 +74,7 @@ impl Catalog for Project {
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
                 locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
-                warnings: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
+                notes: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
                 ..
             }

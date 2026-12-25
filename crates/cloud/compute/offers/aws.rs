@@ -45,7 +45,7 @@ impl Catalog for Account {
             (None, _) | (_, Some("availability-zone")) => machine_prices(self, size).await,
             (Some(zone), _) => Listing { products: Vec::new(), failure: Some(PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone"))) },
         };
-        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
+        let notes = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let offers = types.iter().filter_map(|spec| {
             let kind = spec.instance_type()?;
             let offered = offered.as_ref().ok().map(|rows| rows.iter().filter(|row| row.instance_type() == Some(kind)).filter_map(|row| row.location()).collect());
@@ -59,7 +59,7 @@ impl Catalog for Account {
                 storage: local.or_else(|| (spec.instance_storage_supported() == Some(false)).then_some(0)).map(Storage::Local),
                 locations: locations(self, spec, offered.as_ref(), zones.as_deref().ok()),
                 prices,
-                warnings: warnings.clone(),
+                notes: notes.clone(),
                 price_warnings,
                 ..
             })

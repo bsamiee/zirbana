@@ -75,11 +75,8 @@ pub struct Vpc {
 }
 
 impl Vpc {
-    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
-
-    pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
-        ingress.filter(|gateway| self.contains(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
-    }
+    #[must_use]
+    pub fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
 }
 
 #[record]
@@ -202,7 +199,7 @@ impl Mesh {
 pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&Ingress>) -> Vec<Refusal> {
     let refused = root.rows("networks", &environment.networks).flat_map(|(at, network)| {
         let managed = network.provider.is_some() && network.origin == Origin::Create;
-        let public = network.ingress_ports(ingress);
+        let public = environment.ingress_ports(network, ingress);
         let refuse = |reason: &str| vec![at.key("operators").refuse(reason)];
         match (managed, network.operators.as_slice()) {
             (false, [_, ..]) => refuse("public SSH ranges require a provider network this environment creates"),

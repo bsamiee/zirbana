@@ -216,6 +216,9 @@ impl Capacity {
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
     #[must_use]
+    pub fn security_groups(&self) -> &[String] { if let Self::Aws(spec) = self { &spec.security_groups } else { &[] } }
+
+    #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
 

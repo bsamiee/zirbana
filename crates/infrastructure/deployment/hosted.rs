@@ -135,9 +135,11 @@ impl Change {
     }
 
     pub(crate) fn order(&self) -> Option<Live> {
-        let shown = json!({ "accepts": format!("connections from {}", admitted().iter().format(", ")) });
+        let shown = json!({ "accepts": openness(&admitted()) });
         (self.action == Action::Create).then_some(Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown })
     }
+
+    pub(crate) fn openness(&self) -> Option<String> { openness(self.observed.as_ref()?.observed.sources.as_ref()?) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -255,6 +257,12 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
         }
     }
     Ok(())
+}
+
+fn openness(sources: &BTreeSet<Source>) -> Option<String> {
+    let guarded = "connections from every address, with its password and TLS as the only protection";
+    let advice = "Trusted sources set at DigitalOcean restrict it. The first one shuts out every other address, that of this computer included";
+    sources.iter().any(Source::is_everyone).then(|| format!("{guarded}. {advice}"))
 }
 
 fn admitted() -> BTreeSet<Source> { [Source::Network(IpNet::default())].into() }

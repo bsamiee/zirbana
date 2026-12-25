@@ -35,7 +35,7 @@ impl Client {
     pub fn unix(socket: &Path, project: &str) -> Result<Self, ProviderError> {
         let http = http::builder().unix_socket(socket).build().map_err(ProviderError::Client)?;
         let mut client = Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "address the Unix socket"))?, project)?;
-        client.api.host = socket.to_string_lossy().into_owned();
+        client.api.host = socket.display().to_string();
         Ok(client)
     }
 

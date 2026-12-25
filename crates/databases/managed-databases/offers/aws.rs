@@ -52,7 +52,7 @@ impl Catalog for Account {
             vcpus: attribute("vcpu").and_then(|count| count.parse().ok()),
             extensions,
             prices,
-            warnings: failures.chain(unpriced).chain(unreported).chain(uncatalogued).collect(),
+            notes: failures.chain(unpriced).chain(unreported).chain(uncatalogued).collect(),
             ..
         }))
     }

@@ -124,7 +124,7 @@ impl Size {
             },
             storage: self.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
             locations: locations.collect(),
-            warnings: catalog.err().map(|error| Report::new(error).to_string()).into_iter().collect(),
+            notes: catalog.err().map(|error| Report::new(error).to_string()).into_iter().collect(),
             ..
         }
     }

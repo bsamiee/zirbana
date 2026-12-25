@@ -89,7 +89,7 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 
 ## [05]-[OFFERS]
 
-`offers::Catalog` belongs to the same accounts. `offers` reads every size a location sells, or the one it is given, and `offer` returns that one. From `quotas::Allowance`, `quotas` and `reservations` state how much of a size the account can still start. A quota the provider reports in part is an error beside the complete ones. `warnings` and `price_warnings` list each fact the provider left out of an offer.
+`offers::Catalog` belongs to the same accounts. `offers` reads every size a location sells, or the one it is given, and `offer` returns that one. From `quotas::Allowance`, `quotas` and `reservations` state how much of a size the account can still start. A quota the provider reports in part is an error beside the complete ones. `notes` and `price_warnings` list each fact the provider left out of an offer. Neither says that an order would fail, which `is_unavailable` does.
 
 ## [06]-[PROVIDER_DETAILS]
 

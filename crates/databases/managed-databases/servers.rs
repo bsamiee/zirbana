@@ -162,7 +162,7 @@ pub struct Endpoint {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Source {
-    #[display("{}{_0}", if _0.prefix_len() == 0 { "every address, " } else { "" })]
+    #[display("{_0}")]
     Network(IpNet),
     #[display("machine {_0}")]
     Machine(String),
@@ -174,8 +174,11 @@ pub enum Source {
     Other(String),
 }
 
-#[cfg(any(feature = "digitalocean", feature = "google"))]
 impl Source {
+    #[must_use]
+    pub fn is_everyone(&self) -> bool { matches!(self, Self::Network(network) if network.prefix_len() == 0) }
+
+    #[cfg(any(feature = "digitalocean", feature = "google"))]
     fn network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
 }
 

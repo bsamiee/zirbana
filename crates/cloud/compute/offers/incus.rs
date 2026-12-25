@@ -52,7 +52,7 @@ impl Catalog for Project {
         };
         let (host, project) = futures::join!(client.read::<Resources>(&["resources"], &[]), usage(client));
         let availability = if matches!(project, Ok(None)) { Availability::Unavailable } else { Availability::Unknown };
-        let warnings = host.as_ref().err().into_iter().chain(project.as_ref().err()).map(|error| Report::new(error).to_string()).collect();
+        let notes = host.as_ref().err().into_iter().chain(project.as_ref().err()).map(|error| Report::new(error).to_string()).collect();
         let host_resources = host.ok().map(|host| HostResources {
             architecture: host.cpu.architecture,
             cpu_threads: host.cpu.total,
@@ -73,7 +73,7 @@ impl Catalog for Project {
             host_resources,
             storage: None,
             locations: [Location { kind: LocationKind::Project, id: client.project().to_owned(), availability }].into(),
-            warnings,
+            notes,
             ..
         }])
     }

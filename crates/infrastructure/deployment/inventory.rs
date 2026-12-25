@@ -152,10 +152,9 @@ impl Machine {
 
     fn doubts(&self) -> Option<String> {
         let Self { observed, catalog_error, .. } = Some(self).filter(|machine| matches!(machine.provision, Some(Provision::Allocate | Provision::Resize)))?;
-        let offer = observed.as_ref().map(|offering| &offering.offer);
-        let unavailable = offer.filter(|offer| offer.is_unavailable()).map(|_| "the provider reports no available location".to_owned());
+        let unavailable = observed.as_ref().filter(|offering| offering.offer.is_unavailable()).map(|_| "the provider reports no available location".to_owned());
         let unlisted = catalog_error.iter().map(|error| Report::new(error.as_ref()).to_string());
-        let doubts = unlisted.chain(offer.into_iter().flat_map(|offer| &offer.warnings).cloned()).chain(unavailable).join(", ");
+        let doubts = unlisted.chain(unavailable).join(", ");
         (!doubts.is_empty()).then_some(doubts)
     }
 }
@@ -389,7 +388,7 @@ impl Inventory {
                 told.iter().any(|(held, known)| *known == reason && held.is_some_and(|held| is_about(&subject, held)))
             };
             self.unoffered.retain(|name, error| !self.instances.get(name).is_some_and(|address| tells(address.clone(), error)));
-            self.machines.iter_mut().for_each(|(name, machine)| _ = machine.catalog_error.take_if(|error| tells(Segment::Machine(name.clone()).into(), error)));
+            self.machines.iter_mut().for_each(|(name, machine)| drop(machine.catalog_error.take_if(|error| tells(Segment::Machine(name.clone()).into(), error))));
             self.failures.push(failure);
         }
     }
@@ -521,6 +520,7 @@ impl Inventory {
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
+            self.notes.extend(change.openness().map(|openness| format!("{} accepts {openness}", instance.address())));
             self.live.extend(change.order().map(|order| (runtime.clone(), order)));
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
@@ -551,8 +551,8 @@ impl Inventory {
         let buckets = self.buckets.iter().filter(|evidence| evidence.standing != Standing::Settled);
         let buckets = buckets.map(|BucketEvidence { owner, name, standing, .. }| (Some(owner.clone()), format!("its bucket {name} {standing}")));
         let is_ordered = |name: &Name| self.managed.get(name).is_none_or(|change| !matches!(change.action, Action::Keep | Action::Read));
-        let warned = self.databases.iter().filter(|(_, offer)| !offer.warnings.is_empty()).map(|(name, offer)| (name, offer.warnings.join(", ")));
-        let databases = warned.chain(self.unoffered.iter().map(|(name, error)| (name, Report::new(error).to_string()))).filter(move |(name, _)| is_ordered(name));
+        let doubted = self.databases.iter().filter(|(_, offer)| !offer.doubts.is_empty()).map(|(name, offer)| (name, offer.doubts.iter().join(", ")));
+        let databases = doubted.chain(self.unoffered.iter().map(|(name, error)| (name, Report::new(error).to_string()))).filter(move |(name, _)| is_ordered(name));
         let databases = databases.map(|(name, doubts)| (self.instances.get(name).cloned(), doubts));
         let machines = self.machines.iter().filter(|(name, _)| !self.outside.contains(*name));
         let machines = machines.filter_map(|(name, machine)| Some((Some(Segment::Machine(name.clone()).into()), machine.doubts()?)));

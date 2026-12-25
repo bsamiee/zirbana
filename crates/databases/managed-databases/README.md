@@ -81,4 +81,4 @@ Fields you leave out keep what the provider has or chooses. Fields you state are
 - Azure restores a removed server for five days, with `Origin::Time` at the time of removal. Give the copy another name
 - DigitalOcean destroys the backups with the cluster
 - `Pool` takes the server, database and user it serves. Its change is its size. `pools::held` reads the pools of one server
-- `offers::Catalog::offer` reads versions, zones, storage, extensions and the price of one node for a size. `warnings` lists what the provider left out
+- `offers::Catalog::offer` reads versions, zones, storage, extensions and the price of one node for a size. `notes` lists what the provider left out, and `doubts` why it can refuse an order
