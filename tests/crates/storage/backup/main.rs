@@ -15,7 +15,7 @@ use jiff::Timestamp;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
+    Attribute, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -23,7 +23,7 @@ use proptest::property_test;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::Provider;
-use zirbana_backup::{Archive, Capture, Objects, Repository, RepositoryError, Store, Subject};
+use zirbana_backup::{Archive, Capture, Objects, Repository, RepositoryError, Store, Subject, Unread};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file, subject};
 use zirbana_faults::{Broken, Fault, Line, ran, sweep};
 
@@ -109,9 +109,17 @@ async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<i64>, Opti
         saved.insert(writer.key(&orders, id).into(), Timestamp::from_second(captured + lag)?.try_into()?);
     }
     let reader = repository(Arc::new(Cut { held, line: Arc::new(Line::intact()), saved, .. }));
-    let (latest, listed) = (reader.latest(&orders).await?, reader.list(Some(&orders), NonZero::<usize>::MIN).await?);
+    let (latest, listed) = (reader.latest(&orders).await?, reader.list(Some(&orders), NonZero::<usize>::MIN).await?.0);
     let second = |archive: &Archive| archive.captured.as_second();
     Ok((latest.as_ref().map(second), listed.first().map(second), latest.as_ref() == listed.first()))
+}
+
+async fn retained(repository: &Repository, subject: &Subject, keep: usize) -> Result<(Vec<Uuid>, Vec<Unread>), Failure> {
+    let (removed, unread) = match repository.retain(subject, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await {
+        Err(RepositoryError::Unremoved { removed, left, unread }) if left.is_empty() => (removed, unread),
+        outcome => (outcome?, Vec::new()),
+    };
+    Ok((removed.into_iter().map(|archive| archive.id).collect(), unread))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -148,13 +156,15 @@ fn retention_leaves_the_newest_captures_and_everything_it_cannot_read(
         for (captured, id) in &newest {
             repository.save(Capture { captured: Timestamp::from_second(*captured)?, ..capture(&orders, Uuid::from_u128(*id), source.path()) }).await?;
         }
-        let removed = repository.retain(&orders, NonZero::new(keep).ok_or("an archive to keep")?, one).await?.len();
-        let listed = repository.list(Some(&orders), one).await?.into_iter().map(|archive| archive.id.as_u128()).collect::<Vec<_>>();
-        Ok((listed, removed, store.list(None).try_collect::<Vec<_>>().await?.len()))
+        let (removed, named) = retained(&repository, &orders, keep).await?;
+        let (listed, unread) = repository.list(Some(&orders), one).await?;
+        let ids = |left: Vec<Unread>| left.into_iter().map(|archive| archive.id.as_u128()).collect::<Vec<_>>();
+        Ok((listed.into_iter().map(|archive| archive.id.as_u128()).collect::<Vec<_>>(), removed.len(), ids(named), ids(unread), store.list(None).try_collect::<Vec<_>>().await?.len()))
     })?;
     let kept = newest.iter().take(keep).map(|(_, id)| *id).collect::<Vec<_>>();
+    let unread = (100..).take(unreadable).collect::<Vec<_>>();
     let counts = (newest.len() - kept.len(), kept.len() + unreadable);
-    prop_assert_eq!(outcome, (kept, counts.0, counts.1));
+    prop_assert_eq!(outcome, (kept, counts.0, unread.clone(), unread, counts.1));
 }
 
 #[property_test]
@@ -170,6 +180,44 @@ fn the_latest_archive_is_no_older_than_the_one_saved_last_when_a_clock_ran_ahead
     prop_assert!(latest >= last.map(|(captured, _)| *captured), "{:?} is older than {:?}", latest, last);
 }
 
+#[rstest]
+#[case::of_another_content_type(Attribute::ContentType, "content-type")]
+#[case::without_a_capture_time(Attribute::Metadata("captured".into()), "captured")]
+#[case::with_a_damaged_description(Attribute::Metadata(FORMAT.metadata_name.into()), FORMAT.metadata_name)]
+#[tokio::test]
+async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_latest(#[case] damaged: Attribute, #[case] field: &'static str) -> Result<(), Failure> {
+    let (held, orders, source, ids) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
+    let [older, unread, newer] = ids;
+    let writer = repository(held.clone());
+    let at = |id: Uuid, second: i64| Timestamp::from_second(i64::try_from(id.as_u128())? * 10 + second).map_err(Failure::from);
+    let saved = ids.iter().map(|id| Ok((writer.key(&orders, *id).into(), at(*id, 5)?.try_into()?))).collect::<Result<_, Failure>>()?;
+    let reader = repository(Arc::new(Cut { held: held.clone(), line: Arc::new(Line::intact()), saved, .. }));
+    let save = async |id| Ok::<_, Failure>(writer.save(Capture { captured: at(id, 0)?, ..capture(&orders, id, source.path()) }).await?);
+    let latest = async || match reader.latest(&orders).await {
+        Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(named)),
+        found => Ok(Ok(found?.map(|archive| archive.id))),
+    };
+    let listed = async || reader.list(Some(&orders), NonZero::<usize>::MIN).await.map(|(archives, others)| (archives.into_iter().map(|archive| archive.id).collect::<Vec<_>>(), others));
+
+    save(older).await?;
+    save(unread).await?;
+    let key = Path::from(writer.key(&orders, unread));
+    let mut attributes = held.get(&key).await?.attributes;
+    attributes.insert(damaged, "half".into());
+    held.put_opts(&key, PutPayload::from_static(b"archive"), attributes.into()).await?;
+
+    let named = Unread { subject: orders.clone(), id: unread, version: None, bytes: 7, field };
+    assert_eq!(latest().await?, Err(named.clone()), "an older archive is no answer while a later one stands unread");
+    assert_eq!(listed().await?, (vec![older], vec![named.clone()]), "beside the archives");
+    assert_eq!(retained(&reader, &orders, 1).await?, (Vec::new(), vec![named.clone()]), "it takes the place of no other archive");
+
+    save(newer).await?;
+    assert_eq!(latest().await?, Ok(Some(newer)), "what was saved before the capture cannot be newer");
+    assert_eq!(retained(&reader, &orders, 1).await?, (vec![older], vec![named.clone()]), "named again");
+    assert_eq!(listed().await?, (vec![newer], vec![named]), "and never removed");
+    Ok(())
+}
+
 #[property_test]
 fn a_subject_sees_and_removes_its_own_archives_alone(
     #[strategy = "[a-z0-9 ./=%é-]{1,6}"] service: String,
@@ -183,9 +231,9 @@ fn a_subject_sees_and_removes_its_own_archives_alone(
         for subject in &subjects {
             repository.save(capture(subject, Uuid::nil(), source.path())).await?;
         }
-        let listed = repository.list(Some(&own), one).await?;
+        let (listed, _) = repository.list(Some(&own), one).await?;
         repository.remove(&listed, one).await?;
-        Ok((listed, repository.list(None, one).await?))
+        Ok((listed, repository.list(None, one).await?.0))
     })?;
     prop_assert_eq!(listed.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&own]);
     prop_assert_eq!(left.iter().map(|archive| &archive.subject).collect::<BTreeSet<_>>(), subjects[1..].iter().collect::<BTreeSet<_>>());
