@@ -95,10 +95,6 @@
             definition = {
               project.name = "zirbana";
               run.shards."cargo nextest run" = [ ];
-              build.output_dirs = [
-                ".cache/.build"
-                "target"
-              ];
               base = {
                 max_age_hours = 6;
                 stale_inputs = [ "Cargo.lock" ];
