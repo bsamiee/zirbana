@@ -374,7 +374,7 @@ fn check_override(environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App
     };
     let settings = settings.iter().filter_map(|(key, value)| {
         let reason = match found.settings.get(key) {
-            Some(Setting::Plain(default)) if discriminant(default) == discriminant(value) => return None,
+            Some(Setting::Plain(default)) if discriminant(default) == discriminant(value) => found.unreadable(value)?.to_owned(),
             Some(Setting::Plain(_)) => format!("`{key}` holds another type of value in `{app}`, whose generated reader expects that type"),
             Some(Setting::Secret {}) => format!("`{key}` is a secret, never written in code"),
             None => format!("`{app}` has no setting `{key}`"),
