@@ -35,7 +35,7 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
         done"#;
     const ROUNDING: f64 = 0.006;
     let (container, _) = Container::start().await?;
-    container.configure("MaxSessions 2", "")?;
+    container.configure("MaxSessions 3", "")?;
     let machine = Machine::from(container.connect().await?);
     machine.exec(shell(FREEZE, [""; 0]), &[], Privilege::Root).await?;
     let stated = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?);
