@@ -47,6 +47,8 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [05]   | `incus::Project`      | Unix socket or client certificate                                                          |
 
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
+- `azure::Credential::Environment` takes the first of a client secret, a workload identity, a managed identity and a developer's login. `AZURE_CLIENT_ID` alone names a user-assigned identity
+- Set `AZURE_TOKEN_CREDENTIALS` to `prod` on a virtual machine that has a managed identity, or to `dev` to use the login alone
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client` and `hostinger::Client` take an API token
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
@@ -81,6 +83,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - Implement `Kind<Account>` for a type to supply it from every account of a provider. It states the calls and fields that differ
 - `Kind::Native` is the provider's own object. `Natives<Native>` states how an account lists, reads, marks and deletes it
 - `Kind::check_removal` refuses a deletion that would take more than the resource. Implement `Supplier` directly for a part of another object
+- `aws::Account::regional` reads any rows from every region the account covers, each with its region
 - `aws::Account::writer` builds an EC2 client that repeats a write only when it was throttled or never connected. Send every change through it
 - `Subscription` accepts a name in place of an ID within its resource group
 - `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names

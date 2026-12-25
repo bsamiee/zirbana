@@ -1,5 +1,6 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::MIB;
@@ -34,7 +35,7 @@ impl Catalog for Project {
         let is_unplaced = memory_bytes.is_some() && tier.region.is_empty();
         let missing = "Cloud SQL lists no release compatibility, zones, storage types, price or extensions for a tier".to_owned();
         let unplaced = (!is_placed).then(|| format!("Cloud SQL does not state whether {region} offers {size}"));
-        let warnings = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(ToString::to_string)).collect();
+        let warnings = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
         let parameters = flags.into_iter().flat_map(|flags| flags.items).filter_map(parameter).collect::<BTreeMap<_, _>>();
         Ok((is_placed || is_unplaced).then(|| Offer {
             engine: terms.engine.clone(),

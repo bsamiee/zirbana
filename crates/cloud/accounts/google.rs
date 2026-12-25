@@ -6,11 +6,13 @@ use futures::{Stream, stream};
 use google_cloud_auth::credentials::{self, CacheableResource, Credentials, external_account, service_account};
 use google_cloud_gax::client_builder::ClientBuilder;
 use google_cloud_gax::client_builder::internal::ClientFactory;
-use google_cloud_gax::error::rpc::Code;
+use google_cloud_gax::error::rpc::{Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_gax::paginator::internal::PageableResponse;
-use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
+use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
+use google_cloud_gax::retry_result::RetryResult;
+use google_cloud_gax::retry_state::RetryState;
 use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
@@ -74,7 +76,7 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
-        let retries = Aip194Strict.continue_on_too_many_requests().with_time_limit(Duration::from_mins(1));
+        let retries = Unthrottled.with_time_limit(Duration::from_mins(2));
         let open = async || builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"));
         self.cached("", open).await
     }
@@ -98,6 +100,18 @@ impl Client {
                 let refused = Provider::Google.refuse(format!("{name} in {project}"), "following it needs the feature of its service");
                 core::future::ready(Err(refused)).await
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Unthrottled;
+
+impl RetryPolicy for Unthrottled {
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
+        match status(&error) {
+            Some(StatusCode::TOO_MANY_REQUESTS) => RetryResult::Continue(error),
+            _ => Aip194Strict.on_error(state, error),
         }
     }
 }
@@ -162,7 +176,9 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
 }
 
 fn status(failure: &Error) -> Option<StatusCode> {
-    failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok()).or_else(|| match failure.status()?.code {
+    let reasons = failure.status().into_iter().flat_map(|status| &status.details).filter_map(|detail| if let StatusDetails::ErrorInfo(info) = detail { Some(info.reason.as_str()) } else { None });
+    let throttled = reasons.filter(|reason| matches!(*reason, "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED")).map(|_| StatusCode::TOO_MANY_REQUESTS).next();
+    throttled.or_else(|| failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok())).or_else(|| match failure.status()?.code {
         Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
         Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),
         Code::PermissionDenied => Some(StatusCode::FORBIDDEN),

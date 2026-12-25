@@ -74,7 +74,7 @@ impl Kind<Team> for Network {
     }
 
     async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
+        team.post(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
     }
 }
 
@@ -136,7 +136,7 @@ impl Kind<Team> for Peering {
     }
 
     async fn create(team: &Team, Connection { network, remote, .. }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
+        team.post(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
     }
 
     async fn apply(_: &Team, _: &Observation<Self>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
@@ -200,7 +200,7 @@ impl Kind<Team> for NatGateway {
         let settings = settings(&name, size, [&placement], wanted.timeouts);
         let creation = json!({ "region": team.region()?, "type": "PUBLIC", "egresses": { "public_gateways": address.map(|ip| [json!({ "ip": ip })]) } });
         let body = [settings, creation].into_iter().filter_map(|part| if let Value::Object(fields) = part { Some(fields) } else { None });
-        team.post::<Self>(&["vpc_nat_gateways"], body.flatten().collect()).await
+        team.post(&["vpc_nat_gateways"], body.flatten().collect()).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use azure_core::http::Url;
@@ -104,7 +105,7 @@ impl Catalog for Subscription {
             memory_bytes,
             vcpus,
             prices,
-            warnings: restrictions.chain(incomplete.map(|error| error.to_string())).chain(unpriced).chain(undersized).collect(),
+            warnings: restrictions.chain(incomplete.map(|error| Report::new(error).to_string())).chain(unpriced).chain(undersized).collect(),
             ..
         }))
     }

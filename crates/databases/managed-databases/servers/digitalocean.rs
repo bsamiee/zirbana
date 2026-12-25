@@ -176,7 +176,7 @@ impl Kind<Team> for Server {
             "tags": [owner_tag(owner)],
             "backup_restore": at.map(|at| json!({ "database_name": source.name, "backup_created_at": at })),
         });
-        team.client.write::<Answer<Cluster>>(Method::POST, ["databases"], &stated(body)).await.map(|made| Submission::new(made.item.id, None))
+        team.post(&["databases"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

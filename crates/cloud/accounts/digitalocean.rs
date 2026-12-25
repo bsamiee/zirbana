@@ -76,7 +76,8 @@ impl Client {
             Some(action) => match action.status.as_deref() {
                 Some("in-progress") => Ok(Progress::Pending { after: None }),
                 Some("completed") => Ok(Progress::Finished),
-                status => Ok(Progress::Failed { reason: format!("action {id} is {}", status.unwrap_or("without a status")) }),
+                Some("errored") => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
+                status => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("the status of {id} is {status:?}"))),
             },
         }
     }
@@ -142,10 +143,14 @@ impl Team {
     #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
-    pub async fn post<T: Kind<Self, Native = Value>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
-        let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
-        let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
+    pub async fn post(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &stated(body)).await?;
+        let id = ["id", "ip", "name"].into_iter().find_map(|field| match item.get(field)? {
+            Value::String(id) => Some(id.clone()),
+            Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        });
+        Ok(Submission { id, operation: links.actions.into_iter().next().map(Operation::from) })
     }
 
     pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {

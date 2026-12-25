@@ -6,6 +6,7 @@ use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::errors::{ProviderError, present};
 use crate::http;
@@ -51,7 +52,10 @@ impl Client {
     where T: DeserializeOwned {
         let response = self.0.send(request).await?;
         match (response.status.is_success(), http::parse::<Envelope<T>>(&response.body)) {
-            (true, Ok(Envelope { success: true, result: Some(value), result_info, .. })) => Ok((value, result_info)),
+            (true, Ok(Envelope { success: true, result, result_info, .. })) => {
+                let value = result.map_or_else(|| serde_path_to_error::deserialize(Value::Null), Ok);
+                value.map(|value| (value, result_info)).map_err(|source| ProviderError::Undecoded { call: response.call, source })
+            }
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
                 let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");

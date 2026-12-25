@@ -15,6 +15,7 @@ use aws_smithy_types::error::ErrorMetadata;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use google_cloud_gax::error;
+use google_cloud_gax::error::rpc::Status;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Provider, ProviderError, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, azure, digitalocean, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -50,6 +51,11 @@ fn serve(answers: Vec<String>) -> Result<(Client, JoinHandle<io::Result<usize>>)
 }
 
 fn answer(status: &str, body: &str) -> String { format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()) }
+
+fn limited(body: &'static str) -> error::Error {
+    let status = Status::try_from(&Bytes::from_static(body.as_bytes())).unwrap_or_default();
+    error::Error::service_with_http_metadata(status, Some(403), None)
+}
 
 fn throttled() -> error::Error { error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, 7.into())]), Bytes::new()) }
 
@@ -145,6 +151,9 @@ async fn an_aws_write_without_a_connection_or_a_credential_took_no_effect() -> R
 
 #[rstest]
 #[case::throttled_to_the_end(error::Error::exhausted(throttled()), Some(429), true)]
+#[case::over_the_rate_of_an_older_service(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#), Some(429), true)]
+#[case::over_the_operations_it_may_run(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CONCURRENT_OPERATIONS_QUOTA_EXCEEDED"}]}}"#), Some(429), true)]
+#[case::without_the_permission(limited(r#"{"error":{"code":403,"message":"Required permission","errors":[{"domain":"global","reason":"forbidden"}]}}"#), Some(403), true)]
 #[case::unanswered(error::Error::timeout("no answer within a minute"), None, false)]
 #[case::failed_inside(error::Error::exhausted(error::Error::http(503, HeaderMap::new(), Bytes::new())), Some(503), false)]
 #[case::without_a_credential(error::Error::authentication(error::CredentialsError::from_msg(false, "invalid_grant")), Some(401), true)]
@@ -174,6 +183,67 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
         advance(between).await;
     }
     assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
+    Ok(())
+}
+
+#[rstest]
+#[case::machine(r#"{"droplet":{"id":7},"links":{"actions":[{"id":9,"rel":"create"}]}}"#, "7", Some(9))]
+#[case::address(r#"{"reserved_ip":{"ip":"203.0.113.7","region":{"slug":"fra1"}}}"#, "203.0.113.7", None)]
+#[case::zone(r#"{"domain":{"name":"example.com","ttl":1800}}"#, "example.com", None)]
+#[tokio::test(start_paused = true)]
+async fn an_accepted_order_keeps_its_identity_whatever_else_the_answer_holds(#[case] reply: &str, #[case] id: &str, #[case] action: Option<u64>) -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![answer("202 Accepted", reply)])?;
+    let ordered = digitalocean::Team::new(client.into(), None).post(&["orders"], json!({})).await?;
+    assert_eq!((ordered.id.as_deref(), ordered.operation), (Some(id), action.map(|action| Operation::new(Provider::Digitalocean, action.into()))));
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 1, "nothing is asked beside the order");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Office(Client);
+
+#[async_trait]
+impl Issuer for Office {
+    async fn issue(&self) -> Result<Grant, ProviderError> { Grant::new(Provider::Tailscale, "Bearer", &self.0.get::<String>(["token"], &[]).await?, None) }
+}
+
+#[rstest]
+#[case::gone("404 Not Found", None)]
+#[case::broken("501 Not Implemented", None)]
+#[case::refusing_the_login("401 Unauthorized", Some(401))]
+#[tokio::test(start_paused = true)]
+async fn a_token_endpoint_says_nothing_about_the_resource(#[case] reply: &str, #[case] status: Option<u16>) -> Result<(), Box<dyn Error>> {
+    let (office, issued) = serve(vec![answer(reply, "{}"), answer(reply, "{}")])?;
+    let (client, served) = serve(Vec::new())?;
+    let signed = client.issued(Arc::new(Office(office)));
+    let removed = signed.delete(["devices", "1"]).await.err().ok_or("the device counts as removed")?;
+    let found = signed.find::<Value>(["devices", "1"]).await.err().ok_or("the device counts as absent")?;
+    assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.rejected())), [(status, true); 2], "nothing was sent to the device");
+    assert_eq!((issued.join().map_err(|_| "the server stopped")??, served.join().map_err(|_| "the server stopped")??), (2, 0));
+    Ok(())
+}
+
+#[rstest]
+#[case::plain("/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/disks/data")]
+#[case::not_ascii("/subscriptions/prod/resourceGroups/größe/providers/Microsoft.Compute/disks/data")]
+fn an_azure_id_addresses_one_resource_however_often_it_is_read_back(#[case] id: &str) -> Result<(), Box<dyn Error>> {
+    let address = |named: &str| azure::identified_url("prod", named, "Microsoft.Compute", "disks", azure::DISK_API);
+    let read = address(id)?;
+    assert_eq!(address(read.path())?, read, "an ID that a read gave back names another resource");
+    Ok(())
+}
+
+#[rstest]
+#[case::done("completed", Some(Progress::Finished))]
+#[case::under_way("in-progress", Some(Progress::Pending { after: None }))]
+#[case::ended_with_an_error("errored", Some(Progress::Failed { reason: "action 9 ended with an error".to_owned() }))]
+#[case::in_a_state_nobody_named("paused", None)]
+#[tokio::test(start_paused = true)]
+async fn an_action_fails_only_when_the_provider_says_so(#[case] status: &str, #[case] want: Option<Progress>) -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![answer("200 OK", &json!({ "action": { "id": 9, "status": status } }).to_string())])?;
+    let followed = digitalocean::Client::from(client).status(&Operation::new(Provider::Digitalocean, 9.into())).await;
+    assert_eq!(followed.ok(), want);
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 1);
     Ok(())
 }
 

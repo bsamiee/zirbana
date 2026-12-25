@@ -1,9 +1,10 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, error_reporter)]
 
 use core::assert_matches;
 use core::error::Error;
 use core::future::{Ready, ready};
 use std::collections::BTreeSet;
+use std::error::Report;
 use std::sync::Arc;
 
 use google_cloud_billing_v1::client::CloudCatalog;
@@ -265,7 +266,7 @@ async fn a_regional_catalog_keeps_every_tier_and_reports_an_unreadable_rate_with
     assert_matches!(within(TURIN.1).as_slice(), [sku] if sku.description == M_CORE.description, "{regional:?}");
     let tiers = within(TURIN.1).into_iter().flat_map(|sku| &sku.pricing_info).filter_map(|info| info.pricing_expression.as_ref()).flat_map(|pricing| &pricing.tiered_rates);
     assert_eq!(tiers.filter_map(|tier| tier.unit_price.as_ref()).map(|rate| rate.nanos).collect::<Vec<_>>(), [40_000_000, 20_000_000], "{regional:?}");
-    let unreadable = within(BELGIUM.1).into_iter().filter_map(|sku| price(sku).err()).map(|error| error.to_string()).collect::<Vec<_>>();
+    let unreadable = within(BELGIUM.1).into_iter().filter_map(|sku| price(sku).err()).map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
     assert_matches!(unreadable.as_slice(), [graduated, unpriced] if graduated.contains(M_CORE.description) && unpriced.contains(UNPRICED), "{UNPRICED_M2_RAM:?}");
     Ok(())
 }

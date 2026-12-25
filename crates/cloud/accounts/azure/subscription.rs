@@ -114,7 +114,8 @@ impl Natives<Resource<Value>> for Subscription {
 
     async fn fetch(&self, endpoint: ResourceType, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
         let url = self.url(endpoint, id)?;
-        Ok(self.client.resource(&url).await?.map(|found| Resource { id: Some(url.path().to_owned()), ..found }))
+        let id = if id.contains('/') { id } else { url.path() };
+        Ok(self.client.resource(&url).await?.map(|found| Resource { id: Some(id.to_owned()), ..found }))
     }
 
     fn id(&self, endpoint: ResourceType, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(self.named_url(endpoint, &Owner::name("resource", owner))?.path().to_owned())) }
