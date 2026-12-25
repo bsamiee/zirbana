@@ -132,7 +132,10 @@ fn a_deleted_database_takes_its_connection_pool_with_it(#[case] owner: Option<Uu
             let shares = json!({ "shop_db": "app:shop/database:db", "blog_db": "app:blog/database:db" });
             let served = json!({ "ownership": { "category": "relational-database", "engine": "postgres", "declared": null, "shares": shares }, "secrets": {}, "ports": {}, "shares": {} });
             state.services = read(json!({ "instances": { "main": served } }).to_string().as_bytes())?;
-            state.records.insert("instance:main/runtime".parse()?, standing(at, work, &[("object", object)])?);
+            let databases = ["app:shop/database:db", "app:blog/database:db"].map(|database| (database, standing(at, Value::Null, &[])));
+            for (address, record) in databases.into_iter().chain([("instance:main/runtime", standing(at, work, &[("object", object)]))]) {
+                state.records.insert(address.parse()?, record?);
+            }
             Ok(())
         };
         let trial = runtime.block_on(Trial::of(json!({}), recorded))?;
