@@ -42,16 +42,16 @@ impl Machine {
         let named = line(&words);
         match self {
             Self::Local => {
-                let host = self.host().into_owned();
-                let failed = {
-                    let (machine, operation) = (self.clone(), format!("run `{named}`"));
-                    move |source: std::io::Error| machine.failed(&*operation, Some(source.into()))
+                let (machine, operation) = (self.clone(), format!("run `{named}`"));
+                let failed = move |source: std::io::Error| match source.downcast::<CommandError>() {
+                    Ok(source) => MachineError::Command { host: machine.host().into_owned(), source },
+                    Err(source) => machine.failed(&*operation, Some(source.into())),
                 };
                 if !self.is_own(privilege) && std::io::stdin().is_terminal() {
                     let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
                 }
                 let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
-                Process::spawn(Command::new(program).args(arguments), named, failed, move |source| MachineError::Command { host: host.clone(), source })
+                Ok(Process::spawn(Command::new(program).args(arguments)).map_err(&failed)?.map_err(failed))
             }
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(move |failure| match failure.into() {

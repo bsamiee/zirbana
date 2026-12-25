@@ -120,7 +120,7 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
 #[case::stalled_after_a_failure(
     r#"test "$(wc -l < "$1")" -gt 1 && exec sleep 60; echo rebuilding >&2; exit 17"#,
     2,
-    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Machine(MachineError::Command { source, .. })) if source.status == ExitStatus::Exited(17) && source.stderr == "rebuilding")
+    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Machine(MachineError::Command { source, .. })) if source.status == ExitStatus::Exited(17) && source.diagnostic == "rebuilding")
 )]
 #[tokio::test]
 async fn a_command_may_use_the_whole_deadline_and_is_reported_by_its_last_end(

@@ -37,10 +37,7 @@
 
           devEnvs = {
             pack = sdk // {
-              packages = [
-                pkgs.jq
-                pkgs.unzip
-              ];
+              packages = [ pkgs.jq ];
             };
             publish = sdk // {
               node.packageManager = null;

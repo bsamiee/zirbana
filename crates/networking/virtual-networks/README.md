@@ -73,8 +73,7 @@ Networks can change their name, supplier account or `Source` between `previous` 
 Callers that record each step run it through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md):
 - `keys` lists the resources of the `Topology`, and `dependencies` names what each one needs first
 - `observe` reads a set of keys with the resources they refer to, and `changes` returns what remains to do for one network
-- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering
-- `Step::create`, `change` and `remove` of `zirbana-provisioning` take a `Group`
+- `Group` is a `Supplier` over the keys one recorded request covers, such as both sides of a peering. `Step::create`, `change` and `remove` take it
 - `Goal::Stated` brings the keys to their declaration, `Goal::Usable` stops once they serve, and `Goal::Absent` removes them with what they enclose
 - `ProviderError::rejected` is false after a lost reply. The next read decides what is left to do
 
@@ -83,8 +82,7 @@ Callers that record each step run it through [`zirbana-provisioning`](../../infr
 - New firewalls hold every stated rule before they filter traffic
 - `Part::Firewall` opens rules, and `Part::Ingress` then closes those of the owner that are no longer stated
 - Traffic inside the network and from its peers is admitted. `Topology::ingress` returns the stated rules with the ranges a provider needs for it
-- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others that reach every machine
-- Wider rules of another owner satisfy a request
+- `Firewall::ingress` holds rules of the owner. `unmanaged` holds those of others for every machine, and a wider one satisfies a request
 - `undecoded` describes each rule the package cannot compare. It can open or close more than the listed rules
 - `ingress: None` leaves the firewall alone. After a declaration that had rules, it closes them and keeps the firewall in place
 - AWS writes to the default security group and attaches an internet gateway. Public subnets get a route to it and public addresses
