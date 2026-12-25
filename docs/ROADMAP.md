@@ -778,7 +778,7 @@ Missing:
 - Accounts by name, each with its kind of login. Another account cannot use the login of the computer
 - Resources that Zirbana has no model for, with plan, drift and removal
 - Orders into a targeted capacity reservation at AWS
-- Quotas that the boot disk and public address of a new machine take, those that a growing disk or an image takes, and those of provisioned IOPS and throughput
+- Quotas of a new machine's boot disk and public address, of a growing disk, of an image, and of provisioned IOPS and throughput
 
 Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
 

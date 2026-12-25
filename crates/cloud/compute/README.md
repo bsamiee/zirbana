@@ -143,8 +143,10 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 
 - Azure: images need a machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - Azure: machines on a `NetworkAttachment` get a public address unless `Launch::private` is true
-- AWS: without `Launch::public_ip`, the subnet decides about a public address. A removed image takes its snapshots along, except one that another image uses, which needs `ec2:DeleteSnapshot`
-- Google Cloud: in a project with OS Login, `create` adds the key to the profile of the signed-in account, where it stays. `Launch::user` has no effect, and `Compute::user` names the login
+- AWS: without `Launch::public_ip`, the subnet decides about a public address
+- AWS: a removed image takes its snapshots along, except one that another image uses. Grant `ec2:DeleteSnapshot` for it
+- Google Cloud: in a project with OS Login, `create` adds the key to the profile of the signed-in account, where it stays
+- Google Cloud: with OS Login, `Launch::user` has no effect, and `Compute::user` names the login
 - Google Cloud: regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
 - DigitalOcean: name a `Launch::user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns

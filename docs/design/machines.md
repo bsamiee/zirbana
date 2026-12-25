@@ -21,17 +21,18 @@ On AWS, Azure and Google Cloud, the boot disk, public address and traffic are bi
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
 - Orders wait while the catalog does not answer or no location offers the size
-- New servers, disks, snapshots and addresses count together against the quotas of their account. When they pass one, `plan` names it and `apply` orders nothing
-- New servers take the free slots of a matching reservation at AWS or Google Cloud before they count. At AWS, it has to be open to every matching server
+- New servers, disks, snapshots and addresses count together against the quotas of their account. `plan` names one they pass, and `apply` orders none
+- New servers take free slots of a matching reservation at AWS or Google Cloud before they count. At AWS, it must be open to every matching server
 - When an AWS server states no zone, a free slot in any zone of its region counts, and AWS can still place the server elsewhere
 - Boot disks and public addresses of new servers, growing disks, IOPS, throughput and images are not compared with a quota
 - A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
-- Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server. There, `apply` adds the key to the OS Login profile of the account it signs in with, and the engine logs in as the user of that profile in place of `connection.user`
-- That account needs the OS Login API and `roles/compute.osAdminLogin`. External accounts have to impersonate a service account, or the order is refused
-- When a project turns `enable-oslogin` on later, its running servers refuse the engine until you add the key with `gcloud compute os-login ssh-keys add`
-- Keys stay in that profile after a server is retired, as another server can use the same one. Remove them with `gcloud compute os-login ssh-keys remove`
+- Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server
+- There, `apply` adds the key to the OS Login profile of its account, and the engine logs in as the user of that profile, not as `connection.user`
+- That account needs the OS Login API and `roles/compute.osAdminLogin`. External accounts must impersonate a service account, or the order is refused
+- After a project turns `enable-oslogin` on, its servers refuse the engine until you add the key with `gcloud compute os-login ssh-keys add`
+- Keys stay in that profile after a retirement, as other servers can use them. Remove one with `gcloud compute os-login ssh-keys remove`
 
 ## [03]-[HOST_CHANGES]
 
@@ -73,9 +74,10 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 - `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
 - At AWS, an image that `destroy` deletes takes its snapshots along, except one that another image uses
 - On Azure, `machineImage` needs a server that you generalized, which never starts again, and was ordered with `security: 'standard'`
-- Azure chooses Trusted Launch for new servers where image and size allow it. State `launch.security` as `'standard'` or `'trusted-launch'` to decide it yourself
+- Azure chooses Trusted Launch for new servers where image and size allow it, unless `launch.security` states `'standard'` or `'trusted-launch'`
 - `'trusted-launch'` turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
-- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`. They are adopted and removed like others, and such a disk grows and moves too
+- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
+- Both are adopted and removed like others, and such a disk grows and moves too
 - Global addresses belong to a load balancer, so no server takes one
 - Reserved addresses replace the public address a server was launched with. AWS, Azure and Google Cloud give that one up, and connections to it end
 - AWS and DigitalOcean move an address in one step. Azure and Google Cloud release it first, and it answers nowhere for that moment
