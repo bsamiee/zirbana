@@ -8,6 +8,10 @@ use zirbana::resource::connection::{Connection, Encoding};
 use crate::location::Library;
 use crate::variables::{RESOURCES_HEADING, Typed, Variables, formatted};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RESOURCES: &str = "RESOURCES";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Field {
@@ -52,6 +56,11 @@ fn identifier(key: &str) -> String {
     }
 }
 
+fn constant(key: &str) -> String {
+    let name = AsShoutySnakeCase(key).to_string();
+    if name == RESOURCES { format!("{name}_") } else { name }
+}
+
 fn public(need: &Connection<'_>) -> Vec<Field> {
     let fields = need.fields.iter().map(|field| {
         let name = AsSnakeCase(field.property.to_string()).to_string();
@@ -73,7 +82,7 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
                 Typed::Connection { record, public: false } => record.clone(),
                 Typed::Connection { record, public: true } => format!("Public{record}"),
             };
-            (AsShoutySnakeCase(entry.key.as_ref()).to_string(), typed, entry)
+            (constant(entry.key.as_ref()), typed, entry)
         })
         .collect::<Vec<_>>();
     let shared = entries.iter().filter_map(|(_, typed, entry)| matches!(entry.typed, Typed::Connection { public: false, .. }).then_some(typed.as_str()));
@@ -91,7 +100,7 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         $(for (constant, typed, entry) in &entries =>
             pub const $constant: Resource<$typed> = Resource::new($(quoted(name)), $(quoted(entry.variable.as_ref())));$['\r']
         )
-        pub const RESOURCES: Resource<Resources> = Resource::new($(quoted(name)), "ZIRBANA");
+        pub const $RESOURCES: Resource<Resources> = Resource::new($(quoted(name)), "ZIRBANA");
         $['\n']
         $(for (connection, need) in variables.public_records() => $(record(&format!("Public{connection}"), "name", &public(need)))$['\n'])
         $(record("Resources", "_", &fields.collect::<Vec<_>>()))
