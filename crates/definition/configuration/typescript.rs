@@ -73,7 +73,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
         )
         export const resources = ($values)$(of("Resources")) => reader.read($app, values, $(quoted(ROOT)), {
             $(for (entry, _, form, variable, hidden) in &entries =>
-                $(entry.key.as_ref()): [$(quoted(variable.trim_start_matches(ROOT))), $form$(if *hidden { , true })],$['\r'])
+                $(entry.key.as_ref()): [$(quoted(variable.strip_prefix(ROOT).unwrap_or(variable))), $form$(if *hidden { , true })],$['\r'])
         });
         $(if *browser =>
             $['\n']
