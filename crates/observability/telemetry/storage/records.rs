@@ -1,6 +1,6 @@
 use core::iter;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use opentelemetry::trace::{SpanId, TraceId};
@@ -10,58 +10,29 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use serde::Serialize;
+use sqlx::types::Json;
+use sqlx_sqlite::SqliteConnection;
 
 use super::database::UnixNanos;
 use super::errors::ErrorRow;
 use super::latency::RequestRow;
 use crate::metrics::points;
-use crate::signals::{Batch, json, metric_points, record_time, timestamp};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const RECORDS: &str = "
-    INSERT OR IGNORE INTO telemetry_resource (attributes) SELECT value FROM json_each(?3);
-
-    WITH described AS MATERIALIZED (SELECT key, resource.id FROM json_each(?3) CROSS JOIN telemetry_resource AS resource ON attributes = value)
-    INSERT INTO telemetry_record (id, position, count, resource, first, last, trace, span, severity, kind, route, method, failed, metric)
-    SELECT ?1 << 28 | entry.key, value ->> 'position', value ->> 'count', described.id, value ->> 'first', value ->> 'last', unhex(value ->> 'trace'), unhex(value ->> 'span'),
-           value ->> 'severity', value ->> '$.request.kind', value ->> '$.request.route', value ->> '$.request.method', value ->> '$.request.failed', value ->> 'metric'
-    FROM jsonb_each(?2) AS entry CROSS JOIN described ON described.key = value ->> 'resource';
-
-    INSERT INTO telemetry_text (rowid, body) SELECT ?1 << 28 | key, value ->> 'text' FROM jsonb_each(?2) WHERE value ->> 'text' IS NOT NULL;
-";
-
-pub(super) const ERRORS: &str = "
-    INSERT INTO telemetry_exception (identity, first, deployment)
-    SELECT json_array(namespace, service, environment, json_remove(value -> '$[1].exception', '$.message')) AS identity, min(value ->> '$[1].at'), deployment
-    FROM json_each(?2) CROSS JOIN telemetry_record AS record ON record.id = ?1 << 28 | value ->> 0 CROSS JOIN telemetry_resource AS resource ON resource.id = record.resource
-    WHERE value ->> '$[1].exception.kind' IS NOT NULL GROUP BY identity
-    ON CONFLICT (identity) DO UPDATE SET first = excluded.first, deployment = excluded.deployment WHERE excluded.first < first;
-
-    INSERT INTO telemetry_error (record, event, at, message, exception)
-    SELECT record.id, value ->> '$[1].event', value ->> '$[1].at', value ->> '$[1].exception.message',
-           (SELECT id FROM telemetry_exception WHERE identity = json_array(namespace, service, environment, json_remove(value -> '$[1].exception', '$.message')))
-    FROM json_each(?2) CROSS JOIN telemetry_record AS record ON record.id = ?1 << 28 | value ->> 0 CROSS JOIN telemetry_resource AS resource ON resource.id = record.resource;
-";
+use crate::signals::{self, metric_points, record_time, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) trait Record {
-    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>>;
+    fn rows(&self, received: Timestamp) -> impl Iterator<Item = RecordRow<'_>>;
 
     fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool { held() }
 }
 
 impl Record for Metric {
-    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
-        let points = points(self).collect::<Vec<_>>();
-        let runs = points.chunk_by(|left, right| left.time_unix_nano == right.time_unix_nano).map(|run| {
-            let at = run.first().and_then(|point| timestamp(point.time_unix_nano)).unwrap_or(received).into();
-            let row = |position, count, trace| RecordRow { position, count, first: at, last: at, trace, metric: Some(&self.name), .. };
-            let traced = run.iter().enumerate().flat_map(|(position, point)| point.exemplars.iter().filter_map(|sample| trace_id(&sample.trace_id)).map(move |trace| (position, trace)));
-            iter::once(row(0, run.len(), None)).chain(traced.map(|(position, trace)| row(position, 1, Some(trace)))).collect()
-        });
-        runs.collect()
+    fn rows(&self, received: Timestamp) -> impl Iterator<Item = RecordRow<'_>> {
+        points(self).map(move |point| {
+            let at = timestamp(point.time_unix_nano).unwrap_or(received).into();
+            RecordRow { first: at, last: at, traces: point.exemplars.iter().filter_map(|sample| trace_id(&sample.trace_id)).collect(), metric: Some(&self.name), .. }
+        })
     }
 
     fn retain(&mut self, held: &mut impl FnMut() -> bool) -> bool {
@@ -75,68 +46,100 @@ impl Record for Metric {
 }
 
 impl Record for LogRecord {
-    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
+    fn rows(&self, received: Timestamp) -> impl Iterator<Item = RecordRow<'_>> {
         let at = record_time(self, received);
         let text = self.body.as_ref().and_then(|body| match body.value.as_ref()? {
             Value::StringValue(text) => Some(Cow::Borrowed(text.as_str())),
-            _ => Some(Cow::Owned(json(body).to_string())),
+            _ => Some(Cow::Owned(signals::json(body).to_string())),
         });
-        let errors = ErrorRow::from_log(self, at).into_iter().collect();
-        vec![vec![RecordRow { first: at.into(), last: at.into(), trace: trace_id(&self.trace_id), severity: Some(self.severity_number), text, errors, .. }]]
+        let errors = ErrorRow::from_log(self, text.as_deref(), at).into_iter().collect();
+        iter::once(RecordRow { first: at.into(), last: at.into(), traces: trace_id(&self.trace_id).into_iter().collect(), severity: Some(self.severity_number), text, errors, .. })
     }
 }
 
 impl Record for Span {
-    fn rows(&self, received: Timestamp) -> Vec<Vec<RecordRow<'_>>> {
+    fn rows(&self, received: Timestamp) -> impl Iterator<Item = RecordRow<'_>> {
         let (start, end) = (timestamp(self.start_time_unix_nano), timestamp(self.end_time_unix_nano));
         let (start, end) = (start.or(end).unwrap_or(received), end.or(start).unwrap_or(received));
-        let span = <[u8; 8]>::try_from(self.span_id.as_slice()).ok().map(SpanId::from_bytes).filter(|span| *span != SpanId::INVALID).map(|span| span.to_string());
-        let (request, errors) = (RequestRow::from_span(self), ErrorRow::from_span(self, end));
-        vec![vec![RecordRow { first: start.min(end).into(), last: start.max(end).into(), trace: trace_id(&self.trace_id), span, request, errors, .. }]]
+        iter::once(RecordRow {
+            first: start.min(end).into(),
+            last: start.max(end).into(),
+            traces: trace_id(&self.trace_id).into_iter().collect(),
+            span: <[u8; 8]>::try_from(&*self.span_id).ok().map(SpanId::from_bytes).filter(|span| *span != SpanId::INVALID).map(|span| span.to_string()),
+            request: RequestRow::from_span(self),
+            errors: ErrorRow::from_span(self, end),
+            ..
+        })
     }
-}
-
-pub(super) struct Rows<'batch> {
-    pub(super) resources: Vec<BTreeMap<String, serde_json::Value>>,
-    pub(super) records: Vec<RecordRow<'batch>>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct RecordRow<'batch> {
-    resource: usize = 0,
-    position: usize = 0,
-    count: usize = 1,
-    first: UnixNanos,
-    last: UnixNanos,
-    trace: Option<String> = None,
+    pub(super) first: UnixNanos,
+    pub(super) last: UnixNanos,
+    pub(super) traces: Vec<String> = Vec::new(),
     span: Option<String> = None,
-    severity: Option<i32> = None,
-    metric: Option<&'batch str> = None,
-    text: Option<Cow<'batch, str>> = None,
+    pub(super) severity: Option<i32> = None,
+    pub(super) metric: Option<&'batch str> = None,
+    pub(super) text: Option<Cow<'batch, str>> = None,
     request: Option<RequestRow<'batch>> = None,
-    #[serde(skip)]
     errors: Vec<ErrorRow> = Vec::new(),
 }
 
+pub(super) type Rows<'batch> = [(&'batch [KeyValue], Vec<RecordRow<'batch>>)];
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<'batch> Rows<'batch> {
-    pub(super) fn new(batch: &'batch Batch, received: Timestamp) -> Self {
-        let (resources, groups): (Vec<_>, Vec<_>) = batch.rows(received).into_iter().map(|(attributes, runs)| (labels(attributes), runs)).unzip();
-        let runs = groups.into_iter().enumerate().flat_map(|(resource, runs)| runs.into_iter().map(move |rows| (resource, rows)));
-        let records = runs.scan(0, |next, (resource, rows)| {
-            let start = *next;
-            *next += rows.first().map_or(0, |row| row.count);
-            Some(rows.into_iter().map(move |row| RecordRow { resource, position: start + row.position, ..row }))
-        });
-        Self { resources, records: records.flatten().collect() }
-    }
-
-    pub(super) fn errors(&self) -> Vec<(usize, &ErrorRow)> { self.records.iter().enumerate().flat_map(|(ordinal, row)| row.errors.iter().map(move |error| (ordinal, error))).collect() }
-
-    pub(super) fn period(&self) -> [Option<UnixNanos>; 2] { [self.records.iter().map(|row| row.first).min(), self.records.iter().map(|row| row.last).max()] }
+pub(super) fn placed<'rows, 'batch>(rows: &'rows Rows<'batch>) -> impl Iterator<Item = (usize, usize, &'rows RecordRow<'batch>)> {
+    let sourced = rows.iter().enumerate().flat_map(|(source, (_, held))| held.iter().map(move |row| (source, row)));
+    sourced.enumerate().map(|(position, (source, row))| (position, source, row))
 }
 
-pub(super) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> { attributes.iter().map(|held| (held.key.clone(), held.value.as_ref().map_or_default(json))).collect() }
+pub(super) async fn index(connection: &mut SqliteConnection, sequence: i64, rows: &Rows<'_>) -> sqlx::Result<()> {
+    let sources = rows.iter().map(|(attributes, held)| (labels(attributes), held.iter().filter_map(|row| row.severity).max())).collect::<Vec<_>>();
+    let (noted, plain) = placed(rows).partition::<Vec<_>, _>(|(.., row)| row.request.is_some() || !row.errors.is_empty());
+    let body = plain.iter().filter_map(|(.., row)| row.text.as_deref()).collect::<Vec<_>>().join("\n");
+    let keys = placed(rows).flat_map(|(.., row)| row.traces.iter().cloned().chain(row.metric.map(hex::encode))).collect::<BTreeSet<_>>();
+    let keys = keys.into_iter().collect::<Vec<_>>().join(" ");
+    let whole = sqlx::query(
+        "
+        INSERT OR IGNORE INTO telemetry_resource (attributes) SELECT value ->> 0 FROM json_each(?2);
 
-fn trace_id(bytes: &[u8]) -> Option<String> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID).map(|trace| trace.to_string()) }
+        INSERT INTO telemetry_source (batch, position, resource, severity)
+        SELECT ?1, key, resource.id, value ->> 1 FROM json_each(?2) CROSS JOIN telemetry_resource AS resource ON attributes = value ->> 0;
+        ",
+    );
+    whole.bind(sequence).bind(Json(sources)).execute(&mut *connection).await?;
+    sqlx::query("INSERT INTO telemetry_text (rowid, body, keys) VALUES ((? + 1 << 28) - 1, ?, ?)").bind(sequence).bind(body).bind(keys).execute(&mut *connection).await?;
+    if noted.is_empty() {
+        return Ok(());
+    }
+    let each = sqlx::query(
+        "
+        INSERT INTO telemetry_record (id, resource, first, last, trace, span, severity, kind, route, method, failed)
+        SELECT ?1 << 28 | value ->> 0, resource, value ->> '$[2].first', value ->> '$[2].last', unhex(value ->> '$[2].traces[0]'), unhex(value ->> '$[2].span'), value ->> '$[2].severity',
+               value ->> '$[2].request.kind', value ->> '$[2].request.route', value ->> '$[2].request.method', value ->> '$[2].request.failed'
+        FROM jsonb_each(?2) CROSS JOIN telemetry_source ON batch = ?1 AND position = value ->> 1;
+
+        INSERT INTO telemetry_text (rowid, body) SELECT ?1 << 28 | value ->> 0, value ->> '$[2].text' FROM jsonb_each(?2) WHERE value ->> '$[2].text' IS NOT NULL;
+
+        INSERT INTO telemetry_exception (identity, first, deployment)
+        SELECT json_array(namespace, service, environment, json_remove(error.value -> 'exception', '$.message')) AS identity, min(error.value ->> 'at'), deployment
+        FROM jsonb_each(?2) AS entry CROSS JOIN jsonb_each(entry.value, '$[2].errors') AS error
+            CROSS JOIN telemetry_record AS record ON record.id = ?1 << 28 | entry.value ->> 0 CROSS JOIN telemetry_resource AS resource ON resource.id = record.resource
+        WHERE error.value ->> '$.exception.kind' IS NOT NULL GROUP BY identity
+        ON CONFLICT (identity) DO UPDATE SET first = excluded.first, deployment = excluded.deployment WHERE excluded.first < first;
+
+        INSERT INTO telemetry_error (record, event, at, name, message, exception)
+        SELECT record.id, error.value ->> 'event', error.value ->> 'at', error.value ->> 'name', error.value ->> '$.exception.message',
+               (SELECT id FROM telemetry_exception WHERE identity = json_array(namespace, service, environment, json_remove(error.value -> 'exception', '$.message')))
+        FROM jsonb_each(?2) AS entry CROSS JOIN jsonb_each(entry.value, '$[2].errors') AS error
+            CROSS JOIN telemetry_record AS record ON record.id = ?1 << 28 | entry.value ->> 0 CROSS JOIN telemetry_resource AS resource ON resource.id = record.resource;
+        ",
+    );
+    each.bind(sequence).bind(Json(noted)).execute(connection).await.map(drop)
+}
+
+pub(super) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> { attributes.iter().map(|held| (held.key.clone(), held.value.as_ref().map_or_default(signals::json))).collect() }
+
+pub(super) fn trace_id(bytes: &[u8]) -> Option<String> { Some(TraceId::from_bytes(bytes.try_into().ok()?)).filter(|trace| *trace != TraceId::INVALID).map(|trace| trace.to_string()) }
