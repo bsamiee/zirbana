@@ -56,6 +56,6 @@ Store `request` before the call. On the machine, pass `IssuedKey::secret` to `ta
 - Hold any control plane as `Arc<dyn Peers>`
 - To add another, implement `Supplier<Peer>` and list, issue and revoke keys through `Peers`
 - `tailscale::Client` takes an access token or an OAuth client
-- OAuth grants are renewed before they expire. When Tailscale refuses one, the request is sent again under a new grant
 - OAuth clients need the scopes `devices:core`, `devices:routes` and `auth_keys` for these operations
-- `netbird::Client` takes the URL of the management API and a token
+- `netbird::Client` takes a token and the URL of the management API with its path (`https://api.netbird.io/api`)
+- Without that path the server answers 404, so `read` finds no peer and `remove` counts it as gone
