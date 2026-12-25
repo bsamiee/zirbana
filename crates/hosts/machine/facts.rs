@@ -2,7 +2,6 @@ use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use oci_spec::image::{Arch, Os};
@@ -12,6 +11,7 @@ use serde_with::SerializeDisplay;
 use uuid::Uuid;
 
 use crate::errors::MachineError;
+use crate::facts::storage::Filesystem;
 use crate::machine::Machine;
 
 #[cfg(any(target_os = "linux", feature = "ssh"))]
@@ -64,9 +64,12 @@ impl fmt::Display for Host {
             Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
         }?;
         match &self.activity.filesystems.0 {
-            Ok(held) => {
-                let used = |filesystem: &&FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.used_bytes.saturating_add(filesystem.available_bytes).max(1);
-                held.iter().filter(|filesystem| !filesystem.read_only).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+            Ok(filesystems) => {
+                let used = |held: &&Filesystem| {
+                    let used = held.capacity_bytes.saturating_sub(held.free_bytes);
+                    used.saturating_mul(100) / used.saturating_add(held.available_bytes).max(1)
+                };
+                filesystems.iter().filter(|held| !held.read_only).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
             }
             Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
@@ -120,7 +123,7 @@ pub struct Activity {
     pub cpu_seconds: Fact<BTreeMap<&'static str, f64>>,
     pub disks: Fact<BTreeMap<String, DiskActivity>>,
     pub interfaces: Fact<BTreeMap<String, InterfaceActivity>>,
-    pub filesystems: Fact<Vec<FilesystemUsage>>,
+    pub filesystems: Fact<Vec<Filesystem>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -139,18 +142,6 @@ pub struct InterfaceActivity {
     pub receive_errors: u64,
     pub sent_bytes: u64,
     pub send_errors: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilesystemUsage {
-    pub device: String,
-    pub kind: String,
-    pub mount: PathBuf,
-    pub read_only: bool,
-    pub capacity_bytes: u64,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
 }
 
 impl Host {
@@ -181,10 +172,8 @@ pub fn architecture(machine: &str) -> Arch {
         "x86_64" => Arch::Amd64,
         "i386" | "i486" | "i586" | "i686" => Arch::i386,
         "aarch64" => Arch::ARM64,
-        "aarch64_be" => Arch::ARM64be,
         "loongarch64" => Arch::LoongArch64,
         arm if arm.starts_with("armv") && arm.ends_with('l') => Arch::ARM,
-        arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
     }
 }

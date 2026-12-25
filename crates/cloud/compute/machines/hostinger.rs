@@ -162,7 +162,7 @@ impl Account {
     // --- [SUBSCRIPTIONS]
 
     pub async fn estimate_upgrade(&self, subscription: &str, price: &str) -> Result<UpgradeEstimate, ProviderError> {
-        self.client.write(Method::POST, ["billing", "v1", "subscriptions", subscription, "upgrade", "estimate"], &json!({ "item_price_id": price })).await
+        self.client.ask(["billing", "v1", "subscriptions", subscription, "upgrade", "estimate"], &json!({ "item_price_id": price })).await
     }
 
     pub async fn upgrade(&self, subscription: &str, price: &str, payment_method: Option<NonZero<u64>>) -> Result<(), ProviderError> {

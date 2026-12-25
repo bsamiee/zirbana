@@ -17,6 +17,8 @@ const DIGEST: &str = "sha256";
 
 const CAPTURED: &str = "captured";
 
+const CONTENT_TYPE: &str = "content-type";
+
 const ENCODED: char = '=';
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -53,6 +55,18 @@ pub struct Archive {
     pub sha256: String,
     pub hold: Option<Hold>,
     pub description: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("cannot read the archive for `{subject}` ({id}), as its {field} is missing or in another form")]
+#[serde(rename_all = "camelCase")]
+pub struct Unread {
+    pub subject: Subject,
+    pub id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub bytes: u64,
+    pub field: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,19 +108,14 @@ impl ArchiveFormat {
         [(self.metadata_name, description), (DIGEST, sha256.clone()), (CAPTURED, captured.to_string())]
     }
 
-    pub(crate) fn read(&self, subject: &Subject, id: Uuid, object: Object) -> Option<Archive> {
-        let stated = (object.content_type.as_deref() == Some(self.content_type)).then_some(&object.metadata)?;
-        let field = |name: &str| stated.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value);
-        Some(Archive {
-            subject: subject.clone(),
-            id,
-            captured: field(CAPTURED)?.parse().ok()?,
-            version: object.version,
-            bytes: object.bytes,
-            sha256: field(DIGEST)?.clone(),
-            hold: object.hold,
-            description: parse(field(self.metadata_name)?.as_bytes()).ok()?,
-        })
+    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Result<Archive, Unread> {
+        let unread = |field| Unread { subject: subject.clone(), id, version: version.clone(), bytes, field };
+        let stated = |name: &str| metadata.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value);
+        (content_type.as_deref() == Some(self.content_type)).ok_or_else(|| unread(CONTENT_TYPE))?;
+        let captured = stated(CAPTURED).and_then(|text| text.parse().ok()).ok_or_else(|| unread(CAPTURED))?;
+        let sha256 = stated(DIGEST).cloned().ok_or_else(|| unread(DIGEST))?;
+        let description = stated(self.metadata_name).and_then(|text| parse(text.as_bytes()).ok()).ok_or_else(|| unread(self.metadata_name))?;
+        Ok(Archive { subject: subject.clone(), id, captured, version, bytes, sha256, hold, description })
     }
 }
 
