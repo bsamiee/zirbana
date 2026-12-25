@@ -112,8 +112,8 @@ impl Docker {
         let table = self.output(container, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
         let malformed = |source| DockerError::malformed(format!("TCP socket table of container {container}"), source);
         let TcpNetEntries(sockets) = TcpNetEntries::from_buf_read(table.as_slice(), &SYSTEM).map_err(malformed)?;
-        let established = sockets.into_iter().filter(|socket| socket.state == TcpState::Established).map(|socket| socket.remote_address);
-        Ok(established.map(|peer| SocketAddr::new(peer.ip().to_canonical(), peer.port())).collect())
+        let connected = sockets.into_iter().filter(|socket| matches!(socket.state, TcpState::Established | TcpState::SynSent)).map(|socket| socket.remote_address);
+        Ok(connected.map(|peer| SocketAddr::new(peer.ip().to_canonical(), peer.port())).collect())
     }
 
     pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<BTreeMap<String, EndpointSettings>, DockerError> {

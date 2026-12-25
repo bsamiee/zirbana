@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::Path;
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,10 +21,10 @@ use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
+use self::data::Cleared;
 use self::discovery::{Discovery, Inputs};
 use self::observation::Runtime;
-use self::report::{Effect, Outcome, Settlement, Stage, Target};
-use self::resources::Stored;
+use self::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
 use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::apply::execute;
@@ -34,12 +33,12 @@ use crate::host::{Host, Run, processors};
 use crate::machines::connections::Connections;
 use crate::machines::daemons::{manager, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::services::record_unrecorded;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
 use crate::suppliers::Suppliers;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod data;
 mod discovery;
 mod observation;
 pub mod report;
@@ -170,23 +169,15 @@ impl Retirement {
             settled: Mutex::default(),
         };
         let graph = self.graph(inputs, &state, &machines)?;
-        let (Execution { completed, failed, withheld }, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
+        let (Execution { failed, withheld, .. }, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         claim.require_current().await?;
-        for address in completed.keys().filter(|address| self.actions.iter().any(|(target, _)| *target == Target::Resource((*address).clone()))) {
-            if let Some(stored) = removing.stored(&state, address) {
-                let forgetting = claim.update(|next| {
-                    stored.forget(next);
-                    Ok::<_, StateFailure>(())
-                });
-                forgetting.await?;
-            }
-        }
         outcomes.extend(removing.settled.into_inner());
         outcomes.extend(self.actions.iter().filter(|(target, _)| matches!(target, Target::Resource(_))).map(|(target, effect)| {
             let address = changed(target, effect);
-            match (withheld.get(&address), failed.get(&address)) {
-                (Some(needs), _) => unavailable(target.clone(), RemovalError::refused(format!("waits for {}", needs.iter().format(", ")))),
-                (_, Some(failure)) => unavailable(target.clone(), failure),
+            let needs = withheld.get(&address);
+            match (failed.get(&address).or_else(|| needs?.iter().find_map(|needed| failed.get(needed))), needs) {
+                (Some(failure), _) => unavailable(target.clone(), failure),
+                (None, Some(needs)) => unavailable(target.clone(), RemovalError::refused(format!("waits for {}", needs.iter().format(", ")))),
                 (None, None) if matches!(removing.found.get(target), Some(Effect::Object(None))) => Outcome { target: target.clone(), settlement: Settlement::Absent },
                 (None, None) => Outcome { target: target.clone(), settlement: Settlement::Removed },
             }
@@ -215,26 +206,28 @@ impl Retirement {
         let users = &clients | &all(|segments| matches!(segments, [Segment::Machine(_), Segment::Services]));
         let retiring = all(|segments| matches!(segments, [Segment::Machine(_)]));
         let hosts = all(|segments| matches!(segments, [Segment::Route(_)]));
-        let stored = addresses.iter().filter(|address| state.services.home(address).is_some()).cloned().collect::<BTreeSet<_>>();
+        let homes = addresses.iter().filter_map(|address| Some((address, inputs.server(state, address)?.address))).collect::<BTreeMap<_, _>>();
+        let servers = homes.values().cloned().collect::<BTreeSet<_>>();
         let changes = addresses.iter().map(|address| {
             let (dependencies, after) = match address.segments() {
                 [Segment::Machine(_), Segment::Release] | [Segment::Route(_)] => (entrances.clone(), BTreeSet::new()),
-                [Segment::Machine(_), Segment::Services] => (clients.clone(), BTreeSet::new()),
+                _ if homes.contains_key(address) => Default::default(),
+                [Segment::Machine(_), Segment::Services] => (clients.clone(), servers.clone()),
                 [Segment::Machine(_), Segment::Runtime] => (BTreeSet::new(), users.clone()),
-                [Segment::Instance(_), ..] => (&users | &stored, BTreeSet::new()),
-                [Segment::Machine(_)] | [Segment::Machine(_), Segment::Daemon(_)] => (users.clone(), BTreeSet::new()),
+                [Segment::Instance(_), ..] | [Segment::Machine(_)] => (&users | &servers, BTreeSet::new()),
+                [Segment::Machine(_), Segment::Daemon(_)] => (users.clone(), BTreeSet::new()),
                 [Segment::Machine(_), ..] => Default::default(),
                 [Segment::Zone(_), ..] => (hosts.clone(), BTreeSet::new()),
-                _ if state.services.home(address).is_some() => (users.clone(), BTreeSet::new()),
                 _ => (retiring.clone(), BTreeSet::new()),
             };
             let request = inputs.named.retire_machines.iter().find(|request| Address::from(&request.machine) == *address);
             let removal = change(state, address.clone(), Action::Remove, serde_json::to_value(request)?);
             let is_part = matches!(address.segments(), [Segment::Machine(_), _]);
             let (basis, within) = if is_part { (None, None) } else { (removal.basis, removal.within) };
-            Ok(Change { dependencies, after, recorded: !is_part, basis, within, ..removal })
+            Ok(Change { dependencies, after, part_of: homes.get(address).cloned(), recorded: !is_part, basis, within, ..removal })
         });
-        let changes = changes.collect::<Result<Vec<_>, DeploymentError>>()?;
+        let clearing = servers.iter().map(|server| Ok(Change { dependencies: clients.clone(), recorded: false, basis: None, ..change(state, server.clone(), Action::Run, Value::Null) }));
+        let changes = changes.chain(clearing).collect::<Result<Vec<_>, DeploymentError>>()?;
         let records = state.records.iter().filter(|(address, _)| addresses.contains(address)).collect::<Vec<_>>();
         Graph::new(changes, records).map_err(|invalid| RemovalError::refused(invalid.to_string()).into())
     }
@@ -248,6 +241,9 @@ impl Removing<'_> {
         if let [Segment::Machine(name), Segment::Release | Segment::Services | Segment::Runtime] = address.segments() {
             return Box::pin(self.discard(name, address)).await.map(|()| Outputs::default());
         }
+        if step.change.action == Action::Run {
+            return Box::pin(self.clear(step)).await.map(|()| Outputs::default());
+        }
         if let [Segment::Machine(name), Segment::Ingress] = address.segments() {
             let machine = self.inputs.named.machines.iter().find(|machine| machine.id.name() == name).ok_or(RemovalError::Drift)?;
             return crate::ingress::detach(self.suppliers.connections.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
@@ -255,7 +251,7 @@ impl Removing<'_> {
         let (target, effect) = self.plan.actions.iter().find(|(target, _)| *target == Target::Resource(address.clone())).ok_or(RemovalError::Drift)?;
         self.require(target, effect)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
-            let reason = self.inputs.unnamed(&state, self.machines, address, data, processors()).await?;
+            let reason = self.inputs.unnamed(&state, address, data, processors()).await?;
             reason.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
         match (address.segments(), effect) {
@@ -273,15 +269,26 @@ impl Removing<'_> {
                 Ok(Outputs::default())
             }
             (_, Effect::Machine(_)) if self.is_blocked && !matches!(self.found.get(target), Some(Effect::Machine(found)) if found.power.is_none()) => Err(in_use().into()),
-            _ if let Some(stored) = self.stored(&state, address) =>
-                Box::pin(stored.dispose(&state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, processors())).await.map(|()| Outputs::default()),
             _ => Box::pin(self.suppliers.perform(step, None)).await,
         }
     }
 
-    fn stored<'state>(&self, state: &'state Snapshot, owner: &Address) -> Option<Stored<'state>> {
-        let Selection::Obsolete { data } = &self.plan.selection else { return None };
-        Stored::find(state, owner, |address| self.inputs.declares(address), data)
+    async fn clear(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        let (state, address) = (self.suppliers.claim.state(), &step.change.address);
+        let named = self.plan.actions.iter().filter_map(|(target, effect)| if let Target::Resource(owner) = target { Some((owner, target, effect)) } else { None });
+        let held = named.filter_map(|(owner, target, effect)| Some((self.inputs.server(&state, owner).filter(|server| server.address == *address)?, owner, target, effect))).collect::<Vec<_>>();
+        held.iter().try_for_each(|(_, _, target, effect)| self.require(target, effect))?;
+        let Some((server, ..)) = held.first() else { return Ok(()) };
+        let owners = held.iter().map(|(_, owner, ..)| *owner).collect();
+        let Cleared { settled, unnamed } =
+            server.clear(&owners, &state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
+        settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
+        if !unnamed.is_empty() {
+            let whole = server.whole();
+            let reason = Reason::Stated(format!("it holds {}, which nobody named. Name `{whole}` to delete its volume with everything on it", unnamed.iter().format(", ")));
+            self.settled.lock().await.push(Outcome { target: Target::Resource(whole), settlement: Settlement::Kept(reason) });
+        }
+        Ok(())
     }
 
     fn runtime(&self, name: &Name) -> Result<&Runtime, RemovalError> {
@@ -305,12 +312,6 @@ impl Removing<'_> {
                 let is_service = matches!(effect, Effect::Container { stage: Stage::Service | Stage::ServiceFrontend, .. });
                 (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
                 self.suppliers.claim.require_current().await?;
-                if let Effect::Container { owner: Some(owner), stage: Stage::Service, .. } = effect {
-                    let state = self.suppliers.claim.state();
-                    let server = state.volumes.keys().find(|instance| state.services.address(instance) == *owner);
-                    let asking = server.map(|server| record_unrecorded(&runtime.docker, self.suppliers.connections.project, server, self.suppliers.claim, processors()));
-                    OptionFuture::from(asking).await.transpose()?;
-                }
                 let removing = match target {
                     Target::Network { .. } => runtime.docker.remove_owned_network(self.suppliers.connections.project, id).await,
                     _ => runtime.docker.remove_owned(self.suppliers.connections.project, id).await,
