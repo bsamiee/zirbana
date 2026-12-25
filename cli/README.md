@@ -217,7 +217,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 - `missing:` -> set the variable it names
 - `unresolved:` -> something could not be read or placed. `apply` runs what does not depend on it, and the plan cannot be saved
 - `is protected` -> declare `protect: false` and apply that first. [Protection](../docs/design/definition.md#022-protection)
-- `requires a volume transfer`, `is stored on` -> undo the edit that moves data to another server, as [no command does](../docs/design/backup-and-movement.md#06-moves)
+- `requires a volume transfer`, `is stored on` -> undo the edit, as [no command moves data](../docs/design/backup-and-movement.md#06-moves)
 - `the saved plan ... no longer applies` -> the named address, definition or engine changed after the review. Plan and review again
 
 ### [04.5]-[BAD_RELEASE]

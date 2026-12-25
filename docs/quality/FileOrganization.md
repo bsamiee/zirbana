@@ -5,7 +5,8 @@ Group packages by field, modules by subject and declarations by their role in th
 ## [01]-[PACKAGES]
 
 - Put Rust libraries in `crates/<category>/<package>`, the engine executable in `cli/` and language packages under `sdks/<language>/`
-- Use categories to group related packages. Keep the manifest, README and target roots of a package at its root
+- Open a category for more than one product, present or on the roadmap. The package is the product, never the category
+- Keep the manifest, README and target roots of a package at its root
 - Set the path of every library, binary and test target in the `Cargo.toml` that owns it
 - Use `lib.rs` for module declarations and public paths, and `main.rs` for the entry point and its composition
 - Repeat library and SDK paths under `tests/crates/` and `tests/sdks/`. Keep fixtures with the suites that use them
@@ -14,6 +15,7 @@ Group packages by field, modules by subject and declarations by their role in th
 
 - Put a model, its invariants and its operations in one module. A private step stays with its caller unless it owns a separate operation
 - Use `name.rs` for a module and `name/child.rs` for its child. Lift a sole child that shares its parent's subject
+- Give a parent the type or operation its children serve. One with `mod` lines alone goes, and its children move up a level
 - Keep sparse packages flat. Add a directory when sibling modules share a distinct subject or public path
 - Put an implementation beside its contract or in a child module, as `zones/` has the DNS providers of the trait in `zones.rs`
 - When a parameter can express the choice, keep the variants of an operation in its module

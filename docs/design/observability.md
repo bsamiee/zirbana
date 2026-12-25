@@ -52,7 +52,7 @@ zirbana telemetry query errors --namespace shop --since 2026-12-01T00:00:00Z
 zirbana telemetry query services --deployment <release> --baseline <earlier-release>
 ```
 
-Queries cover the last hour and return at most 100 records, unless `--since` and `--limit` say otherwise. The last example compares request times and error rates of two releases, from spans that apps sent to `telemetry serve`. `zirbana state history production` lists release IDs.
+Queries cover the last hour and return at most 100 records, unless `--since` and `--limit` say otherwise. The last example compares request times and error rates of both releases, from spans that apps sent to `telemetry serve`. `zirbana state history production` lists release IDs.
 
 Metrics, logs and traces stay for 7 days after their receipt, and probe checks for 90 days. `telemetry retention logs --age 30d` and `telemetry retention --checks 180d` change that. Later writes delete what is older.
 

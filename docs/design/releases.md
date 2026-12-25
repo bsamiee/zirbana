@@ -90,7 +90,7 @@ Rollbacks name the cause and change nothing in these cases:
 - Database, bucket or queue of that release was renamed or removed
 - Neither the machine nor the `registry` has the image
 
-In the first two cases, check out the earlier source and `apply` it as a new release. That runs its tasks again and returns the schema, where dropping what was added needs `structure.allow`. To return the data itself, see [backups](backup-and-movement.md).
+After a task or a schema change, check out the earlier source and `apply` it as a new release. That runs its tasks again and returns the schema, where dropping what was added needs `structure.allow`. To return the data itself, see [backups](backup-and-movement.md).
 
 State keeps every release, so the images decide how far you can go back. Each machine keeps the containers and images of the running release and of the one it replaced. That is one step, and a new machine has none. With a [`registry`](builds.md#04-delivery), you can return to each release that still has its image there.
 
@@ -163,6 +163,6 @@ To close an environment for good, take out its apps, delete their data and retir
 
 ## [08]-[NOT_BUILT]
 
-- Traffic by weight, or between two full sets. Inconclusive measurements keep the present share, as going on and going back both need evidence
+- Traffic by weight, or between full sets. Inconclusive measurements keep the present share, as going on and going back both need evidence
 - GitLab and Forgejo. Both take the definition from the production branch, as it runs with the credentials of the runner
 - Rules for cost, region and retention. They judge objects that stay beside those that change, and a missing price never counts as free

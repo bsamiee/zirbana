@@ -124,9 +124,9 @@ In each case the new version of the app does not start. Correct the rows or the 
 
 ### [04.1]-[MEMORY]
 
-On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes a quarter of that, `effective_cache_size` three quarters and `maintenance_work_mem` a sixteenth. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it. When less than 512 MiB is free, placement refuses a new server, and one that already runs keeps running.
+On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it. When less than 512 MiB is free, placement refuses a new server, and one that already runs keeps running.
 
-Shares change when a workload or server joins or leaves the machine. They are rounded down to a multiple of an eighth of the next lower power of two, so most small changes restart nothing. Settings you state take precedence. Local servers keep PostgreSQL's own defaults.
+Shares change when a workload or server joins or leaves the machine. They are rounded down in steps of 6 to 12%, so most small changes restart nothing. Settings you state take precedence. Local servers keep PostgreSQL's own defaults.
 
 ### [04.2]-[SETTINGS]
 
@@ -199,7 +199,7 @@ In Python, pass the result to `execute` of a Psycopg `RawCursor` or `AsyncRawCur
 
 No command or deployment runs these operations of the libraries:
 - `Server::repack` rewrites a bloated table while it serves, and `Server::vacuum_priorities` lists what autovacuum visits next
-- `Server::recover` and `Server::switch` restore an archive beside a database and [exchange them](../../crates/databases/postgres/README.md#02-recovery)
+- `Server::recover` restores an archive beside a database, `Server::switch` [exchanges them](../../crates/databases/postgres/README.md#02-recovery)
 - [Managed databases](../../crates/databases/managed-databases/README.md) orders, resizes, restores and removes RDS, Cloud SQL and Azure servers
 
 ## [09]-[NOT_BUILT]

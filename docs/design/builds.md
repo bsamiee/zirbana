@@ -115,5 +115,5 @@ Builds are not retried. Run the same command again, also after a runner died and
 ## [06]-[NOT_BUILT]
 
 - Separate builders are selected per platform and shown in the plan. They stay out of the digest, so changing one builds no app again
-- Private package credentials enter a definition as names, and the runner supplies the values. `Application.secrets` of zirbana-build keeps them out of image and capture
+- Definitions name the credentials of private packages, and the runner supplies them. `Application.secrets` keeps them out of image and capture
 - Hosted compute pulls from the declared `registry`. Selecting a compute supplier selects no registry, as teams choose both independently

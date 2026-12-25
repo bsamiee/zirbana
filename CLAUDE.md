@@ -4,8 +4,8 @@ Teams define their backend once in code. One Rust engine resolves that definitio
 
 ## [01]-[PRODUCT]
 
-- Read the [brief](docs/BRIEF.md) for purpose and scope, the [interface](docs/SHAPE.md) for what a team writes and the [design](docs/design/) of your subject
-- Find the package that owns a decision in [architecture](docs/ARCHITECTURE.md), and missing work in the [roadmap](docs/ROADMAP.md)
+- Purpose and scope: [brief](docs/BRIEF.md). What a team writes: [interface](docs/SHAPE.md). Behavior: [design](docs/design/) of your subject
+- Package that owns a decision: [architecture](docs/ARCHITECTURE.md). Missing work: [roadmap](docs/ROADMAP.md)
 - State how a user reaches a capability: definition, command or library. Definitions accept choices that no deployment can order
 - Keep individual accounts, machines and projects out of defaults, and an app's request the same when its supplier changes
 - Name in the plan what a selected service requires, and any unsupported operation before a purchase or data change

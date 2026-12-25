@@ -49,7 +49,7 @@ Certificate authorities check the hostname over port 80. Orders therefore start 
 
 DNS and certificate of a hostname have 15 minutes together. Zirbana repeats a failed order at growing distances to stay within the limits of the authority. If the time ends, the error holds the authority's reason, and the app returns to its [previous version](processes.md#03-handover). Hostnames that already had records from the engine get them back. Records of a new hostname stay. Correct the cause and run `apply` again.
 
-Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Between two applies nobody watches the renewal, so point a [probe](observability.md) at the hostname. Wildcard certificates and certificate files of your own are not supported.
+Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Until the next one, nobody watches the renewal, so point a [probe](observability.md) at the hostname. Wildcard certificates and certificate files of your own are not supported.
 
 ## [03]-[DNS_RECORDS]
 
@@ -68,8 +68,8 @@ State the TTL in seconds as `ttl` of `ingress`. Without one, `apply` fails late,
 
 State `addresses` of `ingress` unless the engine reaches the machine over SSH at its public IP address. Otherwise the record gets the address that SSH uses, also a private one. Hostnames in `ssh({ host })` are refused without `addresses`.
 
-- Records at other names are never touched, nor are other types at the same name. Delete an old `AAAA`, or IPv6 visitors and the certificate authority go elsewhere
-- Records of the same name and type that somebody else wrote stop `apply`, even with the right address. So does a `CNAME` at the name. Delete them first
+- Records at other names, or of another type, are never touched. Delete an old `AAAA`, or IPv6 visitors go elsewhere
+- Records of that name and type from somebody else stop `apply`, even with the right address, as does a `CNAME`. Delete them first
 - If somebody changed a record of the engine, `apply` refuses it too. Restore the value, or delete the record and `apply` writes it again
 
 Cloudflare records hold their owner in the comment, as `owning-request=<id>`. Elsewhere the engine compares a record with what it published last.
@@ -105,8 +105,8 @@ When `ingress` names another machine, one `apply` moves all routes. Its new prox
 
 Keep the old machine in the definition for that `apply`. Without it the engine cannot copy the certificates, and new ones can be ordered only after DNS has moved.
 
-Removal takes two steps:
-1. Remove the route and run `apply`. This ends the answers of the proxy for that hostname. After the last route of the environment, it goes with its certificates
+To remove a route:
+1. Remove the route and run `apply`, which takes the hostname from the proxy. With the last route go the proxy and its certificates
 2. Run `zirbana destroy production --apply`. It deletes the DNS record, the cache rule and an unused tunnel, and waits until all name servers agree
 
 Until then the record still leads to the machine. `destroy` refuses a record while the proxy serves its hostname, and also while the ingress machine cannot be reached. Adopted zones stay unless you name it with `--delete`, and go only when empty, once their parent no longer delegates to them.
@@ -114,7 +114,7 @@ Until then the record still leads to the machine. `destroy` refuses a record whi
 ## [07]-[NOT_BUILT]
 
 - Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
-- Zones that change their supplier serve the same records at both until the TTL of the old delegation has passed, as resolvers still ask the old servers
+- Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
 - Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route
 - Forwarded headers are accepted from the tunnel or a declared edge alone, as any other client could invent its address
 - Model gateways try another model only until the caller sees a part of the answer or a tool call, as it can have acted on that
