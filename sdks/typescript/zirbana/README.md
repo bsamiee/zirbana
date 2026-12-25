@@ -7,8 +7,9 @@ npm install zirbana
 ```
 
 - Node 26 or later, on Linux (x64, arm64) or a Mac with Apple silicon
-- Docker for everything that runs on your computer. [Without one](../../../docs/design/development.md#06-docker), Zirbana installs it
-- [Engine](#05-engine), a native program which npm installs with this package and which provides the `zirbana` command
+- Docker on your computer. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
+- TypeScript 7.1 or later in apps with a `tsconfig.json` or `jsconfig.json`
+- `@types/node` to compile code that handles jobs, uses fixtures or runs commands
 
 No version is on npm before the first release. Until then, [link the package from a checkout](#051-checkout).
 
@@ -27,7 +28,7 @@ const shop = app('shop', node('./shop'), {
 export default backend('studio', shop, environment('production', machine('web', ssh({ host: '203.0.113.7' }))));
 ```
 
-In `shop/server.ts`, the app reads its connection from a file that Zirbana generates:
+`zirbana up` writes `zirbana/resources.ts` into the app, and so does `zirbana generate`. `shop/server.ts` reads its connection from this file:
 
 ```ts
 import { createServer } from 'node:http';
@@ -48,19 +49,13 @@ npx zirbana up
 curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. [Deployment](../../../README.md#03-deploy) to the machine takes its SSH key and `npx zirbana apply production`.
+It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#03-deploy), run `npx zirbana plan production`, which shows what changes, and then `npx zirbana apply production`.
 
-Suppliers have a module each, such as `import { aws } from 'zirbana/aws'`. [Shape](../../../docs/SHAPE.md) explains the whole definition.
+Databases start empty under a new name, unless you state the old one in [`aliases`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#021-aliases). Your computer records what is deployed in `~/.zirbana`, and no other computer can continue without that record. Name a [store](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#05-stores) in `state` before a second person deploys.
 
-## [02]-[APP_ACCESS]
+Apps need `zirbana` among their own dependencies only to send or handle jobs. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices) that no deployment carries out.
 
-`zirbana generate` writes `zirbana/resources.ts` into each app, and `up` does so before it starts them. The file imports nothing from this package, so an app needs `zirbana` among its own dependencies only to send or handle jobs.
-
-- Readers such as `getDb()` name every variable that is missing. `npx zirbana exec app:shop -- <command>` runs a program with all of them
-- Apps with a `tsconfig.json` or `jsconfig.json` need TypeScript 7.1 or later, in the app or its workspace, to generate the file
-- With `postgres({ queries: './queries' })`, `queries.db.search(sql, term)` runs `search.sql` on a Postgres.js 4 client or transaction
-
-### [02.1]-[JOBS]
+## [02]-[JOBS]
 
 Pass the open transaction to `send`. Its rows and the job commit together, or neither does.
 
@@ -77,14 +72,9 @@ export const placeOrder = (id: string) => sql.begin(async transaction => {
 });
 ```
 
-| [INDEX] | [CLIENT]                 | [TRANSACTION]                                                                                            |
-| :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
-|  [01]   | Postgres.js, PGlite      | Argument of the `begin` or `transaction` callback                                                        |
-|  [02]   | `pg` (node-postgres)     | Client that ran `BEGIN`                                                                                  |
-|  [03]   | Drizzle on node-postgres | Client given to `drizzle({ client })`, taken from the pool for the transaction                           |
-|  [04]   | Kysely                   | `{ query: (text, parameters) => transaction.executeQuery<object>(CompiledQuery.raw(text, parameters)) }` |
+`send` takes the transaction of Postgres.js or PGlite, or the `pg` client that ran `BEGIN`, also when Drizzle uses it. Other clients fit with a `query` function that returns `rows`. If you pass a pool, the job stays when your transaction rolls back.
 
-`work` runs a handler for each job of a queue the app receives, up to `slots` at once. Here `deliver` is a function of the app.
+`work` runs a handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
 ```ts
 import { work } from 'zirbana/jobs';
@@ -96,22 +86,22 @@ await work(getReceipts(), async (job, signal) => {
 }, { slots: 10, timeout: '2m' });
 ```
 
-Jobs run at least once. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers lost commits, retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
+Jobs run at least once, and attempts of one job can overlap. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key.
 
-- Handlers that return nothing complete their job. A throw repeats it after a wait, with the error as its reason
-- Return `{ retry: { delay: '10m' } }` to choose the wait, or `{ failed: { reason } }` to keep the job as a dead letter without another attempt
-- `signal` aborts when the `timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
-- After SIGTERM or SIGINT, running handlers have 8 seconds to finish, which `grace` changes. A second one ends the process
-- Pass an `AbortSignal` as `signal` to start this shutdown yourself. `work` then leaves SIGTERM and SIGINT to you
-- `work` resolves after that shutdown. It rejects when the database refuses it or its engine ends, so let the process exit and start again
-- `job.step(name, effect)` returns what JSON keeps of the result, so a `Date` comes back as text
-- Attempts cannot complete after a step whose effect threw. If you catch its error, return `failed` or `retry`
-- Whole numbers beyond the safe `number` range arrive as `bigint`. `send` throws on a `number` that JSON cannot hold exactly
-- With `@opentelemetry/api` installed, a handler runs in the trace of its sender
+- Throw to repeat a job after a wait, and return `{ failed: { reason } }` to give up
+- After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `retry` to survive longer outages
+- Queues delete their dead letters after 7 days, unless `retention` states otherwise
+- State a `timeout`. Without one, a handler that hangs keeps its job and slot forever
+- When you catch the error of a failed `job.step`, return `failed` or `retry`, as the attempt can no longer complete
+- Pass `signal` on. Handlers that ignore it run on beside the next attempt
+- After SIGTERM, handlers have 8 seconds to finish, or the time in `grace`. Jobs that did not finish run again
+- `work` rejects when its database refuses it or its engine ends. Let the process exit, and its container starts again
+
+[Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 
 ## [03]-[TEST]
 
-`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope. It works in every test runner.
+`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope.
 
 ```ts
 import assert from 'node:assert/strict';
@@ -128,18 +118,15 @@ await test('finds a similar word', async () => {
 });
 ```
 
-For the tables, extensions and settings of an app, pass `fixtures.db` from its `zirbana/resources.ts` in place of `postgres(...)`.
+For the tables, extensions and settings of an app, pass `fixtures.db` from its `zirbana/resources.ts` in place of `postgres(...)`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
-[Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
-
-- Fixtures hold no rows and no queue, so `send` fails in them. Run such a test under `npx zirbana exec app:shop -- <command>`
+- Fixtures hold no rows and no queue. Test jobs and other services under `npx zirbana exec app:shop -- <command>`
 - `{ instance: 'own' }` starts a server for one fixture, to count connections or change logins
-- `FixtureError` holds the reason of the engine when it refuses a fixture, with its `code` and `data`
-- Tests that start outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`. Share that `Engine`, as each one keeps a process
+- Tests that start outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`
 
-## [04]-[OPERATE]
+## [04]-[COMMANDS]
 
-`Engine` runs any [command](../../../cli/README.md) from a program.
+`Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
 
 ```ts
 import { Engine } from 'zirbana/engine';
@@ -150,33 +137,24 @@ if (plan.status !== 0) throw new Error(plan.stderr);
 console.log(JSON.parse(plan.stdout));
 ```
 
-- `run` returns both output streams and the [exit status](../../../cli/README.md#03-results), also of a command that failed
-- Past `timeout` milliseconds, `run` asks the engine to stop, waits until it has and returns with `timedOut` set
-- When its `signal` aborts, `run` stops the engine in the same way and rejects
-- Repeat an `apply` that was stopped. It [continues with what is missing](../../../cli/README.md#041-apply_stopped)
-- `start` returns the child process, for `logs --follow` and commands that need a terminal (`stdio: 'inherit'`)
-- `environment` adds variables to those of the program. A variable set to `undefined` is withheld
+- `run` does not throw when a command fails, so look at its [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results)
+- `start` returns the child process, for `logs --follow` and commands that need a terminal
 
-Install `@types/node` to compile code that uses `zirbana/engine`, `zirbana/jobs` or `zirbana/testing`.
+When you stop an `apply`, a part of its changes is made. [Repeat it](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped) for the rest.
 
 ## [05]-[ENGINE]
 
-The `zirbana` command, `work`, `fixture` and `Engine` all start the engine. They take the first of these:
-1. `executable` of the `Engine`, as a path or a name on `PATH`
-2. `zirbana` on `PATH`, in a checkout of the repository alone
-3. Package `@zirbana/cli-<platform>-<arch>`, an optional dependency of this one
+Commands, workers and fixtures run in the engine, a native program. npm installs it as an optional dependency, so do not omit those. `executable` of an `Engine` names another one.
 
-Without the package of its platform, a command fails and names it. This happens after an installation with `--omit=optional` and on platforms without an engine.
-
-Package and engine have one version. The engine refuses a definition of another version, and a worker when the protocol between the two differs. A worker runs the engine from the `node_modules` of its own image, so update `zirbana` in the project and in each app that handles jobs together.
+Update `zirbana` in the project and in each app that handles jobs together. The engine refuses a definition of another version, and a worker whose protocol differs.
 
 ### [05.1]-[CHECKOUT]
 
-[Build the engine](../../../README.md#02-run) in the checkout, put it on `PATH` and link the package. The command is then `zirbana` in place of `npx zirbana`.
+[Build the engine](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run) in the checkout, put it on `PATH` and link the package. The command is then `zirbana` in place of `npx zirbana`.
 
 ```sh
 export PATH="/path/to/zirbana/target/debug:$PATH"
 pnpm add 'zirbana@link:/path/to/zirbana/sdks/typescript/zirbana'
 ```
 
-Images hold neither a link to a folder outside the project nor the engine on your `PATH`. Run a worker on your computer instead, with `zirbana exec app:mail -- node work.ts`.
+Images hold neither the linked package nor the engine on your `PATH`. Run a worker on your computer instead, with `zirbana exec app:mail -- node work.ts`.

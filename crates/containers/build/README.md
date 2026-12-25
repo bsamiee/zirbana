@@ -1,8 +1,20 @@
 # [APPLICATION_IMAGES]
 
-`zirbana-build` builds container images of Node, Python, Rust and .NET applications and of static files, without a Dockerfile. It takes the files of a working tree, derives the build steps from lockfile and manifests, runs them on BuildKit and names the result by its inputs, so that nobody builds the same thing twice.
+`zirbana-build` builds container images of Node, Python, Rust and .NET applications and of static files, without a Dockerfile. It derives the build steps from lockfile and manifests, runs them on BuildKit and names the result by its inputs, so that nobody builds the same thing twice.
 
-This example builds a Node application for the platform of the local Docker Engine and publishes it:
+## [01]-[BUILD_AND_PUBLISH]
+
+```toml
+[dependencies]
+nonempty-collections = "1.5"
+oci-spec = "0.10"
+zirbana-build = "0.0.0"
+zirbana-docker = "0.0.0"
+zirbana-filesystem = { version = "0.0.0", features = ["cache"] }
+zirbana-registry = "0.0.0"
+```
+
+This function builds a Node application for the platform of the local Docker Engine and publishes it. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ```rust
 #![feature(default_field_values)]
@@ -33,62 +45,51 @@ async fn publish(home: &Path, checkout: &Path, repository: &Reference) -> Result
 }
 ```
 
-It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. [Builds](../../../docs/design/builds.md#01-sources) lists the lockfiles, default build commands and image contents of each ecosystem, which are the same here. `Application.images` replaces the pinned base images where a project needs another version.
+It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. An image that exists is returned without a build.
 
-## [01]-[CAPTURE]
+`WorkingTree::read` takes the files as they are, uncommitted and untracked ones included. An untracked `.env` ends in the capture unless an ignore rule names it. Later edits do not reach the build. Keep the checkout until the capture is built or published, as committed files are read from it.
 
-`WorkingTree::read` takes the files as they are at that moment, uncommitted and untracked ones included, and leaves files and index alone. It reads Git, Jujutsu through the `jj` program, and folders outside version control. Later edits do not reach the build. Committed content is read from the object store of the checkout, so keep the checkout until the capture is built or published.
-
-.NET and Rust projects are read by MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Evaluator::retain` lets go of the answers that none of the named applications asks for. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
+[Builds](../../../docs/design/builds.md#01-sources) lists the lockfiles, default build commands and image contents of each ecosystem, which are the same here.
 
 ### [01.1]-[DIGEST]
 
-`ImageDefinition::digest` names a build. Captures share it, in any checkout and at any commit, when these are equal:
-- Paths, content and executable bit of the selected and generated files
-- Build command, values of `arguments`, names of `secrets`, and labels
-- Platforms, in any order
-- Base images and build steps, which change with releases of this package
-- `Application.project` of a Rust application or one with `cache`, as it scopes the folders these keep between builds
+`ImageDefinition::digest` names a build. It covers the files, build command, `arguments`, names of `secrets`, labels, platforms, base images and build steps. Base images and steps change with releases of this package. Another commit or checkout with the same inputs has the same digest.
 
-Give environments different values of `project` to keep such folders apart. Each of them then builds its own image. For other applications, `project` changes nothing.
+Nothing in a digest describes what comes out: builds that download unpinned packages can differ each time. To build the same inputs again, delete the tags `<digest>` and `<digest>-<platform>` first.
 
-Digests name what goes in, and not what comes out: a build that downloads unpinned packages can give another image each time. An image that exists is returned without a build. To build the same capture again, delete the tags `<digest>` and `<digest>-<platform>` first.
+## [02]-[CHOICES]
 
-## [02]-[BUILD]
+- `Image.platforms` lists the platforms of the image. Each needs a builder that offers it
+- `Destination::Registry` publishes to `Build.repository`. `Destination::Engines` builds in the Docker Engines you name, without provenance
+- `Content::Files` makes an image of static files, which an application can build first
+- `Application.command` and `Application.images` replace the default build command and the pinned base images
+- `Application.cache` keeps folders between builds with the same `project`. Their content is not part of the image
+- `Build.cache` names a repository in which builders share finished steps
 
-| [INDEX] | [DESTINATION]           | [RESULT]                                                                                  |
-| :-----: | :---------------------- | :---------------------------------------------------------------------------------------- |
-|  [01]   | `Destination::Registry` | One index for all platforms in `Build.repository`, with provenance and its capture        |
-|  [02]   | `Destination::Engines`  | Image in each named Docker Engine, without provenance. The repository only gives its name |
+`Capture::publish` stores a capture without building it. Another runner without the checkout passes the digest to `Capture::find`, which returns the image if it exists, or else the capture to build.
 
-Each platform needs a builder that offers it. Only static files without a build and .NET without native compilation come from any builder. Among builders that offer a platform, the one that lists it earliest is used, which prefers a native builder over an emulating one. `Destination::Engines` builds on the engines themselves and copies the image to those that lack it.
+## [03]-[WHAT_READERS_SEE]
 
-`Destination::Registry` publishes the tags `<digest>` for the index, `<digest>-<platform>` for its parts and `<digest>-capture` for the source files with their build steps. Whoever can pull the image can read that source.
+`Destination::Registry` publishes the source files with their build steps under the tag `<digest>-capture`. Whoever can pull the image can read that source, so keep the repository private for closed code. `Build.cache` holds files with the source too.
 
-### [02.1]-[FAILURE_AND_REPETITION]
+State the name of a token in `Application.secrets` and its value in `Build.secrets`. Build steps get it as an environment variable, and image and capture hold the name alone, unless your command writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public to every reader.
 
-No build is retried or ends by a time limit. Repeat the call, which continues from what exists:
-- Failed step -> `BuildError::Solve` names it with the last 64 KiB of its output. Builds of other platforms finish first and are kept
-- Interrupted publication -> Finished platforms are taken from their tags. `<digest>` is written last, so it never names an incomplete image
-- Interrupted build in engines -> The next build takes finished steps from the build cache. An image under `<digest>-` and a random name can stay until you remove it
-- No builder for a platform -> The others are published and `BuildError::Unoffered` names it. A runner that has one completes the index
-- Runners that build one capture together -> All return the same image, through [`Client::claim`](../registry/README.md#02-write)
+## [04]-[FAILURES]
 
-### [02.2]-[OTHER_RUNNERS]
+Repeat a call that failed or was interrupted. It continues from what exists.
 
-`Capture::publish` stores a capture before any build. A runner without the checkout gives the digest to `Capture::find`, which returns the image if it exists, or else the capture to build. `Capture::fetch` returns the capture an image was built from, or `None` for an image without one.
+- `BuildError::Solve` names the failed step with the end of its output. Other platforms finish first and are kept
+- `BuildError::Unoffered` names a platform without a builder. The others are published, and a runner that has a builder completes the image
+- `<digest>` is written last, so it never names an incomplete image
+- Interrupted builds in an engine can leave an image under `<digest>-` and a random name, which you remove yourself
 
-### [02.3]-[SECRETS_AND_CACHES]
+Builds have no time limit. Nothing is deleted from the registry.
 
-For a token that build steps need, state its name in `Application.secrets` and its value in `Build.secrets`. Each step gets it as an environment variable. Image and capture hold the name alone, unless a command of yours writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public, as the capture shows them. `VariableName` refuses `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM`, which BuildKit sets and the steps read.
-
-`Application.cache` keeps folders between builds on one BuildKit, with one build at a time writing to them. Their content is not part of the image. `Build.cache` names a repository that shares finished steps between builders. It holds intermediate files with the source, and a failure to write it fails no build.
-
-## [03]-[REQUIREMENTS]
+## [05]-[REQUIREMENTS]
 
 - `Builder::docker` needs a Docker Engine with the containerd image store, local or over SSH
-- `Builder::connect` takes any stream to a standalone BuildKit, which can publish to a registry alone
-- BuildKit pulls base images and pushes results itself, with the credentials of `Build.registry`. These need push and pull rights for the repository
-- Crates that leave out fields with `..`, as the example does, enable the unstable feature `default_field_values`
+- `Builder::connect` takes a stream to a standalone BuildKit, which can publish to a registry alone
+- Credentials of `Build.registry` need push and pull rights for the repository. BuildKit uses them too
+- .NET and Rust projects are read by their own tools in a container, which the `Evaluator` starts and whose answers it keeps in its `Cache`
 
-`Build.observer` receives the status events of BuildKit. `Builder::solve` submits a `SolveRequest` of your own, with an LLB definition, frontend, exporter or cache.
+`Build.observer` receives the status events of BuildKit. `Builder::solve` submits a `SolveRequest` of your own.

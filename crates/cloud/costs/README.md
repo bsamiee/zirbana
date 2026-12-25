@@ -2,7 +2,7 @@
 
 `zirbana-costs` reads what a cloud or hosting account was charged, day by day, and what the public catalogs ask for a product. Charges of all providers have the same fields, which serialize under the column names of the [FOCUS](https://focus.finops.org) billing specification.
 
-Sign in with [`zirbana-accounts`](../accounts/README.md). The package reads only and never changes an account. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+Sign in with [`zirbana-accounts`](../accounts/README.md). This package never changes an account, but AWS and Google Cloud bill what it reads. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ## [01]-[ADD_UP_A_MONTH]
 
@@ -40,61 +40,46 @@ pub async fn november(token: &str) -> Result<BTreeMap<String, Decimal>, Box<dyn 
 }
 ```
 
-Periods end on the first day that is not in them. `Ok` does not mean complete. Pages and rows that could not be read are text in `warnings`, beside the charges that were. Look there before you add anything up.
+Periods end on the first day that is not in them. `Ok` does not mean complete: what could not be read is named in `warnings`. Look there before you add anything up.
 
 ## [02]-[CHARGES]
 
 Each provider is a feature, and no feature is on by default. `statement` covers the whole account, subscription or project, whoever ordered what is in it.
 
-| [INDEX] | [FEATURE]      | [ACCOUNT]                 | [DETAIL]                                                        |
-| :-----: | :------------- | :------------------------ | :-------------------------------------------------------------- |
-|  [01]   | `aws`          | `aws::Account`            | Resource for the last 14 days, region and service before        |
-|  [02]   | `azure`        | `azure::Subscription`     | Resource, resource group, region, service and meter, before tax |
-|  [03]   | `digitalocean` | `digitalocean::Client`    | Product and region, with the balance. All charges are estimates |
-|  [04]   | `google`       | `charges::google::Export` | What your BigQuery export holds, less discounts                 |
-|  [05]   | `hostinger`    | `hostinger::Client`       | No charges. Subscriptions with their renewal price and date     |
+| [INDEX] | [FEATURE]      | [ACCOUNT]                 | [DETAIL]                                                 |
+| :-----: | :------------- | :------------------------ | :------------------------------------------------------- |
+|  [01]   | `aws`          | `aws::Account`            | Resource for the last 14 days, region and service before |
+|  [02]   | `azure`        | `azure::Subscription`     | Resource, region, service and meter, before tax          |
+|  [03]   | `digitalocean` | `digitalocean::Client`    | Product and region, as estimates                         |
+|  [04]   | `google`       | `charges::google::Export` | What your BigQuery export holds, less discounts          |
+|  [05]   | `hostinger`    | `hostinger::Client`       | No charges. Subscriptions with renewal price and date    |
 
-`Charge::category` separates usage from purchases, taxes, credits and adjustments. Credits are negative. On Google Cloud, `owner` holds the label `owning-request` of the resource.
+Credentials need these rights to read charges:
+- AWS: `ce:GetCostAndUsage`, `ce:GetCostAndUsageWithResources`
+- Azure: `Cost Management Reader` on the subscription
+- DigitalOcean: scopes `billing:read` and `account:read`
+- Google Cloud: `resourcemanager.projects.get`, `bigquery.jobs.create`, `bigquery.tables.getData`
+- Hostinger: any API token, which can also buy
 
-AWS:
-- Cost Explorer bills $0.01 for each page. Each statement reads up to four lists, with one page or more
-- Charges by resource must be turned on in the preferences of Cost Management
-- Where they are off, the last 14 days are read by region. The amounts are then complete, and a warning still names the refusal
+Taxes, purchases, credits and adjustments are charges too, told apart by `Charge::category`. Credits are negative.
 
-Google Cloud:
-- `Export::table` names the standard or detailed billing export, or a view of one. Only the detailed one names resources
-- Without a table, the statement says whether billing is enabled, and a warning says that charges are missing
-- BigQuery bills the scan. Export tables are scanned from the day before the period. Views are scanned whole
+- AWS bills $0.01 for each page of Cost Explorer. A statement reads up to four lists, with one page or more each
+- AWS names resources only if you turn that on in the preferences of Cost Management. The amounts are complete without it, but a warning remains
+- Azure shows charges under an Enterprise or Customer Agreement only once the agreement lets account owners view them
+- Google Cloud has charges only in a billing export to BigQuery. Name its table in `Export::table`. Only the detailed export names resources
+- BigQuery bills each scan. Name the export table itself, as a view is scanned whole
 
-Statements of Hostinger always have a warning, as they hold no charges.
+Reading charges is tested with answers written from the API references. Compare the first statement of an account with its invoice.
 
 ## [03]-[PRICES]
 
-| [INDEX] | [FEATURE]      | [FUNCTION]                   | [READS]                                                                     |
-| :-----: | :------------- | :--------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | `aws-prices`   | `prices::aws::on_demand`     | On-demand products of a service that match your terms, such as `regionCode` |
-|  [02]   | `azure`        | `prices::azure::hourly`      | Meters a service charges by the hour, at the rate valid at a time           |
-|  [03]   | `digitalocean` | `prices::digitalocean::skus` | Products of the groups you name                                             |
-|  [04]   | `google`       | `prices::google::skus`       | Every SKU of a service. `covers` selects those of a region                  |
+| [INDEX] | [FEATURE]      | [FUNCTION]                   | [READS]                                               | [RIGHTS]                  |
+| :-----: | :------------- | :--------------------------- | :---------------------------------------------------- | :------------------------ |
+|  [01]   | `aws-prices`   | `prices::aws::on_demand`     | On-demand products of a service that match your terms | `pricing:GetProducts`     |
+|  [02]   | `azure`        | `prices::azure::hourly`      | Hourly meters of a service, valid at a time           | No account                |
+|  [03]   | `digitalocean` | `prices::digitalocean::skus` | Products of the groups you name                       | Any token                 |
+|  [04]   | `google`       | `prices::google::skus`       | Every SKU of a service. `covers` selects a region     | Cloud Billing API enabled |
 
 AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the prices of the products you select, with a warning for each rate it could not read. `Listing::prices` returns all of them or fails. For Google Cloud, `prices::google::price` reads one SKU.
 
-Each `Price` is one public rate, without the discounts of your account. Rates that depend on the amount used or have an unknown unit are errors that name them.
-
-- `Charge::Cap` is the most a month can cost. DigitalOcean states it as a second price of the same product
-- `Measure::Gibibyte` is also what AWS calls GB for disks. Azure meters per GB and month are errors
-- Google clients keep the SKUs they read. Open a new client to see new prices
-
-## [04]-[RIGHTS]
-
-| [INDEX] | [PROVIDER]   | [CHARGES]                                                                         | [PRICES]                  |
-| :-----: | :----------- | :-------------------------------------------------------------------------------- | :------------------------ |
-|  [01]   | AWS          | `ce:GetCostAndUsage`, `ce:GetCostAndUsageWithResources`                           | `pricing:GetProducts`     |
-|  [02]   | Azure        | `Cost Management Reader` on the subscription                                      | No account                |
-|  [03]   | DigitalOcean | Scopes `billing:read` and `account:read`                                          | Any token                 |
-|  [04]   | Google Cloud | `resourcemanager.projects.get`, `bigquery.jobs.create`, `bigquery.tables.getData` | Cloud Billing API enabled |
-|  [05]   | Hostinger    | Any API token, which can also buy                                                 |                           |
-
-Under an Enterprise or Customer Agreement, Azure shows charges only once the agreement lets account owners view them.
-
-Reading prices is tested with rows from the live price lists of AWS, Azure and DigitalOcean. Charges, and the prices of Google Cloud, are tested with answers written from the API references. Compare the first statement of an account with its invoice.
+Prices are public rates without the discounts of your account. Rates that depend on the amount used are not supported, and are named as errors. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.

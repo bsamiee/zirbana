@@ -13,7 +13,7 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 }
 ```
 
-Both calls create the missing folder `plans`. The lock keeps other processes out until `_held` is dropped.
+Other processes wait for the lock until `_held` is dropped.
 
 | [INDEX] | [FEATURE]     | [ADDS]                                                      |
 | :-----: | :------------ | :---------------------------------------------------------- |
@@ -26,18 +26,18 @@ None is on by default.
 
 ## [01]-[ONE_FILE]
 
-After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version with its mode, never a part of one. A hidden `.tmp<random>` can stay beside it, and nothing deletes that file. The new version is on the disk once the call returns.
+After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version, never a part of one. The new version is on the disk once the call returns. A kill can leave a hidden `.tmp<random>` beside it, which nothing deletes.
 
 - `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
-- `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask, and on a Mac a power loss shortly after `commit` can bring the old version back. Dropped before `commit`, it changes nothing
+- `replacement::stage` returns an open file to write in steps. On a Mac, a power loss shortly after `commit` can bring the old version back
 - Links at the path are replaced themselves, and their target stays
 - ACLs and extended attributes are not copied
 
 ## [02]-[MORE_PATHS]
 
-`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch, and nothing is written or removed through a link that the batch places.
+`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk or a missing right changes nothing.
 
-Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old, and hidden `.<random>.<number>` entries can stay. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
+Renames follow in the order of the batch, and they are not one step. After a kill, a power loss or a failed rename, the first paths can be new and the others old. Hidden `.<random>.<number>` entries beside them keep what the batch had prepared or moved. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 
 - Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
 - Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
@@ -46,30 +46,22 @@ Renames follow in the order of the batch. After a kill, a power loss or a failed
 
 `Lock` holds an exclusive or a shared `flock` until the value is dropped. The programs `flock` on Linux and `lockf -k` on macOS take the same lock.
 
-- `acquire` waits without a limit, also when the same process holds the lock already
-- `acquire_async` leaves the blocking threads free while it waits. Drop the future to stop. Waiters are not served in order
-- `is_held` tells of an exclusive holder alone. Any number of callers can ask at once
+- `acquire` waits without a limit, also when the same process holds the lock already. Drop the future of `acquire_async` to stop waiting
 - Lock files stay. If you delete one, the next caller locks a new file beside a holder of the old one
-
-Keep lock files on a local disk, as `flock` on a network filesystem can fail to keep out other computers, which the library does not detect.
+- Keep them on a local disk. On a network filesystem, `flock` can fail to keep out other computers without an error
 
 ## [04]-[DOWNLOADS]
 
-`Download` names a URL and a SHA-256. `install` leaves a current installation alone without a request. Otherwise it checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. `read` returns the bytes.
+`Download` names a URL and a SHA-256, and `install` puts it in place as an `Artifact`. It checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. A current installation causes no request. After a kill, call `install` again, which uses a download that had finished.
 
-| [INDEX] | [ARTIFACT]             | [CURRENT_WHEN]                                                   | [REPLACES]           |
-| :-----: | :--------------------- | :--------------------------------------------------------------- | :------------------- |
-|  [01]   | `Artifact::Executable` | Content has the digest and mode is 755                           | One file             |
-|  [02]   | `Artifact::Archive`    | File `.sha256` in the folder matches and the program can execute | Folder with contents |
-
-Archives own their folder. Another release deletes everything else in it, so keep settings and data elsewhere. Files changed by hand inside are not noticed. Archives without the stated program are refused, and the old folder stays.
-
-Requests end after 15 seconds without a connection or 30 seconds without a byte. Lost connections and the answers 408, 429 and 5xx are retried 3 times, each time from the first byte. After a kill, call `install` again. It deletes the unfinished `<folder>.staged`. Processes that install the same archive wait for one another at `<folder>.lock`.
+- `Artifact::Executable` is one file with mode 755
+- `Artifact::Archive` owns its folder. Another release deletes everything else in it, so keep settings and data elsewhere
+- Files you change inside such a folder are not noticed, and `install` leaves them
 
 ## [05]-[CACHE]
 
-`Cache::new` takes the folder of the entries and a folder that needs them, such as a checkout. `get_or_insert` returns the entry of a key or runs the function that produces it. Callers of one key, also in other processes, wait for one production. When it fails, nothing is stored.
+`Cache::new` takes the folder of the entries and a folder that needs them, such as a checkout. `get_or_insert` returns the entry of a key or runs the function that produces it.
 
-Entries have no age and no size limit. Each folder keeps the entry it read last for each purpose, and `retain` gives up the purposes it does not list. Call `Cache::prune` to delete the entries that no existing folder keeps.
+Each folder keeps the entry it read last for each purpose. The cache grows until you call `Cache::prune`, which deletes the entries that no existing folder keeps.
 
-`Cache` needs a filesystem with hard links and creates `<folder>.links`, `<folder>.locks` and `<folder>.lock` beside its folder. Entries have mode 644, so keep no secrets in them.
+`Cache` needs a filesystem with hard links. Entries have mode 644, so keep no secrets in them.

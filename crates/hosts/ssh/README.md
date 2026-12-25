@@ -2,6 +2,12 @@
 
 `zirbana-ssh` runs commands, opens subsystems and forwards streams over SSH, without the program `ssh`. It checks the key of the host before it signs in.
 
+Programs need nightly Rust and a Tokio runtime with I/O and time enabled. Keys, certificates and agent identities are types of `russh`, so depend on the version this package uses.
+
+## [01]-[ONE_COMMAND]
+
+This function reads the kernel release of a host that is in your `known_hosts` file.
+
 ```rust
 use core::error::Error;
 use core::num::NonZero;
@@ -27,75 +33,55 @@ async fn kernel(home: &Path) -> Result<String, Box<dyn Error>> {
 }
 ```
 
-Programs that use it need nightly Rust and a Tokio runtime with I/O and time enabled. Keys, certificates and agent identities are types of `russh`, so depend on the version this package uses.
+State `timeout` and `keepalive`, as here. Both are off by default, and a call to a host that vanished can then wait for hours, or without end through a jump host. `timeout` limits connection and login. `keepalive` ends the connection after that many unanswered probes.
 
-## [01]-[HOST_KEYS]
+## [02]-[HOST_KEYS]
 
 `HostKeyPolicy` lists what you know of the host. Its default refuses every host, and each field accepts or refuses more:
 
 | [INDEX] | [FIELD]       | [EFFECT]                                                                     |
 | :-----: | :------------ | :--------------------------------------------------------------------------- |
 |  [01]   | `keys`        | Accepts these keys                                                           |
-|  [02]   | `authorities` | Accepts a valid host certificate for this host name that one of them issued  |
+|  [02]   | `authorities` | Accepts a valid certificate for this host name that one of them issued       |
 |  [03]   | `revoked`     | Refuses these keys, and certificates they issued, whatever else accepts them |
 |  [04]   | `accepts_new` | Accepts any key that is not revoked while `keys` and `authorities` are empty |
 
-Hosts are refused before the login. `SshError::HostKey` holds the fingerprint the host presented, and the reason when its certificate is refused. Compare the fingerprint with the host over another way, then list the new key. Nothing accepts it for you.
+`with_known_hosts` adds what files of OpenSSH hold for the host, and never writes them. Missing files count as empty.
 
-`accepts_new` checks nothing on the first connection, and the package stores nothing. Save `Client::host_key` and state it in `keys` for the next run, otherwise a changed key goes unnoticed. Within one run, `Client::reconnect` accepts only the key it saw first.
+With `accepts_new`, nothing protects the first connection, and the package stores no key. Save `Client::host_key` and state it in `keys` for the next run, or a changed key goes unnoticed. On a port other than 22, a key in `known_hosts` counts only when it is recorded as `[host]:port`. Authorities and revocations count without the port too.
 
-`HostKeyPolicy::with_known_hosts` adds what files of OpenSSH hold for the host, with hashed and wildcard names, `@cert-authority` and `@revoked`. It never writes them.
+After `SshError::HostKey`, compare the presented fingerprint with the host over another way before you list the new key.
 
-- For a port other than 22, a key counts when it is recorded as `[host]:port`. Authorities and revocations count with and without the port
-- Missing files count as empty. A line about the host that cannot be read is an error if it can revoke a key, or if no key or authority of the host is known without it. `SshError::KnownHostsLine` names it. Other such lines are skipped with a warning through `tracing`
-- An unknown marker counts as an unreadable `@revoked`, and a line whose hosts cannot be read is about every host
+## [03]-[CONNECTION]
 
-## [02]-[CONNECTION]
+`Auth` signs in with a key, with an OpenSSH certificate and its key, or with an identity of an SSH agent. Passwords, one-time codes and the file `~/.ssh/config` are not supported.
 
-`Auth` signs in with a key, with an OpenSSH certificate and its key, or with one of the identities `agent_identities` lists from an SSH agent. `private_key` decodes a key and takes the passphrase of an encrypted one. Passwords and one-time codes are not supported. When the server wants one after the key, `SshError::Login` has `partial: true`.
+- `jump` connects through another `Client`
+- `max_sessions` is 10, and further commands wait. State `MaxSessions` of the server when it is lower
+- `hold` starts a command that stays, such as `journalctl --follow`, so that it does not take the last session from others
 
-| [INDEX] | [SETTING]      | [DEFAULT] | [EFFECT]                                                                                       |
-| :-----: | :------------- | :-------- | :--------------------------------------------------------------------------------------------- |
-|  [01]   | `timeout`      | None      | Limits connection, host check and login together, through every jump host. Bounds `disconnect` |
-|  [02]   | `keepalive`    | None      | Ends the connection after that many unanswered probes, or a write blocked as long              |
-|  [03]   | `max_sessions` | 10        | Further commands wait here. State `MaxSessions` of the server when it is lower                 |
-|  [04]   | `jump`         | None      | Connects through another `Client`, which is opened again if it has ended                       |
+Connections stay open until their last `Client`, process, forward and stream is dropped.
 
-State `timeout` and `keepalive`. Without them, a call to a host that vanished waits until the operating system gives up, which can take hours, and through a jump host without end.
+## [04]-[COMMANDS]
 
-After the first command, a client holds one session open ahead of the next while the limit allows it. It counts toward `MaxSessions` like a running command.
-
-Start a command that stays, such as `journalctl --follow`, with `hold`. It leaves one session of the limit free for further commands, and opens a connection of its own when there is none to spare.
-
-Connections stay open until their last `Client`, process, forward and stream is dropped. `Client::open_stream` uses a stream you provide. `reconnect` cannot open that again and returns `SshError::CallerStream`.
-
-## [03]-[COMMANDS]
-
-- `run` returns stdout, stderr and status. `exec` returns stdout and requires status zero. Both send their input from any `AsyncRead`
+- `run` returns stdout, stderr and status. `exec` returns stdout and requires status zero
 - `process` and `subsystem` return a [`Process`](../terminal/README.md#03-run_with_pipes) with open streams
 - `attach` joins the local terminal to a login shell or a command
 
-Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and keep the first and last 512 KiB of stderr.
+Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and shorten stderr in the middle.
 
-Dropping a call sends `TERM` to its command, closes its input and closes the session after at most 5 seconds. `disconnect` waits for that. Commands that ignore `TERM` run on. OpenSSH delivers the signal from release 7.9.
+Dropping a call sends `TERM` to its command. Commands that ignore it run on, and so does every command on OpenSSH before 7.9, which does not deliver the signal. Call `disconnect` before your program ends, because it waits for these signals.
 
-## [04]-[LOST_CONNECTION]
+## [05]-[LOST_CONNECTION]
 
-No signal reaches the host when the connection breaks. OpenSSH ends the input of a command, and the command runs on until it ends by itself or fails to write its output. Nothing is repeated by itself.
+When the connection breaks, the command on the host runs on until it ends by itself or fails to write its output. Nothing is repeated by itself.
 
-| [INDEX] | [FAILURE]                                                    | [COMMAND]                                       |
-| :-----: | :----------------------------------------------------------- | :---------------------------------------------- |
-|  [01]   | `SshError` from `Client::open`                               | Was not sent                                    |
-|  [02]   | `SshError::Command`                                          | Ran and ended with the status in the error      |
-|  [03]   | `SshError::NoExitStatus` with reason `NoExitStatus::Refused` | Was refused by the server                       |
-|  [04]   | `SshError::NoExitStatus` with reason `NoExitStatus::Missing` | Can have run in part, to its end, or still runs |
+After `SshError::NoExitStatus` with the reason `NoExitStatus::Missing`, the command can have run in part, to its end, or still run. `is_retryable` is true for this error too. It says that a new connection can help, and not that a repeat is safe. Call `reconnect`, look at what the command changed, and only then repeat it.
 
-Commands that ended while part of their output was still on its way are in the last row too, so output that was cut is never returned as a success.
+## [06]-[FORWARDS]
 
-`is_retryable` is true for that row as well. It says that a new connection can help, and not that a repeat is safe. Call `reconnect`, look at what the command changed, and only then repeat it. `is_transport_loss` tells whether the connection was lost.
+- `direct` opens one stream to a TCP address or a Unix socket that the host reaches
+- `forward_local` listens here and connects there
+- `forward_remote` listens on the host and connects to an address or Unix socket that this computer reaches
 
-## [05]-[FORWARDS]
-
-`direct` opens one stream to a TCP address or a Unix socket that the host reaches. `forward_local` listens here and connects there. `forward_remote` listens on the host and connects to a host name, address or Unix socket that this computer reaches. Without a target it holds the port and refuses connections. Port 0 lets the listening side choose, and `Forward::port` returns the choice.
-
-Keep the `Forward` for as long as you need it. Dropping it ends the listener and its connections, and `close` also returns whether the host released the port. Forwards end with their connection, which completes `Forward::ended`. Open them again on the new client. When a single connection through a forward fails, only `tracing` reports it.
+Keep the `Forward` for as long as you need it, because dropping it ends the listener and its connections. Forwards also end with their connection, which completes `Forward::ended`. `reconnect` does not open them again.

@@ -99,6 +99,11 @@ fn a_program_is_the_old_or_the_new_one_whole_whatever_ends_its_installation(#[va
     watched(|| runtime.block_on(installing()), reading)??;
     runtime.block_on(async {
         fetch(root, program, &old, &[answer(404, b"asked for what stands there")]).await?;
+        if program != "tool" {
+            fs_err::rename(root.join("tool"), root.join("tool.staged"))?;
+            fetch(root, program, &old, &[answer(404, b"asked for a release that stands beside its place")]).await?;
+            assert_eq!(entries(root)?, before, "a finished release takes the place it was cut off from");
+        }
         for damaged in [Content::Absent, file("old", 0o644), Content::Link("/bin/sh".into())] {
             place([Placement { path: root.join(program), content: damaged.clone() }])?;
             fetch(root, program, &old, slice::from_ref(&former)).await?;

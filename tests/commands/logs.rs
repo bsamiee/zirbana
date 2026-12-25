@@ -27,7 +27,7 @@ fn logs_read_what_a_local_task_printed(#[case] asked: &str) -> Result<(), Box<dy
     let owner = checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&project.folder)?);
     let [ran, earlier] = ["9f0c", "77aa"].map(|run| format!("zirbana.{owner}.app.site.migrate.{run}"));
     project.record(LOCAL, |state| {
-        let attempt = json!({ "purpose": { "seed": "app:site/database:db" }, "container": "migration" });
+        let attempt = json!({ "started": { "purpose": { "seed": "app:site/database:db" }, "container": "migration" } });
         state.records.entry(Address::from(&task)).or_default().intend(Action::Run, Value::Null, attempt);
         Ok(())
     })?;

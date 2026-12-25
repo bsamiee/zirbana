@@ -7,11 +7,10 @@ uv add zirbana
 ```
 
 - Python 3.15 or later, on Linux (x64, arm64) or a Mac with Apple silicon
-- Docker for everything that runs on your computer. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
-- [Engine](#06-engine), a native program which the wheel contains and which provides the `zirbana` command
+- Docker on your computer. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
 - Psycopg to send jobs, which `uv add 'zirbana[postgres]'` installs
 
-No version is on PyPI before the first release. Until then, [install the package from a checkout](#061-checkout).
+No version is on PyPI before the first release. Until then, [install the package from a checkout](#051-checkout).
 
 ## [01]-[DECLARE]
 
@@ -31,7 +30,7 @@ host = machine("web", ssh(host="203.0.113.7"))
 project = backend("studio", shop, environment("production", host))
 ```
 
-In `shop/shop/__main__.py`, the app reads its connection from a module that Zirbana generates:
+`zirbana up` writes the module `app_resources` into the package of the app, and so does `zirbana generate`. `shop/shop/__main__.py` reads its connection from this module:
 
 ```python
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -59,18 +58,13 @@ uv run zirbana up
 curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. [Deployment](https://github.com/bsamiee/zirbana/blob/main/README.md#03-deploy) to the machine takes its SSH key and `uv run zirbana apply production`.
+It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#03-deploy), run `uv run zirbana plan production`, which shows what changes, and then `uv run zirbana apply production`.
 
-Suppliers have a module each, such as `from zirbana import aws`. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition.
+Databases start empty under a new name, unless you state the old one in [`aliases`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#021-aliases). Your computer records what is deployed in `~/.zirbana`, and no other computer can continue without that record. Name a [store](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#05-stores) in `state` before a second person deploys.
 
-## [02]-[APP_ACCESS]
+Apps need `zirbana` among their own dependencies only to send or handle jobs. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices) that no deployment carries out.
 
-`zirbana generate` writes `app_resources/__init__.py` into the package of each app, and `up` does so before it starts them. The module imports nothing from this package, so an app needs `zirbana` among its own dependencies only to send or handle jobs.
-
-- Readers such as `get_db()` name every variable that is missing. `uv run zirbana exec app:shop -- <command>` runs a program with all of them
-- With `postgres(queries="./queries")`, `cursor.execute(*queries.db.search(term))` runs `search.sql` on a Psycopg `RawCursor`
-
-## [03]-[JOBS]
+## [02]-[JOBS]
 
 Pass the connection with the open transaction to `send`. Its rows and the job commit together, or neither does.
 
@@ -87,9 +81,9 @@ def place_order(order: str) -> None:
         send(db, get_receipts(), {"order": order}, delay=timedelta(minutes=5))
 ```
 
-On an `AsyncConnection`, await `send` and `signal`.
+On an `AsyncConnection`, await `send`. On a connection with `autocommit`, open a transaction first, or the job stays when a later statement fails.
 
-`work` runs an async handler for each job of a queue the app receives, up to `slots` at once. Here `deliver` is a function of the app.
+`work` runs an async handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
 ```python
 import asyncio
@@ -106,23 +100,23 @@ async def handle(job: Job) -> None:
 asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
 ```
 
-Jobs run at least once. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) covers lost commits, retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
+Jobs run at least once, and attempts of one job can overlap. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key.
 
-- Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
-- Return `Retry(timedelta(minutes=10))` to choose the wait, or `Failed(reason)` to keep the job as a dead letter without another attempt
-- Handlers are cancelled when `handler_timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
-- After SIGTERM, running handlers have 8 seconds to finish, which `grace` changes. A second one ends the process
-- Pass an `asyncio.Event` as `shutdown` to start this shutdown yourself. Outside the main thread, or beside a SIGTERM handler of your own, `work` needs it
-- Cancelling `work` starts the same shutdown. Cancelling it again kills the engine and waits for the cleanup of the handlers
-- `work` returns after that shutdown. It raises when the database refuses it or its engine ends, so let the process exit and start again
-- `job.step(name, effect)` takes an async function and returns what JSON keeps of the result, so a tuple comes back as a list
-- Attempts cannot complete after a step whose effect raised. If you catch its error, return `Failed` or `Retry`
-- `job.wait(name, timeout=...)` returns the payload of the signal and raises `TimeoutError` without one
-- When the program uses OpenTelemetry, a handler runs in the trace of its sender
+- Raise to repeat a job after a wait, and return `Failed(reason)` to give up
+- After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `retry` to survive longer outages
+- Queues delete their dead letters after 7 days, unless `retention` states otherwise
+- State a `handler_timeout`. Without one, a handler that hangs keeps its job and slot forever
+- When you catch the error of a failed `job.step`, return `Failed` or `Retry`, as the attempt can no longer complete
+- Let `CancelledError` pass. Handlers that catch it run on beside the next attempt
+- After SIGTERM, handlers have 8 seconds to finish, or the time in `grace`. Jobs that did not finish run again
+- Outside the main thread, or beside a SIGTERM handler of your own, pass an `asyncio.Event` as `shutdown` and set it to stop
+- `work` raises when its database refuses it or its engine ends. Let the process exit, and its container starts again
 
-## [04]-[TEST]
+[Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 
-`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope. It works in every test runner.
+## [03]-[TEST]
+
+`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope.
 
 ```python
 import psycopg
@@ -135,17 +129,14 @@ def test_finds_a_similar_word() -> None:
         assert connection.execute("SELECT similarity('guest', 'guests') > 0.5").fetchone() == (True,)
 ```
 
-For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`.
+For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
-[Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
-
-- Fixtures hold no rows and no queue, so `send` fails in them. Run such a test under `uv run zirbana exec app:shop -- <command>`
+- Fixtures hold no rows and no queue. Test jobs and other services under `uv run zirbana exec app:shop -- <command>`
 - `instance="own"` starts a server for one fixture, to count connections or change logins
-- `FixtureError` holds the reason of the engine when it refuses a fixture, with its `code` and `data`
 - Tests that start outside the project pass `engine=Engine(directory="/srv/studio")`
 - `fixture` blocks while the database starts, also in an async test
 
-## [05]-[OPERATE]
+## [04]-[COMMANDS]
 
 `Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
 
@@ -159,25 +150,18 @@ plan.check_returncode()
 print(json.loads(plan.stdout))
 ```
 
-- `run` returns both output streams as bytes and the [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), also of a command that failed
-- Past `timeout` seconds, `run` asks the engine to stop, waits until it has and raises `TimeoutExpired` with what it wrote
-- Repeat an `apply` that was stopped. It [continues with what is missing](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped)
-- `start` returns a `Popen` on the program's own streams, for `logs --follow` and commands that need a terminal. `start_async` returns an `asyncio` process
-- `environment` adds variables to those of the program
-- `Engine` runs `backend.py` with the Python of the program, as it puts the folder of that interpreter first on `PATH`
+- `run` does not raise when a command fails, so look at its [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results)
+- `start` returns a `Popen`, for `logs --follow` and commands that need a terminal
 
-## [06]-[ENGINE]
+When you stop an `apply`, a part of its changes is made. [Repeat it](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped) for the rest.
 
-`work`, `fixture` and `Engine` all start the engine. They take the first of these:
-1. `executable` of the `Engine`, as a path or a name on `PATH`
-2. `zirbana` as the installed wheel recorded it, in the `bin` folder of the environment
-3. `bin/zirbana` in the target of `pip install --target`
+## [05]-[ENGINE]
 
-Without one, `Engine()` raises `FileNotFoundError`. It does not look for `zirbana` on `PATH` by itself.
+Commands, workers and fixtures run in the engine, a native program. The wheel contains it. `executable` of an `Engine` names another one.
 
-Package and engine have one version. The engine refuses a definition of another version, and a worker when the protocol between the two differs. A worker runs the engine from the environment of its own image, so update `zirbana` in the project and in each app that handles jobs together.
+Update `zirbana` in the project and in each app that handles jobs together. The engine refuses a definition of another version, and a worker whose protocol differs.
 
-### [06.1]-[CHECKOUT]
+### [05.1]-[CHECKOUT]
 
 Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](https://github.com/bsamiee/zirbana/blob/main/README.md#02-run), which has Rust.
 
