@@ -1,9 +1,22 @@
-use core::error::Error;
-use std::path::Path;
-use std::process::Command;
+mod programs;
 
+use core::iter;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use itertools::Itertools;
 use rstest::rstest;
+use serde_json::Value;
 use tempfile::TempDir;
+use zirbana::errors::Pointer;
+use zirbana::project::{Document, Version};
+use zirbana_bindings::Bindings;
+use zirbana_project_tests::samples::documents;
+
+use crate::programs::{Language, Program};
+
+type Failure = Box<dyn core::error::Error>;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -11,84 +24,166 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const TYPESCRIPT: &str = "
-route(shop.processes.web);
-place(shop.processes.web, { on: primary });
-receive(queue('invoices', { database: ledger }), { database: warehouse });
-queue({ database: ledger });
-route({ port: 3000 });
-place({ port: 3000 }, { on: primary });
-route(shop.processes.absent);
-receive(queue());
-receive(invoices, { database: invoices });
-queue({ database: invoices });
-";
+impl Language {
+    fn file(self, stem: &str) -> String { format!("{stem}.{}", if self == Self::TypeScript { "ts" } else { "py" }) }
 
-fn typescript_diagnostics(file: &Path, source: &str) -> Result<(), Box<dyn Error>> {
-    let output = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"))
-        .args(["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--allowImportingTsExtensions", "--types", "node", "--pretty", "false"])
-        .arg(file)
-        .output()?;
-    let printed = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    let expected = [
-        ("route({ port: 3000 });", "TS2345"),
-        ("place({ port: 3000 }, { on: primary });", "TS2345"),
-        ("route(shop.processes.absent);", "TS2339"),
-        ("receive(queue());", "TS2345"),
-        ("receive(invoices, { database: invoices });", "TS2322"),
-        ("queue({ database: invoices });", "TS2769"),
-    ];
-    let lines = source.lines().collect::<Vec<_>>();
-    let errors = printed.lines().filter(|line| line.contains("error TS")).collect::<Vec<_>>();
-    let diagnostics = errors
-        .iter()
-        .filter_map(|entry| {
-            let (location, message) = entry.split_once(": error ")?;
-            let (path, position) = location.rsplit_once('(')?;
-            let (row, _) = position.split_once(',')?;
-            let (code, _) = message.split_once(':')?;
-            let index = row.parse::<usize>().ok()?.checked_sub(1)?;
-            Some((Path::new(path).file_name(), lines.get(index).copied(), code))
-        })
-        .collect::<Vec<_>>();
-    assert!(!output.status.success(), "{printed}");
-    assert_eq!(errors.len(), diagnostics.len(), "{printed}");
-    assert_eq!(diagnostics, expected.map(|(line, code)| (file.file_name(), Some(line), code)), "{printed}");
-    Ok(())
+    fn checks(self, project: &Path, files: &[&str]) -> std::io::Result<Output> {
+        let (root, files) = (Path::new(ROOT), files.iter().map(|stem| project.join(self.file(stem))));
+        match self {
+            Self::TypeScript => {
+                let options = ["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--allowImportingTsExtensions", "--types", "node", "--pretty", "false"];
+                Command::new(root.join("node_modules/.bin/tsc")).args(options).args(files).output()
+            }
+            Self::Python => Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(root.join("sdks/python/zirbana/python")).args(files).output(),
+        }
+    }
+
+    fn evaluated(self, project: &Path) -> Result<(Value, BTreeMap<Pointer, (String, usize)>), Failure> {
+        let (root, written) = (Path::new(ROOT), TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+        let mut command = match self {
+            Self::TypeScript => {
+                let mut node = Command::new("node");
+                node.arg(root.join("sdks/typescript/zirbana/evaluation.ts"));
+                node
+            }
+            Self::Python => {
+                let mut python = Command::new("python3");
+                python.args(["-B", "-m", "zirbana.evaluation"]).env("PYTHONPATH", root.join("sdks/python/zirbana/python"));
+                python
+            }
+        };
+        let output = command.arg(written.path()).arg(self.file("backend")).current_dir(project).output()?;
+        if !output.status.success() {
+            return Err(printed(&output).into());
+        }
+        let document = zirbana::decoding::read(&fs_err::read(written.path().join("document.json"))?)?;
+        let sites = zirbana::decoding::read::<Vec<(Pointer, String, usize)>>(&fs_err::read(written.path().join("positions.json"))?)?;
+        Ok((document, sites.into_iter().map(|(place, file, line)| (place, (file, line))).collect()))
+    }
 }
 
-fn python_diagnostics(file: &Path, _: &str) -> Result<(), Box<dyn Error>> {
-    let output = Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(Path::new(ROOT).join("sdks/python/zirbana/python")).arg(file).output()?;
-    assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    Ok(())
+fn printed(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
+
+fn merged(rows: Vec<Value>) -> Option<Value> {
+    rows.into_iter().reduce(|mut held, mut row| {
+        for list in ["apps", "environments"] {
+            if let (Some(held), Some(row)) = (held.get_mut(list).and_then(Value::as_array_mut), row.get_mut(list).and_then(Value::as_array_mut)) {
+                held.append(row);
+            }
+        }
+        held
+    })
 }
 
-const PYTHON: &str = r#"
-from zirbana import Process
+fn ordered(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(ordered).sorted_unstable_by_key(|item| item.get("id").map(ToString::to_string)).collect()),
+        Value::Object(fields) => fields.into_iter().map(|(key, field)| (key, ordered(field))).collect(),
+        _ => value,
+    }
+}
 
-route(shop["processes"]["web"])
-place(shop["processes"]["web"], on=primary)
-receive(queue("invoices", database=ledger), database=warehouse)
-queue(database=ledger)
-plain: Process = {"port": 3000}
-route(plain)  # ty: ignore[invalid-argument-type]
-place(plain, on=primary)  # ty: ignore[invalid-argument-type]
-receive(invoices, database=invoices)  # ty: ignore[invalid-argument-type]
-queue(database=invoices)  # ty: ignore[invalid-argument-type]
-"#;
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::typescript(include_str!("../../../fixtures/definitions/queue-homes/backend.ts"), "backend.ts", TYPESCRIPT, typescript_diagnostics)]
-#[case::python(include_str!("../../../fixtures/definitions/queue-homes/backend.py"), "backend.py", PYTHON, python_diagnostics)]
-fn sdk_consumers_distinguish_attached_processes_and_queue_forms(
-    #[case] definition: &str,
-    #[case] filename: &str,
-    #[case] consumer: &str,
-    #[case] compile: fn(&Path, &str) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
+fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Language::TypeScript, Language::Python)] language: Language, #[values(0, 1)] half: usize) -> Result<(), Failure> {
+    let schema = Document::schema();
+    let mut document = merged(documents(true).into_iter().skip(2 + half).step_by(2).collect()).ok_or("the schema admits no document")?;
+    let requests = document.get_mut("apps").and_then(Value::as_array_mut).into_iter().flatten().filter_map(|app| app.get_mut("resources")?.as_object_mut()).flat_map(|held| held.values_mut());
+    let received = requests.filter_map(|request| request.pointer_mut("/receive/queue")?.as_object_mut());
+    received.for_each(|queue| drop(queue.remove("database")));
+
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let file = project.path().join(filename);
-    let source = format!("{definition}\n{consumer}");
-    fs_err::write(&file, &source)?;
-    compile(&file, &source)
+    let (program, text) = Program::new(language, schema.as_value(), &document);
+    fs_err::write(project.path().join(language.file("backend")), &text)?;
+    let (found, sites) = language.evaluated(project.path())?;
+    assert_eq!(found, document, "{text}");
+
+    let calls = program.calls.iter().zip(2_usize..).map(|(place, line)| (place, (language.file("backend"), line))).collect::<BTreeMap<_, _>>();
+    let nearest = |place: &Pointer| {
+        iter::successors(Some(&*place.0), |steps| steps.split_last().map(|(_, above)| above)).find_map(|steps| calls.iter().find(|(call, _)| &*call.0 == steps)).map(|(_, site)| site)
+    };
+    assert_eq!(calls.keys().filter(|place| !sites.contains_key(**place)).collect::<Vec<_>>(), Vec::<&&Pointer>::new(), "each builder call has a line");
+    assert_eq!(sites.iter().filter(|(place, site)| nearest(place) != Some(site)).collect::<Vec<_>>(), Vec::new(), "each record stands at the line of its call");
+
+    let checked = language.checks(project.path(), &["backend"])?;
+    assert!(checked.status.success(), "{}", printed(&checked));
+    Ok(())
+}
+
+#[test]
+fn the_packages_ship_what_the_schema_renders() -> Result<(), Failure> {
+    let schema = Document::schema();
+    let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
+    for (language, package) in [(zirbana_bindings::Language::TYPESCRIPT, "sdks/typescript/zirbana"), (zirbana_bindings::Language::PYTHON, "sdks/python/zirbana")] {
+        for file in bindings.render(language, "zirbana", Version::VERSION) {
+            let shipped = Path::new(ROOT).join(package).join(file.path);
+            assert!(fs_err::read_to_string(&shipped)? == file.source, "`cargo xtask generate` writes another {}", shipped.display());
+        }
+    }
+    Ok(())
+}
+
+#[rstest]
+fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
+    let definitions = Path::new(ROOT).join("tests/fixtures/definitions/queue-homes");
+    let wanted = zirbana::decoding::read::<Value>(fs_err::read_to_string(definitions.join("document.json"))?.replace("<version>", Version::VERSION).as_bytes())?;
+    let (moved, sites) = language.evaluated(&definitions.join("moved"))?;
+    assert_eq!(ordered(moved), ordered(wanted));
+    let files = sites.iter().map(|(place, (file, _))| (place.to_string(), Path::new(file).file_stem())).collect::<BTreeMap<_, _>>();
+    let written = ["local.instances[0]", "environments[0].instances[0]", "apps[0]"].map(|place| files.get(place).copied().flatten().and_then(|stem| stem.to_str()));
+    assert_eq!(written, [Some("parts"), Some("backend"), Some("parts")], "a record stands where its builder was called, inside a function as well");
+    Ok(())
+}
+
+#[rstest]
+fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
+    let checked = language.checks(&Path::new(ROOT).join("tests/fixtures/definitions/queue-homes/moved"), &["backend", "misuse"])?;
+    assert!(checked.status.success(), "{}", printed(&checked));
+    Ok(())
+}
+
+#[rstest]
+#[case::several_processes(
+    "const api = app('api', node('api'), { processes: { web: { port: 1 }, admin: { port: 2 } } });\nexport default backend('studio', api, environment('live', route(api)));",
+    "api = app('api', node('api'), processes={'web': {'port': 1}, 'admin': {'port': 2}})\nproject = backend('studio', api, environment('live', route(api)))",
+    "app:api has several processes. Choose web or admin"
+)]
+#[case::request_under_no_key(
+    "export default backend('studio', app('api', node('api'), { resources: { jobs: queue({ database: postgres() }) } }));",
+    "project = backend('studio', app('api', node('api'), resources={'jobs': queue(database=postgres())}))",
+    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares under no key"
+)]
+#[case::request_under_two_keys(
+    "const db = postgres();\nexport default backend('studio', app('api', node('api'), { resources: { db, copy: db, jobs: queue({ database: db }) } }));",
+    "db = postgres()\nproject = backend('studio', app('api', node('api'), resources={'db': db, 'copy': db, 'jobs': queue(database=db)}))",
+    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy"
+)]
+#[case::record_no_builder_returned(
+    "export default backend('studio', { id: 'app:api' }, app('web', node('web')));",
+    "project = backend('studio', {'id': 'app:api'}, app('web', node('web')))",
+    "backend() takes app, environment, local, or telemetry as its builder returns it"
+)]
+#[case::second_of_a_single_part("export default backend('studio', local(), local());", "project = backend('studio', local(), local())", "backend() takes one local")]
+#[case::record_holding_itself(
+    "const settings: Record<string, unknown> = {};\nsettings['loop'] = settings;\nexport default backend('studio', app('api', node('api'), { settings: settings as never }));",
+    "settings = {}\nsettings['loop'] = settings\nproject = backend('studio', app('api', node('api'), settings=settings))",
+    "`['apps'][0]['settings']['loop']` holds itself"
+)]
+#[case::whole_number_past_what_javascript_holds(
+    "export default backend('studio', app('api', node('api'), { settings: { limit: 9007199254740993 } }));",
+    "project = backend('studio', app('api', node('api'), settings={'limit': float('inf')}))",
+    "declares a backend JSON cannot hold"
+)]
+fn what_no_document_can_say_is_refused_in_each_language_by_its_place(#[case] typescript: &str, #[case] python: &str, #[case] refusal: &str) -> Result<(), Failure> {
+    for (language, text) in [
+        (Language::TypeScript, format!("import {{ app, backend, environment, local, node, postgres, queue, route }} from 'zirbana';\n{typescript}\n")),
+        (Language::Python, format!("from zirbana import app, backend, environment, local, node, postgres, queue, route\n{python}\n")),
+    ] {
+        let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+        fs_err::write(project.path().join(language.file("backend")), text)?;
+        let printed = language.evaluated(project.path()).err().map(|error| error.to_string().replace('"', "'"));
+        assert!(printed.as_ref().is_some_and(|found| found.contains(refusal)), "{language:?} printed {printed:?}");
+    }
+    Ok(())
 }
