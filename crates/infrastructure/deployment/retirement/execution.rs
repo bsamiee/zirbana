@@ -84,7 +84,7 @@ impl Removing<'_> {
         let runtime = self.runtime(step)?;
         let is_serving = runtime.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
         match self.inputs.named.machines.iter().find(|machine| Address::from(&machine.id).contains(step)) {
-            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, &self.suppliers.claim.state()).await,
+            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, self.suppliers.state).await,
             _ => Ok(()),
         }
     }
@@ -94,11 +94,11 @@ impl Removing<'_> {
         let zirbana_docker::Host::Ssh(connection) = self.runtime(step)?.docker.host() else {
             return Err(RemovalError::refused("the supervisor of its machine has no SSH connection").into());
         };
-        let (machine, state) = (Machine::from(connection.clone()), self.suppliers.claim.state());
+        let (machine, state) = (Machine::from(connection.clone()), self.suppliers.state);
         let home = machine.home().await?;
         let is_included = |daemon: &Id<{ Kind::Daemon }>| match step.segments() {
             [_, Segment::Daemon(timer)] => daemon.name() == timer,
-            _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(&state, &daemon.into()).is_none(),
+            _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(state, &daemon.into()).is_none(),
         };
         supervise(&manager(machine, &home), &service_prefix(self.suppliers.connections.project), None, &[], &is_included, self.bound).await
     }
