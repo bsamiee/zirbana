@@ -39,7 +39,7 @@ fn one_part_that_fails_holds_back_no_other_part_of_a_prune() -> io::Result<()> {
     fs_err::os::unix::fs::symlink(project.docker(), project.docker())?;
     let answer = Answer::of(&mut project.engine(&["prune"]))?;
     let named = answer.stderr.contains(&project.docker().display().to_string());
-    assert_eq!((answer.status, answer.stdout.as_str(), named, listed(&project, Directory::Engine)?), (Some(69), "", true, 0), "{}", answer.stderr);
+    assert_eq!((answer.status, answer.stdout.as_str(), named, listed(&project, Directory::Engine)?), (Some(69), "engine 1.4.2\n", true, 0), "{}", answer.stderr);
     Ok(())
 }
 
