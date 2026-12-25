@@ -75,7 +75,7 @@ impl Repository {
 
     async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<Either<Archive, Unread>>, ProviderError> {
         match self.store.find(&self.key(subject, id)).await {
-            Err(refusal) if refusal.status().is_some() || matches!(refusal, ProviderError::Unusable { .. }) =>
+            Err(refusal) if refusal.status().is_some_and(|status| matches!(status.as_u16(), 400..=407 | 409..=428 | 430..=499)) || matches!(refusal, ProviderError::Unusable { .. }) =>
                 Ok(Some(Either::Right(Unread { subject: subject.clone(), id, defect: Defect::Undescribed { refusal: Arc::new(refusal) } }))),
             found => Ok(found?.map(|object| self.format.read(subject, id, object))),
         }

@@ -10,9 +10,9 @@ use zirbana::reference::{Address, Id, Kind, LOCAL};
 use super::releases::{Review, SavedFile, reviewed};
 use super::{Moment, Reply, declared};
 use crate::DeploymentError;
+use crate::continuity::restoration::{self, Point};
 use crate::continuity::{self, Backups, Database, removal};
 use crate::host::{Host, Run};
-use crate::hosted::restore::{self, Point};
 use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -164,9 +164,9 @@ pub(super) async fn restore(
     }?;
     let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| match point {
-        None => reply.send(&Box::pin(restore::backups(run, document, &environment, host, &instance)).await?),
+        None => reply.send(&Box::pin(restoration::backups(run, document, &environment, host, &instance)).await?),
         Some(point) => {
-            let plan = Box::pin(restore::plan(run, document, &environment, host, &instance, point)).await?;
+            let plan = Box::pin(restoration::plan(run, document, &environment, host, &instance, point)).await?;
             Box::pin(reviewed((apply, out), plan, None, run, document, host, reply)).await
         }
     })

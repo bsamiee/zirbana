@@ -95,6 +95,10 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
     Ok(Record { standing: Some(request), latest: None, .. })
 }
 
+fn ordered() -> Value {
+    json!({ "instance": "main", "resource": "db-0", "provider": { "digitalocean.postgres": { "size": "db-s-1vcpu-1gb", "region": "fra1" } }, "major": 18, "machines": [], "origin": {} })
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -124,7 +128,7 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
 
 #[rstest]
 #[case::machine("droplets", "machine:web", json!({ "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }), &[])]
-#[case::database("databases", "instance:main/runtime", json!({ "resource": "db-0", "provider": { "size": "db-s-1vcpu-1gb", "region": "fra1" }, "major": 18 }), &["instance:main/runtime"])]
+#[case::database("databases", "instance:main/runtime", ordered(), &["instance:main/runtime"])]
 fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] work: Value, #[case] named: &[&str]) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
         objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
@@ -238,7 +242,7 @@ fn a_deleted_database_takes_its_connection_pool_with_it(#[case] owner: Option<Uu
     });
     connected(shelf, |_, runtime| {
         let recorded = |state: &mut Snapshot, at| {
-            let work = json!({ "resource": "db-0", "provider": { "size": "db-s-1vcpu-1gb", "region": "fra1" }, "major": 18 });
+            let work = ordered();
             let object = json!({ "identity": { "id": SERVER, "immutable": SERVER }, "owner": owner, "account": "token" });
             let shares = json!({ "shop_db": "app:shop/database:db", "blog_db": "app:blog/database:db" });
             let served = json!({ "ownership": { "category": "postgres", "engine": "postgres", "declared": null, "shares": shares }, "secrets": {}, "ports": {}, "shares": {} });

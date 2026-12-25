@@ -49,6 +49,7 @@ use crate::storage::refused;
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod removal;
+pub(crate) mod restoration;
 pub mod schedule;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -116,11 +117,17 @@ impl Coverage {
             };
             Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
         });
-        Self { databases: shares(instances).filter_map(|(instance, share)| Database::of(instance, share)).collect(), excluded: excluded.collect() }
+        Self { databases: databases(instances).map(|(database, _)| database).collect(), excluded: excluded.collect() }
     }
 }
 
-fn shares<P>(instances: &[Instance<P>]) -> impl Iterator<Item = (&Instance<P>, &Share)> { instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))) }
+pub(crate) fn databases<'instances, P: ServicePlacement + 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (Database, &'instances Share)> {
+    shares(instances).filter_map(|(instance, share)| Some((Database::of(instance, share)?, share)))
+}
+
+fn shares<'instances, P: 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (&'instances Instance<P>, &'instances Share)> {
+    instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)))
+}
 
 #[derive(Debug, Default, Serialize)]
 pub struct Backups {
@@ -251,10 +258,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         None if covered.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no PostgreSQL database or key-value store on a machine").into()),
         None => covered,
     };
-    let owners = shares(&instances)
-        .filter_map(|(instance, share)| Some((Database::of(instance, share)?, &share.owner)))
-        .filter(|(database, _)| requested.databases.contains(database))
-        .collect::<BTreeMap<_, _>>();
+    let owners = databases(&instances).filter(|(database, _)| requested.databases.contains(database)).map(|(database, share)| (database, &share.owner)).collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
     let (store, storage) = (destination(named)?, run.bounded(async || storage(&operator, named).await).await?);
@@ -422,7 +426,7 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
 async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Source, NamedTempFile), DeploymentError> {
     let file = NamedTempFile::new()?;
     let mut archive = tokio::fs::File::from_std(file.reopen()?);
-    let source = match target.stored.engine()? {
+    let source = match target.stored.ownership()?.engine {
         ServiceEngine::Postgres => Source::Postgres(Box::pin(target.postgres()?.dump(database, &mut archive)).await?),
         ServiceEngine::Valkey => Source::Valkey(valkey::copy(target, Engine::Valkey, &mut archive).await?),
         ServiceEngine::Redis => Source::Valkey(valkey::copy(target, Engine::Redis, &mut archive).await?),

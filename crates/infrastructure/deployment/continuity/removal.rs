@@ -21,6 +21,7 @@ use crate::changes::origin;
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
+use crate::record::InstanceRecord;
 use crate::retirement::{RemovalError, protected};
 use crate::state::Snapshot;
 
@@ -130,7 +131,7 @@ fn kept(state: &Snapshot, database: &Database, hold: Option<Hold>, now: Timestam
 
 fn protection<'state>(state: &'state Snapshot, database: &Database) -> Option<&'state Address> {
     let server = &state.services.address(&database.instance);
-    let is_whole = state.services.instances.get(&database.instance).and_then(|held| held.ownership.as_ref()).is_some_and(|held| held.engine != ServiceEngine::Postgres);
+    let is_whole = state.services.stored(&database.instance).and_then(InstanceRecord::ownership).is_ok_and(|held| held.engine != ServiceEngine::Postgres);
     let covering = |held: &&Address| is_whole || server.contains(held);
     owner(state, database).and_then(|owner| state.protection(owner)).or_else(|| state.protections(server).find(covering))
 }

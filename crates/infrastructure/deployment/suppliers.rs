@@ -148,7 +148,7 @@ impl Suppliers<'_> {
                 let docker = run.machine.as_ref().and_then(|machine| self.dockers.get(machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::resume(docker, run, step)).await
             }
-            ([Segment::Instance(_), Segment::Backup], _) => Box::pin(hosted::restore::fulfil(accounts, step)).await,
+            ([Segment::Instance(_), Segment::Backup], _) => Box::pin(continuity::restoration::fulfil(accounts, step)).await,
             ([.., Segment::Backup], _) => {
                 let settled = Box::pin(continuity::settle((self.backend, environment.id.name()), accounts, self.claim, address, &step.request)).await?;
                 settled.ok_or_else(|| refused(address, "stored no archive, so its request is closed. Run `backup create` to capture the database again"))

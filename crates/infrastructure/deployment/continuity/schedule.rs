@@ -20,7 +20,7 @@ use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
-use super::{Backups, Coverage, Database, Failure, capture, repository, saved};
+use super::{Backups, Coverage, Database, Failure, capture, databases, repository, saved};
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
 use crate::host::Run;
@@ -51,7 +51,7 @@ pub(crate) struct Scheduled {
 
 pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[Instance]) -> Option<(&'declared Store, BackupSchedule, BTreeSet<Database>)> {
     let backups = named.backup.as_ref()?;
-    let databases = Coverage::of(instances).databases;
+    let databases = databases(instances).map(|(database, _)| database).collect::<BTreeSet<_>>();
     Some((&backups.store, backups.schedule?, databases)).filter(|(.., databases)| !databases.is_empty())
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn service(Operator { document, project, held, .. }: &Operator<'_>, n
         let variables = secret.variables().chain(secret.ancillary_variables());
         let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|instance| {
             let stored = record.stored(instance)?;
-            let engine = stored.engine()?;
+            let engine = stored.ownership()?.engine;
             let system_identifier = stored.instance.system_identifier;
             (engine != ServiceEngine::Postgres || system_identifier.is_some()).ok_or_else(|| PlanError::unrecorded(instance))?;
             let source = record::Instance {
