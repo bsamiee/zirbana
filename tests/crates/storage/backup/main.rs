@@ -23,7 +23,7 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_backup::stores::{Contents, Object};
-use zirbana_backup::{Capture, Hold, Objects, Repository, RepositoryError, Store, Subject};
+use zirbana_backup::{Archive, Capture, Hold, Objects, Repository, RepositoryError, Store, Subject};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, contents, file, subject};
 use zirbana_faults::{Broken, Fault, Line, ran, sweep};
 use zirbana_object_storage::transfers::Uploaded;
@@ -101,6 +101,7 @@ fn repository(store: Arc<dyn Store>) -> Repository { Repository::new(store, "pro
 struct Guarded {
     store: Arc<dyn Store>,
     holds: BTreeMap<String, Hold>,
+    saved: BTreeMap<String, Timestamp>,
     may_read: bool,
 }
 
@@ -110,7 +111,10 @@ impl Guarded {
 
 #[async_trait]
 impl Store for Guarded {
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, ProviderError> { self.store.list(prefix).await }
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError> {
+        let listed = self.store.list(prefix).await?.into_iter();
+        Ok(listed.map(|(key, saved)| (self.saved.get(&key).copied().unwrap_or(saved), key)).map(|(saved, key)| (key, saved)).collect())
+    }
 
     async fn find(&self, key: &str) -> Result<Option<Object>, ProviderError> {
         if self.may_read { Ok(self.store.find(key).await?.map(|object| Object { hold: self.holds.get(key).copied().filter(|hold| *hold != Hold::Indefinite), ..object })) } else { Self::refused(key) }
@@ -118,20 +122,34 @@ impl Store for Guarded {
 
     async fn create(&self, key: &str, contents: Contents<'_>) -> Result<Uploaded, ProviderError> { self.store.create(key, contents).await }
 
-    async fn retain_until(&self, object: &Object, until: Timestamp) -> Result<(), ProviderError> { self.store.retain_until(object, until).await }
+    async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError> { self.store.retain_until(key, version, until).await }
 
-    async fn download(&self, key: &str, file: File) -> Result<bool, ProviderError> { self.store.download(key, file).await }
+    async fn download(&self, key: &str, bytes: u64, file: File) -> Result<bool, ProviderError> { self.store.download(key, bytes, file).await }
 
-    async fn discard_unfinished(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<(), ProviderError> {
-        self.store.discard_unfinished(prefix, select).await
+    async fn discard_unfinished(
+        &self,
+        prefix: &str,
+        select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync),
+        concurrency: NonZero<usize>,
+    ) -> Result<Vec<(String, ProviderError)>, ProviderError> {
+        self.store.discard_unfinished(prefix, select, concurrency).await
     }
 
-    async fn remove(&self, objects: &[Object], concurrency: NonZero<usize>) -> Result<(), ProviderError> {
-        match objects.iter().find(|object| self.holds.get(&object.key) > Some(&Hold::Until(Timestamp::now()))) {
-            Some(held) => Self::refused(&held.key),
-            None => self.store.remove(objects, concurrency).await,
-        }
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        if self.holds.get(key) > Some(&Hold::Until(Timestamp::now())) { Self::refused(key) } else { self.store.remove(key, version).await }
     }
+}
+
+async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<(i64, u128)>, Vec<(i64, u128)>), Failure> {
+    let (plain, orders, source) = (over(Arc::new(InMemory::new())), subject("orders"), file(b"archive")?);
+    let (writer, mut saved) = (repository(Arc::clone(&plain)), BTreeMap::new());
+    for (id, (captured, lag)) in (0..).map(Uuid::from_u128).zip(archives) {
+        writer.save(Capture { captured: Timestamp::from_second(*captured)?, ..capture(&orders, id, source.path()) }).await?;
+        saved.insert(writer.key(&orders, id), Timestamp::from_second(captured + lag)?);
+    }
+    let reader = repository(Arc::new(Guarded { store: plain, holds: BTreeMap::new(), saved, may_read: true }));
+    let named = |archive: Archive| (archive.captured.as_second(), archive.id.as_u128());
+    Ok((reader.latest(&orders).await?.map(named), reader.list(Some(&orders), NonZero::<usize>::MIN).await?.into_iter().map(named).collect()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +200,7 @@ fn retention_leaves_the_newest_captures_the_held_ones_and_everything_it_cannot_j
             writer.save(Capture { subject, id, captured, description: &BTreeMap::from([("server", captured)]), file, retain_until }).await?;
         }
         let holds = complete.iter().filter_map(|(_, id, hold)| Some((key(*id), (*hold)?))).collect();
-        let guarded = repository(Arc::new(Guarded { store: plain, holds, may_read: true }));
+        let guarded = repository(Arc::new(Guarded { store: plain, holds, saved: BTreeMap::new(), may_read: true }));
         let one = NonZero::<usize>::MIN;
         let removed = guarded.retain(&orders, NonZero::new(keep).ok_or("an archive to keep")?, one).await?.len();
         let listed = guarded.list(Some(&orders), one).await?.into_iter().map(|archive| archive.id.as_u128()).collect::<Vec<_>>();
@@ -192,6 +210,19 @@ fn retention_leaves_the_newest_captures_the_held_ones_and_everything_it_cannot_j
     let expected = kept.map(|(_, (_, id, _))| *id).collect::<Vec<_>>();
     let left = (complete.len() - expected.len(), expected.clone(), expected.len() + half.len());
     prop_assert_eq!(outcome, left);
+}
+
+#[property_test]
+fn the_latest_archive_is_the_first_of_the_list_when_each_was_saved_after_its_capture(#[strategy = vec((0..6_i64, 0..4_i64), 0..8)] archives: Vec<(i64, i64)>) {
+    let (latest, listed) = ran(latest_and_listed(&archives))?;
+    prop_assert_eq!(latest, listed.first().copied());
+}
+
+#[property_test]
+fn the_latest_archive_is_no_older_than_the_one_saved_last_when_a_clock_ran_ahead(#[strategy = vec((0..6_i64, -3..4_i64), 1..8)] archives: Vec<(i64, i64)>) {
+    let (latest, _) = ran(latest_and_listed(&archives))?;
+    let last = archives.iter().max_by_key(|(captured, lag)| (captured + lag, Reverse(*captured)));
+    prop_assert!(latest >= last.map(|(captured, _)| *captured).map(|captured| (captured, 0)));
 }
 
 #[property_test]
@@ -265,7 +296,7 @@ async fn damaged_contents_are_refused_and_the_next_archive_opens_into_the_same_f
 #[tokio::test]
 async fn a_login_that_may_only_create_archives_makes_backups() -> Result<(), RepositoryError> {
     let (orders, source) = (subject("orders"), file(b"archive")?);
-    let writer = repository(Arc::new(Guarded { store: over(Arc::new(InMemory::new())), holds: BTreeMap::new(), may_read: false }));
+    let writer = repository(Arc::new(Guarded { store: over(Arc::new(InMemory::new())), holds: BTreeMap::new(), saved: BTreeMap::new(), may_read: false }));
     let save = async || writer.save(capture(&orders, Uuid::nil(), source.path())).await;
     assert_eq!(save().await?.bytes, 7, "the archive comes from what was sent");
     assert_matches!(save().await, Err(RepositoryError::Storage(_)), "nobody can say whose archive holds the key");

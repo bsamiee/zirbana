@@ -86,7 +86,7 @@ impl Settings {
         is_governed && self.retained.default_days.is_some() && self.retained.default_days.map(u32::cast_signed) == self.retention().and_then(DefaultRetention::days)
     }
 
-    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days == Some(days) }
+    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days >= Some(days) }
 
     fn statements(&self, is_owned: bool) -> Vec<&Value> {
         let listed = self.policy.iter().filter_map(|policy| policy.get("Statement")).flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
@@ -137,8 +137,9 @@ impl Settings {
                 assert!(provider != Provider::Backblaze || days <= LONGEST_ON_BACKBLAZE, "the store holds no version for {days} days");
                 let is_ours = self.retention().is_none() || self.owns_retention();
                 let mode = self.retention().and_then(DefaultRetention::mode).cloned().unwrap_or(ObjectLockRetentionMode::Governance);
+                let held_days = self.retained.days.min(self.held_days().map(i32::cast_unsigned)).min(Some(days));
                 self.lock = Some(locked(Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
-                self.retained = Retained { default_days: is_ours.then_some(days), ..Retained::default() };
+                self.retained = Retained { default_days: is_ours.then_some(days), days: held_days, uploads_until: None };
             }
             BucketChange::RetainVersions { days } => {
                 assert!(self.held_days() >= Some(days.cast_signed()), "older versions follow an active rule");

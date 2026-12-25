@@ -48,7 +48,7 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
         whole.save(capture(subject, id, earlier.path())).await?;
     }
     let run = async |repository: &Repository| {
-        repository.discard_unfinished(&orders, |upload, _| upload == third).await?;
+        repository.discard_unfinished(&orders, |upload, _| upload == third, NonZero::<usize>::MIN).await?;
         repository.save(capture(&orders, third, latest.path())).await?;
         repository.retain(&orders, const { NonZero::new(2).unwrap() }, NonZero::<usize>::MIN).await
     };
