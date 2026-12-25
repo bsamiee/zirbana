@@ -1,5 +1,9 @@
+use core::cell::RefCell;
 use core::future::ready;
 use core::pin::pin;
+use std::collections::BTreeMap;
+use std::error::Report;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use jiff::Timestamp;
@@ -14,6 +18,7 @@ use rmcp::service::{Peer, QuitReason, RequestContext, RoleServer, ServerInitiali
 use rmcp::task_manager::{DEFAULT_TASK_TTL_MS, TaskExit, TaskManager, TaskOptions};
 use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData, ServerHandler};
+use tokio::sync::oneshot;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -24,7 +29,7 @@ use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::defined;
 
-use crate::tools::{self, Answer, Call, Failure, Scope};
+use crate::tools::{self, Answer, Call, Failure, Scope, Traits};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,6 +56,7 @@ struct State {
     stopped: CancellationToken,
     children: TaskTracker,
     tasks: TaskManager,
+    held: RefCell<BTreeMap<PathBuf, CancellationToken>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +84,7 @@ impl Server {
                     stopped: CancellationToken::new(),
                     children: TaskTracker::new(),
                     tasks: TaskManager::new(),
+                    held: RefCell::default(),
                 }));
                 let stopped = &session.0.stopped;
                 let listening = async {
@@ -131,18 +138,35 @@ impl Session {
         work(&run, &host).await
     }
 
-    pub(crate) async fn call(&self, context: RequestContext<RoleServer>, (command, background): (&'static str, bool), call: Result<Call, ErrorData>) -> Result<CallToolResponse, ErrorData> {
-        let Call { scope, work } = call?;
-        let stop = self.0.stopped.child_token();
-        let limit = scope.within.into_iter().chain(self.0.within).min();
-        let work = {
-            let (session, token) = (self.clone(), stop.clone());
-            async move {
-                let directory = scope.directory.clone();
-                Box::pin(session.run(command, scope, token, async move |run, host| work(run, host).await)).await.unwrap_or_else(|error| Answer::failed(&error, None)).in_directory(directory.as_deref())
-            }
+    async fn answered(self, Traits { command, is_held, .. }: Traits, Call { scope, work }: Call, stop: CancellationToken) -> Answer {
+        let (session, token, directory) = (self.clone(), stop.clone(), scope.directory.clone());
+        let (sender, first) = oneshot::channel();
+        let running = self.0.children.spawn_local(async move {
+            let ended = Box::pin(session.run(command, scope, token, async move |run, host| work(run, host, sender).await)).await;
+            is_held.then_some(&ended).and_then(|ended| ended.as_ref().err()).into_iter().for_each(|failure| tracing::warn!(command, error = %Report::new(failure), "ended"));
+            ended
+        });
+        let answer = match first.await {
+            Ok(answer) => answer,
+            Err(_) => match running.await {
+                Ok(Err(error)) => Answer::failed(&error, None),
+                Ok(Ok(())) => Answer::failed(&DeploymentError::Reported(format!("{command} gave no answer")), None),
+                Err(panicked) => Answer::failed(&DeploymentError::Reported(panicked.to_string()), None),
+            },
         };
-        if background && context.client_capabilities().is_some_and(|client| client.supports_tasks()) {
+        if is_held && matches!(answer, Answer::Complete(_)) {
+            let former = self.0.held.borrow_mut().insert(self.0.host.root.join(directory.as_deref().unwrap_or_else(|| Path::new(""))), stop);
+            former.into_iter().for_each(|former| former.cancel());
+        }
+        answer.in_directory(directory.as_deref())
+    }
+
+    pub(crate) async fn call(&self, context: RequestContext<RoleServer>, traits: Traits, call: Result<Call, ErrorData>) -> Result<CallToolResponse, ErrorData> {
+        let call = call?;
+        let stop = self.0.stopped.child_token();
+        let limit = call.scope.within.into_iter().chain(self.0.within).min();
+        let work = self.clone().answered(traits, call, stop.clone());
+        if traits.is_background && context.client_capabilities().is_some_and(|client| client.supports_tasks()) {
             let retained = limit.map(|limit| {
                 let budget = core::time::Duration::from(limit).saturating_add(Stop::within().into());
                 DEFAULT_TASK_TTL_MS.max(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
@@ -190,7 +214,7 @@ impl ServerHandler for Session {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build())
             .with_server_info(Implementation::new("zirbana", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Operate a backend from its definition. Use directory to select a project by path. Set within to bound a background task.")
+            .with_instructions("Operate a backend from its definition. Use directory to select a project by path. Set within to bound a background task. The up tool answers once the apps run, and they stay until this server ends. Call it again after a change.")
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> { self.0.router.get(name).cloned() }

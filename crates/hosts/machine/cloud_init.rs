@@ -59,6 +59,6 @@ async fn status(machine: &Machine, left: Duration) -> Result<CloudInit, MachineE
         (ExitStatus::Exited(0 | 2), Some("not run" | "not started" | "running")) => Err(expired(&detail)),
         (ExitStatus::Exited(0), Some(_)) => Ok(CloudInit::Complete),
         (ExitStatus::Exited(2), Some(_)) => Ok(CloudInit::Degraded { detail }),
-        (status, _) => Err(MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status --long".to_owned(), status, stderr: detail } }),
+        (status, _) => Err(MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: "cloud-init status --long".to_owned(), status, diagnostic: detail } }),
     }
 }

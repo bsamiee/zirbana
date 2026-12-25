@@ -5,5 +5,3 @@ pub mod netbird;
 pub mod peers;
 #[cfg(feature = "tailscale")]
 pub mod tailscale;
-
-pub use peers::Peers;

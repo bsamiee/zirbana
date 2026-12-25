@@ -97,7 +97,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
         Capacity::Ssh(_) => return None,
         Capacity::Aws(spec) => {
             let aws::Launch { ami, subnet, security_groups, ssh_key, public_ip } = spec.launch.as_ref()?;
-            machines::aws::Launch { image: ami.to_string(), subnet: text(subnet), security_groups: texts(security_groups), ssh_key: text(ssh_key), public_ip: *public_ip, user }.into()
+            machines::aws::Launch { image: ami.to_string(), subnet: text(subnet), security_groups: texts(security_groups), ssh_key: text(ssh_key), public_ip: public_ip.or((login.private == Some(false)).then_some(true)), user }.into()
         }
         Capacity::Azure(spec) => {
             let azure::Launch { image, network_interface } = spec.launch.as_ref()?;
@@ -106,7 +106,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
                 azure::Image::Marketplace { publisher, offer, sku, version } =>
                     machines::azure::Image::Marketplace { publisher: publisher.to_string(), offer: offer.to_string(), sku: sku.to_string(), version: version.to_string() },
             };
-            machines::azure::Launch { image, network_interface: text(network_interface), private: login.private == Some(true), user }.into()
+            machines::azure::Launch { image, network_interface: text(network_interface), private: login.private == Some(true), security: None, user }.into()
         }
         Capacity::Digitalocean(spec) => {
             let digitalocean::Launch { image, vpc, subnet, ipv6 } = spec.launch.as_ref()?;
