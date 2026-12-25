@@ -1,11 +1,13 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use bollard::models::{SystemInfo, VolumeListResponse};
+use bollard::models::{ContainerConfig, SystemInfo, VolumeListResponse};
+use bollard::query_parameters::{CommitContainerOptions, RemoveImageOptions};
 use itertools::Itertools;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
 use secrecy::ExposeSecret;
@@ -19,7 +21,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::{checkout, labelled};
+use zirbana_deployment::ownership::{NAMESPACE, checkout, labelled};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Docker, Label};
@@ -236,6 +238,34 @@ async fn prune_skips_only_the_applying_checkout_and_reconsiders_it_after_release
             let (next, previous) = tokio::join!(trial.resume(idle), trial.resume(busy));
             pair = [next?, previous?];
         }
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn prune_leaves_what_another_home_built_for_the_same_backend_on_the_same_engine() -> Result<(), Box<dyn Error>> {
+    Box::pin(trial(async |trial, [mine, _]| {
+        let home = home()?;
+        let other = Trial { docker: trial.docker.clone(), backend: trial.backend.clone(), daemon: trial.daemon.clone(), alias: home.path().join("docker.sock"), home };
+        let folder = mine.folder.with_file_name(unique("elsewhere"));
+        own_project(&other.docker, &checkout(&other.backend, &folder).name)?;
+        fs_err::create_dir_all(&folder)?;
+        fs_err::copy(mine.folder.join("backend.ts"), folder.join("backend.ts"))?;
+        let theirs = other.apply(&folder, &other.daemon).await?;
+        let built = [&mine, &theirs].map(|held| format!("{NAMESPACE}/{}/portfolio:built", checkout(&trial.backend, &held.folder).name));
+        for (held, image) in iter::zip([&mine, &theirs], &built) {
+            let [_, container] = held.ids.clone();
+            let (repo, tag) = image.split_once(':').ok_or("an image has a tag")?;
+            let options = CommitContainerOptions { container: Some(container), repo: Some(repo.to_owned()), tag: Some(tag.to_owned()), ..CommitContainerOptions::default() };
+            trial.docker.api().commit_container(options, ContainerConfig::default()).await?;
+        }
+        theirs.move_aside()?;
+        other.prune().await?;
+        let [kept, removed] = &built;
+        let held = tokio::join!(trial.docker.image(kept, None), trial.docker.image(removed, None));
+        assert_eq!((held.0?.is_some(), held.1?.is_some()), (true, false), "{kept} belongs to a checkout of another home, and the folder of {removed} is gone");
+        trial.docker.api().remove_image(kept, None::<RemoveImageOptions>, None).await?;
         Ok(())
     }))
     .await
