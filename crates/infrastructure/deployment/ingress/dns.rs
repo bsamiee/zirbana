@@ -15,7 +15,6 @@ use zirbana::provider::{self, DnsZone};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Recorded, Refusal};
 use zirbana_dns::DnsError;
-use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_dns::publications::Publication;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
@@ -88,7 +87,7 @@ impl Names<'_> {
             (Some(Published { publication, .. }), _) if is_resumed => publication.clone(),
             (Some(Published { publication, .. }), _) => {
                 let plan = zone.plan(publication, true).await?;
-                if is_begun(&plan) { zone.settle(&plan, step.remaining()?).await?.next(desired) } else { Publication { desired, ..publication.clone() } }
+                if plan.is_begun() { zone.settle(&plan, step.remaining()?).await?.next(desired) } else { Publication { desired, ..publication.clone() } }
             }
             (None, Some(held)) => held.publication.next(desired),
             (None, None) => Publication::new(zone.zone().clone(), owner, desired),
@@ -144,12 +143,6 @@ fn earlier<'held>(standing: Option<&'held Published>, sent: Option<&'held Publis
     standing.into_iter().flat_map(|held| &held.publication.desired).chain(sent)
 }
 
-fn is_begun(plan: &RecordPlan) -> bool {
-    let (Publication { zone, previous, desired, .. }, changes) = (plan.publication(), plan.changes());
-    let reached = desired.iter().filter(|set| changes.iter().all(|change| change.key() != set.key()));
-    zone.observed.provider.is_some() && changes.iter().filter_map(RecordChange::previous).chain(reached).any(|set| !previous.contains(set))
-}
-
 // --- [WITHDRAWAL]
 
 pub(crate) async fn withdrawn<'docker>(
@@ -164,7 +157,7 @@ pub(crate) async fn withdrawn<'docker>(
     let planned = async {
         let Some(zone) = opened(accounts, &leaving.declared).await? else { return Ok(BTreeSet::new()) };
         let plan = zone.plan(&leaving.publication, true).await?;
-        Ok::<_, DeploymentError>(plan.changes().iter().filter_map(RecordChange::previous).cloned().collect())
+        Ok::<_, DeploymentError>(plan.changes().iter().flat_map(|change| &change.previous).cloned().collect())
     };
     let (asked, records) = tokio::join!(unrouted(project, docker, address), planned);
     asked?;

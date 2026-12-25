@@ -33,7 +33,7 @@ pub(crate) fn native_batches(changes: &[RecordChange], held: &[Observation<Recor
     let native = |set: &RecordSet, data| Ok::<_, DnsError>(NativeSet { key: set.key().clone(), ttl: set.ttl().seconds(set.key())?, data });
     let replaced = held.iter().filter_map(|row| Some((row.observed.value.as_ref()?, &row.observed.native)));
     let deleted = replaced.map(|(set, data)| native(set, Vec::deserialize(data).map_err(DnsError::protocol("read the held record data"))?).map(Either::Left));
-    let created = changes.iter().filter_map(RecordChange::desired).map(|set| native(set, set.values().iter().map(|value| form.write(value)).collect()).map(Either::Right));
+    let created = changes.iter().filter_map(|change| change.desired.as_ref()).map(|set| native(set, set.values().iter().map(|value| form.write(value)).collect()).map(Either::Right));
     let rows = deleted.chain(created).map_ok(|row| (row.as_ref().into_inner().key.name.clone(), row)).collect::<Result<Vec<_>, _>>()?;
     let fits = |batch: &[Either<NativeSet, NativeSet>], group: &[Either<NativeSet, NativeSet>]| {
         let values = || batch.iter().chain(group).flat_map(|row| &row.as_ref().into_inner().data);
