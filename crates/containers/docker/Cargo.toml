@@ -27,7 +27,7 @@ test = false
 [features]
 default = ["ssh"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-ssh = ["dep:zirbana-ssh", "zirbana-registry/server"]
+ssh = ["dep:zirbana-ssh", "zirbana-machine/ssh", "zirbana-registry/server"]
 
 [dependencies]
 backon.workspace = true
@@ -70,7 +70,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-filesystem.workspace = true
-zirbana-machine.workspace = true
+zirbana-machine = { workspace = true, default-features = false }
 zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-service-manager.workspace = true
 zirbana-ssh = { workspace = true, optional = true }

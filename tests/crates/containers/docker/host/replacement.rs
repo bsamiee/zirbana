@@ -214,6 +214,18 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
     swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
 }
 
+#[tokio::test]
+async fn an_archived_version_answers_to_its_names_once_it_starts_again() -> Outcome<()> {
+    let trial = Trial::new(Shape::Beside)?;
+    let [first, _] = trial.kept().await?;
+    trial.engine.settle(&trial.project, &trial.project.container_name("web"), Handover::Archive).await.map_err(shown)?;
+    trial.engine.launch(&first).await?;
+    let networks = trial.engine.container(&first).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
+    let aliases = networks.into_values().filter_map(|endpoint| endpoint.aliases).flatten().collect::<Vec<_>>();
+    assert!(aliases.iter().any(|alias| alias == "web"), "{aliases:?}");
+    Ok(())
+}
+
 #[rstest]
 #[tokio::test]
 async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[values(Shape::Beside, Shape::InTurn)] shape: Shape) -> Outcome<()> {
