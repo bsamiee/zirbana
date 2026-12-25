@@ -9,6 +9,7 @@ use oci_spec::image::ConfigBuilder;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::time::timeout;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
@@ -50,7 +51,7 @@ async fn data_in_the_volume_of_an_image_outlives_each_new_version() -> Outcome<(
     let mut second = first.clone();
     second.body.env = Some(vec!["REVISION=second".to_owned()]);
     let next = engine.converge(&second).await.map_err(shown)?;
-    assert_eq!((volumes(&engine, &next).await?, engine.read_file(&next, "/data/orders", 64).await?.as_deref()), (stored.clone(), Some(ORDERS)), "a version that stores at the same path");
+    assert_eq!((volumes(&engine, &next).await?, engine.read_file(&next, "/data/orders", Limits { .. }).await?.as_deref()), (stored.clone(), Some(ORDERS)), "a version that stores at the same path");
     let refused = engine.converge(&ContainerSpec { uploads: vec![orders], ..first }).await.map_err(Vec::from);
     assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::SharedUpload { path, .. }]) if path == "/data/orders");
     let moved = engine.converge(&storing(&engine, &project, "/moved").await?).await.map_err(shown)?;
