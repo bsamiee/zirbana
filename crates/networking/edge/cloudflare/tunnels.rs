@@ -205,7 +205,8 @@ impl Configuration {
     }
 
     fn routing(self, wanted: BTreeMap<String, Option<String>>) -> Self {
-        let ingress = wanted.into_iter().fold(self.ingress, routed);
+        let withdrawn_first = wanted.into_iter().sorted_by_key(|(_, service)| service.is_some());
+        let ingress = withdrawn_first.fold(self.ingress, routed);
         let is_closed = ingress.last().is_some_and(|rule| rule.hostname.is_none() && rule.answers_every_path());
         let last = (!is_closed).then(|| Ingress { hostname: None, path: None, service: "http_status:404".to_owned(), options: Map::new() });
         Self { ingress: ingress.into_iter().chain(last).collect(), ..self }

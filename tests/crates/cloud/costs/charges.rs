@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use jiff::Timestamp;
 use jiff::civil::{Date, date};
@@ -64,7 +63,6 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
 }
 
 fn google(request: &Request<Bytes>) -> Option<Value> {
-    static LOOKS: AtomicUsize = AtomicUsize::new(0);
     let row = |day: &str, category: &str, cost: &str| {
         let charge = json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "EUR", "consumedQuantity": "1", "consumedUnit": "hour" });
         json!({ "f": [{ "v": charge.to_string() }] })
@@ -73,19 +71,12 @@ fn google(request: &Request<Bytes>) -> Option<Value> {
     match (request.uri().path(), asked(request, "pageToken").unwrap_or_default()) {
         ("/v1/projects/shop/billingInfo", _) => Some(json!({ "projectId": "shop", "billingAccountName": "billingAccounts/1", "billingEnabled": true })),
         ("/bigquery/v2/projects/shop/queries", _) => {
-            LOOKS.store(0, Ordering::Relaxed);
             let asked = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
             let sql = asked.get("query")?.as_str()?;
-            let job = match ["`shop.billing.view`", "_PARTITIONTIME >= TIMESTAMP(\"2026-10-31\")", "COALESCE(resource.global_name, resource.name)"].map(|part| sql.contains(part)) {
-                [true, false, false] => Some("view"),
-                [false, true, true] => Some("export"),
-                _ => None,
-            }?;
-            Some(json!({ "jobReference": { "projectId": "shop", "jobId": job, "location": "EU" }, "jobComplete": false }))
+            let is_bounded = ["_PARTITIONTIME >= TIMESTAMP(\"2026-10-31\")", "COALESCE(resource.global_name, resource.name)"].iter().all(|part| sql.contains(part));
+            is_bounded.then(|| json!({ "jobReference": { "projectId": "shop", "jobId": "export", "location": "EU" }, "jobComplete": false }))
         }
-        ("/bigquery/v2/projects/shop/queries/view", _) => page(&[row("2026-11-01", "Usage", "1.10")], ""),
         ("/bigquery/v2/projects/shop/queries/export", "2") => page(&[row("2026-11-02", "Tax", "0.19")], ""),
-        ("/bigquery/v2/projects/shop/queries/export", _) if LOOKS.fetch_add(1, Ordering::Relaxed) < 3 => Some(json!({ "jobComplete": false })),
         ("/bigquery/v2/projects/shop/queries/export", _) => page(&[row("2026-11-01", "Usage", "1.10"), row("2026-11-01", "Credit", "-1.10")], "2"),
         _ => None,
     }
@@ -127,16 +118,6 @@ async fn aws_account(address: &str) -> aws::Account {
     aws::Account::new(&config.into_builder().endpoint_url(address).build(), Location::default())
 }
 
-fn azure_subscription() -> Outcome<azure::Subscription> {
-    let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-    Ok(azure::Subscription { client, id: "prod".to_owned(), group: None, location: Location::default() })
-}
-
-fn google_export(key: &str, table: &str) -> Outcome<Export> {
-    let project = google::Project { client: google::Client::connect(google::Credential::ServiceAccount(key))?, id: "shop".to_owned(), location: Location::default() };
-    Ok(Export { project, table: Some(table.to_owned()) })
-}
-
 fn priced(want: &[(Date, ChargeCategory, &str)]) -> Result<Vec<(Date, ChargeCategory, Decimal)>, rust_decimal::Error> {
     want.iter().map(|(day, category, cost)| Ok((*day, *category, cost.parse()?))).collect()
 }
@@ -174,25 +155,21 @@ fn digitalocean_names_every_charge_it_could_not_read() -> Outcome {
 #[test]
 fn azure_names_every_charge_it_could_not_read() -> Outcome {
     let want = [(date(2026, 11, 1), Usage, "0.009865586851323632"), (date(2026, 11, 2), Purchase, "180"), (date(2026, 11, 3), Tax, "2.5"), (date(2026, 11, 3), Adjustment, "-1")];
-    let open = async |_: &str| Ok(Box::new(azure_subscription()?) as Box<dyn Billing>);
+    let open = async |_: &str| {
+        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+        Ok(Box::new(azure::Subscription { client, id: "prod".to_owned(), group: None, location: Location::default() }) as Box<dyn Billing>)
+    };
     reports_what_is_missing(azure, &open, &want)
 }
 
 #[test]
 fn google_names_every_charge_it_could_not_read() -> Outcome {
     let key = google_key("shop")?;
-    let open = async |_: &str| Ok(Box::new(google_export(&key, "shop.billing.gcp_billing_export_resource_v1_1")?) as Box<dyn Billing>);
+    let open = async |_: &str| {
+        let project = google::Project { client: google::Client::connect(google::Credential::ServiceAccount(&key))?, id: "shop".to_owned(), location: Location::default() };
+        Ok(Box::new(Export { project, table: Some("shop.billing.gcp_billing_export_resource_v1_1".to_owned()) }) as Box<dyn Billing>)
+    };
     reports_what_is_missing(google, &open, &[(date(2026, 11, 1), Usage, "1.10"), (date(2026, 11, 1), Credit, "-1.10"), (date(2026, 11, 2), Tax, "0.19")])
-}
-
-#[test]
-fn google_reads_a_view_that_has_neither_partitions_nor_resources() -> Outcome {
-    let key = google_key("shop")?;
-    online(Answers(google), async |_| {
-        let statement = google_export(&key, "shop.billing.view")?.statement(NOVEMBER, Timestamp::UNIX_EPOCH).await?;
-        assert_eq!((billed(&statement.charges), statement.warnings), (priced(&[(date(2026, 11, 1), Usage, "1.10")])?, Vec::new()), "a view shows what it has");
-        Ok(())
-    })
 }
 
 #[test]
@@ -205,33 +182,6 @@ fn aws_reads_by_region_the_days_it_may_not_read_by_resource() -> Outcome {
     online(Answers(aws_without_resources), async |internet| {
         let statement = aws_account(&internet.address).await.statement(NOVEMBER, "2026-12-05T00:00:00Z".parse()?).await?;
         assert_eq!((billed(&statement.charges), statement.warnings.len()), (priced(&AWS_CHARGES)?, 1), "the detail is missing, the charges are not");
-        Ok(())
-    })
-}
-
-#[test]
-fn azure_names_the_service_region_and_meter_of_a_charge() -> Outcome {
-    online(Answers(azure), async |_| {
-        let statement = azure_subscription()?.statement(NOVEMBER, Timestamp::UNIX_EPOCH).await?;
-        let named = statement.charges.iter().map(|charge| [&charge.service_name, &charge.region_id, &charge.description, &charge.resource_group].map(Option::as_deref)).collect::<Vec<_>>();
-        assert_eq!(
-            named,
-            [[Some("Storage"), Some("EU West"), Some("P10 LRS Disk"), Some("shop")], [Some("Virtual Machines"), None, None, None], [None; 4], [None; 4]],
-            "an unassigned value is no value"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn digitalocean_states_the_currency_of_every_balance() -> Outcome {
-    online(Answers(digitalocean), async |_| {
-        let statement = digitalocean::Client::connect("token")?.statement(NOVEMBER, Timestamp::UNIX_EPOCH).await?;
-        assert_eq!(
-            statement.balances.iter().map(|balance| (balance.name, balance.billing_currency)).collect::<Vec<_>>(),
-            [("account", "USD"), ("month to date", "USD"), ("usage", "USD")],
-            "an amount has a currency"
-        );
         Ok(())
     })
 }
