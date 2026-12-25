@@ -2,7 +2,7 @@
 
 Secrets come from the team, and the engine generates the passwords between an app and its services. Each value ends as plain text in the container that uses it. The sections below name every other copy, who can read it, and what to do when a value changes or a person leaves.
 
-`identity()` can be declared, but no deployment provides it, so an app that signs users in needs a provider of its own. The last section holds the rules for whoever builds identity, customer API keys and audit.
+`identity()` can be declared, but no deployment provides it. `plan` says so, and `up` and `apply` hold back the app that requests it. An app that signs users in needs a provider of its own. The last section holds the rules for whoever builds identity, customer API keys and audit.
 
 ## [01]-[SECRETS]
 

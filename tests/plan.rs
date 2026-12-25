@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
@@ -167,7 +168,7 @@ fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<
 fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(#[case] beside: Value, #[case] status: i32, #[case] unresolved: &[&str]) -> Result<(), Box<dyn Error>> {
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in("/tmp")?);
     let shop = json!({ "id": "app:shop", "source": { "node": { "path": "apps/shop" } }, "resources": { "db": { "postgres": {} } } });
-    let apps = [shop].into_iter().chain(beside.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    let apps = iter::once(shop).chain(beside.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
     let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": apps });
     fs_err::write(root.path().join("backend.ts"), format!("export default {definition};\n"))?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));

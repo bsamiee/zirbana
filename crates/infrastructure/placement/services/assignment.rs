@@ -10,7 +10,7 @@ use zirbana::reference::Address;
 use super::names::derived;
 use super::requests::{RequestedShare, connection_copies, requested};
 use super::{Hosting, Instance, InstancePlacement, NativeNames, hosted_service};
-use crate::catalog::{ServiceEngine, engines, interface, major, requirements};
+use crate::catalog::{ServiceEngine, engines, interface, major};
 use crate::placement::{Candidates, candidates};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,11 +42,8 @@ struct Selected<'definition> {
 impl Instance<Selected<'_>> {
     fn engine(&self, members: &[SelfHostedService], at: &Site) -> Result<ServiceEngine, Refusal> {
         let category = self.category;
-        let selected = members.iter().copied().flat_map(engines).find_map(|(served, engine)| (served == category).then_some(engine)).or_else(|| interface(category).engine);
-        let engine = selected.filter(|&engine| requirements(category, engine).is_some()).ok_or_else(|| {
-            let server = selected.map_or_else(|| category.to_string(), |engine| engine.to_string());
-            at.clone().refuse(format!("self-hosted {server} is unavailable"))
-        })?;
+        let selected = members.iter().copied().flat_map(engines).find_map(|(served, engine)| (served == category).then_some(engine));
+        let engine = selected.or_else(|| interface(category).engine).ok_or_else(|| at.clone().refuse(format!("no server supplies {category}")))?;
         let pinned = major(engine);
         let other = self.placed.stated.and_then(|instance| instance.major).filter(|stated| *stated != pinned);
         other.map_or(Ok(engine), |stated| Err(at.key("major").refuse(format!("{engine} {stated} is unavailable. The catalog uses {pinned}"))))

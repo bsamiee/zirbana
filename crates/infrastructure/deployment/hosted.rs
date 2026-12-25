@@ -25,7 +25,7 @@ use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server, Source};
-use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::{Generated, requirements};
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
@@ -43,6 +43,7 @@ use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
+use crate::services::unserved;
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{obtain, unsupported_by};
@@ -144,7 +145,7 @@ impl Change {
 pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<Refusal> {
     let refused = |reason: String| Some(Site::from(instance.address()).refuse(reason));
     match &instance.placed.hosting {
-        Hosting::Machine { .. } => None,
+        Hosting::Machine { engine, .. } => requirements(instance.category, *engine).is_none().then(|| unserved(instance, *engine)),
         Hosting::Provider(HostedService::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
             _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", share.owner)),

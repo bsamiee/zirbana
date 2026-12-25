@@ -356,12 +356,12 @@ Done when an edit in a Node, Python, .NET and Rust app answers without a new ima
 
 ### [03.2]-[SESSIONS]
 
-Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs. One `identity()` in any app refuses the session of all apps. Apps get no telemetry variables in a session (`deployment/application/container.rs`).
+Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs. Apps get no telemetry variables in a session (`deployment/application/container.rs`).
 
 Within reach: `Dependencies::needed` selects what one app uses, as `exec` does. `Build.observer` reports each build step. `OtlpReceiver`, its store and its viewer in `observability/telemetry` form a local dashboard that `up` never starts. `Client::status` in `hosts/leases` lists every session and its holders.
 
 Missing:
-- `up app:shop` with what it depends on, and a refusal that stops its own app alone
+- `up app:shop` with what it depends on
 - Builds, pulls and starts as they happen, then the logs of all apps, crashes and restarts
 - Traces, logs and errors of each app in the dashboard, with checkout, session and process
 - Containers of `local(...)` reachable from the browser
@@ -657,7 +657,7 @@ Done when a process dies after the supplier accepted a payment, one charge and o
 
 Tenant SaaS cannot sell without SSO and SCIM. Mobile backend signs in native clients.
 
-Works: `identity()` compiles and generates readers with issuer, audience and client. Then it refuses the whole environment (`infrastructure/placement/services/assignment.rs`). Zitadel is pinned as an image and never started.
+Works: `identity()` compiles and generates readers with issuer, audience and client. Then an app that requests it is held back (`deployment/hosted.rs`). Zitadel is pinned as an image and never started.
 
 Missing:
 - Provider on the team's machines with its own database, key, route and mail sender, whose users are durable data

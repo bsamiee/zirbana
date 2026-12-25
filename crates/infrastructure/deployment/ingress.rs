@@ -142,7 +142,7 @@ pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> V
     let is_reachable = |machine: &Id<{ Kind::Machine }>| gateway.is_some_and(|gateway| machine == gateway || placement.path(gateway, machine).is_some());
     let unplaced = placement.routes.iter().filter_map(|route| {
         let Some(address) = target(route) else {
-            return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory")));
+            return Some((Segment::Route(route.address.fqdn.clone()).into(), refused(environment.id.name(), "no identity provider runs to answer at this name")));
         };
         let is_placed = Served::at(placement, address).is_some_and(|served| served.machines().all(is_reachable));
         let refusal = || match gateway {

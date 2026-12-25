@@ -107,13 +107,13 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 
 | [INDEX] | [CHOICE]                                                     | [REASON]                                               | [HELD_BACK]      |
 | :-----: | :----------------------------------------------------------- | :----------------------------------------------------- | :--------------- |
-|  [01]   | `identity()`, `route('identity')`                            | No identity provider runs. `up` refuses it too         | Environment      |
+|  [01]   | `identity()`, `route('identity')`                            | No identity provider runs                              | Apps that use it |
 |  [02]   | `volume(...)`, `volume` of an instance                       | Services get volumes of their own. `up` refuses it too | Environment      |
 |  [03]   | `existing`, `adopt` of a container or daemon                 | Neither can be taken over. `up` refuses it too         | Environment      |
 |  [04]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server         | Environment      |
 |  [05]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`                  | Environment      |
 |  [06]   | `scheduling: 'cluster'`                                      | Workloads run on Docker Engine alone                   | Environment      |
-|  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                                 | Environment      |
+|  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                                 | Apps that use it |
 |  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL               | Environment      |
 |  [09]   | Route without `ingress`, stated or from `zone`               | No machine is chosen to answer                         | Environment      |
 |  [10]   | `logs` of a daemon, `after` between scopes                   | `systemd` has neither                                  | Environment      |

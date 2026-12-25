@@ -151,3 +151,18 @@ async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<
     assert_ne!(started().await?.ok_or("the next session started no container")?, former, "the next session starts its own container");
     Ok(())
 }
+
+#[tokio::test]
+async fn an_app_that_asks_for_sign_in_leaves_the_session_of_the_others_alone() -> Result<(), Box<dyn Error>> {
+    let services = LocalServices::new("host-sign-in").await?;
+    let app = |name: &str, resources: Value| json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": { "serve": { "entry": ["sleep", "600"] } } });
+    let apps = [app("desk", json!({ "login": { "identity": {} } })), app("notes", json!({}))];
+    let document = decoded(&json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": services.backend, "apps": apps }))?;
+    let _server = session(&services.host.home).await?;
+    let started = Box::pin(Session::start(&Run::new("up", services.host.started), &document, &services.host)).await?;
+    let running = started.processes.iter().map(|launch| launch.reference.to_string()).collect::<Vec<_>>();
+    let withheld = started.outcome.withheld.keys().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(running, ["app:notes/process:serve"], "{started}");
+    assert!(withheld.iter().any(|address| address == "app:desk/process:serve") && withheld.iter().all(|address| !address.starts_with("app:notes")), "{started}");
+    Ok(())
+}

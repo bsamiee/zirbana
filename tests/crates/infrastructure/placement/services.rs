@@ -154,12 +154,11 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 
 #[rstest]
 #[case::a_major_version_the_catalog_lacks(production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}]"#), &["`instance:main` major"])]
-#[case::an_engine_no_machine_can_run(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`app:shop/bucket:files`"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
-    production(&[app("shop", FILES)], r#","selfHosted":["rustfs"],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
-    &["`app:shop/bucket:files`", "`daemon:sync` logs"]
+    production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
+    &["`daemon:sync` logs", "`instance:main` major"]
 )]
 fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
