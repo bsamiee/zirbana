@@ -31,7 +31,7 @@ export type Launch = {
 export type Postgres = {
     readonly credential?: string;
     /** Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address. */
-    readonly operators?: ReadonlyArray<import("#/definition").IpNet>;
+    readonly operators?: ReadonlyArray<import("#definition").IpNet>;
     /** The DigitalOcean region slug. */
     readonly region: string;
     /** The database plan size slug. */
