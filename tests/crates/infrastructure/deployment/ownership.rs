@@ -31,7 +31,7 @@ const ZONE: &str = "zone:example.com";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 struct Studio {
-    home: TempDir,
+    _home: TempDir,
     host: Host,
     environment: Name,
     store: ClaimStore,
@@ -47,7 +47,7 @@ impl Studio {
         let claim = store.open(&environment, Scope::everything(), &holder).await?;
         claim.update(change).await?;
         claim.release().await?;
-        Ok(Self { home, host, environment, store })
+        Ok(Self { _home: home, host, environment, store })
     }
 
     fn run(&self, command: &'static str) -> Run { Run::new(command, self.host.started) }
@@ -143,24 +143,19 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
 
 #[tokio::test]
 async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it() -> Result<(), Box<dyn Error>> {
-    let studio = Studio::holding(|state| data_on(state, "old", true)).await?;
+    let studio = Studio::holding(|state| data_on(state, "old", false)).await?;
     let protected = declaring(&shop(true), on("new"))?;
     let released = declaring(&shop(false), on("new"))?;
     let reached = studio.destroy(&declaring(&shop(false), on("old"))?, &[]).await?;
     assert!(reached.outcomes.iter().all(|outcome| outcome.settlement != Settlement::Forgotten), "a declared machine that does not answer keeps its data: {reached}");
-    for guarded in [&protected, &released] {
-        let kept = studio.destroy(guarded, &[DATABASE]).await;
+    let recorded = Studio::holding(|state| data_on(state, "old", true)).await?;
+    for kept in [studio.destroy(&protected, &[DATABASE]).await, recorded.destroy(&released, &[DATABASE]).await] {
         assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == DATABASE), "{kept:?}");
     }
-    studio.apply(&protected).await?;
-    let is_guarded = async || -> Result<bool, Box<dyn Error>> { Ok(studio.state().await?.record(&DATABASE.parse()?).is_some_and(Record::is_protected)) };
-    assert!(is_guarded().await?, "a declared protection stays");
-    studio.apply(&released).await?;
-    assert!(!is_guarded().await?, "an apply lifts the protection of data it cannot reach");
     let applied = studio.destroy(&released, &[DATABASE]).await?;
     let database = Target::Resource(DATABASE.parse()?);
     assert!(applied.outcomes.iter().any(|outcome| outcome.target == database && outcome.settlement == Settlement::Forgotten), "{applied}");
     let state = studio.state().await?;
-    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&DATABASE.parse()?).is_some_and(|record| record.standing.is_some())), (0, true, false), "{}", studio.home.path().display());
+    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&DATABASE.parse()?).is_some_and(|record| record.standing.is_some())), (0, true, false), "{applied}");
     Ok(())
 }

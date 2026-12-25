@@ -448,7 +448,7 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
 
-    drop(studio.apply(&declaring(Some(json!({})))?).await?);
+    drop(studio.apply(&declaring(Some(json!({"size": "20GiB"})))?).await?);
     let origin = studio.state().await?.record(&studio.disk).and_then(|record| Some(record.outputs()?.values.get("origin")?.clone()));
     assert_eq!(origin, Some(json!({"adopt": "fast/ledger"})), "an adopted disk stays adopted when `adopt` leaves the definition");
     studio.peer().writes.clear();
