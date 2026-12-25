@@ -20,6 +20,8 @@ use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
+use crate::support::checkout::Checkout;
+use crate::support::endpoint::local_docker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::recorded_port;
 use crate::support::succeeded;
@@ -376,8 +378,8 @@ async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Resul
 
 #[tokio::test]
 async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("expiring").await?;
-    let declare = |media: &Value, events: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))]), &json!({}));
+    let checkout = Checkout::new(&local_docker().await?, "expiring")?;
+    let declare = |media: &Value, events: &Value| checkout.define(&json!({ "apps": [holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))] }));
     let policies = [
         ("bucket:media", json!({ "expire": "30d" }), true),
         ("bucket:media", json!({ "expire": "7d" }), true),
@@ -393,13 +395,13 @@ async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds()
     ];
     let unlimited = json!({});
     declare(&unlimited, &unlimited)?;
-    machine.converge().await?;
+    checkout.converge().await?;
     for (resource, policy, deletes) in policies {
         if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
-        let plan = succeeded(machine.engine(&["plan", "production"]).output().await?)?;
+        let plan = succeeded(checkout.engine(&["plan"])?.output().await?)?;
         let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
         assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
-        machine.converge().await?;
+        checkout.converge().await?;
     }
     Ok(())
 }
