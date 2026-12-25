@@ -3,18 +3,17 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::env;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::{env, thread};
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::task;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
-
-use crate::errors::RegistryError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,7 +22,6 @@ pub struct Host(Cow<'static, str>);
 
 impl Host {
     pub const DOCKER_HUB: Self = Self(Cow::Borrowed("docker.io"));
-    pub(crate) const GOOGLE_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
 
     pub(crate) fn is_loopback(&self) -> bool {
         let name = self.0.split(':').next().unwrap_or_default();
@@ -55,21 +53,14 @@ impl FromStr for Host {
 #[error("`{0}` is no registry host")]
 pub struct InvalidHost(pub String);
 
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub enum Credential {
-    Password(String, SecretString),
+    Password(#[debug(skip)] String, SecretString),
     Identity(SecretString),
-    Bearer(SecretString),
 }
 
 impl PartialEq for Credential {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Password(user, password), Self::Password(name, secret)) => user == name && password.expose_secret() == secret.expose_secret(),
-            (Self::Identity(token), Self::Identity(secret)) | (Self::Bearer(token), Self::Bearer(secret)) => token.expose_secret() == secret.expose_secret(),
-            _ => false,
-        }
-    }
+    fn eq(&self, other: &Self) -> bool { RegistryAuth::from(self) == RegistryAuth::from(other) }
 }
 
 impl Eq for Credential {}
@@ -80,16 +71,15 @@ impl From<&Credential> for RegistryAuth {
         match credential {
             Credential::Password(user, password) => Self::Basic(user.clone(), password.expose_secret().to_owned()),
             Credential::Identity(token) => Self::Basic(AZURE_TOKEN_USER.to_owned(), token.expose_secret().to_owned()),
-            Credential::Bearer(token) => Self::Bearer(token.expose_secret().to_owned()),
         }
     }
 }
 
-#[derive(derive_more::Debug, Clone, PartialEq, Eq)]
-pub struct HostCredential {
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names, or run `docker login {host}`", AuthConfig::VARIABLE)]
+pub struct CredentialError {
     pub host: Host,
-    #[debug(skip)]
-    pub credential: Credential,
+    pub source: Arc<io::Error>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,53 +98,38 @@ impl AuthConfig {
         Self { hosts: BTreeMap::new(), document: env::var(Self::VARIABLE).ok().map(SecretString::from), file: Some(folder.join("config.json")) }
     }
 
-    pub async fn find(&self, host: &Host) -> Result<Option<HostCredential>, RegistryError> {
-        let stated = match (self.hosts.get(host), &self.document) {
-            (Some(held), _) => Ok(Some(held.clone())),
-            (None, Some(document)) => search(document.expose_secret().as_bytes().to_vec(), host, None).await,
-            (None, None) => Ok(None),
+    pub async fn find(&self, host: &Host) -> Result<Option<Credential>, CredentialError> {
+        const PATIENCE: Duration = Duration::from_mins(2);
+        if let Some(held) = self.hosts.get(host) {
+            return Ok(Some(held.clone()));
+        }
+        let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
+        let (answer, answered) = oneshot::channel();
+        let config = self.clone();
+        thread::spawn(move || answer.send(config.search(&server)));
+        let found = match timeout(PATIENCE, answered).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(_)) | Err(_) => Err(ErrorKind::TimedOut.into()),
         };
-        let found = match (stated, &self.file) {
-            (answer @ Ok(Some(_)), _) | (answer, None) => answer,
-            (answer, Some(file)) => match (answer, saved(file, host).await) {
-                (_, Ok(Some(held))) => Ok(Some(held)),
-                (Err(unread), _) | (_, Err(unread)) => Err(unread),
-                (Ok(_), Ok(None)) => Ok(None),
-            },
-        };
-        Ok(found?.map(|credential| HostCredential { host: host.clone(), credential }))
+        found.map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
+    }
+
+    fn search(&self, server: &str) -> io::Result<Option<Credential>> {
+        let stated = self.document.iter().map(|document| Ok(document.expose_secret().as_bytes().to_vec()));
+        let saved = self.file.iter().map(fs_err::read).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
+        stated.chain(saved).find_map(|document| document.and_then(|document| read(&document, server)).transpose()).transpose()
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn saved(file: &Path, host: &Host) -> Result<Option<Credential>, RegistryError> {
-    match fs_err::tokio::read(file).await {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
-        saved => search(saved?, host, Some(file)).await,
-    }
-}
-
-async fn search(document: Vec<u8>, host: &Host, file: Option<&Path>) -> Result<Option<Credential>, RegistryError> {
-    const PATIENCE: Duration = Duration::from_mins(2);
-    let hub = (*host == Host::DOCKER_HUB).then(|| "https://index.docker.io/v1/".to_owned());
-    let mut servers = hub.into_iter().chain([host.to_string()]);
-    let searching = task::spawn_blocking(move || servers.find_map(|server| read(&document, &server).transpose()).transpose());
-    let found = match timeout(PATIENCE, searching).await {
-        Ok(ended) => ended.map_err(io::Error::from)?,
-        Err(_) => Err(CredentialRetrievalError::HelperCommunicationError),
-    };
-    found.map_err(|source| RegistryError::Credential { host: host.clone(), file: file.map(Box::from), source })
-}
-
-fn read(document: &[u8], server: &str) -> Result<Option<Credential>, CredentialRetrievalError> {
+fn read(document: &[u8], server: &str) -> io::Result<Option<Credential>> {
     match docker_credential::get_credential_from_reader(document, server) {
-        Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
-        Err(CredentialRetrievalError::ConfigReadError) if document.trim_ascii().is_empty() => Ok(None),
-        Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if stdout.starts_with("credentials not found") => Ok(None),
-        Err(unread) => Err(unread),
-        Ok(DockerCredential::UsernamePassword(_, secret) | DockerCredential::IdentityToken(secret)) if secret.is_empty() => Ok(None),
         Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
         Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
+        Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
+        Err(CredentialRetrievalError::ConfigReadError) if document.is_empty() => Ok(None),
+        Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if stdout.starts_with("credentials not found") => Ok(None),
+        Err(unread) => Err(io::Error::other(unread)),
     }
 }

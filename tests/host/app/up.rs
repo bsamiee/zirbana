@@ -11,7 +11,7 @@ use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
-use crate::support::{own, succeeded};
+use crate::support::{BUSYBOX, own, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -59,5 +59,16 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_an_interrupt_release
     let left = docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|failures| format!("{failures:?}"))?;
     let networks = left.networks.iter().filter(|network| trial.project.owns(network.labels.as_ref())).count();
     assert_eq!((left.containers.len(), networks, left.volumes.len()), (0, 0, 1), "containers, networks and the database's volume");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_session_serves_beside_a_container_that_outlasts_it() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "beside")?;
+    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
+    trial.define(&json!({ "apps": [site(&trial, "served")?], "local": { "containers": [{ "id": "container:search", "image": BUSYBOX, "command": ["sleep", "600"] }] } }))?;
+    trial.up().await?.interrupted().await?;
+    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["search"], "what runs after the session");
     Ok(())
 }

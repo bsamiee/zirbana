@@ -84,8 +84,9 @@ async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
 }
 
 async fn planned(Checkout { document, environment, host, .. }: &Checkout) -> Result<(Box<Executable>, Graph<Address, Value>), Failure> {
-    let plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
-    Ok((plan.executable.ok_or(Failure::Missing("a complete plan"))?, plan.changes.ok_or(Failure::Missing("its changes"))?))
+    let mut plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
+    let saved = plan.executable.take().ok_or(Failure::Missing("a complete plan"))?;
+    Ok((saved.0, plan.graph.take().ok_or(Failure::Missing("its changes"))?.0))
 }
 
 async fn applied(saved: &Executable, Checkout { document, host, .. }: &Checkout) -> Result<Outcome, DeploymentError> {
