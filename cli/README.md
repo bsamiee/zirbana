@@ -49,9 +49,9 @@ zirbana apply --plan release.json
 
 - Both computers need the same definition, schema files, state and engine release. Development builds (`0.0.0`) must be the identical program
 - With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
-- A plan of chosen apps stays valid when other apps are released
+- Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues. After its completion, it changes nothing and prints the release
-- `rollback --out` and `destroy --out` save such a file too. A cut removal continues from its file, and a cut rollback is planned again
+- `rollback --out` and `destroy --out` save such a file too. Repeat a removal that was cut from its file, and plan a rollback again
 
 `delivery` chooses by the GitHub event it runs in. `delivery promote`, `delivery preview <number>` and `delivery drift` do one part by hand, and `delivery pipeline` prints the workflow. [Delivery](../docs/design/releases.md#06-delivery)
 
@@ -118,19 +118,19 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 
 ### [01.7]-[PROGRAMS_AND_AGENTS]
 
-`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `up`, `prune` and `telemetry serve`. An agent cannot pass `--apply` to `rollback` or `destroy`. It saves the plan with `out` and gives the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
+`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `up`, `prune` and `telemetry serve`. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
 
 ## [02]-[OPTIONS]
 
 | [INDEX] | [OPTION]               | [DEFAULT]              | [EFFECT]                                                          |
 | :-----: | :--------------------- | :--------------------- | :---------------------------------------------------------------- |
 |  [01]   | `-C <folder>`          | Current folder         | Selects another project, as `ZIRBANA_DIR` does                    |
-|  [02]   | `--timeout <duration>` | `timeout` you declared | Stops the command as Ctrl+C does. The shorter of both counts      |
+|  [02]   | `--timeout <duration>` | `timeout` you declared | Stops the command as Ctrl+C does. Shorter of both counts          |
 |  [03]   | `-v`, `-q`             | Warnings               | `-v` prints each change as it starts and ends, `-q` errors alone  |
 |  [04]   | `--json`               | Text                   | Prints the report as one line of JSON                             |
 |  [05]   | `--parallel <number>`  | Your processors        | Limits how many changes of an `apply` run at once on each machine |
 
-`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. An open `connect` or `exec` outlasts the declared `timeout`, but `--timeout` ends it.
+`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. Open `connect` and `exec` sessions outlast the declared `timeout`, but `--timeout` ends them.
 
 Commands read credentials from their environment, and `plan` names each one that is missing.
 
@@ -165,13 +165,13 @@ When parts fail for different reasons, the status is the first of 70, 77, 65, 75
 
 ### [04.1]-[APPLY_STOPPED]
 
-Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It continues with what is missing. Finished apps, databases, schema statements and tasks are not repeated. The report shows what was left: `waits for` names what a change needed, and `pending` a change that never started.
+Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It continues with what is missing. Finished apps, databases, schema statements and tasks are not repeated. Its report shows what was left: `waits for` names what a change needed, and `pending` a change that never started.
 
 - One app failed -> it serves its former version, and the others are released. Correct it and apply again
 - `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
 - You want to go back -> `rollback production --apply` returns to the last release that completed
 
-A `release` task that failed, or lost its container, is not repeated by the next `apply`, which reports the same failure. Look at what it did to your data. To run it again without a change to the app, find its request with `state inspect production` and declare it undone:
+`release` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. Look at what it did to your data. To run it again without a change to the app, find its request with `state inspect production` and declare it undone:
 
 ```sh
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
@@ -200,7 +200,7 @@ Runs for different apps go on side by side. `apply` without apps, `state move` a
 
 ### [04.3]-[ORDER_WITHOUT_ANSWER]
 
-`apply` stops with `has an unknown outcome` when a provider never answered an order and a second one could buy a second object. The error holds the ID of the request, as `state inspect production` does. Look for the object in the console of the provider, record what you found and apply again.
+`apply` stops with `has an unknown outcome` when a provider never answered an order and a second one could buy a second object. That error holds the ID of the request, as `state inspect production` does. Look for the object in the console of the provider, record what you found and apply again.
 
 ```sh
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123456789abcdef0
@@ -208,7 +208,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 ```
 
 - `--id` continues with that object and manages it from then on, removal included. Compare the ID before you press Enter
-- `--absent` lets the next `apply` order again. An object you overlooked stays and is billed
+- `--absent` lets the next `apply` order again. Objects you overlooked stay and are billed
 - When a request consists of more than one order, your answer concerns the last one
 
 ### [04.4]-[PLAN_REFUSED]
@@ -227,9 +227,9 @@ zirbana rollback production
 zirbana rollback production --apply
 ```
 
-The first command shows which app returns to which release, and the second one does it. Then revert the definition as well, or the next `apply` deploys the bad version again. Data, schemas and what tasks did stay as they are.
+Without `--apply`, the command shows which app returns to which release. Then revert the definition as well, or the next `apply` deploys the bad version again. Data, schemas and what tasks did stay as they are.
 
-- A second `rollback` goes forward to the release you left
+- Another `rollback` goes forward to the release you left
 - `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
 - Interrupted rollback -> repeat it with `--to` and the same release. Without `--to` it returns to the bad one
 
@@ -237,9 +237,9 @@ It is refused when a release task ran since, a database had another schema, a re
 
 ### [04.6]-[RUNNER_DIED]
 
-With state in a store, repeat the command on any computer that has the definition and the credentials, or `apply --plan` with the saved file. The claim of the dead run ends within a minute. Both versions of an app can run until that `apply` finishes or removes the new one.
+With state in a store, repeat the command on any computer that has the definition and the credentials, or `apply --plan` with the saved file. Claims of the dead run end within a minute. Both versions of an app can run until that `apply` finishes or removes the new one.
 
-State on the disk of that runner is gone with it, and so are the generated passwords of the databases. The engine then refuses to start a server on a volume it finds. Move the state to a store before a second computer deploys.
+State on the disk of that runner is gone with it, and so are the generated passwords of the databases. Zirbana then refuses to start a server on a volume it finds. Move the state to a store before a second computer deploys.
 
 ### [04.7]-[TEAMMATE_NEEDS_ACCESS]
 
@@ -251,7 +251,7 @@ export ZIRBANA_ROOT_KEY="$(cat root-key.txt)"
 zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
 ```
 
-The command prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. Environments that another run holds stay behind, and the answer names them. Keep the old definition and repeat the command until none is left, also after an interruption. `--to local` moves the state back into plain files on this computer.
+`state move` prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. Environments that another run holds stay behind, and the answer names them. Keep the old definition and repeat the command until none is left, also after an interruption. `--to local` moves the state back into plain files on this computer.
 
 Teammates and runners make a key the same way and send you the line that `age-keygen -y root-key.txt` prints. Put all lines into one file, yours included, and run `share`.
 
@@ -259,7 +259,7 @@ Teammates and runners make a key the same way and send you the line that `age-ke
 zirbana state share readers.txt
 ```
 
-- The file replaces the list. A key that is missing opens nothing written from then on, and a file without your key is refused
+- This file replaces the list. Missing keys open nothing written from then on, and a file without your key is refused
 - New environments and plans saved with `--out` use the same list
 - When somebody leaves, also change what they could copy. [Departures](../docs/design/security.md#06-departures)
 - If every key is lost, nobody can open the state. [State keys](../docs/design/security.md#03-state_keys)
@@ -268,14 +268,14 @@ Teammates also need the [variables](#02-options) of the environment.
 
 ### [04.8]-[REMOVE_SOMETHING]
 
-Take it out of the definition and run `apply production`, which stops what ran for it. The plan then lists as `undeclared:` what stayed, such as data, addresses and DNS names. `destroy` removes those, and data only when you name it.
+Take it out of the definition and run `apply production`, which stops what ran for it. Plans then list as `undeclared:` what stayed, such as data, addresses and DNS names. `destroy` removes those, and data only when you name it.
 
 ```sh
 zirbana destroy production --delete app:shop/database:db
 zirbana destroy production --delete app:shop/database:db --apply
 ```
 
-Read the first report before you run the second command. `destroy` removes everything on its list, not only what you named, and makes no copy of data. The volume of a database server goes with the last database on it.
+Read the first report before you run the second command. `destroy` removes everything on its list, not only what you named, and makes no copy of data. Volumes of a database server go with the last database on it.
 
 - Data that nobody recorded, such as a database made by hand, keeps the volume. `--delete instance:rows/runtime` deletes all of it
 - Managed servers, networks and zones stay while they hold something you did not name, and the status is 69
@@ -292,4 +292,4 @@ While a machine does not answer, `plan` lists it as `unresolved:` and `apply` ru
 - Reinstalled at the same address -> the new host key is refused. Make sure that it is yours, state it as `connection.host` and apply
 - No longer at its provider -> name it in `retireMachine` and run `destroy production --apply`. Then declare it again under the same name
 
-A service that lost its volume does not start empty, and the error says `retained volume ... is missing`. [Loss](../docs/design/machines.md#07-loss) shows how to give the data up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive.
+Services that lost their volume do not start empty, and the error says `retained volume ... is missing`. [Loss](../docs/design/machines.md#07-loss) shows how to give the data up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive.

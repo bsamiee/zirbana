@@ -6,7 +6,7 @@ Machines are Linux servers that the engine reaches over SSH. You name a server y
 
 ## [01]-[DECLARATION]
 
-Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. The builders below can order a server, once you state the option in the second column. Without it, `plan` prints the price of the size and `apply` creates nothing.
+Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. Builders below can order a server, once you state the option in the second column. Without it, `plan` prints the price of the size and `apply` creates nothing.
 
 | [INDEX] | [BUILDER]              | [ORDERS_WITH] | [ALSO_NEEDS]                                           | [LOGIN_USER]           | [BOOT_DISK] |
 | :-----: | :--------------------- | :------------ | :----------------------------------------------------- | :--------------------- | :---------- |
@@ -40,10 +40,10 @@ For each new machine, `apply` does this:
 3. Compare the real processors, memory, GPUs and disk with what was placed there. Servers smaller than their offer are refused
 4. Start services, then processes
 
-Steps 2 and 3 have 15 minutes together. When a step fails or runs out of time, the server stays, and it costs money. The next `apply` continues with it and orders no second one. The same holds after a [lost reply](providers.md#04-lost_replies).
+Steps 2 and 3 have 15 minutes together. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
 - Hostinger can hold an order until you pay it. `apply` ends with that message. Pay at Hostinger, then run `apply` again
-- When a supplier reports that a new server failed, delete that server there. The next `apply` orders again only after that
+- When a supplier reports that a new server failed, delete that server there. Until then, `apply` orders no other
 - New EC2 servers have an encrypted boot disk and require version 2 of the instance metadata service
 
 ## [03]-[HOST_CHANGES]
@@ -61,21 +61,21 @@ On a server you own, as on an ordered one, the engine changes this:
 
 Docker keeps its release when it answers. Older installations that keep images in a graph driver are refused, with the setting to change.
 
-No command removes Docker or the engine from a host. Once no daemon, relay or backup runs there, delete both folders of the fourth row. The timer runs every 15 minutes and then removes itself.
+No command removes Docker or the engine from a host. Once no daemon, relay or backup runs there, delete both folders of the fourth row. Its timer runs every 15 minutes and then removes itself.
 
 Before you take a server you own out of the definition, move its workloads with [`place`](processes.md) and apply. That removes their containers. Otherwise they keep running.
 
 ## [04]-[CHANGES]
 
-| [INDEX] | [CHANGE]                                       | [EFFECT]                                     |
-| :-----: | :--------------------------------------------- | :------------------------------------------- |
-|  [01]   | Size, or `cpus` and `memoryBytes` on Incus     | Server stops, changes size and starts        |
-|  [02]   | `plan` on Hostinger                            | Refused. An upgrade is an order at Hostinger |
-|  [03]   | Image, network or another launch option        | Refused. Declare another machine             |
-|  [04]   | Account, region or zone, also one stated later | Refused until that server is retired         |
-|  [05]   | Server stopped by somebody                     | Started, unless it is `existing`             |
+| [INDEX] | [CHANGE]                                       | [EFFECT]                                |
+| :-----: | :--------------------------------------------- | :-------------------------------------- |
+|  [01]   | Size, or `cpus` and `memoryBytes` on Incus     | Server stops, changes size and starts   |
+|  [02]   | `plan` on Hostinger                            | Refused. Hostinger sells it as an order |
+|  [03]   | Image, network or another launch option        | Refused. Declare another machine        |
+|  [04]   | Account, region or zone, also one stated later | Refused until that server is retired    |
+|  [05]   | Server stopped by somebody                     | Started, unless it is `existing`        |
 
-While its size changes, everything on the machine is down. The guest gets about 7 minutes to shut down and is then switched off, except on Azure. When the supplier refuses the new size, for lack of capacity for example, the server starts again at the old one. After an interruption, the next `apply` finishes the change. Disks keep their size and data.
+While its size changes, everything on the machine is down. Guests get about 7 minutes to shut down and are then switched off, except on Azure. When the supplier refuses the new size, for lack of capacity for example, the server starts again at the old one. After an interruption, the next `apply` finishes the change. Disks keep their size and data.
 
 To replace a server, declare a new machine beside it, move the workloads and [retire](#08-retirement) the old one. Databases, buckets and key-value stores cannot move. Their data is in a Docker volume on the boot disk, and `plan` refuses to run them on another machine.
 
@@ -83,7 +83,7 @@ To replace a server, declare a new machine beside it, move the workloads and [re
 
 `disk`, `diskSnapshot`, `machineImage` and `reservedAddress` declare objects that outlive a server. Hostinger offers none of them, and Incus offers no addresses. IPv6 addresses can be reserved on Azure and DigitalOcean.
 
-Disks arrive in the server as raw block devices. The engine does not format or mount them, and no service stores its data there.
+Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there.
 
 - Larger sizes grow the disk at its supplier. Grow its partition and filesystem yourself. Smaller sizes are refused
 - Disks leave a server only while it is stopped. Stop it at its supplier first, as the engine does not take it down for you
@@ -94,11 +94,11 @@ Disks arrive in the server as raw block devices. The engine does not format or m
 ## [06]-[PLACEMENT]
 
 `plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
-1. The machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
+1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
 2. Processors, memory, GPUs, disk, public ports and quota suffice for everything on it
 3. Copies that run stay where they are
 4. Copies spread over zones or regions, then over machines
-5. The cheapest machines win. Unknown prices or mixed currencies turn this rule off
+5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
 
 Machines that do not exist yet count with the hardware of their offer. When an amount could not be read, workloads that state a limit for it are refused.
 

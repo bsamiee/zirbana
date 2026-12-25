@@ -16,7 +16,7 @@ Resource `db` supplies these URLs:
 
 PgBouncer lends a server connection for one transaction, so session state is gone in the next one. Statements a driver prepares through the protocol keep working. Read URLs reach the same server as the others. They see every committed write and take no load off that server.
 
-Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. An app that opens more direct sessions takes them from its own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
+Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. Apps that open more direct sessions take them from their own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
 
 Servers on machines speak no TLS, and their URLs say `sslmode=disable`. Between machines, traffic is as protected as the [private network](networks.md) it uses.
 
@@ -31,15 +31,15 @@ App `shop` with resource `db` gets the database `shop_db` and these logins:
 |  [03]   | `shop_db_owner` | With `structure`       | Own the database and its objects, for apply alone                              |
 |  [04]   | `shop_db_mover` | With queues or streams | Deliver [messages](jobs-and-streams.md) from the schema `jobs`                 |
 
-Without `structure`, `shop_db` owns the database. The app can create its own tables, and a migration tool can run as a [`release` task](processes.md). With `structure`, the app can neither create a table nor `TRUNCATE` one. Row security policies then bind it, while an owner bypasses its own policies by default.
+Without `structure`, `shop_db` owns the database. Apps can then create their own tables, and a migration tool can run as a [`release` task](processes.md). With `structure`, the app can neither create a table nor `TRUNCATE` one. Row security policies then bind it, while an owner bypasses its own policies by default.
 
 PostgreSQL treats a function without a mark as `VOLATILE`, which the reader cannot call. It cannot call `SECURITY DEFINER` functions either.
 
-Each apply restores the grants and passwords of these logins, so grants added to them by hand are gone afterwards. When the definition no longer names a database on a machine, an apply of the whole environment disables its logins and ends their sessions. The data stays, and naming the database again enables them. [Definition](definition.md) covers `existing`, `adopt` and deletion.
+Each apply restores the grants and passwords of these logins, so grants added to them by hand are gone afterwards. When the definition no longer names a database on a machine, an apply of the whole environment disables its logins and ends their sessions. Its data stays, and naming the database again enables them. [Definition](definition.md) covers `existing`, `adopt` and deletion.
 
 ## [03]-[DECLARATIVE_SCHEMA]
 
-`structure` names a folder of SQL files that describe the whole schema. To change the schema, edit the files. The plan shows the statements that lead there, and apply runs them.
+`structure` names a folder of SQL files that describe the whole schema. To change the schema, edit the files. Plans show the statements that lead there, and apply runs them.
 
 ```ts
 import { app, backend, node, postgres } from 'zirbana';
@@ -61,7 +61,7 @@ Files run in the order of their names, in one transaction, on a temporary server
 - Rows, grants and database settings in the files never reach the live database. Fill a new one with a [`seed` task](processes.md)
 - `CREATE EXTENSION` is refused. State the extension under `extensions`
 - [Some kinds](../../crates/databases/postgres/README.md#05-declared_schemas), such as publications, are refused. Ones created by hand stay
-- Indexes, views and functions created by hand are dropped. The plan says that the schema `changed outside the recorded requests`
+- Indexes, views and functions created by hand are dropped. Plans say that the schema `changed outside the recorded requests`
 
 ### [03.2]-[PLAN]
 
@@ -88,7 +88,7 @@ Some work cannot run beside writes and stays in the transaction: exclusion const
 
 ### [03.4]-[LOSSES]
 
-Apply refuses a change that loses data until `allow` names its kind. The refusal lists each object, as in `requires approval of drop-column at public.orders.note`. The database and the apps that use it stay as they are.
+Apply refuses a change that loses data until `allow` names its kind. That refusal lists each object, as in `requires approval of drop-column at public.orders.note`. Nothing changes in the database or the apps that use it.
 
 | [INDEX] | [ALLOW]             | [PERMITS]                                                        |
 | :-----: | :------------------ | :--------------------------------------------------------------- |
@@ -110,13 +110,13 @@ To rename a column, deploy the new one with code that writes both. In the next r
 
 ### [03.5]-[ORDER_AND_FAILURE]
 
-The schema changes before the new version of an app starts. The former version runs on the new schema until it is replaced, or for longer when the rollout fails. A rollback changes no schema, and refuses a release that ran with another one. Add what new code needs in the same apply. Drop a column in an apply of its own, after the code that used it is gone.
+Schemas change before the new version of an app starts. Its former version runs on the new schema until it is replaced, or for longer when the rollout fails. Rollbacks change no schema, and refuse a release that ran with another one. Add what new code needs in the same apply. Drop a column in an apply of its own, after the code that used it is gone.
 
-| [INDEX] | [APPLY_STOPPED]                  | [DATABASE_HOLDS]                                                             |
-| :-----: | :------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | Before the transaction committed | Former schema, with new enum values at most                                  |
-|  [02]   | While an index was built         | New schema with an invalid index. A unique one can already refuse duplicates |
-|  [03]   | While a constraint was validated | New schema with a constraint that binds new rows and not the old ones        |
+| [INDEX] | [APPLY_STOPPED]                  | [DATABASE_HOLDS]                                                            |
+| :-----: | :------------------------------- | :-------------------------------------------------------------------------- |
+|  [01]   | Before the transaction committed | Former schema, with new enum values at most                                 |
+|  [02]   | While an index was built         | New schema with an invalid index. Unique ones can already refuse duplicates |
+|  [03]   | While a constraint was validated | New schema with a constraint that binds new rows and not the old ones       |
 
 In each case the new version of the app does not start. Correct the rows or the files, then repeat the apply. It compares again and does what is left, which includes building an invalid index anew. Apply ends with one more comparison and fails if any object still differs.
 
@@ -141,7 +141,7 @@ Shares change when a workload or server joins or leaves the machine. They are ro
 
 ### [04.3]-[RESTARTS]
 
-A restart ends every session on the server and rolls back open transactions, for all of its databases. The plan states the interruption `service` and names the settings, as in `restart for shared_buffers`. These changes cause one:
+Restarts end every session on the server and roll back open transactions, for all of its databases. Plans state the interruption `service` and name the settings, as in `restart for shared_buffers`. These changes cause one:
 - Another step of the memory share
 - Server settings PostgreSQL reads at its start, such as `max_connections`
 - First use of an extension that loads at the start, such as `pg_stat_statements`, `pg_cron`, `pg_textsearch` or `vchord`
@@ -152,9 +152,9 @@ Servers start only on the volume and cluster they were created with. When the vo
 
 ## [05]-[EXTENSIONS]
 
-List an extension by name, or as `{ name, version }`. Dependencies come with it. The [image](../../images/postgres/image.nix) shows what a server on a machine holds. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
+List an extension by name, or as `{ name, version }`. Dependencies come with it. Its [image](../../images/postgres/image.nix) shows what a server on a machine holds. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
 
-- Extensions without a version follow the server's default. A newer image updates them, and the plan calls the interruption `unknown`
+- Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
 - `pg_trgm`, `pg_textsearch` and `rum` search text, `vector` and `vchord` compare embeddings
 - `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
 - Extensions you no longer list stay installed with their data and libraries
@@ -171,7 +171,7 @@ Apps connect through the public address. Their containers hold the cluster's cer
 
 | [INDEX] | [REQUEST]                                | [RESULT]                                                      |
 | :-----: | :--------------------------------------- | :------------------------------------------------------------ |
-|  [01]   | `structure`, queues or streams           | Refused. The app or its migration tool creates the tables     |
+|  [01]   | `structure`, queues or streams           | Refused. App or migration tool creates the tables             |
 |  [02]   | Extension on a cluster not yet ordered   | Refused before the purchase. Apply without it, then add it    |
 |  [03]   | Another `size`                           | Resizes the cluster, which interrupts connections. Nodes stay |
 |  [04]   | Another region, account or major version | Refused, as is a move to or from a machine                    |
@@ -209,11 +209,11 @@ Nothing runs a standby, fails over, streams changes or moves a server to another
 - Allowed losses name their object, and wait until no running or retained release uses it. Kinds permit more than was reviewed
 - Backfills commit one range of keys at a time and resume after the last one. One statement for all rows locks them until it ends
 - Schemas on hosted servers are compared on the same server, in a scratch database, as versions, extensions and collations must match
-- Standbys are promoted only after the former primary can no longer write. An expired claim or a lost connection does not prove that
+- Standbys are promoted only after the former primary can no longer write. Neither an expired claim nor a lost connection proves that
 - Plans state which acknowledged writes a failover can lose. With asynchronous replication, these are all the standby has not received
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot
 - Copies in ClickHouse acknowledge the source once an insert is stored, and repeat the identical batch, as sorting keys keep duplicates
-- Search indexes outside PostgreSQL follow deletes too. A new one is built beside the one in use and takes over at its position
+- Search indexes outside PostgreSQL follow deletes too. Each new one is built beside the one in use and takes over at its position
 - Replication slots limit the log they retain, as a stopped consumer otherwise fills the primary's disk
 - Major upgrades keep the former server. After the first write to the new one, the way back is a reverse transfer or a restore
