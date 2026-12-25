@@ -56,14 +56,15 @@ impl Lifetime {
             let recorded = held.id.as_ref().and_then(|id| deadlines.get(id));
             recorded.map(|record| record.at).or_else(|| labelled(namespace, labels(held)))
         });
-        standing.unwrap_or_else(|| self.from(now))
+        standing.unwrap_or_else(|| self.after(now))
     }
 
-    fn from(&self, now: Timestamp) -> Timestamp { now.checked_add(self.time).unwrap_or(Timestamp::MAX) }
+    #[must_use]
+    pub fn after(&self, now: Timestamp) -> Timestamp { now.checked_add(self.time).unwrap_or(Timestamp::MAX) }
 
     #[must_use]
     pub fn renewed(&self, held: Option<&Deadline>, labelled: Option<Timestamp>, accepted: Option<u64>, now: Timestamp) -> Deadline {
-        let next = self.from(now);
+        let next = self.after(now);
         let held = held.copied().unwrap_or_else(|| Deadline { at: labelled.filter(|&at| at >= now).unwrap_or(next), accepted: accepted.unwrap_or_default() });
         let accepted = accepted.unwrap_or(held.accepted);
         let is_renewed = accepted > 0 && accepted != held.accepted;
