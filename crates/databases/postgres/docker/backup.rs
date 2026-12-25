@@ -112,7 +112,7 @@ impl Server<'_> {
             let reserving = sqlx::query_as::<_, (bool, bool)>("SELECT NOT pg_try_advisory_lock(hashtextextended($1, 0)), EXISTS (SELECT FROM pg_database WHERE datname = $2)");
             let (is_recovering, exists) = reserving.bind(&provisional).bind(target).fetch_one(&mut *connection).await?;
             let refusals = [
-                (provisional.len() > MAX_IDENTIFIER_LENGTH).then(|| format!("needs a name shorter by {} bytes", provisional.len() - MAX_IDENTIFIER_LENGTH)),
+                (provisional.len() > MAX_IDENTIFIER_LENGTH).then(|| format!("needs a shorter name, at most {} bytes", MAX_IDENTIFIER_LENGTH + target.len() - provisional.len())),
                 is_recovering.then(|| "is being recovered by another session".to_owned()),
                 exists.then(|| "already exists".to_owned()),
             ];
