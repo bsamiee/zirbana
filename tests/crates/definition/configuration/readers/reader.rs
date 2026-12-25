@@ -30,3 +30,6 @@ macro_rules! report {
         })*
     })*};
 }
+
+const _: fn(server::Resources) -> (shared::RelationalDatabase, core::num::NonZero<u16>, bool, i64, shared::Secret) =
+    |found| (found.db, found.peer.port, found.sessions.tls, found.retries, found.login.client_secret);

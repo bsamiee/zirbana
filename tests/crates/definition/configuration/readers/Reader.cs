@@ -41,3 +41,20 @@ static void Report(string app, string form, string entry, Func<object> read)
 }
 
 static void Print(params string[] cells) => Console.Write(string.Join('\x1F', cells) + '\x1E');
+
+namespace Studio.server
+{
+    enum Environment;
+
+    enum Fault;
+
+    enum Uri;
+
+    enum Variables;
+
+    static class Typed
+    {
+        internal static (string, int, bool, long, Secret, IJobReceiver) Read(ResourceValues found) =>
+            (found.Db.Host, found.Db.Port, found.Db.Tls, found.Retries, found.Login.ClientSecret, found.Inbox);
+    }
+}

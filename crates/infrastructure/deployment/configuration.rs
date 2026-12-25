@@ -42,10 +42,10 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
 }
 
 pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
-    let queried = located.iter().flat_map(|&(app, _)| {
+    let databases = located.iter().flat_map(|&(app, _)| {
         app.resources.iter().filter_map(move |(key, request)| if let Request::Postgres(database) = request { Some((app, key, database, database.queries.as_ref()?)) } else { None })
     });
-    let read = join_all(queried.map(async |(app, key, database, folder)| {
+    let read = join_all(databases.map(async |(app, key, database, folder)| {
         let source = app.source.folder().ok_or_else(|| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse("needs an app with source files"))?;
         let directory = root.join(&*source.join(folder));
         let statements = statements(app, key, &directory).await?;
@@ -59,8 +59,7 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
         Err(source) => Err(DeploymentError::QueryFiles { app: app.clone(), resource: resource.clone(), directory, source: Box::new(source) }),
     }))?;
     let queries = described.into_iter().flat_map(|(app, resource, described)| {
-        let queries = described.into_iter().map(|(statement, description)| Query { resource: resource.as_ref(), statement, description });
-        queries.map(move |query| (app, query))
+        described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description }))
     });
     let queries = queries.into_group_map();
     let rendered = located.into_iter().map(|(app, file)| {

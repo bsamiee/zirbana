@@ -145,7 +145,9 @@ impl fmt::Display for Reason {
             Self::Missing => formatter.write_str("is not set"),
             Self::NotUnicode => formatter.write_str("is not UTF-8 text"),
             Self::Malformed { value, expected } => {
-                write!(formatter, "holds {value:?}, not {expected}")
+                formatter.write_str("holds ")?;
+                fmt::Debug::fmt(value, formatter)?;
+                write!(formatter, ", not {expected}")
             }
         }
     }
@@ -167,14 +169,14 @@ impl fmt::Display for Unset {
             .map(Fault::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let advice = self
-            .is_environment
-            .then(|| format!(": start it with `zirbana exec app:{app} -- <command>`"))
-            .unwrap_or_default();
-        write!(
-            formatter,
-            "app {app} cannot read its resources: {faults}{advice}"
-        )
+        write!(formatter, "app {app} cannot read its resources: {faults}")?;
+        if self.is_environment {
+            write!(
+                formatter,
+                ": start it with `zirbana exec app:{app} -- <command>`"
+            )?;
+        }
+        Ok(())
     }
 }
 

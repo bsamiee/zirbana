@@ -35,12 +35,12 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
     let of = |annotation: &str| typed.then(|| quote!(: $annotation));
     let returns = |held: &str| (!typed).then(|| format!("/** @returns {{{held}}} */"));
     let documented = |text: &str, tag: &str| if typed { format!("/** {text} */") } else { format!("/**\n * {text}\n *\n * {tag}\n */") };
-    let form = |encoding: Encoding| quoted(camel(&encoding));
+    let scalar_form = |encoding: Encoding| quoted(camel(&encoding));
     let table = |record: Record| format!("{}Fields", camel(&record.interface));
     let values = &quote!(values$(of("Values"))$(if !browser { $[' ']= process.env }));
     let entries = entries.iter().map(|entry| {
         let (form, suffix): (js::Tokens, _) = match entry.typed {
-            Typed::Value(encoding) => (quote!($(form(encoding))), ""),
+            Typed::Value(encoding) => (quote!($(scalar_form(encoding))), ""),
             Typed::Record(record) => (quote!($(table(record))), "_"),
         };
         (entry, form, entry.typed.name(scalar), format!("{}{suffix}", entry.variable))
@@ -62,7 +62,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
             const $table = $open{
                 $(for field in record.fields() =>
                     $(field.doc.map(|doc| format!("/** {doc} */")))
-                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(form(field.encoding))],
+                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(scalar_form(field.encoding))],
                     $['\r']
                 )
                 $(if let Some(role) = record.interface.role() => role: $(quoted(role)),)
