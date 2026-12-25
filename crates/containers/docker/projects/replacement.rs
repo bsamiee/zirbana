@@ -28,6 +28,7 @@ use self::transactions::{Former, Stage, retained_address, staged_address, transa
 pub(crate) use self::transactions::{Named, Phase, Record, Transaction};
 use crate::client::Docker;
 use crate::containers::comparison::Difference;
+use crate::containers::files::Upload;
 use crate::containers::health::NotReady;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all, decode};
@@ -259,7 +260,7 @@ impl Docker {
             let aside = staged_address(project, transaction, if is_active(held) { Stage::Running } else { Stage::Stopped }, position, name);
             if withheld.is_none() && ends_when_stopped(held) {
                 match self.copy(spec, held, &staged_address(project, transaction, Stage::Incoming, candidates.len() + position, name)).await {
-                    Err(refused) if refused.status().is_some() => {
+                    Err(refused) if matches!(refused.status(), Some(400 | 404)) => {
                         tracing::warn!(name, error = %Report::new(&refused), "no copy of a container that removes itself, so nothing of it is left if its successor fails");
                     }
                     copied => self.rename(&copied?, &aside).await?,
@@ -289,9 +290,9 @@ impl Docker {
             entrypoint: Some(config.entrypoint.clone().unwrap_or_default()),
             image: held.image.clone(),
             host_config: Some(HostConfig {
-                binds: host.binds.map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()),
-                mounts: host.mounts.map(|mounts| mounts.into_iter().filter(is_named).collect()),
-                ..host
+                binds: host.binds.clone().map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()),
+                mounts: host.mounts.clone().map(|mounts| mounts.into_iter().filter(is_named).collect()),
+                ..host.clone()
             }),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(held).collect()) }),
             ..decode(name, &serde_json::to_vec(&config)?)?
@@ -299,7 +300,10 @@ impl Docker {
         let previous = held.mounts.as_deref().unwrap_or_default();
         drop(inherit_storage(&mut body, &previous.iter().filter_map(|mount| mount.destination.clone()).collect::<Vec<_>>(), previous));
         let copy = self.create_named(spec, name, body).await?;
-        match self.copy_uploads(id, &copy, &spec.uploads).await {
+        let is_kept =
+            |upload: &&Upload| host.readonly_rootfs == Some(true) || previous.iter().filter_map(|mount| mount.destination.as_deref()).any(|target| Path::new(&upload.path).starts_with(target));
+        let uploads = spec.uploads.iter().filter(|upload| !is_kept(upload)).map(|upload| upload.path.as_str());
+        match self.copy_files(id, &copy, uploads).await {
             Ok(()) => Ok(copy),
             Err(failure) => DockerError::cleaned(Err(failure), self.stop_and_remove(&copy).await),
         }
@@ -448,9 +452,9 @@ impl Docker {
         let incoming = |record: &Record| staged_address(project, &transaction.id, Stage::Incoming, record.position, &record.name);
         self.rename_each(named.map(|record| (record.id.as_str(), incoming(record)))).await?;
         let reading = transaction.predecessors().map(async |record| {
-            let (held, named) = future::join(self.container(&record.id), self.container(&record.name)).await;
+            let (held, holder) = future::join(self.container(&record.id), self.container(&record.name)).await;
             let held = held?.ok_or_else(|| DockerError::missing(&record.name))?;
-            if let Some(original) = named?.filter(|other| other.id != held.id && labels(other) == labels(&held)) {
+            if let Some(original) = holder?.filter(|other| other.id != held.id && labels(other) == labels(&held)) {
                 self.stop_and_remove(id_of(&original)?).await?;
             }
             Ok::<_, DockerError>((record, held))
@@ -471,15 +475,10 @@ impl Docker {
                 Err(lost) if lost.status().is_none() => return Err(lost.into()),
                 launched => launched,
             };
-            let renamed = self.rename(&record.id, &record.name).await;
-            match launched {
-                Ok(started) => {
-                    renamed?;
-                    if started.is_some() {
-                        failures.extend(self.wait_ready_as_recorded(project, held).await.err());
-                    }
-                }
-                Err(refused) => failures.extend(iter::once(refused).chain(renamed.err().filter(|gone| gone.status() != Some(404)))),
+            match (launched, self.rename(&record.id, &record.name).await) {
+                (Ok(_), Err(lost)) if lost.status() != Some(404) => return Err(lost.into()),
+                (Ok(Some(_)), Ok(())) => failures.extend(self.wait_ready_as_recorded(project, held).await.err()),
+                (launched, renamed) => failures.extend(launched.err().or(renamed.err())),
             }
         }
         if overlaps && failures.is_empty() {

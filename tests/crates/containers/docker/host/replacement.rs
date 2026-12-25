@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bollard::models::ContainerInspectResponse;
+use bollard::models::{ContainerInspectResponse, Mount, MountType};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -143,6 +143,7 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 #[rstest]
 #[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
 #[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, false, true)]
 #[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
 async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
@@ -182,6 +183,27 @@ async fn a_container_that_removes_itself_never_goes_without_a_successor(
         trial.settles(line).await
     };
     at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_container_that_removes_itself_comes_back_with_the_file_it_mounts_where_its_successor_uploads_one() -> Outcome<()> {
+    let trial = Trial { removes_itself: true, ..Trial::new(ALONE)? };
+    let (mut first, mut second) = (trial.specs("first")?, trial.specs("second")?);
+    let stated = trial.home.path().join("revision");
+    fs_err::write(&stated, "stated")?;
+    for spec in &mut first {
+        spec.uploads.clear();
+        let mount = Mount { typ: Some(MountType::BIND), source: stated.to_str().map(str::to_owned), target: Some(REVISION.to_owned()), ..Mount::default() };
+        spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
+    }
+    for spec in &mut second {
+        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    }
+    trial.apply(&trial.engine, &first, BTreeSet::new()).await.map_err(shown)?;
+    assert_matches!(refusal(trial.apply(&trial.engine, &second, BTreeSet::new()).await)?, DockerError::NotReady { .. });
+    assert_eq!(trial.held().await?, trial.serving("first", &[]));
+    assert_eq!(fs_err::read_to_string(&stated)?, "stated");
+    Ok(())
 }
 
 #[tokio::test]
