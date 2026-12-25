@@ -26,7 +26,7 @@ cargo-lock.workspace = true
 derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
-gix = { workspace = true, features = ["parallel", "status"] }
+gix = { workspace = true, features = ["max-performance", "worktree-mutation"] }
 hyper = { workspace = true, features = ["client", "http2", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 itertools = { workspace = true, features = ["use_std"] }

@@ -1,3 +1,5 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use core::error::Error;
 use core::future::ready;
 use core::num::NonZero;
@@ -30,8 +32,8 @@ async fn team(answer: impl Fn(&str) -> Value + Clone + Send + Sync + 'static) ->
     let address = Url::parse(&format!("http://{}/v2/", listener.local_addr()?))?;
     let taken = Arc::clone(&orders);
     let respond = move |method: Method, uri: Uri, body: String| {
-        if let (Method::POST, Ok(order), Ok(mut taken)) = (method, http::parse(body.as_bytes()), taken.lock()) {
-            taken.push(order);
+        if let (Method::POST, Ok(order)) = (method, http::parse(body.as_bytes())) {
+            taken.lock().push(order);
         }
         ready(answer(uri.path()).to_string())
     };
@@ -77,12 +79,12 @@ async fn a_restore_names_its_source_and_a_cluster_never_opens_by_an_empty_set() 
     let origin = Origin::Backup { server: &id, backup: "2026-12-24T00:00:00Z" };
     let request = Request { name: "copy", engine: Engine::Postgres, origin, capacity: &capacity, network: None, sources: None };
     servers.create(request.clone(), Uuid::new_v4()).await?;
-    let sent = orders.lock().map_err(|_| "the orders are poisoned")?.clone();
+    let sent = orders.lock().clone();
     assert_eq!(sent.iter().map(|order| &order["backup_restore"]).collect::<Vec<_>>(), [&json!({ "database_name": "pg-orders", "backup_created_at": "2026-12-24T00:00:00Z" })]);
 
     let refused = servers.create(Request { sources: Some(&nobody), ..request }, Uuid::new_v4()).await.map_err(|error| error.refusal());
     assert!(matches!(refused, Err(Some(Refusal::Unsupported(_)))), "{refused:?}");
-    assert_eq!(orders.lock().map_err(|_| "the orders are poisoned")?.len(), 1, "a refused order is not sent");
+    assert_eq!(orders.lock().len(), 1, "a refused order is not sent");
     Ok(())
 }
 
