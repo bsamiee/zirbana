@@ -301,9 +301,13 @@ impl Request<'_> {
     pub(crate) fn listens(&self) -> Option<String> {
         let port = self.port?;
         Some(format!(
-            "sed -i -e '1i Port {port}' -e '/^Port /d' /etc/ssh/sshd_config
-echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
+            r"echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
 semodule -i /run/sshd-port.cil
+firewall-cmd --permanent --service=ssh --add-port={port}/tcp
+firewall-cmd --reload
+test -e /etc/ssh/sshd_config || cp /usr/etc/ssh/sshd_config /etc/ssh/
+sed -i '/^\s*port\b/Id' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf
+sed -i '1i Port {port}' /etc/ssh/sshd_config
 systemctl daemon-reload
 systemctl try-restart 'ssh.s*' 'sshd.s*'"
         ))

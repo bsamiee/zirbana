@@ -24,8 +24,6 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Google;
 
-const LISTENS: &str = "/etc/ssh/sshd_config.port";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +62,8 @@ impl Kind<Project> for Machine {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
         let login = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned()), ("enable-oslogin", "FALSE".to_owned())];
-        let once = request.listens().map(|script| ("startup-script", format!("test -e {LISTENS} || {{\n{script}\ntouch {LISTENS}\n}}")));
+        let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
+        let once = request.listens().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
         let is_pinned = offers::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
         let instance = model::Instance::new()
             .set_description(request.name)

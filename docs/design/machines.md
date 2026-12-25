@@ -10,7 +10,7 @@ Builders such as `digitalocean.droplet` order a server once you state what it st
 
 State a server that already exists by its native ID, as [`existing` or `adopt`](definition.md#03-existing_objects). With `existing`, the engine never resizes, starts or deletes the server. It still installs Docker there and runs workloads.
 
-New servers listen for SSH on `connection.port` alone, from their first boot. To change it later, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
+When you state another port than 22 in `connection.port`, a new server listens for SSH on that port alone from its first boot. In a network you made yourself, open the port too: the `default` network of Google Cloud lets in 22 alone. To change the port or the login after the order, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
 
 `connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
 
