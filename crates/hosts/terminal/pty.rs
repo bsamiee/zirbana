@@ -138,7 +138,7 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
         let opened = isatty(stream).then(|| Ok::<_, TerminalError>((Pty::open(Some(stream))?, Writer::from_fd(stream)?))).transpose()?;
         Ok::<_, TerminalError>(opened.map_or_else(|| (None, Stdio::inherit()), |((pty, peer), destination)| (Some((pty, destination)), Stdio::from(peer))))
     };
-    let mut signals = vec![listening(Signal::TERM)?];
+    let mut signals = [Signal::TERM, Signal::HUP, Signal::INT, Signal::QUIT].into_iter().map(listening).collect::<Result<Vec<_>, _>>()?;
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
     let is_shown = isatty(&stdout);
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
@@ -146,9 +146,6 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
     let mut child = start(command.stdout(out).stderr(err)).map_err(failed)?;
     let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|device| device.recover(is_shown).unwrap_or_else(unrestored)));
     let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(end));
-    for signal in [Signal::HUP, Signal::INT, Signal::QUIT] {
-        signals.push(listening(signal)?);
-    }
     let mut received = async || poll_fn(|cx| signals.iter_mut().find_map(|(signal, listener)| listener.poll_recv(cx).is_ready().then_some(*signal)).map_or(Poll::Pending, Poll::Ready)).await;
     let exited = CancellationToken::new();
     let relayed = async |stream: Option<(Pty, Writer)>| {
