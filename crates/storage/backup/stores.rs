@@ -29,7 +29,6 @@ pub enum Hold {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
-    pub key: String,
     pub version: Option<String>,
     pub bytes: u64,
     pub content_type: Option<String>,
@@ -47,17 +46,22 @@ pub struct Contents<'archive> {
 
 #[async_trait]
 pub trait Store: Debug + Send + Sync {
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, ProviderError>;
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError>;
 
     async fn find(&self, key: &str) -> Result<Option<Object>, ProviderError>;
 
     async fn create(&self, key: &str, contents: Contents<'_>) -> Result<Uploaded, ProviderError>;
 
-    async fn retain_until(&self, object: &Object, until: Timestamp) -> Result<(), ProviderError>;
+    async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError>;
 
-    async fn download(&self, key: &str, file: File) -> Result<bool, ProviderError>;
+    async fn download(&self, key: &str, bytes: u64, file: File) -> Result<bool, ProviderError>;
 
-    async fn discard_unfinished(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<(), ProviderError>;
+    async fn discard_unfinished(
+        &self,
+        prefix: &str,
+        select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync),
+        concurrency: NonZero<usize>,
+    ) -> Result<Vec<(String, ProviderError)>, ProviderError>;
 
-    async fn remove(&self, objects: &[Object], concurrency: NonZero<usize>) -> Result<(), ProviderError>;
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
 }

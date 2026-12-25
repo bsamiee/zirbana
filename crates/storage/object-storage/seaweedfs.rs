@@ -3,26 +3,25 @@ use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::Builder;
-use aws_sdk_s3::config::interceptors::InterceptorContext;
-use aws_sdk_s3::config::retry::{ClassifyRetry, RetryAction};
 use aws_sdk_s3::config::timeout::TimeoutConfig;
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_smithy_http_client::tls::Provider as TlsProvider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, future, stream};
-use http::StatusCode;
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use serde_json::{Value, json};
 use url::form_urlencoded::Serializer;
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::http::parse;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, present};
 
 use crate::buckets::{Bucket, BucketChange, BucketSpec};
-use crate::client::{AccessKey, ObjectStorage, compatible, has_code};
+use crate::client::{AccessKey, ObjectStorage, compatible};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -85,18 +84,6 @@ pub struct Server {
     iam: aws_sdk_iam::Client,
 }
 
-#[derive(Debug)]
-struct KeyNotLoaded;
-
-impl ClassifyRetry for KeyNotLoaded {
-    fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
-        let refused = context.response().filter(|answer| answer.status().as_u16() == StatusCode::FORBIDDEN.as_u16());
-        refused.map_or(RetryAction::NoActionIndicated, |_| RetryAction::throttling_error())
-    }
-
-    fn name(&self) -> &'static str { "KeyNotLoaded" }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
@@ -146,7 +133,7 @@ impl Tenant {
                     Some(StatusType::Active) => None,
                     Some(_) => Some(TenantChange::ActivateAccessKey(key.id)),
                 };
-                let confirmed = (issued.is_some() || !retired.is_empty()).then_some(TenantChange::ConfirmAccess(key));
+                let confirmed = (!retired.is_empty()).then_some(TenantChange::ConfirmAccess(key));
                 let login = [made, joined, allowed, issued].into_iter().flatten();
                 iter::chain(login, settings).chain(confirmed).chain(retired).collect()
             }
@@ -166,23 +153,32 @@ fn bucket_policy(bucket: &str, append_only: bool) -> Value {
 // --- [OBSERVATION]
 
 impl Server {
-    pub async fn observe<'name>(&self, tenancies: impl IntoIterator<Item = Tenancy<'name>>, concurrency: NonZero<usize>) -> BTreeMap<Tenancy<'name>, Result<Tenant, ProviderError>> {
-        stream::iter(tenancies)
-            .map(async |tenancy| {
-                let Tenancy { user, bucket } = tenancy;
-                let (found, identity) = future::join(self.storage.bucket(bucket), self.identity(user)).await;
-                let tenant = found.and_then(|found| Ok(Tenant { bucket: found.map(|found| found.observed), user: identity? }));
-                (tenancy, tenant.map_err(ProviderError::unread(format_args!("bucket {bucket} with user {user}"))))
-            })
-            .buffer_unordered(concurrency.get())
-            .collect()
-            .await
+    pub async fn observe<'name>(
+        &self,
+        tenancies: impl IntoIterator<Item = Tenancy<'name>>,
+        concurrency: NonZero<usize>,
+    ) -> Result<BTreeMap<Tenancy<'name>, Result<Tenant, ProviderError>>, ProviderError> {
+        let (buckets, users) = future::join(self.storage.bucket_names(), self.user_names()).await;
+        let (buckets, users) = (buckets?, users?);
+        let observed = stream::iter(tenancies).map(async |tenancy| {
+            let Tenancy { user, bucket } = tenancy;
+            let found = OptionFuture::from(buckets.contains(bucket).then(|| self.storage.bucket(bucket)));
+            let identity = OptionFuture::from(users.contains(user).then(|| self.identity(user)));
+            let (found, identity) = future::join(found, identity).await;
+            let tenant = found.transpose().and_then(|found| Ok(Tenant { bucket: found.flatten().map(|found| found.observed), user: identity.transpose()? }));
+            (tenancy, tenant.map_err(ProviderError::unread(format_args!("bucket {bucket} with user {user}"))))
+        });
+        Ok(observed.buffer_unordered(concurrency.get()).collect().await)
     }
 
-    async fn identity(&self, name: &str) -> Result<Option<Identity>, ProviderError> {
-        let found = async { self.storage.setting(self.iam.get_user().user_name(name).send().await, "NoSuchEntity", "find the user") };
-        let (found, keys, policy) = future::join3(found, self.access_keys(name), self.user_policy(name)).await;
-        found?.map(|_| Ok(Identity { keys: keys?, policy: policy? })).transpose()
+    async fn user_names(&self) -> Result<BTreeSet<String>, ProviderError> {
+        let listed = self.iam.list_users().into_paginator().items().send().try_collect().await.map_err(self.storage.read_error("list the users"))?;
+        Ok(listed.into_iter().map(|user| user.user_name).collect())
+    }
+
+    async fn identity(&self, name: &str) -> Result<Identity, ProviderError> {
+        let (keys, policy) = future::join(self.access_keys(name), self.user_policy(name)).await;
+        Ok(Identity { keys: keys?, policy: policy? })
     }
 
     async fn access_keys(&self, name: &str) -> Result<BTreeMap<String, StatusType>, ProviderError> {
@@ -193,7 +189,7 @@ impl Server {
 
     async fn user_policy(&self, name: &str) -> Result<Option<Value>, ProviderError> {
         const READ: &str = "read the user's policy";
-        let held = self.storage.setting(self.iam.get_user_policy().user_name(name).policy_name(name).send().await, "NoSuchEntity", READ)?;
+        let held = present(self.iam.get_user_policy().user_name(name).policy_name(name).send().await.map_err(self.storage.read_error(READ)))?;
         held.map(|held| parse(held.policy_document.as_bytes())).transpose().map_err(ProviderError::sdk(PROVIDER, READ))
     }
 }
@@ -220,15 +216,15 @@ impl Server {
     async fn change(&self, Tenancy { user, bucket }: Tenancy<'_>, change: &TenantChange<'_>) -> Result<(), ProviderError> {
         let (storage, iam) = (&self.storage, &self.iam);
         match change {
-            TenantChange::CreateBucket => {
-                let request = storage.s3.create_bucket().bucket(bucket).customize().config_override(Builder::new().retry_classifier(ThrottledAlone));
-                request.send().await.map(drop).map_err(storage.write_error("create the bucket"))
-            }
+            TenantChange::CreateBucket => match storage.s3.create_bucket().bucket(bucket).send().await {
+                Err(error) if error.code() == Some("BucketAlreadyOwnedByYou") => Ok(()),
+                answer => answer.map(drop).map_err(storage.write_error("create the bucket")),
+            },
             TenantChange::ChangeBucket(change) => storage.change_bucket(bucket, change).await,
-            TenantChange::CreateUser => {
-                let request = iam.create_user().user_name(user).customize().config_override(aws_sdk_iam::config::Builder::new().retry_classifier(ThrottledAlone));
-                request.send().await.map(drop).map_err(storage.write_error("create the user"))
-            }
+            TenantChange::CreateUser => match iam.create_user().user_name(user).send().await {
+                Err(error) if error.code() == Some("EntityAlreadyExists") => Ok(()),
+                answer => answer.map(drop).map_err(storage.write_error("create the user")),
+            },
             TenantChange::PutUserPolicy(policy) => {
                 let request = iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string());
                 request.send().await.map(drop).map_err(storage.write_error("write the user's policy"))
@@ -249,15 +245,12 @@ impl Server {
                 request.send().await.map(drop).map_err(storage.write_error("activate the access key"))
             }
             TenantChange::ConfirmAccess(key) => {
-                let login = Builder::new().credentials_provider(key.credentials()).retry_classifier(KeyNotLoaded);
+                let login = Builder::new().credentials_provider(key.credentials());
                 let listed = storage.s3.list_objects_v2().bucket(bucket).max_keys(1).customize().config_override(login).send().await;
                 listed.map(drop).map_err(storage.read_error("list the bucket with the access key"))
             }
             TenantChange::DeleteAccessKey(id) => iam.delete_access_key().user_name(user).access_key_id(id).send().await.map(drop).map_err(storage.write_error("delete the access key")),
-            TenantChange::DeleteUser => match iam.delete_user().user_name(user).send().await {
-                Err(error) if has_code(&error, "NoSuchEntity") => Ok(()),
-                answer => answer.map(drop).map_err(storage.write_error("delete the user")),
-            },
+            TenantChange::DeleteUser => present(iam.delete_user().user_name(user).send().await.map_err(storage.write_error("delete the user"))).map(drop),
         }
     }
 }
