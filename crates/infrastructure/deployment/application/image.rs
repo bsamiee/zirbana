@@ -328,7 +328,7 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
 
 pub(crate) fn built(project: &Project) -> String { format!("{NAMESPACE}/{}/*", project.name) }
 
-fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
+fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
 
 pub(crate) fn built_app(project: &Project, image: &str) -> Option<Name> {
     let image = image.parse::<Reference>().ok()?;

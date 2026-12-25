@@ -28,7 +28,7 @@ impl Order {
 
     pub(crate) fn request(&self) -> Request<'_> {
         let (name, origin) = match &self.source {
-            None => ("orders", Origin::Empty { edition: None, version: Some("18"), administrator: self.administrator.as_ref() }),
+            None => ("orders", Origin::Empty { version: Some("18"), administrator: self.administrator.as_ref() }),
             Some((server, backup)) => ("copy", Origin::Backup { server, backup }),
         };
         Request { name, engine: Engine::Postgres, origin, capacity: &self.capacity, network: None, sources: None }
