@@ -13,10 +13,10 @@ bench = false
 
 [dependencies]
 cargo_metadata.workspace        = true
-clap.workspace                  = true
+clap                            = { workspace = true, features = ["derive", "error-context", "help", "usage"] }
 fs-err.workspace                = true
 itertools                       = { workspace = true, features = ["use_std"] }
-oci-spec.workspace              = true
+oci-spec                        = { workspace = true, features = ["distribution"] }
 serde_json.workspace            = true
 serde_path_to_error.workspace   = true
 tokio                           = { workspace = true, features = ["net", "rt", "time"] }

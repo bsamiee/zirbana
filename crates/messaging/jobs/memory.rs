@@ -4,7 +4,8 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::Serialize;
@@ -87,7 +88,7 @@ impl MemoryQueue {
     pub fn replay(&self, id: &str) -> Replay { self.change(|state| state.replay(id, Instant::now())) }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         state.delete_expired(Instant::now());
         state
     }

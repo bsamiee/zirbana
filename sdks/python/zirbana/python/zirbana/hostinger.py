@@ -4,10 +4,13 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from typing import NotRequired, TypedDict
+from typing import TypedDict
 from zirbana._values import Declaration, build
 
+lazy from typing import NotRequired
+
 __all__ = ["Order", "Vps", "vps"]
+
 
 
 class Order(TypedDict):
