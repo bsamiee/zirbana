@@ -1,9 +1,19 @@
 use core::error::Error;
+#[cfg(target_os = "linux")]
+use std::fs::Permissions;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::{env, io};
 
 use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use rstest::rstest;
+#[cfg(target_os = "linux")]
+use rustix::process::{getgid, getuid};
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use zirbana_docker::DockerError;
@@ -12,6 +22,8 @@ use zirbana_docker_tests::Object;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::{BUSYBOX, own};
+#[cfg(target_os = "linux")]
+use crate::support::{ENGINE, Report, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -49,6 +61,14 @@ async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, H
     docker.remove(&name).await?;
     docker.api().create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
     Ok(docker.api().start_container(&name, None).await.map(drop)?)
+}
+
+#[cfg(target_os = "linux")]
+fn without_groups(trial: &Checkout, (user, group): (u32, u32), arguments: &[&str]) -> io::Result<Output> {
+    let mut command = Command::new("sudo");
+    command.args(["--non-interactive", "setpriv", "--clear-groups", &format!("--reuid={user}"), &format!("--regid={group}"), "env", "--ignore-environment"]);
+    command.arg(format!("PATH={}", env::var("PATH").map_err(io::Error::other)?)).arg(format!("HOME={}", trial.home.path().display()));
+    command.arg(ENGINE).args(arguments).current_dir(trial.root.path()).stdin(Stdio::null()).output()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -133,5 +153,31 @@ async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_de
     trial.define(&json!({}))?;
     trial.converge().await?;
     assert_eq!(left().await?, before, "after an apply of an empty definition");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "regroup")?;
+    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    let user = (getuid().as_raw(), getgid().as_raw());
+    Report::read(&without_groups(&trial, user, &["apply", "--json"])?)?.whole()?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, user, &["plan", "--json"])?)?.as_bytes())?;
+    assert_eq!((trial.running().await?.len(), planned.get("observed").is_some_and(Value::is_object)), (1, true), "{planned}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
+    const NOBODY: (u32, u32) = (65534, 65534);
+    let trial = Checkout::new(&local_docker().await?, "outsider")?;
+    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    [&trial.root, &trial.home].into_iter().try_for_each(|folder| fs_err::set_permissions(folder.path(), Permissions::from_mode(0o755)))?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, NOBODY, &["plan", "--json"])?)?.as_bytes())?;
+    let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
+    let runtime = changes.filter(|change| change.get("address") == Some(&json!("machine:local/runtime"))).filter_map(|change| change.get("work")).collect::<Vec<_>>();
+    assert_eq!(runtime, [&json!({ "add": ["this user to the group `docker`"] })], "{planned}");
     Ok(())
 }

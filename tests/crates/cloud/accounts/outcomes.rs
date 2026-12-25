@@ -21,10 +21,10 @@ use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
 use rstest::rstest;
 use serde_json::{Value, json};
-use tokio::time::advance;
+use tokio::time::{Instant, advance};
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, cloudflare, digitalocean, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, cloudflare, digitalocean, google, look_once};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -90,6 +90,32 @@ async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>>
     assert_eq!(written.err().as_ref().map(ProviderError::rejected), Some(true));
     let unbuilt = Client::hosted(Provider::Netbird, "http://netbird.lan:33073/api/")?.write::<Value>(Method::POST, ["setup-keys"], &json!({})).await;
     assert_eq!(unbuilt.err().as_ref().map(ProviderError::rejected), Some(true));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_work_asks_a_provider_that_never_answered_once() -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![String::new(); 4])?;
+    let look = async || client.get::<Value>(["droplets"], &[]).await.err().ok_or("the provider answered");
+    let (first, at) = look_once(async {
+        let (first, at) = (look().await?, Instant::now());
+        let again = [look().await?, client.delete(["droplets", "1"]).await.err().ok_or("the change was sent")?];
+        assert_eq!(again.map(|error| (error.to_string(), error.rejected())), [(); 2].map(|()| (first.to_string(), true)));
+        Ok::<_, Box<dyn Error>>((first, at))
+    })
+    .await?;
+    assert_eq!((at.elapsed(), served.join().map_err(|_| "the server stopped")??), (Duration::ZERO, 4));
+    assert!(look().await?.to_string() != first.to_string() && at.elapsed() > Duration::ZERO, "another work looks again");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_answered_once_is_asked_again_after_a_failure() -> Result<(), Box<dyn Error>> {
+    let (found, cut) = (|| answer("200 OK", r#"{"id":7}"#), "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{".to_owned());
+    let (client, served) = serve([vec![cut; 4], vec![found()], vec![String::new(); 4], vec![found()]].concat())?;
+    let read = async || client.get::<Value>(["droplets", "7"], &[]).await.ok();
+    assert_eq!(look_once(async { [read().await, read().await, read().await, read().await] }).await, [None, Some(json!({ "id": 7 })), None, Some(json!({ "id": 7 }))]);
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 10);
     Ok(())
 }
 
@@ -191,6 +217,35 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
         advance(between).await;
     }
     assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Vault(AtomicUsize, String);
+
+#[async_trait]
+impl Issuer for Vault {
+    async fn issue(&self) -> Result<Grant, ProviderError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let token = reqwest::get(&self.1).await.map_err(ProviderError::sdk(Provider::Azure, "issue an access token"))?;
+        Grant::new(Provider::Azure, "Bearer", token.status().as_str(), None)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issuer_nobody_reaches_is_asked_once_and_closes_the_provider_to_no_other_login() -> Result<(), Box<dyn Error>> {
+    let vault = Arc::new(Vault(AtomicUsize::default(), format!("http://{}", TcpListener::bind("127.0.0.1:0")?.local_addr()?)));
+    let (client, served) = serve(vec![answer("200 OK", r#"{"id":7}"#)])?;
+    let signed = client.clone().issued(Arc::clone(&vault) as Arc<dyn Issuer>);
+    look_once(async {
+        let read = signed.get::<Value>(["droplets"], &[]).await.err().ok_or("nobody issued a credential")?;
+        let removed = signed.delete(["droplets", "1"]).await.err().ok_or("the change was sent")?;
+        assert_eq!((read.to_string(), read.rejected(), removed.rejected()), (removed.to_string(), true, true));
+        assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
+    assert_eq!((vault.0.load(Ordering::Relaxed), served.join().map_err(|_| "the server stopped")??), (1, 1));
     Ok(())
 }
 

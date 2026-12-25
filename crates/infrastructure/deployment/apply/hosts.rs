@@ -48,6 +48,7 @@ use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
+use crate::services::postgres::Reconciled;
 use crate::storage::refused;
 use crate::suppliers::Identities;
 use crate::{DeploymentError, continuity, worker};
@@ -275,7 +276,7 @@ impl<'run> Deploying<'run> {
         services.changes(&machine, &record, refused, observed, image).await
     }
 
-    async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<(), DeploymentError> {
+    async fn contents(&self, on: &Name, instance: &Name, retires: bool, settled: impl Fn(&Address, Result<(), DeploymentError>)) -> Result<bool, DeploymentError> {
         let host = self.host(on)?;
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
@@ -289,24 +290,27 @@ impl<'run> Deploying<'run> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
         let name = instance.name();
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
+        let left = |leaves: bool| self.leaving.lock().extend(leaves.then(|| address.clone()));
         if let Hosting::Machine { on, .. } = &instance.placed.hosting {
-            return Box::pin(self.contents(on.name(), name, false, settled)).await;
+            return Box::pin(self.contents(on.name(), name, false, settled)).await.map(left);
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
         let taken = Identities::of(self.state, step).taken(&address.child(Segment::Runtime))?;
-        let Shared { endpoint, databases, failures } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
+        let Shared { endpoint, databases, reconciled: Reconciled { leaves_databases, failures } } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
-        DeploymentError::all(failures)
+        DeploymentError::all(failures).map(|()| left(leaves_databases))
     }
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let (unclaimed, leaves) = (unclaimed(instance, &self.claim.state()), self.leaving.lock().contains(&instance.address()));
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
-            (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
+            _ if unclaimed.is_empty() && !leaves => Ok(()),
+            (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await.map(drop),
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
-                let Shared { failures, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed(instance, &self.claim.state()), &self.operator.accounts).await;
+                let Shared { reconciled: Reconciled { failures, .. }, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
+                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
                 both(DeploymentError::all(failures), released).map(drop)
             }
             (Hosting::Provider(_), _) => Ok(()),
@@ -358,7 +362,7 @@ impl<'run> Deploying<'run> {
             let replaced = observed.containers.iter().filter(|held| name_of(held).is_some_and(|unit| replacing.contains(unit) && declared.contains(unit)));
             let settled = join_all(replaced.filter_map(|held| held.id.as_deref()).map(async |id| docker.settle(project, id, Handover::Complete).await)).await;
             DeploymentError::all(settled.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
-            if self.has_undeclared(name) {
+            if !self.unclaimed(name).is_empty() {
                 let operations = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
                 docker.apply_plan(project, operations.plan.removals(), self.bound).await?;
             }

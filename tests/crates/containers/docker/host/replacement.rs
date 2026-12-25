@@ -106,7 +106,7 @@ impl Trial {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
         if self.names == IN_TURN {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+            assert_eq!(self.engine.read_file(&self.project.namespace, &self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }

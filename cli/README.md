@@ -75,7 +75,7 @@ State records what the engine made, which releases an environment had and who ch
 
 `state --help` lists the commands that read, repair and move it. None of them touches your data, and only `state repair` touches containers. Before a second person or a runner deploys, [move the state to a store](#047-teammate_needs_access).
 
-`state inspect local` and `state unlock local` concern the state of this checkout, which lies in `~/.zirbana/checkouts`.
+`inspect`, `history` and `unlock` take `local` for the state of this checkout, which lies in `~/.zirbana/checkouts`.
 
 ### [01.5]-[OTHER_COMMANDS]
 

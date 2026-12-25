@@ -6,6 +6,7 @@ from functools import cache
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -54,7 +55,7 @@ import { once } from 'node:events';
 import { Engine } from 'zirbana/engine';
 
 const [directory, operation, ...rest] = process.argv.slice(2);
-const engine = new Engine({ directory, executable: '/bin/sh', environment: { MODE: 'production' } });
+const engine = new Engine({ directory, environment: { MODE: 'production' } });
 if (operation === 'start') {
     [process.exitCode] = await once(engine.start(rest, { stdio: 'inherit' }), 'close');
 } else {
@@ -158,7 +159,13 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
             case "python":
                 (folder / "bin/zirbana").chmod(0o755)
             case "typescript":
-                (folder / "node_modules").symlink_to(ROOT / "node_modules")
+                shutil.copytree(ROOT / "sdks/typescript/zirbana", folder / "sdk", ignore=shutil.ignore_patterns("node_modules"))
+                package = subprocess.check_output(("node", "-p", "`node_modules/@zirbana/cli-${process.platform}-${process.arch}`"), encoding="utf-8")
+                engine = folder / package.strip() / "zirbana"
+                engine.parent.mkdir(parents=True)
+                engine.write_text(ENGINE, encoding="utf-8")
+                engine.chmod(0o755)
+                (folder / "node_modules/zirbana").symlink_to(folder / "sdk")
             case _:
                 subprocess.run(
                     ("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, stdout=subprocess.PIPE, env={**os.environ, "DOTNET_CLI_HOME": str(folder)}
@@ -189,7 +196,7 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
     ],
 )
 def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str, received: str) -> None:
-    """Find the packaged engine from Python and .NET, keep what the program states, and give its own input to a started command alone."""
+    """Find the packaged engine, keep what the program states, and give its own input to a started command alone."""
     report = """printf '<%s>\\n' "$(pwd -P)" "$REGION" "$MODE" "$@"; cat; echo reported >&2; exit 37"""
     answer = call(language, operation, tmp_path, "-c", report, "engine", "zwei Wörter", "", REGION="west", MODE="development")
 
@@ -197,7 +204,8 @@ def test_an_engine_runs_a_command_as_the_program_states_it(call: Callable[..., t
 
 
 @pytest.mark.parametrize(
-    ("language", "operation", "told"), [("python", "cancel", "cancelled stopping\n\n"), ("typescript", "cancel", "cancelled\n"), ("typescript", "expire", "cancelled stopping\n\n"), ("dotnet", "cancel", "cancelled stopping\n\n")]
+    ("language", "operation", "told"),
+    [("python", "cancel", "cancelled stopping\n\n"), ("typescript", "cancel", "cancelled\n"), ("typescript", "expire", "cancelled stopping\n\n"), ("dotnet", "cancel", "cancelled stopping\n\n")],
 )
 def test_a_cancelled_command_lets_its_engine_finish_and_waits_for_no_descendant(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, operation: str, told: str) -> None:
     """Give an engine asked to stop the time to write its record, while a process it started still holds its output."""

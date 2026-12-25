@@ -68,11 +68,11 @@ Without `packages.lock.json`, repeated builds of one .NET capture can restore di
 
 Each platform is built on a machine that runs the app and has that platform, the first one by name. Nothing is emulated, and no other builder can be selected. Builds use the BuildKit inside the machine's Docker, and take processor time and memory from the apps running there. To keep that load away, build the image elsewhere and declare it with `image(...)`.
 
-`env` gives variables to the build command. The installation of dependencies before it and the running app do not get them. Put no secret there, as the capture in the registry shows each value to its readers.
+`env` gives variables to the build command. The installation of dependencies before it and the running app do not get them. Put no secret there, as the capture in the registry shows each value to its readers. `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM` are refused, as BuildKit sets them.
 
 Dependencies install without credentials. A definition has no field for the token of a private package registry, and variables of your shell do not reach the build. Packages from folders and archives in the checkout work. Tokens committed in `.npmrc` or `NuGet.Config` work as well, but they are part of the capture, which a `registry` publishes.
 
-`cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. Their content is not part of the image, so never name the output folder. Zirbana never clears the build cache of Docker, which removes old entries by its own rules.
+`cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. On one Docker, all environments and checkouts of a backend share them. Their content is not part of the image, so never name the output folder. Zirbana never clears the build cache of Docker, which removes old entries by its own rules.
 
 Add `-v` to a command to follow the output of every build step.
 

@@ -84,7 +84,7 @@ Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies 
 
 Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs.
 
-Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition, although errors advise to state `images`. `Builder::solve` accepts any Dockerfile.
+Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition. `Builder::solve` accepts any Dockerfile.
 
 Missing:
 - Build secrets, taken from the [secret sources](#013-secret_sources)
@@ -242,7 +242,7 @@ Missing:
 - Objectives, rules and receivers in the definition, evaluated on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
-- PagerDuty, Slack and mail beside the webhook, by severity. Separate commands for one probe end each other's alerts
+- PagerDuty, Slack and mail beside the webhook, by severity
 - Silence, acknowledgement, a list of what fires and fired, and a heartbeat to an outside receiver
 - Rehearsed restores on a schedule, with an alert when the last good one is too old
 

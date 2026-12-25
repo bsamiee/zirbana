@@ -17,8 +17,9 @@ async function* received(output: Readable): AsyncGenerator<unknown, void> {
     }
 }
 
-export const exchange = (engine: Engine, command: 'hold' | 'work') => {
+export const exchange = async (engine: Engine, command: 'hold' | 'work') => {
     const child = engine.start(['internal', command], { stdio: ['pipe', 'pipe', 'inherit'] });
+    await once(child, 'spawn');
     const closed = once(child, 'close').then(() => child.signalCode ?? `status ${child.exitCode}`);
     closed.catch(() => {});
     child.stdin.on('error', () => {});
