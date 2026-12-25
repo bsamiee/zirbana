@@ -73,8 +73,8 @@ fn private_subnets_reach_out_through_their_uplink_and_take_ipv6_ranges_across_a_
         let declared = Topology::new([("shop".to_owned(), Arc::clone(&networks), spec)], BTreeMap::new())?;
         let left = async |(): &()| {
             let observed = declared.observe(declared.keys()).await?;
-            let subnets = observed.values().filter_map(|found| found.observed.try_as_subnet_ref()).map(|subnet| {
-                let numbers = subnet.prefixes.iter().filter_map(|range| if let IpNet::V6(range) = range { Some((range.addr().segments()[3] % 256, range.prefix_len())) } else { None });
+            let subnets = observed.values().filter_map(|found| found.observed.try_as_subnet_ref()).map(|held| {
+                let numbers = held.prefixes.iter().filter_map(|range| if let IpNet::V6(range) = range { Some((range.addr().segments()[3] % 256, range.prefix_len())) } else { None });
                 numbers.collect_vec()
             });
             let gateway = observed.iter().find(|(_, found)| found.observed.try_as_nat_gateway_ref().is_some()).map(|(_, found)| NextHop::NatGateway(found.identity.id.clone()));
@@ -88,9 +88,9 @@ fn private_subnets_reach_out_through_their_uplink_and_take_ipv6_ranges_across_a_
         let built = async || Ok(declared.reconcile(None, SETTLES).await.map(drop)?);
         let nothing = Topology::new([], BTreeMap::new())?;
         let gone = async |(): &()| {
-            let left = (declared.observe(declared.keys()).await?, client.describe_addresses().send().await?.addresses().len());
-            assert_eq!(left, (Observed::default(), 0), "the gateway leaves with its Elastic IP");
-            Ok(left)
+            let world = (declared.observe(declared.keys()).await?, client.describe_addresses().send().await?.addresses().len());
+            assert_eq!(world, (Observed::default(), 0), "the gateway leaves with its Elastic IP");
+            Ok(world)
         };
         converges(internet, built, async |()| Ok(nothing.reconcile(Some(&declared), SETTLES).await.map(drop)?), gone).await
     })

@@ -5,6 +5,7 @@ use core::num::NonZero;
 
 use ipnet::IpNet;
 use nonempty_collections::NEVec;
+use serde_json::{Map, json};
 
 use crate::app::App;
 use crate::app::process::Cpus;
@@ -124,62 +125,39 @@ pub enum Admission {
     Range(IpNet),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Terms<'service> {
+    pub serves: ServiceKind,
+    pub size: Option<&'service ProviderName> = None,
+    pub admits: Option<&'service [Admission]> = None,
+    pub credential: Option<&'service VariableName> = None,
+}
+
 impl HostedService {
     #[must_use]
-    pub const fn admits(&self) -> &[Admission] {
+    pub const fn terms(&self) -> Terms<'_> {
+        let (postgres, bucket) = (ServiceKind::Resource(ResourceKind::Postgres), ServiceKind::Resource(ResourceKind::Bucket));
         match self {
-            Self::AzurePostgres(azure::FlexibleServer { admits, .. })
-            | Self::GoogleCloudSql(google::CloudSql { admits, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { admits, .. }) => admits.as_slice(),
-            Self::AwsRds(_) | Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} | Self::DopplerProject {} => &[],
-        }
-    }
-
-    #[must_use]
-    pub const fn size(&self) -> Option<&ProviderName> {
-        match self {
-            Self::AwsRds(aws::Rds { class: size, .. })
-            | Self::AzurePostgres(azure::FlexibleServer { size, .. })
-            | Self::GoogleCloudSql(google::CloudSql { tier: size, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, .. }) => Some(size),
-            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} | Self::DopplerProject {} => None,
+            Self::AwsRds(aws::Rds { class, credential, .. }) => Terms { serves: postgres, size: Some(class), credential: credential.as_ref(), .. },
+            Self::AzurePostgres(azure::FlexibleServer { size, admits, credential, .. })
+            | Self::GoogleCloudSql(google::CloudSql { tier: size, admits, credential, .. })
+            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, admits, credential, .. }) =>
+                Terms { serves: postgres, size: Some(size), admits: Some(admits.as_slice()), credential: credential.as_ref() },
+            Self::AwsObjectStorage(ObjectStorage { credential, .. }) | Self::DigitaloceanSpaces(ObjectStorage { credential, .. }) => Terms { serves: bucket, credential: credential.as_ref(), .. },
+            Self::CloudflareR2 {} => Terms { serves: bucket, .. },
+            Self::DopplerProject {} => Terms { serves: ServiceKind::SecretStore, .. },
         }
     }
 
     fn check(&self, root: &Site) -> Vec<Refusal> {
-        let supplier = match self {
-            Self::AzurePostgres(_) => "azure.flexibleServer",
-            Self::GoogleCloudSql(_) => "google.cloudSql",
-            _ => "digitalocean.postgres",
-        };
-        let refused = root.key(supplier).rows("admits", self.admits()).filter_map(|(at, admission)| match admission {
+        let stated = json!(self);
+        let tag = stated.as_object().into_iter().flat_map(Map::keys).map(String::as_str).collect::<Vec<_>>();
+        let refused = root.keys(&tag).rows("admits", self.terms().admits.into_iter().flatten()).filter_map(|(at, admission)| match admission {
             Admission::Range(range @ IpNet::V4(_)) => canonical((at, range)),
             Admission::Range(range @ IpNet::V6(_)) => Some(at.refuse(format!("a hosted database admits IPv4 ranges alone, and `{range}` is IPv6"))),
             Admission::Runner => None,
         });
         refused.collect()
-    }
-
-    #[must_use]
-    pub const fn serves(&self) -> ServiceKind {
-        match self {
-            Self::AwsRds(_) | Self::AzurePostgres(_) | Self::GoogleCloudSql(_) | Self::DigitaloceanPostgres(_) => ServiceKind::Resource(ResourceKind::Postgres),
-            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} => ServiceKind::Resource(ResourceKind::Bucket),
-            Self::DopplerProject {} => ServiceKind::SecretStore,
-        }
-    }
-
-    #[must_use]
-    pub const fn credential_scope(&self) -> Option<&VariableName> {
-        match self {
-            Self::AwsRds(aws::Rds { credential, .. })
-            | Self::AzurePostgres(azure::FlexibleServer { credential, .. })
-            | Self::GoogleCloudSql(google::CloudSql { credential, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { credential, .. })
-            | Self::AwsObjectStorage(ObjectStorage { credential, .. })
-            | Self::DigitaloceanSpaces(ObjectStorage { credential, .. }) => credential.as_ref(),
-            Self::CloudflareR2 {} | Self::DopplerProject {} => None,
-        }
     }
 }
 
@@ -261,7 +239,7 @@ impl Default for Replicas {
 
 pub(crate) fn check_hosted(root: &Site, hosted: &[HostedService]) -> Vec<Refusal> {
     let rows = root.rows("hosted", hosted);
-    let twice = repeated(rows.clone().map(|(at, offering)| (offering.serves(), at)), |service| format!("another hosted service already supplies `{service}`"));
+    let twice = repeated(rows.clone().map(|(at, offering)| (offering.terms().serves, at)), |service| format!("another hosted service already supplies `{service}`"));
     twice.into_iter().chain(rows.flat_map(|(at, offering)| offering.check(&at))).collect()
 }
 
@@ -302,11 +280,12 @@ pub(crate) fn check_instances<'app>(root: &Site, instances: &[Instance], apps: i
 pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     let Scope { site: root, environment, running, .. } = scope;
     let instances = check_instances(root, &environment.instances, running.iter().copied(), |app| scope.app(app).err());
-    let mismatched = root.rows("instances", &environment.instances).filter_map(|(at, Instance { id, service, hosted, .. })| {
-        let offering = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server())?;
-        Some(at.key("hosted").refuse(format!("{offering} supplies `{}`, and `{id}` serves `{service}`", offering.serves())))
+    let hosted = root.rows("instances", &environment.instances).filter_map(|(at, instance)| Some((at.key("hosted"), instance, instance.hosted.as_ref()?)));
+    let mismatched = hosted.clone().filter_map(|(at, Instance { id, service, .. }, offering)| {
+        let serves = offering.terms().serves;
+        (serves != ServiceKind::from(*service).server()).then(|| at.refuse(format!("{offering} supplies `{serves}`, and `{id}` serves `{service}`")))
     });
-    let ranges = root.rows("instances", &environment.instances).flat_map(|(at, instance)| instance.hosted.iter().flat_map(|offering| offering.check(&at.key("hosted"))).collect::<Vec<_>>());
+    let ranges = hosted.flat_map(|(at, _, offering)| offering.check(&at));
     let places = root.rows("place", &environment.place);
     let twice = repeated(places.clone().map(|(at, place)| (&place.workload, at)), |workload| format!("another rule already places {workload}"));
     instances.into_iter().chain(mismatched).chain(ranges).chain(places.flat_map(|(at, place)| check_place(scope, &at, place))).chain(twice).collect()

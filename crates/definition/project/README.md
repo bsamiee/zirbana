@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Fields are public, and `#![feature(default_field_values)]` fills those you leave out, as in `Queue { name, .. }`. `App::connections` lists the variables that each resource gives an app.
 
-The `zirbana` command runs definitions in TypeScript and Python alone. Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
+Definitions that the `zirbana` command runs are in TypeScript or Python. Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
 
 ## [02]-[READ]
 

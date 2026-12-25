@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
@@ -23,22 +22,19 @@ END $body$";
 
 pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
     match changes(connection, database, settings).await? {
-        Some(_) if load_libraries(connection, settings).await? => changes(connection, database, settings).await,
+        Some(_) if settings.keys().any(|name| name.contains('.')) => {
+            sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
+            changes(connection, database, settings).await
+        }
         settled => Ok(settled),
     }
 }
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
-    load_libraries(connection, settings).await?;
     let mut savepoint = connection.begin().await?;
-    let changes = changes(&mut savepoint, database, settings).await?;
+    let changes = pending(&mut savepoint, database, settings).await?;
     savepoint.rollback().await?;
     Ok(execute(connection, changes.unwrap_or_default()).await?)
-}
-
-async fn load_libraries(connection: &mut PgConnection, settings: &BTreeMap<String, String>) -> Result<bool, sqlx::Error> {
-    let loading = settings.keys().any(|name| name.contains('.')).then(|| sqlx::raw_sql(LOAD_LIBRARIES).execute(connection));
-    Ok(OptionFuture::from(loading).await.transpose()?.is_some())
 }
 
 async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {

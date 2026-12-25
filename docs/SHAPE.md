@@ -126,9 +126,8 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
 |  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
 |  [16]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
-|  [17]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
 
-On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
+On a Mac, `up` refuses the daemon settings that [`launchd` lacks](design/processes.md#05-host_supervisors).
 
 ## [03]-[APP_ACCESS]
 

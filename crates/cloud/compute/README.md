@@ -143,14 +143,18 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 
 - Azure: images need a machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - Azure: machines on a `NetworkAttachment` get a public address unless `Launch::private` is true
-- AWS: without `Launch::public_ip`, the subnet decides about a public address. A removed image takes its snapshots along, except one that another image uses, which needs `ec2:DeleteSnapshot`
-- Google Cloud: in a project with OS Login, `create` adds the key to the profile of the signed-in account, where it stays. `Launch::user` has no effect, and `Compute::user` names the login
-- Google Cloud: a reserved IPv6 address is a /96 range of one subnet, which needs external IPv6. State the subnet and who uses the range with `AddressFamily::Ipv6(Some(SubnetRange { .. }))`, or pass the machine it is for
-- Google Cloud: `Unassign` of an IPv6 range leaves the network interface with IPv4 alone. An interface with IPv6 alone keeps its range as long as the machine exists
-- Google Cloud: regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
+- AWS: without `Launch::public_ip`, the subnet decides about a public address
+- AWS: removed images take their snapshots along, which needs `ec2:DeleteSnapshot`. A snapshot that another image uses stays
 - DigitalOcean: name a `Launch::user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns
 - Incus: volumes of kind `filesystem` are attached with `disks::incus::mount`, which takes the path in the guest
+
+At Google Cloud:
+- With OS Login in a project, `create` adds the key to the profile of the signed-in account, where it stays
+- `Launch::user` has no effect there, and `Compute::user` names the login
+- Regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
+- Reserved IPv6 addresses are /96 ranges of a subnet with external IPv6. Pass the machine one is for, or state its subnet and user in `SubnetRange`
+- `Unassign` of such a range leaves the interface with IPv4. An interface with IPv6 alone keeps its range as long as the machine exists
 
 Hostinger sells a subscription that renews and charges the default payment method. `status` does more than read: once an order is paid, it sends the setup, so ask it until it is `Finished`. `Progress::Awaiting` means that the order is unpaid, or that you have to finish its setup in hPanel. Do not order again. `remove` turns off the renewal without a stop, and `status` is `Ending` while the server runs until its term ends. `rebuild` and both kinds of `restore` overwrite the server.
 

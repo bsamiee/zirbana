@@ -7,8 +7,7 @@ use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana_postgres::installation::MAX_IDENTIFIER_LENGTH;
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::{MAX_IDENTIFIER_LENGTH, POOLER};
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
 use crate::catalog::{instance, interface};
@@ -49,7 +48,7 @@ pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled
 
 pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(pgbouncer::NAME) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
 pub(super) fn derived(category: ServiceKind, claim: &str) -> Name { Name::derived(&instance(category), claim, companion(category)).expect("a category's word and a digest") }
@@ -65,7 +64,7 @@ fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl 
         (Some(HostedService::AwsObjectStorage(_)), _) if share.origin == Origin::Create && aws::reserves_bucket_name(own) => Some(format!("Amazon S3 reserves the bucket name `{own}`")),
         (_, ShareKind::Database { .. }) if matches!(object, "." | "..") || object.contains(['/', '?', '#', '\t', '\n', '\r']) =>
             Some(format!("connection URLs cannot name the database {object:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways")),
-        (None, ShareKind::Database { .. }) if object == pgbouncer::NAME => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
+        (None, ShareKind::Database { .. }) if object == POOLER => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
         _ => None,
     };
     let senders = share.kind.received().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender), 1..=MAX_IDENTIFIER_LENGTH));

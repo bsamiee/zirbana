@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
@@ -27,7 +27,7 @@ use crate::apply::{completed, execute};
 use crate::changes::{self, acquisition, change, made, taken};
 use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
-use crate::machines::connections::{Connections, enrolled};
+use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
@@ -175,7 +175,7 @@ fn holder(state: &Snapshot, project: &Project, machine: &Id<{ Kind::Machine }>, 
     match (labelled(labels, WorkloadLabel::Application), name.parse::<Id<{ Kind::Container }>>()) {
         (Some(process), _) => Some((name.to_owned(), Address::from(&ProcessReference::from_hostname(process).ok()?.app))),
         (None, Ok(slot)) => {
-            let runs = |instance: &&Name| [None, Some(pgbouncer::NAME)].into_iter().any(|part| unit_name(instance, part).is_ok_and(|unit| unit == *slot.name()));
+            let runs = |instance: &&Name| [None, Some(POOLER)].into_iter().any(|part| unit_name(instance, part).is_ok_and(|unit| unit == *slot.name()));
             let instance = state.services.instances.keys().find(runs);
             Some((project.container_name(slot.name()), instance.map_or_else(|| Address::from(&slot), |instance| state.services.address(instance))))
         }
@@ -326,7 +326,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
             _ => {
                 let identities = Identities::of(state, step);
                 let opening = async { if is_direct { connections.open(machine, identities).await } else { servers::first_login(connections, machine, identities).await } };
-                let ssh_host_key = enrolled(machine, state, &step.bounded(Box::pin(opening)).await??)?;
+                let ssh_host_key = connections.enrolled(machine, state, &step.bounded(Box::pin(opening)).await??).await?;
                 let is_known = state.hosts.get(name) == Some(&ssh_host_key);
                 if !is_known {
                     servers::record_host(claim, name, ssh_host_key.clone()).await?;

@@ -25,6 +25,7 @@ use zirbana_placement::resources::Os;
 use zirbana_registry::credentials::InvalidHost;
 use zirbana_registry::{AuthConfig, Client, Connection};
 use zirbana_service_manager::supervision::Signal;
+use zirbana_ssh::ConnectionGroup;
 use zirbana_state::Holder;
 use zirbana_terminal::process::wait_for_signal;
 
@@ -102,6 +103,7 @@ pub struct Run {
     cancellation: CancellationToken,
     signals: Shared<BoxFuture<'static, Signal>>,
     progress: Option<UnboundedSender<String>>,
+    pub(crate) connections: ConnectionGroup,
 }
 
 impl Run {
@@ -116,6 +118,7 @@ impl Run {
             cancellation: CancellationToken::new(),
             signals: pending().boxed().shared(),
             progress: None,
+            connections: ConnectionGroup::default(),
         }
     }
 
@@ -150,7 +153,20 @@ impl Run {
         }
     }
 
+    pub async fn connected<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
+        let run = Self { connections: ConnectionGroup::default(), ..self.clone() };
+        let done = Box::pin(work(&run)).await;
+        tokio::select! {
+            () = run.connections.disconnect() => (),
+            () = run.signalled() => (),
+        }
+        done
+    }
+
     pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || look_once(work()).await).await }
+
+    #[must_use]
+    pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), ..self.clone() } }
 
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }

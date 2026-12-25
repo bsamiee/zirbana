@@ -11,11 +11,9 @@ cfg_select! {
         #[cfg(feature = "opentelemetry")]
         mod metrics;
         mod server;
-        mod snapshot;
         mod statistics;
 
-        pub use server::{Server, ValkeyError};
-        pub use snapshot::copy_dataset;
+        pub use server::{Server, ValkeyError, copy_dataset};
         pub use statistics::ServerSample;
     }
     _ => {}

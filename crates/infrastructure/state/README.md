@@ -75,7 +75,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 
 Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible. `fence` asks the same for clients that ask before each request, such as `Docker::fenced`. While the store does not answer, it lets requests pass until `lease` is over since the last renewal.
 
-An `update` that changes nothing writes nothing, and fails too once the claim ended.
+Calls of `update` that change nothing write nothing, and fail too once the claim ended.
 
 After `StateFailure::Store`, the value may be stored or not. Repeat the call until it succeeds.
 
@@ -124,8 +124,9 @@ pub fn production() -> Result<Environment, Box<dyn Error>> {
 
 `age-keygen -pq` of [age](https://age-encryption.org) 1.3 or later prints such a key, and `StateKey::generate` returns one.
 
-- `share` replaces the list of public keys that open the state. Removed readers open nothing written from then on, but they know what they read before, so change the passwords in it
-- State that began without a key is encrypted by the first `claim` with one. Backups and old versions keep the plain text, so change the passwords in it
+- `share` replaces the list of public keys that open the state. Removed readers open nothing written from then on
+- State that began without a key is encrypted by the first `claim` with one. Backups and old versions keep the plain text
+- After either, change the passwords in the state, as former readers and copies still know them
 - If every key is lost, nothing opens the state. Keep a second one elsewhere
 - Readers of the store still see `root`, sizes and times of records, and user, host, command and addresses of each claim
 - Writers to the store can delete records or put an older version back

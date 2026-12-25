@@ -94,7 +94,7 @@ fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
         let specs = [("shop", network("10.20.0.0/16", "10.20.1.0/24", &["warehouse"])?), ("warehouse", network("10.30.0.0/16", "10.30.1.0/24", &[])?)];
         let peered = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
         let refused = peered.reconcile(None, SETTLES).await.err().ok_or("a failed peering settles")?;
-        let causes = iter::successors(Some(&refused as &dyn Error), |cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>();
+        let causes = iter::successors(Some(&refused as &(dyn Error + 'static)), |&cause| cause.source()).map(ToString::to_string).collect::<Vec<_>>();
         assert!(causes.iter().any(|cause| cause.contains("peering with shop of warehouse: Pending Acceptance by")), "the refusal holds the status message of the provider: {causes:?}");
         Topology::new([], BTreeMap::new())?.reconcile(Some(&peered), SETTLES).await?;
         let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;

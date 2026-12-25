@@ -44,7 +44,7 @@ pub enum Order<'input> {
     #[display("a snapshot")]
     Snapshot,
     #[display("an address")]
-    Address(AddressFamily),
+    Address(AddressFamily<'input>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

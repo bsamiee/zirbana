@@ -135,7 +135,7 @@ Pass a secret as `SecretString` or in `Outputs::secrets`, as everything in the `
 |  [36]   | [`observability/monitoring`](../crates/observability/monitoring/README.md)       | Probes, objectives and alerts                       |
 |  [37]   | [`security/secret-stores`](../crates/security/secret-stores/README.md)           | Secrets of a Doppler config                         |
 
-Some libraries do more than a deployment uses, such as ordering RDS servers or enrolling mesh peers. The [design](design/) of each subject says what a deployment does.
+Some libraries do more than a deployment uses, such as ordering hosted Valkey servers or enrolling mesh peers. The [design](design/) of each subject says what a deployment does.
 
 ## [05]-[NOT_BUILT]
 

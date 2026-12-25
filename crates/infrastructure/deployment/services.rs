@@ -37,7 +37,7 @@ use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, Volumes, draw_credentials, draw_secrets};
-use crate::state::Claim;
+use crate::state::{Claim, Snapshot};
 use crate::worker::transfers;
 use crate::{DeploymentError, RecordError};
 
@@ -77,7 +77,7 @@ impl<'target> ServiceTarget<'target> {
         match ownership.map(|held| held.engine) {
             Some(ServiceEngine::Postgres) => Ok(self.postgres()?.other_databases(&known).await?),
             Some(ServiceEngine::Seaweedfs) => seaweedfs::others(self, &known).await,
-            Some(ServiceEngine::Redis | ServiceEngine::Valkey) => valkey::others(self, &known).await,
+            Some(ServiceEngine::Redis | ServiceEngine::Valkey) => valkey::connected(self, async |server| Ok(server.other_data(&known).await?)).await,
             _ => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: "no question lists what this server holds".to_owned() }),
         }
     }
@@ -95,7 +95,7 @@ impl<'definition> ShareRequest<'definition> {
         let (instance, owner) = (source.name(), &share.owner);
         match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } => {
-                let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
+                let captured = |requested| inputs.get(instance, owner, requested).cloned().ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
                 let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings)?;
                 Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
@@ -103,9 +103,8 @@ impl<'definition> ShareRequest<'definition> {
         }
     }
 
-    fn database(&self) -> Option<DatabaseRequest<'_>> {
-        let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
-        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
+    fn database(&self, state: &Snapshot) -> Option<DatabaseRequest<'_>> {
+        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, state)? })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {
@@ -379,7 +378,7 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await.map(others),
             ServiceEngine::Postgres => {
                 let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
-                let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
+                let databases = plan.requests.iter().filter_map(|request| request.database(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, (&transfers, retires), created, async |_, _| Ok(()), settled).await
             }

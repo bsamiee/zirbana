@@ -1,4 +1,4 @@
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,12 +34,11 @@ use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{self, ContainerHost, Routed};
 use crate::errors::both;
-use crate::hosted::{Shared, release_pools, share, unclaimed};
+use crate::hosted::{Shared, share, unclaimed};
 use crate::ingress::{Exposure, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
-use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
@@ -154,7 +153,7 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let id = &host.machine.id;
         let connection = self.login(host, step).await?.clone();
-        let trusted = enrolled(host.machine, self.state, &connection)?;
+        let trusted = self.connections.enrolled(host.machine, self.state, &connection).await?;
         let connection = servers::initialized(host.machine, connection, self.state, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
         if self.state.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
@@ -270,9 +269,9 @@ impl<'run> Deploying<'run> {
             let address = services.address(instance);
             self.claim.writes(&address) && owners.is_none_or(|owners| owners.contains(&address)) && refused.iter().all(|(owner, _)| *owner != address)
         };
-        let reserve = async |port: Option<NonZero<u16>>| match connection.forward_remote((Ipv4Addr::LOCALHOST, port.map_or(0, NonZero::get)).into(), None).await {
+        let reserve = async |port: Option<NonZero<u16>>| match connection.forward_remote(SocketAddr::from((Ipv4Addr::LOCALHOST, port.map_or(0, NonZero::get))).into(), None).await {
             Err(SshError::Forward { .. }) if port.is_some() => Ok(None),
-            reserved => reserved.map(|reserved| Some((reserved.port(), reserved))),
+            reserved => reserved.map(|reserved| Some((reserved.address().port()?, reserved))),
         };
         let wanted = services.ports().filter(|(part, _)| is_drawn(part));
         let (record, _, reserved) = assign_ports(record, wanted, &published(&observed.containers), taken, reserve).await?;
@@ -335,8 +334,7 @@ impl<'run> Deploying<'run> {
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
                 let Shared { reconciled: Reconciled { failures, .. }, .. } =
                     Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
-                both(DeploymentError::all(failures), released).map(drop)
+                DeploymentError::all(failures)
             }
             (Hosting::Provider(_) | Hosting::Unserved(_), _) => Ok(()),
         }

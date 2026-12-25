@@ -1,6 +1,6 @@
 # [BACKUP_AND_MOVEMENT]
 
-Zirbana archives the PostgreSQL databases and key-value stores that run on your machines. It archives no bucket and no database at a provider, and no command moves data to another machine or supplier. [`backup restore`](#051-hosted_databases) returns a database server at a provider to a backup that provider holds. An environment without `backups` archives nothing, and its plan does not mention that.
+Zirbana archives the PostgreSQL databases and key-value stores that run on your machines. It archives no bucket and no database at a provider, and no command moves data to another machine or supplier. [`backup restore`](#052-hosted_databases) returns a database server at a provider to a backup that provider holds. An environment without `backups` archives nothing, and its plan does not mention that.
 
 ```ts
 import { app, backend, backups, environment, machine, node, postgres, ssh } from 'zirbana';
@@ -17,16 +17,16 @@ export default backend('shop', shop, environment('production', web, archives));
 
 ## [01]-[COVERAGE]
 
-| [INDEX] | [DATA]                                                 | [ARCHIVED]        | [OTHERWISE]                                                   |
-| :-----: | :----------------------------------------------------- | :---------------- | :------------------------------------------------------------ |
-|  [01]   | Database on a machine, its queues, settings and grants | Yes               |                                                               |
-|  [02]   | Roles it uses                                          | Without passwords | Deployment state holds passwords                              |
-|  [03]   | Database at a provider                                 | No                | Backups of that provider, by [command](#051-hosted_databases) |
-|  [04]   | `kv()`, with the expiry of its keys                    | Yes               |                                                               |
-|  [05]   | `bucket()`                                             | No                | Copy with any S3 client                                       |
-|  [06]   | `cache()` and files inside containers                  | No                |                                                               |
+| [INDEX] | [DATA]                                                 | [ARCHIVED]        | [OTHERWISE]                                       |
+| :-----: | :----------------------------------------------------- | :---------------- | :------------------------------------------------ |
+|  [01]   | Database on a machine, its queues, settings and grants | Yes               |                                                   |
+|  [02]   | Roles it uses                                          | Without passwords | Deployment state holds passwords                  |
+|  [03]   | Database at a provider                                 | No                | [Backups of that provider](#052-hosted_databases) |
+|  [04]   | `kv()`, with the expiry of its keys                    | Yes               |                                                   |
+|  [05]   | `bucket()`                                             | No                | Copy with any S3 client                           |
+|  [06]   | `cache()` and files inside containers                  | No                |                                                   |
 
-An archive of a key-value store holds its whole server, so apps that an [`instance`](../SHAPE.md#012-environments) puts on one server share an archive. It has the name `0`, the number of the one database there, and no logins.
+Archives of a key-value store hold its whole server without logins, so apps that an [`instance`](../SHAPE.md#012-environments) puts on one server share them. Commands name that data `0`, after the one database there.
 
 Each archive holds one database at one moment, and archives of different databases have no moment in common. A lost disk takes every write since the last archive, up to `every` and the time of one run. Nothing restores to a moment between archives.
 
@@ -39,7 +39,7 @@ With `schedule`, `apply` installs a systemd timer on each machine that hosts a c
 - Slots are fixed in UTC
 - Slots missed while the machine was off run once after it starts
 - Runs take one database after another and end after `within`, or after `every` where it is omitted. Databases they did not reach get no archive
-- Each archive of a database needs free disk for a compressed copy in Docker's storage and another in `/var/tmp`, or the folder in `TMPDIR`. One of a key-value store needs the second alone
+- Each archive needs free disk for a compressed copy in `/var/tmp`, or the folder in `TMPDIR`. Databases need as much in Docker's storage
 - Key-value stores fork to write a copy, so memory grows by what apps change meanwhile
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
@@ -71,7 +71,7 @@ Archives that cannot be read are not deleted, for example after a copy without t
 - Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
 - `backup remove production <service> <database> <id>` shows one archive, readable or not, and deletes it with `--apply`
 - Without a description from the store, a bucket with versions hides the archive and keeps its content
-- It refuses an archive under a lock, and one of a [protected](definition.md#022-protection) database, key-value store or server. Lift the protection first
+- Archives under a lock are refused, and those of a [protected](definition.md#022-protection) object until its protection is lifted
 - Archives carry no lock, so the credential on a machine can delete them. Set a default retention on the bucket to prevent that
 
 ## [04]-[TEST]
@@ -145,14 +145,14 @@ When the disk itself is lost, [give the old volume up](machines.md#07-loss) and 
 
 ### [05.1]-[KEY_VALUE_STORES]
 
-An archive of a key-value store replaces everything on its server. Open it as above, for the subject with service `kv-app-shop-cart` and name `0`, then pass the file to `recover` of the [Valkey package](../../crates/databases/valkey/README.md#03-copies):
+Recovering a key-value store replaces everything on its server. Open it as above, for the subject with service `kv-app-shop-cart` and name `0`, then pass the file to `recover` of the [Valkey package](../../crates/databases/valkey/README.md#03-copies):
 
 ```rust
 let copy = tokio::fs::File::open(file.path()).await?;
 Engine::Valkey.recover(&docker, &Namespace::new("zirbana"), "zirbana.shop.production.kv-app-shop-cart", copy).await?;
 ```
 
-The server restarts, and apps reconnect with the logins they have. Its former data stays in `/data/replaced` of the same volume until the next recovery.
+Its server restarts, and apps reconnect with the logins they have. Former data stays in `/data/replaced` of the same volume until the next recovery.
 
 ### [05.2]-[HOSTED_DATABASES]
 
@@ -170,12 +170,13 @@ Without a backup or a time, it lists what the supplier holds. With one, it print
 - State then names the new server, and the command applies the whole environment. Logins and passwords stay, and apps restart with the new address
 - Writes since the chosen moment are on the old server alone. Stop the apps first if they must not write to it any more
 - Nothing deletes the old server, and both are billed. The command prints its ID, and `state inspect` shows it as `former`. Delete it at its supplier
-- Repeat the same command after an interruption or a lost reply. It continues with its first order and buys no second server. If the server is ready and only the apps are left, run `apply`
+- Repeat the same command after an interruption or a lost reply. It continues with its first order and buys no second server
+- When the server is ready and apps alone are left, run `apply`
 - Failed copies stay at the supplier, and the next restore names them until you delete them
-- Backups the supplier does not hold, a backup that is not ready and a time to come are refused in the plan. Whether its log reaches a past time, the supplier says when it receives the order
+- Plans refuse a time to come and a backup that is missing or not ready. Suppliers alone know how far back their log reaches, and refuse the order
 - Servers under `existing` are refused. Restore them at their supplier, and state the new ID
 
-The definition does not change, also not one with `adopt` and the ID of the old server.
+Leave the definition as it is, also when it states `adopt` with the ID of the old server.
 
 ## [06]-[MOVES]
 

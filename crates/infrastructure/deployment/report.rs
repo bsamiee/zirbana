@@ -32,7 +32,7 @@ use zirbana_placement::resources::{Resources, Run, runs};
 use zirbana_placement::scheduling::Choice;
 use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::{Restart, Start};
@@ -398,7 +398,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
 fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id<{ Kind::Machine }>>>, local: bool, proxy: Option<&Name>) -> Service {
     let (name, engine) = (instance.name(), placed.engine());
     let proxied = interface(instance.category).routing == Routing::Proxied;
-    let hosts = [name.to_string(), format!("{name}-{}", pgbouncer::NAME)];
+    let hosts = [name.to_string(), format!("{name}-{POOLER}")];
     let bridge = engine.filter(|_| local && !proxied).into_iter().flat_map(ports).copied().zip(hosts).collect();
     let roles = instance.shares.iter().filter(|_| engine == Some(ServiceEngine::Postgres)).map(|share| (share.native_name.clone(), roles(share))).collect();
     let major = placed.major.or_else(|| engine.map(major));

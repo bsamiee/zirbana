@@ -28,6 +28,7 @@ pub struct SchemaObjects<'sql> {
     pub name: &'sql str,
     pub declaration: &'sql str,
     pub rows: &'sql str,
+    pub owner: Option<&'sql str> = None,
     pub private_functions: bool = false,
     pub identity_column: Option<IdentityColumn<'sql>> = None,
     pub lock_timeout: Duration = LOCK_TIMEOUT,
@@ -62,16 +63,14 @@ pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<
     Ok(observed.map(|observed| observed.is_current))
 }
 
-pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> { Ok(declared.settle(connection, None, false).await? == SchemaChange::Created) }
+pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> { Ok(declared.settle(connection, false).await? == SchemaChange::Created) }
 
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, None, true).await }
-
-pub async fn reconcile_owned(connection: &mut PgConnection, owner: &str, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, Some(owner), true).await }
+pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, true).await }
 
 impl SchemaObjects<'_> {
-    async fn settle(&self, connection: &mut PgConnection, owner: Option<&str>, repairs: bool) -> Result<SchemaChange, PostgresError> {
+    async fn settle(&self, connection: &mut PgConnection, repairs: bool) -> Result<SchemaChange, PostgresError> {
         let mut transaction = connection.begin().await?;
-        let former = self.enter(&mut transaction, owner).await?;
+        let former = self.enter(&mut transaction).await?;
         let change = match self.observed(&mut transaction).await? {
             None => {
                 self.create(&mut transaction).await?;
@@ -89,7 +88,7 @@ impl SchemaObjects<'_> {
         Ok(change)
     }
 
-    async fn enter(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<String, sqlx::Error> {
+    async fn enter(&self, connection: &mut PgConnection) -> Result<String, sqlx::Error> {
         let entering = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT format('SELECT set_config(''role'', %L, true), set_config(''search_path'', %L, true), set_config(''check_function_bodies'', %L, true), set_config(''lock_timeout'', %L, true)',
                            current_setting('role'), current_setting('search_path'), current_setting('check_function_bodies'), current_setting('lock_timeout')),
@@ -97,7 +96,7 @@ impl SchemaObjects<'_> {
         );
         let (former, ..) = entering.bind(milliseconds(self.lock_timeout).to_string()).fetch_one(&mut *connection).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.name).execute(&mut *connection).await?;
-        if let Some(owner) = owner {
+        if let Some(owner) = self.owner {
             let granting = sqlx::query_scalar(
                 "SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', current_database(), $1)
                  WHERE NOT (has_database_privilege($1::name, current_database(), 'CONNECT') AND has_database_privilege($1::name, current_database(), 'CREATE'))",

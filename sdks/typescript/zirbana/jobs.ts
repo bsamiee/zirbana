@@ -298,7 +298,7 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler<never>,
     };
     const performed = async <Result>(step: string, effect: () => Result | PromiseLike<Result>) => {
         const scope: Scope = { step, unfinished: new Set(), ready: Promise.resolve() };
-        const running = performing.run(scope, async () => effect());
+        const running = performing.run(scope, () => Promise.try(effect));
         await Promise.allSettled([running]);
         await Promise.allSettled(scope.unfinished);
         await Promise.all([running, ...scope.unfinished]);

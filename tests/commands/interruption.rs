@@ -50,7 +50,7 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
 }
 
 #[rstest]
-fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"])] command: &[&str]) -> io::Result<()> {
+fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"], &["rebind", "former"])] command: &[&str]) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let _docker = UnixListener::bind(project.docker())?;
     let answer = Answer::of(project.engine(&["--timeout", "2s"]).args(command))?;

@@ -14,7 +14,7 @@ zirbana-backup = "0.0.0"
 zirbana-object-storage = "0.0.0"
 ```
 
-The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This function archives a dump, reads it back, and then deletes scheduled archives older than 30 days.
+Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This function archives a dump, reads it back, and then deletes scheduled archives older than 30 days.
 
 ```rust
 use std::fs::File;
@@ -56,7 +56,7 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - `Field`: metadata is missing or damaged, for example after somebody copied the archive without it
 - `Undescribed`: the store refused to describe the archive, with its error in `refusal`. Content can be whole, so look at the rights of the login
 
-`find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, fails itself or asks for fewer requests, all three fail with its error, as nothing is known of the archive then.
+`find` and `latest` fail with `Unread` for such an archive, `latest` while it can be the newest one. When the store gives no answer, fails itself or asks for fewer requests, `list` fails too, and each returns the store's error.
 
 `open` writes an archive into a file and compares its digest. Use the file only after `Ok`. After an error it can hold partial or wrong content.
 
@@ -91,7 +91,7 @@ Whoever has a login that deletes archives can delete them all, and one who can w
 - On Google, add a lifecycle rule with `AbortIncompleteMultipartUpload`, or the parts cost money for good
 - `object_store` ends a request after 30 seconds. For large archives on a slow line, raise `ClientOptions::with_timeout`
 
-A login that can only create objects is enough for `save`, so a server cannot delete its own backups. B2, and files over 16 MiB on Google and Azure, need the right to read as well. The other calls need these rights on S3:
+Give a server a login that can only create objects, which is enough for `save`, and it cannot delete its own backups. B2, and files over 16 MiB on Google and Azure, need the right to read as well. The other calls need these rights on S3:
 - `list` and `open`: `s3:ListBucket` and `s3:GetObject`, and to see holds `s3:GetObjectRetention` and `s3:GetObjectLegalHold`
 - `retain` and `remove`: `s3:DeleteObject`, or `s3:DeleteObjectVersion` in a bucket with versions
 - `discard_unfinished`: `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload`

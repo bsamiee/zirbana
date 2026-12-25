@@ -29,8 +29,7 @@ use zirbana::literal;
 use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, google_key, online};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, online, reply};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, google_key, online, reply};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
@@ -239,8 +238,7 @@ fn planned_after(applied: &[Value], production: &Value, peer: impl Cloud + 'stat
 }
 
 fn hosting(existing: Option<&str>, admits: &[&str]) -> Value {
-    let mut server =
-        json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "admits": admits } } });
+    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "admits": admits } } });
     server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
     server
 }

@@ -145,7 +145,7 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
         accounts.disk_prices(&standing, at, run.parallel),
         each(hosted.clone(), run.parallel, async |(instance, service)| {
             let answer = accounts.database_offer(service, instance.placed.major, at).await;
-            Quote::new(BTreeSet::from([instance.address()]), service, service.credential_scope(), answer)
+            Quote::new(BTreeSet::from([instance.address()]), service, service.terms().credential, answer)
         }),
         OptionFuture::from(billed.map(|dates| bill(accounts, named, &standing, dates, at, run.parallel))),
     );

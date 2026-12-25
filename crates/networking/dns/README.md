@@ -54,7 +54,7 @@ Create `owner` once and keep it. `Publication` holds the records you published l
 
 If the program dies or a call fails, call `point` again. It finishes the stored change, and the call after that takes a new address. Call `next` on a finished publication alone, or you lose track of records. An empty `desired` deletes them.
 
-The program needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml), a Tokio runtime and outgoing port 53 over UDP and TCP.
+Programs need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml), a Tokio runtime and outgoing port 53 over UDP and TCP.
 
 ## [02]-[PROVIDERS]
 
@@ -68,7 +68,7 @@ Each provider is a feature, and none is on by default.
 |  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           | `HTTPS`, `SVCB`, `PTR` |
 |  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |                        |
 
-The accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
+Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
 
 `ZoneClient::open` takes the domain of the zone, not a hostname in it, and the ID if the account has more than one.
 

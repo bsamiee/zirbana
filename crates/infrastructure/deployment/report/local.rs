@@ -88,7 +88,7 @@ pub fn engine(missing: &[docker::Change]) -> impl Iterator<Item = Effect> {
     let subject = "Docker Engine";
     missing.iter().filter_map(move |change| {
         let (action, subject, reason) = match change {
-            docker::Change::Install => ("install", subject.to_owned(), Reason::Missing),
+            docker::Change::Install | docker::Change::Update => ("install", subject.to_owned(), Reason::Missing),
             docker::Change::Start => ("start", subject.to_owned(), Reason::Stopped),
             docker::Change::AddToGroup => ("add", format!("this user to the group `{}`", docker::GROUP), Reason::Missing),
             docker::Change::Reconnect => return None,

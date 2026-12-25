@@ -1,20 +1,18 @@
-use core::convert::identity;
 use core::iter::once;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use itertools::{Either, Itertools};
 use proptest::collection::vec;
 use proptest::prelude::{Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::Index;
 use rstest::rstest;
-use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, SchemaState, ServerPlan};
+use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, LiveState, SchemaState, ServerPlan};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
-use zirbana_postgres::roles::{LoginSpec, Role, RoleState};
+use zirbana_postgres::roles::connection_limits::ConnectionLimits;
+use zirbana_postgres::roles::{LoginSpec, Role, RoleChange, RoleState};
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, ServerSpec};
 
 use super::fixtures::{requested, roles, server, spec};
@@ -40,12 +38,11 @@ fn demand<'wanted>(wanted: &ServerSpec<'wanted>) -> (BTreeMap<&'wanted str, u64>
 }
 
 fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
-    let limited = plan.changes.iter().filter_map(|change| match change {
-        DatabaseChange::LimitConnections { role, connections } => Some(Either::Left((role.as_str(), *connections))),
-        DatabaseChange::SetTempFileLimit { database, kibibytes, .. } => Some(Either::Right((database.as_str(), (*kibibytes)?))),
-        _ => None,
+    let seats = plan.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role.as_str(), *limit)) } else { None }));
+    let disk = plan.databases.iter().flat_map(|(database, changes)| {
+        changes.iter().filter_map(move |change| if let DatabaseChange::SetTempFileLimit { kibibytes, .. } = change { Some((database.as_str(), (*kibibytes)?)) } else { None })
     });
-    limited.partition_map(identity)
+    (seats.collect(), disk.collect())
 }
 
 // --- [LAWS]
@@ -107,8 +104,8 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
     let widened = with(role, UserLimits { clients: held.clients + 1, ..held });
     for (free_bytes, pooler, repair) in [(observed.free_bytes, &planned, None), (None, &retired, None), (observed.free_bytes, &widened, Some(&planned))] {
         let (again, _) = wanted.plan(&LiveState { free_bytes, pooler: Some(pooler.clone()), ..settled.clone() }, concurrency);
-        let left = again.changes.iter().filter(|change| !matches!(change, DatabaseChange::ApplySchema { .. })).collect::<Vec<_>>();
-        prop_assert_eq!((left, again.pooler_limits.as_ref()), (Vec::new(), repair), "a plan of the applied limits beside {:?}", pooler);
+        let left = again.databases.values().flatten().filter(|change| !matches!(change, DatabaseChange::ApplySchema(_))).collect::<Vec<_>>();
+        prop_assert_eq!((left, again.roles, again.pooler_limits.as_ref()), (Vec::new(), BTreeMap::new(), repair), "a plan of the applied limits beside {:?}", pooler);
     }
     Ok(())
 }
@@ -131,13 +128,12 @@ fn a_release_takes_its_direct_sessions_from_the_pool(
     let names = ["shop_db", "blog_db", "desk_db"].map(roles);
     let wanted = names.iter().take(apps).map(|names| DatabaseSpec { replicas, surge: replicas, ..requested(names) }).collect::<Vec<_>>();
     let observed = LiveState { open_files, ..server(max_connections) };
-    let pooled = spec(&wanted).pooled_connections(&observed, NonZero::<usize>::MIN);
-    let left = spec(&wanted).unserved_copies(&observed, NonZero::<usize>::MIN);
+    let ConnectionLimits { pooled, unserved: left, .. } = ConnectionLimits::divide(&spec(&wanted), &observed, NonZero::<usize>::MIN);
     let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
     let (seats, _) = limits(&plan);
     assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
     assert_eq!(["shop_db", "shop_db_read"].map(|login| left.get(login).copied().unwrap_or_default()), unserved, "copies of the writer and the reader without a connection");
-    let is_served = |raised| spec(&wanted).unserved_copies(&LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).is_empty();
+    let is_served = |raised| ConnectionLimits::divide(&spec(&wanted), &LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).unserved.is_empty();
     let enough = spec(&wanted).connections_for_release(&observed, NonZero::<usize>::MIN);
     assert_eq!(enough.map(|enough| (is_served(enough), enough == max_connections || !is_served(enough - 1))), Some((true, true)), "the least `max_connections` that serves every copy: {enough:?}");
 }
@@ -176,8 +172,8 @@ fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_
     let observed = LiveState { reserved_connections, open_files: Some(2 * pooled + files - 1), free_bytes, ..server(max_connections) };
 
     let (plan, refusals) = wanted.plan(&observed, concurrency);
-    let refused = refusals.iter().map(DatabaseRefusal::database).collect::<BTreeSet<_>>();
-    let unserved = wanted.pooled_connections(&observed, concurrency).into_iter().filter_map(|(database, held)| (held == 0).then_some(database)).collect::<BTreeSet<_>>();
+    let refused = refusals.iter().map(|DatabaseRefusal { database, .. }| database.as_str()).collect::<BTreeSet<_>>();
+    let unserved = ConnectionLimits::divide(&wanted, &observed, concurrency).pooled.into_iter().filter_map(|(database, held)| (held == 0).then_some(database)).collect::<BTreeSet<_>>();
     prop_assert_eq!(&refused, &unserved, "databases without a pooled connection");
     prop_assert_eq!(refused.is_empty(), connections > 0 && files > 0, "{} connections and {} descriptors past one short of the demand", connections, files);
     if refused.is_empty() {
