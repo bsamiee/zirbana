@@ -17,7 +17,7 @@ use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::access::{Connect, Exec};
-use zirbana_deployment::requests::{Command, Streams, defined};
+use zirbana_deployment::requests::{Command, Operation, Streams, defined};
 use zirbana_deployment::rollout;
 use zirbana_placement::catalog::instance;
 use zirbana_terminal::process::ExitStatus;
