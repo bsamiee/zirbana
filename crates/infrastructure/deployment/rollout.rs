@@ -9,6 +9,7 @@ use serde_with::{DisplayFromStr, serde_as};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
+use zirbana_code_hosts::Commit;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_state::records::Fingerprint;
 
@@ -18,7 +19,7 @@ use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
 use crate::plan::{Apps, Target};
 use crate::report::{ErrorReport, Plan};
-use crate::state::{DeploymentIdentity, ReleaseSource};
+use crate::state::DeploymentIdentity;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +76,7 @@ pub struct PublishedService {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
-    pub source: Option<ReleaseSource>,
+    pub source: Option<Commit>,
     pub expected: Option<Fingerprint>,
 }
 

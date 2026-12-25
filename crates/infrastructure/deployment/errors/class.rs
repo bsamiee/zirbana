@@ -4,6 +4,7 @@ use http::StatusCode;
 use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
+use zirbana_code_hosts::GitHubError;
 use zirbana_docker::DockerError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
@@ -12,9 +13,7 @@ use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
 
 use crate::accounts::AccountError;
-use crate::delivery::errors::DeliveryError;
-use crate::delivery::github::GitHubError;
-use crate::delivery::preview::PreviewError;
+use crate::delivery::ReconcileError;
 use crate::retirement::RemovalError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -96,11 +95,11 @@ pub(super) fn account(error: &AccountError) -> FailureClass {
     }
 }
 
-pub(super) const fn delivery(error: &DeliveryError) -> FailureClass {
+pub(super) const fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
-        DeliveryError::RevisionAdvanced | DeliveryError::Preview(PreviewError::Expired(_) | PreviewError::Changed(_)) => FailureClass::Retry,
-        DeliveryError::GitHub(GitHubError::Origin | GitHubError::InvalidBranch(_)) => FailureClass::Refused,
-        DeliveryError::GitHub(_) => FailureClass::Unavailable,
+        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
+        ReconcileError::GitHub(GitHubError::Origin) => FailureClass::Refused,
+        ReconcileError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     }
 }

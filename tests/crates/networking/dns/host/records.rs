@@ -1,11 +1,14 @@
+use core::cell::Cell;
 use core::error::Error;
 use std::sync::Arc;
 
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_accounts::{Location, Progress};
+use zirbana_accounts_tests::{Moto, converges, online, orders_once};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::{DnsError, ZoneClient, ZoneProvider};
+use zirbana_dns::zones::Zone;
+use zirbana_dns::{DnsError, Publication, ZoneClient, ZoneProvider};
 use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -14,9 +17,9 @@ const DOMAIN: &str = "example.com";
 const OWNER: Uuid = Uuid::from_u128(4);
 const TTL: Ttl = Ttl::Seconds(300);
 
-async fn started() -> Result<Arc<dyn ZoneProvider>, Box<dyn Error>> {
+async fn connected(address: &str) -> Arc<dyn ZoneProvider> {
     let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("us-east-1")).await;
-    Ok(Arc::new(Account::new(&config.into_builder().endpoint_url(cloud()?).build(), Location { region: Some("us-east-1".to_owned()), zone: None })))
+    Arc::new(Account::new(&config.into_builder().endpoint_url(address).build(), Location { region: Some("us-east-1".to_owned()), zone: None }))
 }
 
 fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
@@ -25,21 +28,29 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_zone_is_made_once_for_its_request() -> Result<(), Box<dyn Error>> {
-    let zones = started().await?;
-    let request = Uuid::new_v4();
-    assert!(ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await.is_err_and(|error| error.rejected()), "no zone serves the domain yet");
-    let created = zones.create(DOMAIN, request).await?;
-    let repeated = zones.create(DOMAIN, request).await?;
-    assert_eq!((repeated.id, repeated.operation), (created.id, None), "a repeated request finds the zone it made");
-    assert!(zones.create(DOMAIN, Uuid::new_v4()).await.is_err_and(|error| error.rejected()), "another request makes no second zone");
-    Ok(())
+#[test]
+fn route53_orders_and_publishes_once() -> Result<(), Box<dyn Error>> {
+    online(Moto::route53(cloud()?), async |internet| {
+        let zones = connected(&internet.address).await;
+        orders_once::<Zone, _>(internet, &*zones, async || Ok(()), |()| DOMAIN).await?;
+        let (held, wanted) = (sets(&[("www", "A", &["203.0.113.7", "203.0.113.8"]), ("old", "TXT", &["\"proof\""])])?, sets(&[("www", "A", &["203.0.113.9"]), ("shop", "CNAME", &["www.example.com."])])?);
+        let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| {
+            zone.publish(&Publication { zone: zone.zone().clone(), owner: OWNER, previous: previous.to_vec(), desired: desired.to_vec() }, resumed).await
+        };
+        let opened = async || {
+            let id = zones.create(DOMAIN, OWNER).await?.id;
+            let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, id.as_deref()).await?;
+            publish(&zone, [&[], &held], false).await?;
+            Ok((zone, Cell::new(false)))
+        };
+        let rows = async |(zone, _): &(ZoneClient, Cell<bool>)| Ok(zone.records(None).await?.into_iter().map(|row| (row.observed.key.to_string(), row.observed.value)).collect::<Vec<_>>());
+        converges(internet, opened, async |(zone, is_sent)| Ok(publish(zone, [&held, &wanted], is_sent.replace(true)).await.map(drop)?), rows).await
+    })
 }
 
 #[tokio::test]
 async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() -> Result<(), Box<dyn Error>> {
-    let zones = started().await?;
+    let zones = connected(&cloud()?).await;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
     let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await?;
     let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
@@ -71,7 +82,7 @@ async fn records_of_every_kind_read_back_as_written_and_leave_those_of_others() 
 
 #[tokio::test]
 async fn a_challenge_keeps_the_proofs_of_other_orders_at_its_name() -> Result<(), Box<dyn Error>> {
-    let zones = started().await?;
+    let zones = connected(&cloud()?).await;
     zones.create(DOMAIN, Uuid::new_v4()).await?;
     let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, None).await?;
     let [first, second, both] =
