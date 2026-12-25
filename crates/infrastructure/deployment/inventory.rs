@@ -465,7 +465,7 @@ impl Inventory {
             }
         }
         for (address, zone, origin) in dns::followed(named, held) {
-            let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain.as_ref())).cloned();
+            let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain().as_ref())).cloned();
             let stated = serving.as_ref().map_or_else(|| origin.clone(), |found| dns::selected(origin, &found.identity));
             let acquired = inventory.settle(address.clone(), held.acquired(&address, &stated)).flatten();
             let is_standing = serving.zip(acquired).is_some_and(|(found, Recorded { identity, owner, .. })| {
