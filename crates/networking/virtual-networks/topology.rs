@@ -366,7 +366,7 @@ impl Topology {
 
     pub async fn status(&self, key: &ResourceKey, operation: &Operation) -> Result<Progress, ProviderError> {
         match self.networks.get(&key.network) {
-            Some((networks, _)) => Supplier::<Network>::status(&**networks, operation).await,
+            Some((networks, _)) => networks.status(operation).await,
             None => Ok(Progress::Expired),
         }
     }
