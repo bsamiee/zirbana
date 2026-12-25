@@ -88,7 +88,6 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 - `Client::new` waits 30 seconds for a connection and ends a read after 2 minutes of silence. Uploads have no limit, so set a deadline
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request. A proxy in front of the registry has to accept its whole size
-- When Docker Hub limits requests, `Client::new` reads an image named by digest from Google's mirror
 - Registries on a loopback address are reached over HTTP, and all others over HTTPS
 
 | [INDEX] | [FEATURE] | [ADDS]                                            |
