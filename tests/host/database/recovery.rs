@@ -186,6 +186,30 @@ async fn comes_back_whole(title: &str) -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn a_database_dropped_with_its_roles_comes_back_from_its_archive_whole() -> Result<(), Box<dyn Error>> { comes_back_whole(r#"It's "Näh" \ $1"#).await }
 
+#[tokio::test]
+async fn an_archive_taken_while_an_app_draws_numbers_comes_back() -> Result<(), Box<dyn Error>> {
+    let (server, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let (pool, direct, mut archive) = (server.pool("busy").await?, server.server("tests", &password), Vec::new());
+    sqlx::raw_sql("CREATE SEQUENCE ticket; CREATE TABLE note AS SELECT generate_series(1, 37) AS id").execute(&pool).await?;
+    let source = sqlx::query_scalar::<_, String>("SELECT current_database()::text").fetch_one(&pool).await?;
+    let drawing = async {
+        loop {
+            if let Err(stopped) = sqlx::raw_sql("SELECT count(nextval('ticket')) FROM generate_series(1, 1000)").execute(&pool).await {
+                break stopped;
+            }
+        }
+    };
+    tokio::select! {
+        stopped = drawing => return Err(stopped.into()),
+        captured = Box::pin(direct.dump(&source, &mut archive)) => drop(captured?),
+    }
+    let target = format!("{source}_copy");
+    let restored = Box::pin(direct.recover(Cursor::new(archive), &target)).await?;
+    assert_eq!((restored.rows, restored.changed), (37, Vec::new()), "rows and differences");
+    server.administered(format!("DROP DATABASE {target} WITH (FORCE)")).await?;
+    Ok(server.dropped(&pool).await?)
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_recovery_cut_at_any_step_names_no_partial_database_and_its_repeat_starts_over(#[values(Fault::Unanswered, Fault::KilledAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
@@ -321,7 +345,7 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     let case = LocalServices::new("host-recovery").await?;
     let document = case.document(&json!({"docs": {"db": {"postgres": {}}}}), &services::shared(ResourceKind::Postgres, &[]));
     case.apply_document(&document).await?;
-    let (held, name) = (case.stored(ServiceKind::RelationalDatabase).await?, instance(ServiceKind::RelationalDatabase));
+    let (held, name) = (case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?, instance(ServiceKind::Resource(ResourceKind::Postgres)));
     let address = endpoints(&held)?;
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;

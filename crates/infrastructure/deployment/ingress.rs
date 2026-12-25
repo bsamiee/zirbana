@@ -136,9 +136,9 @@ pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>
 
 fn destinations<'deployment>(environment: &'deployment Environment, placement: &'deployment Placement) -> BTreeMap<&'deployment Domain, Result<Destination<'deployment>, DeploymentError>> {
     let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
-    let named = public.map(|Addressed { address, route }| (&address.fqdn, [environment.route_zone(route).map(|zone| Destination { zone, edge: route.edge.as_ref() })]));
+    let named = public.map(|Addressed { address, route }| (&address.fqdn, [Destination { zone: &address.zone, edge: route.edge.as_ref() }]));
     let hosts = grouped::<_, _, Vec<_>>(named).into_iter().map(|(host, stated)| {
-        let agreed = stated.into_iter().all_equal_value().ok().flatten();
+        let agreed = stated.into_iter().all_equal_value().ok();
         (host, agreed.ok_or_else(|| refused(environment.id.name(), format!("the routes of {host} name different DNS zones or edges, and one name leads to one place"))))
     });
     hosts.collect()

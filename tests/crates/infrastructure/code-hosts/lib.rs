@@ -28,6 +28,7 @@ pub const LOGIN: &str = "Basic eC1hY2Nlc3MtdG9rZW46Z2hzXzE2QzdlNDJGMjkyYzY5MTJFN
 pub struct State {
     pub repositories: Vec<(&'static str, u64)>,
     pub pulls: BTreeMap<u64, VecDeque<Value>>,
+    pub spent: Option<u64>,
     pub redirects: BTreeMap<&'static str, &'static str>,
     pub logins: BTreeSet<(String, Option<String>)>,
 }
@@ -56,13 +57,20 @@ impl CodeHosts {
             ["repos", owner, name] => match identity(owner, name) {
                 Some(id) if renamed(id).and_then(|held| held.split_once('/')) != Some((owner, name)) => {
                     let moved = json!({ "message": "Moved Permanently", "url": format!("https://api.github.com/repositories/{id}"), "documentation_url": "https://docs.github.com/rest" });
-                    return reply(StatusCode::MOVED_PERMANENTLY, moved.to_string());
+                    let mut answer = reply(StatusCode::MOVED_PERMANENTLY, moved.to_string());
+                    answer.headers_mut().extend(format!("https://api.github.com/repositories/{id}").parse().ok().map(|to| (LOCATION, to)));
+                    return answer;
                 }
                 id => id.and_then(|id| repository(id, &format!("{owner}/{name}"))),
             },
             ["repositories", id] => id.parse().ok().and_then(|id| repository(id, renamed(id)?)),
-            ["repos", owner, name, "git", "ref", "heads", branch @ ..] => reference(&self.repository(&format!("{owner}/{name}")), &branch.join("/")),
-            ["repos", _, _, "pulls", number] => number.parse().ok().and_then(|number: u64| {
+            ["repositories", id, "git", "ref", "heads", branch @ ..] => id.parse().ok().and_then(renamed).and_then(|name| reference(&self.repository(name), &branch.join("/"))),
+            ["repositories", _, "pulls", number] if self.state().spent.is_some_and(|spent| number.parse() == Ok(spent)) => {
+                let mut limited = reply(StatusCode::FORBIDDEN, json!({ "message": "API rate limit exceeded for installation ID 1." }).to_string());
+                limited.headers_mut().extend([("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1798172769")].map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))));
+                return limited;
+            }
+            ["repositories", _, "pulls", number] => number.parse().ok().and_then(|number: u64| {
                 let mut state = self.state();
                 let answers = state.pulls.get_mut(&number)?;
                 if answers.len() > 1 { answers.pop_front() } else { answers.front().cloned() }
