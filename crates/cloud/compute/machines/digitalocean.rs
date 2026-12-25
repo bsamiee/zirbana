@@ -27,6 +27,7 @@ pub struct Launch {
     pub vpc: Option<String>,
     pub subnet: Option<String>,
     pub ipv6: bool,
+    pub user: String,
 }
 
 #[derive(Deserialize)]
@@ -122,7 +123,7 @@ impl Kind<Team> for Machine {
             "image": launch.image.parse::<u64>().map_or_else(|_| json!(launch.image), |id| json!(id)),
             "tags": iter::once(owner_tag(owner)).chain(vpc.map(network_tag)).collect::<Vec<_>>(),
             "ipv6": launch.ipv6,
-            "user_data": user_data("root", request.public_key),
+            "user_data": user_data(&launch.user, request.public_key),
             "vpc_uuid": vpc,
             "subnet_uuid": subnet,
         });
