@@ -170,7 +170,7 @@ async fn a_unit_keeps_the_engine_its_probe_command_names() -> Result<(), Box<dyn
     let unused = home.join(".zirbana/engine/1.4.1/zirbana");
     let exec = program.display().to_string().replace('%', "%%");
     [
-        (home.join(".config/systemd/user/zirbana.tools.local.sync.service"), format!("[Service]\nExecStart=/opt/sync\nExecStartPost=+:\"{exec}\" probe\nStandardOutput=journal\n")),
+        (home.join(".config/systemd/user/zirbana.tools.local.sync.service"), format!("[Service]\nExecStart=:\"/opt/sync\"\nExecStartPost=:\"{exec}\" \"probe\"\nStandardOutput=journal\n")),
         (home.join(".zirbana/daemons/zirbana.tools.local.sync.env"), format!("TOOL=\"{}\"\n", unused.display())),
     ]
     .into_iter()

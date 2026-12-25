@@ -22,6 +22,8 @@ use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
 use oci_spec::image::Sha256Digest;
 use tempfile::TempDir;
+use zirbana_filesystem::replacement::{self, Taken};
+use zirbana_filesystem::{directories, replace};
 
 use crate::source::{Captured, Refusal, SourceError, bare, submodules};
 
@@ -44,17 +46,14 @@ pub(super) fn discover(folder: &Path, kept: &Path) -> Result<Repository, SourceE
 fn open_kept(folder: &Path, kept: &Path) -> Result<Repository, SourceError> {
     if !fs_err::exists(kept)? {
         let parent = kept.parent().unwrap_or(kept);
-        fs_err::create_dir_all(parent)?;
+        directories::create(parent)?;
         let staged = tempfile::tempdir_in(parent)?;
         let file = gix::init_bare(&staged)?.common_dir().join("config");
         let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
         config.set_raw_value(Core::BARE, "false")?;
         config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-        zirbana_filesystem::replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
-        match fs_err::rename(&staged, kept) {
-            Err(error) if matches!(error.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => (),
-            renamed => renamed?,
-        }
+        replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+        replacement::publish(staged, kept, Taken::Keep)?;
     }
     Ok(gix::open(kept)?)
 }

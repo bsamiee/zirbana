@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 
 use bollard::models::ContainerCreateBody;
+use futures::TryStreamExt;
 use jiff::Timestamp;
 use serde_json::json;
 use sqlx::{Connection, PgConnection};
@@ -69,8 +70,8 @@ async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_cop
         Ok(printed.split_whitespace().nth(1).ok_or("the archive has no identity")?.to_owned())
     };
     let [_, second, third] = [archived().await?, archived().await?, archived().await?];
-    let mut kept =
-        storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).await?.iter().filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
+    let listed = storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).try_collect::<Vec<_>>().await?;
+    let mut kept = listed.iter().filter_map(|object| Some(object.key()?.rsplit_once('/')?.1.to_owned())).collect::<Vec<_>>();
     let mut newest = vec![second, third];
     kept.sort_unstable();
     newest.sort_unstable();

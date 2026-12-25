@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_service_manager::supervision::{Limits, Restart, Scope, Start, Stop};
-use zirbana_service_manager::{Manager, Service};
+use zirbana_service_manager::{Manager, Schedule, Service};
 
 use super::fixtures::{property_list, service, services, sync};
 
@@ -35,10 +35,24 @@ use super::fixtures::{property_list, service, services, sync};
         "KeepAlive":true,"ExitTimeOut":2,"WorkingDirectory":"/srv/sync","HardResourceLimits":{"NumberOfFiles":4096},"SoftResourceLimits":{"NumberOfFiles":4096}})
 )]
 #[case::system_service_of_another_user(
-    Service { user: Some("backup".to_owned()), start: Start::Manual, restart: Restart::Never, environment: BTreeMap::new(), ..service("sync", Scope::System, &["/opt/sync/sync"]) },
+    Service {
+        user: Some("backup".to_owned()),
+        start: Start::Manual,
+        restart: Restart::Never,
+        environment: BTreeMap::new(),
+        stop: Stop { signal: None, within: Duration::ZERO },
+        ..service("sync", Scope::System, &["/opt/sync/sync"])
+    },
     "/var/lib/example/services/example.sync.plist",
     "/var/lib/example/logs/example.sync.log",
-    json!({"ProgramArguments":["/opt/sync/sync"],"UserName":"backup","LimitLoadToSessionType":["System"],"ExitTimeOut":10,"WorkingDirectory":"/var/lib/example"})
+    json!({"ProgramArguments":["/opt/sync/sync"],"UserName":"backup","LimitLoadToSessionType":["System"],"ExitTimeOut":1,"WorkingDirectory":"/var/lib/example"})
+)]
+#[case::schedule_repeated_after_a_failed_run(
+    Service { schedule: Some(Schedule::Interval(Duration::from_secs(23))), environment: BTreeMap::from([("PATH".to_owned(), "/opt/bin".to_owned())]), ..sync() },
+    "/Users/dev/Library/LaunchAgents/example.sync.plist",
+    "/Users/dev/.example/logs/example.sync.log",
+    json!({"ProgramArguments":["/opt/sync/sync","--watch"],"RunAtLoad":false,"StartInterval":23,"KeepAlive":{"SuccessfulExit":false,"AfterInitialDemand":true},"ExitTimeOut":10,
+        "EnvironmentVariables":{"PATH":"/opt/bin"}})
 )]
 fn launchd_reads_a_job_with_its_scope_arguments_limits_and_lifecycle(#[case] stated: Service, #[case] path: &str, #[case] log: &str, #[case] settings: Value) -> Result<(), Box<dyn Error>> {
     let mut want = json!({
