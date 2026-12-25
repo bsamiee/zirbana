@@ -30,4 +30,4 @@ function vps(...stated: unknown[]): unknown {
     return build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, stated);
 }
 
-export const hostinger: { readonly vps: typeof vps } = { vps };
+export const hostinger = { vps };

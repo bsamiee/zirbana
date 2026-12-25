@@ -13,7 +13,7 @@ Write `backend.ts` or `backend.py`, or construct a document with the Rust librar
 
 Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
 
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable or an uncalled builder and names the path that holds it. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable, an uncalled builder, an unawaited promise and any other value JSON cannot hold. It names the path that holds the value and the line of the declaration around it. An error a builder throws shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
 
 ## [02]-[IDENTITY]
 
@@ -55,6 +55,8 @@ const production = environment(
     override(orders, { resources: { db: { existing: 'orders' } } }),
 );
 ```
+
+In TypeScript, `override` knows its app. The editor completes the app's setting and resource keys, and the type checker refuses any other key or a setting of another type.
 
 Compilation refuses a former address claimed by more than one declaration, an alias of a live declaration and an alias of another kind. `override` selects the native object of an app request in one environment. An environment can state `existing` or `adopt` for a declaration, never both.
 
