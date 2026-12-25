@@ -261,7 +261,8 @@ impl Docker {
             let held = standing.filter(|held| name_of(held) == Some(name)).ok_or_else(|| DockerError::InputChanged { resource: Resource::Container(name.to_owned()) })?;
             let aside = staged_address(project, transaction, if is_active(&held) { Stage::Running } else { Stage::Stopped }, position, name);
             if withheld.is_none() && ends_when_stopped(&held) {
-                match self.copy(spec, &held, &staged_address(project, transaction, Stage::Incoming, candidates.len() + position, name)).await {
+                let staged = staged_address(project, transaction, Stage::Incoming, candidates.len() + position, name);
+                match Box::pin(self.copy(spec, &held, &staged)).await {
                     Err(refused) if matches!(refused.status(), Some(400 | 404)) => {
                         tracing::warn!(name, error = %Report::new(&refused), "no copy of a container that removes itself, so nothing of it is left if its successor fails");
                     }
