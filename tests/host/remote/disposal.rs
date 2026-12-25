@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::iter;
+use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +9,7 @@ use std::process::Output;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use aws_sdk_s3::primitives::ByteStream;
 use hyper::Method;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
@@ -21,7 +23,7 @@ use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_jobs::NewJob;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
-use zirbana_placement::catalog::{Generated, ServiceEngine};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
@@ -32,6 +34,8 @@ use crate::support::succeeded;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DATABASES: &str = "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
+
+const STORE: NonZero<u16> = *ports(ServiceEngine::Seaweedfs).first().unwrap();
 
 const ALONE: &str = r#"exec postgres --single -D "$PGDATA" postgres"#;
 
@@ -52,6 +56,8 @@ impl Kind {
             Self::Kv => ("kv", "kv"),
         }
     }
+
+    fn options(self) -> Value { if self == Self::Bucket { json!({ "lock": true }) } else { json!({}) } }
 
     const fn adding_by_hand(self) -> &'static str {
         match self {
@@ -155,7 +161,7 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     (Kind::Postgres, Beside::MadeBeforeAKill),
     (Kind::Postgres, Beside::MadeSinceItStopped),
 ])]
-#[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
+#[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::AnotherApp), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
 #[case::that_cannot_say_what_it_holds(&[(Kind::Postgres, Beside::Unreadable), (Kind::Postgres, Beside::Replaced)])]
 #[tokio::test]
 async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_its_content(#[case] servers: &[(Kind, Beside)]) -> Result<(), Box<dyn Error>> {
@@ -166,7 +172,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
         .map(|(index, &(kind, beside))| {
             let (service, _) = kind.request();
             let users = iter::chain([format!("web{index}")], (beside == Beside::AnotherApp).then(|| format!("blog{index}")));
-            let apps = users.map(|name| holding(&name, &json!({ "held": { service: {} } }))).collect::<Vec<_>>();
+            let apps = users.map(|name| holding(&name, &json!({ "held": { service: kind.options() } }))).collect::<Vec<_>>();
             let instance = sharing(service, &format!("instance:s{index}"), &apps);
             (apps, instance)
         })
@@ -176,6 +182,16 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
     machine.converge().await?;
+    for held in machine.state().await?.services.instances.values().filter(|held| held.ports.contains_key(&STORE)) {
+        let endpoint = format!("http://127.0.0.1:{}", recorded_port(held, STORE)?);
+        let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+        let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
+        for bucket in held.shares.keys() {
+            storage.s3().put_object().bucket(bucket).key("locked").body(ByteStream::from_static(b"kept")).send().await?;
+            let stored = storage.s3().head_object().bucket(bucket).key("locked").send().await?;
+            assert!(stored.object_lock_retain_until_date.is_some(), "the lock holds the object: {stored:?}");
+        }
+    }
     for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
         native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
     }

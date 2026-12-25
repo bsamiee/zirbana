@@ -65,6 +65,12 @@ async fn written(s3: &aws_sdk_s3::Client, name: &str) -> Result<(String, DateTim
     Ok((id, begun))
 }
 
+async fn lockable(s3: &aws_sdk_s3::Client) -> Result<String, Failure> {
+    let name = Uuid::new_v4().to_string();
+    s3.create_bucket().bucket(&name).object_lock_enabled_for_bucket(true).send().await?;
+    Ok(name)
+}
+
 async fn hold(s3: &aws_sdk_s3::Client, name: &str, (id, begun): &(String, DateTime)) -> Result<(ObjectLockRetentionMode, i64), Failure> {
     let held = s3.get_object_retention().bucket(name).key(KEY).version_id(id).send().await?.retention.and_then(|hold| hold.mode.zip(hold.retain_until_date));
     let (mode, until) = held.ok_or("a hold without a mode or an end")?;
@@ -84,8 +90,7 @@ async fn a_lock_cut_at_any_request_holds_every_version_for_the_stated_days_and_s
     let s3 = whole.s3();
     let before = [None, Some((Governance, 10)), Some((Governance, 50)), Some((Compliance, 5)), Some((Compliance, 90))];
     let locking = every_fault(8, async |line| {
-        let name = Uuid::new_v4().to_string();
-        s3.create_bucket().bucket(&name).object_lock_enabled_for_bucket(true).send().await?;
+        let name = lockable(s3).await?;
         let mut versions = Vec::new();
         for stated in &before {
             let version = written(s3, &name).await?;
@@ -117,4 +122,25 @@ async fn a_lock_cut_at_any_request_holds_every_version_for_the_stated_days_and_s
         Ok::<_, Failure>(())
     });
     locking.await
+}
+
+#[rstest]
+#[case::seaweedfs(Store::Seaweedfs)]
+#[case::rustfs(Store::Rustfs)]
+#[tokio::test]
+async fn an_emptied_bucket_loses_held_versions_markers_and_uploads_and_can_go(#[case] kind: Store) -> Result<(), Failure> {
+    let [login, secret] = LOGIN;
+    let whole = storage(&store(kind, login, secret)?, &intact());
+    let (s3, name) = (whole.s3(), lockable(whole.s3()).await?);
+    for _ in 0..3 {
+        written(s3, &name).await?;
+    }
+    locked(&whole, &name, 30).await?;
+    s3.delete_object().bucket(&name).key(KEY).send().await?;
+    s3.create_multipart_upload().bucket(&name).key("open").send().await?;
+    whole.empty(&name).await?;
+    let found = whole.bucket(&name).await?.ok_or("the bucket is gone")?;
+    whole.delete(&found, Uuid::new_v4()).await?;
+    assert!(whole.bucket(&name).await?.is_none());
+    Ok(())
 }

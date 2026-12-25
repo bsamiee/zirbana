@@ -68,7 +68,10 @@ pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(),
     let deleting = connected(target, async |server| {
         let storage: &dyn Supplier<Bucket> = server.storage();
         match storage.find(Lookup::Id(name)).await? {
-            Some(found) => Ok(storage.delete(&found, Uuid::nil()).await.map(drop)?),
+            Some(found) => {
+                server.storage().empty(name).await?;
+                Ok(storage.delete(&found, Uuid::nil()).await.map(drop)?)
+            }
             None => Ok(()),
         }
     });

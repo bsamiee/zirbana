@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
@@ -77,7 +78,7 @@ impl ServerConfig<'_> {
         };
         let fixed = [("save", ""), ("databases", "1"), ("repl-diskless-sync-delay", "0"), ("shutdown-timeout", "0"), storage];
         let users = ("aclfile", format!("{DATA}/{}.acl", self.engine));
-        let settings = [users].into_iter().chain(fixed.map(|(setting, value)| (setting, value.to_owned()))).chain(self.max_memory.map(|limit| ("maxmemory", limit.to_string())));
+        let settings = iter::once(users).chain(fixed.map(|(setting, value)| (setting, value.to_owned()))).chain(self.max_memory.map(|limit| ("maxmemory", limit.to_string())));
         let shell = ["-ec", START, "sh", DATA, USERS].map(str::to_owned).into_iter().chain([format!("{}-server", self.engine)]);
         NEVec::from(("sh".to_owned(), shell.chain(settings.flat_map(|(setting, value)| [format!("--{setting}"), value])).collect()))
     }
