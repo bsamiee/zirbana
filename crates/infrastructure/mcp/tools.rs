@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use rmcp::ErrorData;
-use rmcp::handler::server::tool::{ToolRoute, ToolRouter};
+use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
 use rmcp::model::{CallToolResult, JsonObject, Tool, ToolAnnotations};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use schemars::generate::SchemaSettings;
@@ -260,7 +260,7 @@ async fn capture<C: Command>(command: C, session: Session, call: Call) -> Answer
 fn route<Asked: DeserializeOwned + 'static>(tool: Tool, work: impl AsyncFnOnce(Asked, Session, Call) -> Answer + Clone + 'static) -> ToolRoute<Session> {
     let is_read = tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(true);
     let known = tool.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(JsonObject::keys).cloned().collect::<Rc<[_]>>();
-    ToolRoute::new_dyn(tool, move |context| {
+    ToolRoute::new_dyn(tool, move |context: ToolCallContext<'_, Session>| {
         let (work, known) = (work.clone(), known.clone());
         Box::pin(async move {
             let mut supplied = context.arguments.unwrap_or_default();
