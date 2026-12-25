@@ -111,4 +111,4 @@ function route53(...stated: unknown[]): unknown {
     return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
-export const aws: { readonly ec2: typeof ec2; readonly rds: typeof rds; readonly objectStorage: typeof objectStorage; readonly vpc: typeof vpc; readonly s3: typeof s3; readonly route53: typeof route53 } = { ec2, rds, objectStorage, vpc, s3, route53 };
+export const aws = { ec2, rds, objectStorage, vpc, s3, route53 };
