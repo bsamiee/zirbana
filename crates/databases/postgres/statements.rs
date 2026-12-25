@@ -1,3 +1,4 @@
+use core::slice;
 use std::collections::{BTreeMap, HashSet};
 
 use itertools::Itertools;
@@ -8,6 +9,8 @@ use sqlx::postgres::{PgColumn, PgDatabaseError, PgErrorPosition, PgStatement, Pg
 use sqlx::types::Json;
 use sqlx::{Either, Executor, PgConnection, SqlSafeStr, Statement, TypeInfo};
 use validated::Validated;
+
+use crate::errors::{Cause, explained, stated};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,30 +42,29 @@ pub struct Position {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DescribeError {
-    #[error("PostgreSQL refused `{name}`{}: {} (SQLSTATE {})", .position.map_or_else(String::new, |at| format!(" at line {}, column {}", at.line, at.column)), .error.message(), .error.code())]
+    #[error("PostgreSQL refused `{name}`{}: {}", .position.map_or_else(String::new, |at| format!(" at line {}, column {}", at.line, at.column)), stated(error))]
     Rejected { name: String, position: Option<Position>, error: Box<PgDatabaseError> },
-    #[error("could not describe PostgreSQL statement `{name}`: {error}")]
+    #[error("could not describe PostgreSQL statement `{name}`: {}", explained(error))]
     Unavailable { name: String, error: Box<sqlx::Error> },
-    #[error("could not read the types and constraints of the described PostgreSQL statements: {error}")]
+    #[error("could not read the types and constraints of the described PostgreSQL statements: {}", explained(error))]
     Catalog { error: Box<sqlx::Error> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn describe(connection: &mut PgConnection, name: &str, sql: impl SqlSafeStr + Send) -> Result<Description, DescribeError> {
-    let parsed = [(name, parse(connection, name, sql).await?)];
-    let catalog = Catalog::read(connection, &parsed).await?;
-    let [statement] = &parsed;
-    catalog.description(statement)
+    let parsed = (name, parse(connection, name, sql).await?);
+    Catalog::read(connection, slice::from_ref(&parsed)).await?.description(&parsed)
 }
 
 pub async fn describe_all<'query>(connection: &mut PgConnection, statements: impl IntoIterator<Item = (&'query str, impl SqlSafeStr + Send)>) -> Result<Vec<Description>, NEVec<DescribeError>> {
     let mut parsed = Vec::new();
     for (name, sql) in statements {
-        match parse(connection, name, sql).await {
-            Ok(statement) => parsed.push(Ok((name, statement))),
-            Err(refusal @ DescribeError::Rejected { .. }) => parsed.push(Err(refusal)),
-            Err(failure) => return Err(NEVec::new(failure)),
+        let outcome = parse(connection, name, sql).await;
+        let is_unavailable = matches!(outcome, Err(DescribeError::Unavailable { .. }));
+        parsed.push(outcome.map(|statement| (name, statement)));
+        if is_unavailable {
+            break;
         }
     }
     let parsed = parsed.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
@@ -72,32 +74,23 @@ pub async fn describe_all<'query>(connection: &mut PgConnection, statements: imp
 
 async fn parse(connection: &mut PgConnection, name: &str, sql: impl SqlSafeStr + Send) -> Result<PgStatement, DescribeError> {
     let sql = sql.into_sql_str();
-    connection.prepare(sql.clone()).await.map_err(|source| DescribeError::new(name, sql.as_str(), source))
-}
-
-impl DescribeError {
-    fn new(name: &str, sql: &str, source: sqlx::Error) -> Self {
-        let unavailable = |error| Self::Unavailable { name: name.to_owned(), error: Box::new(error) };
-        let sqlx::Error::Database(database) = source else { return unavailable(source) };
-        match database.try_downcast::<PgDatabaseError>() {
-            Ok(error) => {
-                let position = match error.position() {
-                    Some(PgErrorPosition::Original(at)) => Some(Position::in_statement(sql, at)),
-                    _ => None,
-                };
-                Self::Rejected { name: name.to_owned(), position, error }
-            }
-            Err(other) => unavailable(sqlx::Error::Database(other)),
+    connection.prepare(sql.clone()).await.map_err(|source| match (Cause::from(&source), source) {
+        (Cause::Refused | Cause::Forbidden, sqlx::Error::Database(answer)) => {
+            let error = answer.downcast::<PgDatabaseError>();
+            let position = match error.position() {
+                Some(PgErrorPosition::Original(at)) => Some(Position::in_statement(sql.as_str(), at)),
+                _ => None,
+            };
+            DescribeError::Rejected { name: name.to_owned(), position, error }
         }
-    }
+        (_, source) => DescribeError::Unavailable { name: name.to_owned(), error: Box::new(source) },
+    })
 }
 
 impl Position {
     fn in_statement(sql: &str, at: usize) -> Self {
-        sql.chars().take(at.saturating_sub(1)).fold(Self { line: 1, column: 1 }, |position, character| match character {
-            '\n' => Self { line: position.line + 1, column: 1 },
-            _ => Self { column: position.column + 1, ..position },
-        })
+        let read = sql.chars().take(at.saturating_sub(1)).collect::<String>();
+        Self { line: read.split('\n').count(), column: read.rsplit('\n').next().map_or(1, |line| line.chars().count() + 1) }
     }
 }
 

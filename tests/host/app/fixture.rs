@@ -2,14 +2,12 @@ use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
-use std::process::{Output, Stdio};
 
 use bollard::models::ContainerInspectResponse;
 use bollard::query_parameters::ListContainersOptions;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde_json::{Value, json};
-use tokio::process::Command;
 use zirbana::names::Name;
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
@@ -20,7 +18,7 @@ use zirbana_placement::resources::resolved;
 use zirbana_placement::services::NativeNames;
 use zirbana_registry::PinnedImage;
 
-use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::endpoint::local_docker;
 use crate::support::{own_project, unique};
 
 pub(super) const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
@@ -78,14 +76,6 @@ pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result
     let docker = local_docker().await?;
     own_project(&docker, &project.to_string())?;
     run(&Trial { docker, backend, project }).await
-}
-
-pub(super) async fn native(arguments: &[&str]) -> io::Result<String> { String::from_utf8(native_output(arguments).await?.stdout).map(|text| text.trim_end().to_owned()).map_err(io::Error::other) }
-
-pub(super) async fn native_output(arguments: &[&str]) -> io::Result<Output> {
-    let output = Command::new("docker").args(arguments).env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", docker_host()?).stdin(Stdio::null()).kill_on_drop(true).output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("docker {arguments:?} exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    Ok(output)
 }
 
 pub(super) fn id(container: &ContainerInspectResponse) -> Result<&str, io::Error> {

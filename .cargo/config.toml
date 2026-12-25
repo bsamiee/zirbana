@@ -40,6 +40,7 @@ aws-sdk-iam          = { hint-mostly-unused = true }
 aws-sdk-pricing      = { hint-mostly-unused = true }
 aws-sdk-route53      = { hint-mostly-unused = true }
 aws-sdk-sso          = { hint-mostly-unused = true }
+zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
 
 # --- [DIST]
 

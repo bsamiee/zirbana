@@ -177,7 +177,7 @@ impl Checkout {
     }
 }
 
-pub(crate) fn running() -> Value { json!({ "images": {}, "containers": {}, "routes": null, "tasks": {} }) }
+pub(crate) fn running() -> Value { json!({ "images": {}, "containers": {}, "routes": null, "last_runs": {} }) }
 
 pub(crate) fn holder() -> Holder {
     Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }

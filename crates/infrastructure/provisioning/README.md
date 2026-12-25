@@ -168,6 +168,8 @@ State does not show what somebody changed at the supplier. When you make the pla
 
 Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` returns the completed changes with their outputs, the failed ones with their errors, and the withheld ones with what they waited for. An empty list there means that the run stopped before their turn.
 
+A change can also follow another one through `after` without needing it. `Step::earlier` returns an output of that one, or nothing if it did not complete. The record does not keep the value, so a resumed change reads it again.
+
 ### [03.1]-[RECORDS]
 
 Supplier calls record the request before it is sent, and the reply after it. If the claim ended, the first of these writes fails and nothing is sent.
