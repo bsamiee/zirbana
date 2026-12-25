@@ -35,7 +35,7 @@ use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
 use crate::record::Record;
 use crate::requests::access::{Connect, Logs};
-use crate::requests::{Command, Effect, Moment, Streams, defined};
+use crate::requests::{Command, Moment, Streams, defined};
 use crate::state::Snapshot;
 use crate::{Cancel, DeploymentError};
 
@@ -294,13 +294,10 @@ impl Connect {
 
 #[async_trait(?Send)]
 impl Command for Connect {
-    const NAME: &'static str = "connect";
-    const ABOUT: &'static str = "Open a machine shell, a service client, or a command inside a deployed container";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (destination, record) = self.destination(run, definition.document(), host).await?;
-            lifetime.bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
+            lifetime.unlimited().bounded(async || destination.attach(&record, &self.name, &self.command, Console::stdio()?).await).await
         })
         .await
     }
@@ -329,10 +326,6 @@ impl Command for Connect {
 
 #[async_trait(?Send)]
 impl Command for Logs {
-    const NAME: &'static str = "logs";
-    const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
-    const EFFECT: Effect = Effect::Read;
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
     }
