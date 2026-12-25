@@ -54,7 +54,7 @@ instance:main on machine:web (1)
 
 ## [01]-[EVIDENCE]
 
-Empty `Evidence` means that nothing runs yet. List what does. Otherwise its memory and ports count as free, and a change to one app creates the servers it shares once more.
+`Evidence` states what runs already. What you leave out counts as absent, so its memory and ports count as free, and the result can create a second, empty server beside one that holds data.
 
 | [INDEX] | [FIELD]                          | [STATES]                                  | [LEFT_OUT]                                     |
 | :-----: | :------------------------------- | :---------------------------------------- | :--------------------------------------------- |
@@ -67,45 +67,24 @@ Empty `Evidence` means that nothing runs yet. List what does. Otherwise its memo
 |  [07]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
 |  [08]   | `allocating`, `quotas`           | Machines to order, limits of the account  | Machine exists, order has no limit             |
 
-`placed` lists the machines that `place` allows for each workload, so you know which ones to observe.
+`placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
 
-Leave an amount of `Limits` at `None` when you could not read it. Workloads that state a value for that amount, as in `memory: '2GiB'`, are then refused there.
-
-- Running workloads hold the larger of `compute` and what the definition states
-- `Limits::disk_bytes` is the space left to write. New copies reserve room for their logs there, running ones have written theirs
-- Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
+Pass the names that servers and databases already have as `NativeNames`. The library derives missing names from addresses, so a renamed app would get a new, empty server while its data stays on the old one.
 
 ## [02]-[CHANGES]
 
-`Change::chosen` decides how far a change goes, and everything outside it stays where it is.
+`Change::chosen` names what you want to change, and `None` covers the whole environment. An app brings its processes, tasks and routes, and the resources no other app uses. What it needs and `Evidence` does not list becomes part of the change as well.
 
-| [INDEX] | [CHOSEN]                    | [CHANGE_COVERS]                                                      |
-| :-----: | :-------------------------- | :------------------------------------------------------------------- |
-|  [01]   | App                         | Its processes, tasks and routes, and the resources no other app uses |
-|  [02]   | Process                     | That process, or its whole app if the app does not run yet           |
-|  [03]   | Container, daemon, instance | That workload                                                        |
-|  [04]   | `None`                      | Whole environment                                                    |
-|  [05]   | App, `removed`              | Its processes, tasks, routes and caches, and no stored data          |
-|  [06]   | App and database, `removed` | Data of that database as well                                        |
+With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
 
-`Placement::selection` gives each address one role, with the reasons:
+Read `Placement::selection` before you act. It gives each address one role, with the reasons:
 - `Included` is created, changed or removed
 - `Required` has to be there and stays as it is
-- `Affected` lies outside the change and uses something that the change touches, such as another app on a server that restarts
+- `Affected` stays as well, but uses something that changes, such as another app on a server that restarts
 
-What the change needs and `Evidence` does not list becomes part of the change. An app that is called and does not run yet therefore comes whole. A new shared server gets only the databases the change needs, and other apps of that server wait for their own change. A named queue brings the database of its receiver, but not the receiver.
+## [03]-[RESULTS]
 
-- New extensions can need a library that a running PostgreSQL server did not load. That server is then included, and its other apps are affected
-
-`Dependencies::select` answers the same question without choosing machines. `Placement::dependencies` has it, and `Dependencies::waves` orders the apps so that each comes after those it calls.
-
-## [03]-[CHOICES]
-
-[Machines](../../../docs/design/machines.md#06-placement) lists the rules that rank machines. `Placement::choices` states for each workload its machines, and for each other machine the reason.
-
-Copies spread over the machines whose `Limits::failure_domain` you state, and one without it adds no domain. Prices decide only among machines on which nothing else runs, and not at all while one of these has no price or another currency.
-
-`solve` places the whole change or explains what is in the way:
+Chosen workloads get a machine by the [rules of placement](../../../docs/design/machines.md#06-placement). All others stay where they are.
 
 | [INDEX] | [RESULT]                         | [MEANING]                                                              |
 | :-----: | :------------------------------- | :--------------------------------------------------------------------- |
@@ -115,28 +94,22 @@ Copies spread over the machines whose `Limits::failure_domain` you state, and on
 |  [04]   | `Placement::termination` is set  | Limit ended the search. Placement is valid, and a better one can exist |
 |  [05]   | `PlanError::Interrupted`         | Limit ended the search before every workload had a machine             |
 
-Set `SolveOptions::time_limit` when a person waits, as the search has no limit of its own. `Schedule` borrows nothing, so `solve` can run on a blocking thread. `Schedule::eligibility` tells how many copies of one workload fit on each machine.
-
-Some workloads have to share a machine. A process runs only where each process it calls has a copy, and a seed task beside its database. Servers that pass messages between their databases stay together, because the relay reaches only its own machine. To a server on another machine, a process needs a private path. A change is refused when it brings such a need between two workloads that already run apart.
+- Set `SolveOptions::time_limit`, as the search blocks its thread and has no limit of its own
+- Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
+- Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
+- `Limits::failure_domain` spreads copies over zones or regions. Machines without one count as no further domain
 
 ## [04]-[BEFORE_YOU_ACT]
 
-Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. It returns the private paths that exist now, and an error if a workload no longer fits or cannot reach what it uses. Solve again in that case.
+Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If it returns an error, a workload no longer fits or cannot reach what it uses, so solve again.
 
-`admit` is also stricter about networks. `solve` trusts that a machine in `allocating` gets an address in its declared subnet. `admit` accepts only addresses that were found, so call it once such a machine runs.
+- `solve` trusts that a machine in `allocating` gets its private address. Call `admit` once that machine runs, as it accepts only addresses you found
+- Start each server with the memory that `Placement::service_memory` returns, or the machine can run out of it
 
-Configure each server with the memory that `Placement::service_memory` returns. PostgreSQL servers get an equal share of the machine's free memory on top of what they reserve.
+## [05]-[CONNECTIONS]
 
-## [05]-[SERVICES]
+Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
 
-Each request of an app gets a server of its own, unless a declared `instance` or a hosted service takes it. `Placement::resources` holds the servers with the databases, buckets and key prefixes on them.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). `postgres::image` and `postgres::parameters` return image and settings for the extensions its databases request.
 
-Pass the names that servers and databases already have as `NativeNames`. The library derives names from addresses, so without them an app that was renamed gets a new, empty server while its data stays on the old one.
-
-`connection::Bindings` finds the server or process behind each request. `Bindings::connect` turns the requests of an app into its environment variables, once you pass the published ports or endpoint of each server and its passwords. `Bindings::authorities` returns the certificate files that the URLs of managed databases refer to.
-
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). The database name `pgbouncer` is refused, because the pooler opens its console under it. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
-
-## [06]-[THIS_COMPUTER]
-
-`resources::resolved` returns the servers, containers and daemons that a definition needs on one computer. It takes no evidence, as everything runs in one place, and `resources::runs` lists the processes. It refuses a port that more than one process states, and settings of a daemon that `launchd` or `systemd` [cannot honor](../../../docs/design/processes.md#05-host_supervisors).
+For a definition that runs on one computer, `resources::resolved` returns the servers, containers and daemons, and `resources::runs` the processes. Neither takes evidence.

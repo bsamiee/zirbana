@@ -1,10 +1,10 @@
 # [EDGE]
 
-`zirbana-edge` publishes a server that accepts no connection from the internet. It operates a Cloudflare Tunnel, waits until the connector beside your server runs the routes you state, and holds the cache rules of your hostnames.
+`zirbana-edge` publishes a server that accepts no connection from the internet. It creates a Cloudflare Tunnel, sends hostnames through it to your server, and sets the cache rules of these hostnames.
 
-[Tunnels](../../../docs/design/routes.md#05-tunnels) of a Zirbana project are made with it.
+You install and run `cloudflared` yourself. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). What a Zirbana deployment does with tunnels is in [routes](../../../docs/design/routes.md#05-tunnels).
 
-## [01]-[USE]
+## [01]-[PUBLISH_A_SERVER]
 
 ```toml
 [dependencies]
@@ -16,7 +16,7 @@ zirbana-dns = { version = "0.0.0", features = ["cloudflare"] }
 zirbana-edge = { version = "0.0.0", features = ["cloudflare"] }
 ```
 
-Publish a local server, for example `http://localhost:3000`, at `www.example.com`.
+This function publishes a local server, for example `http://localhost:3000`, at `www.example.com`.
 
 ```rust
 use core::error::Error;
@@ -61,47 +61,38 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publicatio
 }
 ```
 
-`owner` is a UUID you create once and keep. The tunnel takes its name from it, so the next run finds the tunnel even if the reply to `create` was lost. After an interruption call `publish` again: routes and record that are in place stay, and the rest follows. Visitors reach the server once the DNS record leads to the tunnel, which is why it comes last.
+Create `owner` once and keep it, as the tunnel is found by it. After an interruption, call `publish` again, and it continues with the same tunnel.
 
-Each run also starts another connector. Cloudflare spreads visitors over all connectors of a tunnel, so nothing breaks, but let `run` leave a running one alone in your own program. How to store the returned `Publication` and change the record later is in [`zirbana-dns`](../dns/README.md).
+Each run starts another connector, so in your own program let `run` leave a running one alone. Store the returned `Publication`, which you need to change or delete the record with [`zirbana-dns`](../dns/README.md).
 
-## [02]-[CLOUDFLARE]
+Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, and `Cache Rules Edit` if you set cache rules. If it reaches more than one account, `Tunnels::connect` refuses it, and `Tunnels::new` takes the account ID. Zone and tunnel must be in one account, and the record must be proxied.
 
-- Your token needs `Cloudflare Tunnel Edit` for the account, `Cache Rules Edit` for the zone, and what `zirbana-dns` asks for
-- `Tunnels::connect` finds the account and refuses a token that reaches more than one. `Tunnels::new` takes the account ID instead
-- Zone and tunnel have to be in one account, and the record has to be proxied
-- Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`
+Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`.
 
-## [03]-[CONNECTOR]
+## [02]-[CONNECTOR]
 
-`Connector` holds the arguments and environment of `cloudflared`. Run it where it reaches the origin: in a container, `localhost` is that container. It opens connections to Cloudflare on port 7844 over UDP or TCP and needs no open port.
+`Connector` holds the arguments and environment of `cloudflared`. Run it where it reaches your server. In a container, `localhost` is that container. It needs outgoing port 7844 over UDP or TCP.
 
-`TUNNEL_TOKEN` is all it needs to know. It loads the routes from Cloudflare with it when it starts, so they survive a restart, and later changes reach it without one. The token does not end, and whoever has it can receive the visitors of your tunnel.
+- Keep `TUNNEL_TOKEN` secret. It does not expire, and whoever has it can receive the requests of your visitors
+- While no connector runs, visitors get an error page. Start it under a service manager that restarts it
+- Run a second one on another machine if the hostname must survive the loss of the first
 
-Start `cloudflared` under a service manager that restarts it. While no connector is connected, visitors get an error page of Cloudflare. A second connector on another machine keeps the hostname up when one fails.
+If the time of `serve` ends, the error names the connector that does not run the routes yet. The routes stay written, so call `serve` again.
 
-`serve` returns once every connected connector runs the routes. A connector that stays behind therefore holds it back, and the error names it. If the time ends, the routes stay written. Call `serve` again.
+## [03]-[ROUTES]
 
-## [04]-[ROUTES]
+Routes lead from a hostname to a scheme, host and port. `*.example.com` is possible, and a route with the full hostname wins over it.
 
-Routes lead from a hostname to an origin, which is a scheme, a host and a port. Paths are refused, as the path of the request goes to the origin.
+`serve` and `change` touch the hostnames you state alone. `None` withdraws one. Delete its DNS record first, or visitors get 404. Other rules of the tunnel stay.
 
-- `serve` and `change` touch only the hostnames you state. Other rules, their options and the settings of the tunnel stay
-- `None` withdraws a hostname. Delete its DNS record before that, or visitors get 404
-- `*.example.com` is possible, and a route that names the hostname in full wins
-- If the tunnel has no rule for all other requests, the first change adds one that answers 404
+If processes change one tunnel at the same moment, the later one can remove what the earlier one wrote. It then fails and says so, although its own change is in place. Send the other change again.
 
-Cloudflare replaces the whole configuration of a tunnel with each change. Changes of one process take turns. If processes change a tunnel at the same moment, the later one can remove what the earlier one wrote. The later one then fails and says so, although its own change is in place. Send the other change again.
+To remove a tunnel, delete its DNS records, stop the connector and call `remove`.
 
-To remove a tunnel, delete the DNS records, stop the connector and call `remove`. Connections that are left are closed, so a connector you cannot reach does not hold the removal back.
+## [04]-[CACHE_RULES]
 
-## [05]-[CACHE_RULES]
+By default Cloudflare caches files by extension, and no HTML or JSON. `CacheRules::respect_origin` lets your server decide for a whole hostname: Cloudflare caches what `Cache-Control` permits, and nothing without that header.
 
-By default Cloudflare caches by file extension, and no HTML or JSON. `CacheRules::respect_origin` lets the origin decide for one hostname: what its `Cache-Control` permits is cached, and a response without that header is not. Every visitor can get a cached response, so send personal ones with `private` or `no-store`.
+Every visitor can get a cached response. Send personal ones with `private` or `no-store`, or one visitor sees the data of another.
 
-It writes one rule for each hostname into the cache rules of the zone, and creates the list if the zone has none.
-
-- It covers every path of the hostname. Rules of others are never changed or deleted
-- Cloudflare applies the last rule that matches, so each call moves this one behind later rules with other settings
-- If somebody edits or disables the rule, the next call restores it
-- `withdraw` deletes the rule. Cloudflare limits the number of rules by plan, so withdraw those of old hostnames
+Rules of others stay, but this rule is placed after them and wins for its hostname. The next call restores it if somebody edited it. `withdraw` deletes it. Your Cloudflare plan limits the number of rules, so withdraw those of old hostnames.

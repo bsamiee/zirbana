@@ -75,7 +75,7 @@ zirbana exec app:api -- pnpm test
 
 ## [05]-[FIXTURES]
 
-`fixture` of [TypeScript](../../sdks/typescript/zirbana/README.md#03-test), [Python](../../sdks/python/zirbana/README.md#04-test) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md#02-test) creates a PostgreSQL database for one scope of a test. It holds what the app declares, with these differences to `up`:
+`fixture` of [TypeScript](../../sdks/typescript/zirbana/README.md#03-test), [Python](../../sdks/python/zirbana/README.md#03-test) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md#02-test) creates a PostgreSQL database for one scope of a test. It holds what the app declares, with these differences to `up`:
 
 | [INDEX] | [PART]                | [CONTENT]                                                        |
 | :-----: | :-------------------- | :--------------------------------------------------------------- |

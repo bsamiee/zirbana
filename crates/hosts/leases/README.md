@@ -1,6 +1,12 @@
 # [LEASES]
 
-`zirbana-leases` removes temporary resources, such as containers and folders, once the last process that uses them is gone, also when that process was killed. A small server holds the leases and calls your cleanup function. Callers start it when they need it, and it ends when nobody does.
+`zirbana-leases` removes temporary resources, such as containers and folders, once the last process that uses them is gone, also when that process was killed. A small server on the same computer holds the leases and calls your cleanup function. Callers start it when they need it.
+
+Programs need nightly Rust and Tokio. The server runs on Linux and macOS.
+
+## [01]-[CALLER_AND_SERVER]
+
+`work` is the caller, which keeps notes in a folder that goes with its process. `serve` is what the same program does for its argument `serve`.
 
 ```rust
 #![feature(default_field_values)]
@@ -52,72 +58,47 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`work` is the caller, and `serve` is what the same program does for its argument `serve`. The package needs nightly Rust and Tokio. The server runs on Linux and macOS.
-
-## [01]-[ORDER_OF_WORK]
-
-Hold first, then create, so that a process killed in between leaves nothing behind. The cleanup can then run before anything was created, and has to accept an absent resource.
-
-Derive the name or a label of each resource from its key, as the cleanup function receives the key alone. Keys are any text without control characters, so check one that comes from elsewhere before you use it as a path. `LeaseKey::of_this_process` holds the number and the start time of the process, which no later process shares.
-
-Keep the `Client`. It holds the lease through its connection, and dropping it lets go.
+- Hold first, then create, so that a process killed in between leaves nothing behind. The cleanup has to accept an absent resource
+- Derive the name of each resource from its key, because the cleanup function receives nothing else
+- Check a key that comes from elsewhere before you use it as a path
+- Keep the `Client`. Its connection holds the lease, and dropping it lets go
+- Give the server a process group of its own, as here, or Ctrl+C ends it together with its callers
 
 ## [02]-[SHARED_LEASES]
 
-One key can have many holders, and its resource goes after the last one.
+One key can have many holders, and its resource goes after the last one. Create the resource only if it is absent, because another holder can have made it.
 
-| [INDEX] | [HOLD]                | [LASTS_UNTIL]                                 | [THEN]                        |
-| :-----: | :-------------------- | :-------------------------------------------- | :---------------------------- |
-|  [01]   | `hold` without a time | Release, or end of its connection             | Cleanup after `Policy::grace` |
-|  [02]   | `hold` with a time    | Time is over, whether or not the caller lives | Cleanup at once               |
-|  [03]   | Both on one key       | Later of both                                 | Cleanup                       |
+| [INDEX] | [HOLD]                | [LASTS_UNTIL]                                   | [THEN]                        |
+| :-----: | :-------------------- | :---------------------------------------------- | :---------------------------- |
+|  [01]   | `hold` without a time | `release`, or end of its connection             | Cleanup after `Policy::grace` |
+|  [02]   | `hold` with a time    | Time is over, also while its caller still works | Cleanup at once               |
+|  [03]   | Both on one key       | Later of both                                   | Cleanup                       |
 
-- Holds during the grace take over the resource as it is
-- `renew` and another timed `hold` lengthen the time and never shorten it. `renew` is refused once the time is over
-- `ReleaseMode::Immediate` skips the grace. When nobody else holds the key, it returns after the cleanup, with its failure
-- `ReleaseMode::Timed` ends a timed hold, from any connection
-- Holds that arrive during a cleanup wait for its end, and their callers create the resource anew
+`renew` lengthens a timed hold before it ends. During the grace, a new holder can take over the resource. `ReleaseMode::Immediate` skips it.
 
-Paused processes keep their connection and their leases.
+One cleanup runs at a time unless you raise `Policy::cleanup_concurrency`. If it hangs, it holds back all others, so give your function a time limit. The server ends after `Policy::idle` without a lease. Without that setting, it runs until its `shutdown` future completes.
 
-## [03]-[FAILED_CLEANUP]
+## [03]-[WHAT_CAN_STAY_BEHIND]
 
-A failed cleanup is not repeated by itself. `status` shows the key with the reason, and the next `hold` of the key tries the cleanup again and is refused if it fails again. Put retries and a time limit into the cleanup function: one cleanup runs at a time unless you raise `cleanup_concurrency`, so one that hangs holds back all others.
+- Failed cleanups are not repeated by themselves. `status` shows the reason, and the next `hold` of the key tries again
+- After a `shutdown`, resources that are still held stay, unless you set `Policy::clean_on_shutdown`. `Outcome` lists them and the failed ones
+- Killed servers forget their leases and clean nothing. `Client::closed` returns to each holder then, and the next caller starts a new server
 
-A key that failed does not keep an idle server alive. When the server ends, `Outcome::failed_cleanups` returns the keys that were never cleaned, with their errors.
+Between `Endpoint::claim` and `report_ready`, remove what a killed server left. No other server of the endpoint runs then, and no caller has a lease. When resources must not wait for a next caller, give them a second owner that outlives the server.
 
-## [04]-[SERVER]
+## [04]-[EXCLUSIVE_LEASES]
 
-`hold_or_start` connects, or starts one server for the endpoint however many callers arrive at once. Its time covers both. `start` has to return the server's own process, which `report_ready` answers through the given descriptor. When a wrapper starts the server as its own child, the call fails and kills the wrapper alone. Give the server a process group of its own, or Ctrl+C ends it together with its callers.
+`server::Exclusive` gives each request a resource of its own, such as a database for one test. It serves one connection, for instance the standard streams of a process. Your function `acquire` creates a resource and returns the values its user needs. Your function `release` removes it when the user returns it, when its time is over, or when the connection ends. In Rust, the user calls `Client::attach`, `acquire` and `return_lease`.
 
-| [INDEX] | [SERVER_ENDS]                   | [LEASES]                                                                                   |
-| :-----: | :------------------------------ | :----------------------------------------------------------------------------------------- |
-|  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup                                                    |
-|  [02]   | Its `shutdown` future completes | Due cleanups run. The rest is in `Outcome::remaining`, or cleaned with `clean_on_shutdown` |
-|  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                                                          |
+- When the user cancels or disconnects, `acquire` is dropped and has to undo what it began. Wait for that work before the process ends
+- `ExclusiveOutcome::unreleased` holds each resource that could not be released
+- If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources
 
-After a kill, `Client::closed` returns to each holder. The next caller starts a new server, which knows none of the earlier leases. Remove what is left between `Endpoint::claim` and `report_ready`: no other server of the endpoint runs then, and no caller has a lease. The same work belongs after `serve` while you keep the returned locks, which hold back the next server. When resources must not wait for a next caller, give them a second owner that outlives the server.
+Pass `Client::closed` of that shared lease as `lost`, and `serve` releases everything when the other server goes.
 
-`connect` reaches a running server without starting one, for `status`. A connection that asks for no hold is closed after `connection_timeout`, which is `idle` if you state none. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
+## [05]-[PROTOCOL]
 
-Every connection takes a file descriptor of the server. When none is left, new callers wait, so raise its limit for many of them.
-
-## [05]-[EXCLUSIVE_LEASES]
-
-`server::Exclusive` gives each request a resource of its own, such as a database for one test. It serves one connection, for instance the standard streams of a process that a test runner started. `acquire` creates a resource and returns the values its user needs. `release` removes it when the user returns the lease, when its `ttl_ms` is over, or when the connection ends, also through a killed test runner.
-
-- Users get the error of a failed `release` and can return the lease again. The end of the connection tries it once more
-- `ExclusiveOutcome::unreleased` holds each resource that could not be released, with its error
-- Requests end when their user cancels them, ends its input or loses the connection. `serve` then drops their acquisition, so `acquire` has to undo what it began when it is dropped. Wait for such work after `serve`, before the process ends
-- `concurrency` bounds acquisitions, and releases beside them. Further requests wait, and can be cancelled meanwhile
-
-If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources, and pass `Client::closed` of that lease as `lost`. When the other server goes, `serve` then releases everything and ends with `LeaseError::LeaseLost`.
-
-In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back.
-
-## [06]-[PROTOCOL]
-
-Clients in other languages exchange JSON-RPC 2.0, one message for each line of at most 1 MiB, or `frame_limit`.
+Clients in other languages exchange JSON-RPC 2.0, one message for each line of at most 1 MiB.
 
 | [INDEX] | [METHOD]  | [SERVER]  | [PARAMETERS]                                              | [RESULT]                |
 | :-----: | :-------- | :-------- | :-------------------------------------------------------- | :---------------------- |

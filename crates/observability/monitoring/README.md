@@ -1,8 +1,8 @@
 # [MONITORING]
 
-`zirbana-monitoring` checks addresses, judges the results against a service level objective and tells a receiver when an alert starts and ends.
+`zirbana-monitoring` checks whether addresses answer, compares the results with a service level objective, and tells a receiver when an alert starts and ends.
 
-It needs a nightly Rust toolchain and a Tokio runtime. Nothing runs in the background: checks, evaluations and deliveries happen when you call them. What the `zirbana` commands do with it stands in [observability](../../../docs/design/observability.md#04-probes_and_alerts).
+It needs a nightly Rust toolchain and a Tokio runtime. Checks, evaluations and deliveries happen when you call them, and nothing runs in the background. [Observability](../../../docs/design/observability.md#04-probes_and_alerts) describes what the `zirbana` commands do with it.
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ reqwest = "0.13"
 zirbana-monitoring = { version = "0.0.0", features = ["storage"] }
 ```
 
-This function checks a shop each minute, stores the result and sends alerts to a webhook. It continues where it stopped when you start it again.
+This function checks a shop each minute, stores the result and sends alerts to a webhook. When you start it again, it continues where it stopped.
 
 ```rust
 use std::error::Error;
@@ -52,6 +52,10 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
 }
 ```
 
+- `ProbeIdentity` names the history of the probe. Keep it when the address changes
+- `0.999` over 30 days with a check each minute allows 43 failed minutes, the error budget
+- Rule `page=0.02:5m:1h` fires when the last hour spent over 2% of the error budget and the last 5 minutes fail at that rate too
+
 No feature is on by default. Probes, objectives and rules work without one on results you keep yourself.
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                                           |
@@ -69,43 +73,29 @@ Each check is one attempt over a new connection, without a retry. It passes when
 |  [02]   | `tcp://host:port`     | Connection                                                                       |
 |  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another        |
 
-Redirects are not followed and fail. Certificates must be trusted by the system or by the roots you pass to `Probe::new`. Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY` unless the address is loopback, so such a check judges the proxy as well.
-
-- `Failure::kind` is the HTTP status, or one of `timeout`, `dns`, `connect`, `tls`, `request` and `body`
-- Checks can take as long as their interval. `Probe::timeout` can only shorten that
-- `Probe::checks` yields one check for each interval while you poll it. Intervals in which you did not are skipped
-- `Check` tells when the certificate it received expires. Compare that date yourself or pass it to `ThresholdRule::evaluate`
-- Stored checks hold time, duration, kind of failure and expiry of the certificate. Log the `Check` to keep the message
-
-`ProbeIdentity` names the history of a probe without its address, so a new address continues it. Probes with the same identity share one history.
+- Redirects are not followed and fail
+- Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY`, so the check fails when the proxy does. Loopback addresses skip it
+- No alert warns of a certificate that expires soon. `Check` holds the date
+- Stored checks keep the kind of a failure and not its message. Log the `Check` if you need it
 
 ## [02]-[OBJECTIVES]
 
-`ServiceLevelObjective` divides its window into intervals, and counts each one as available, failed or unobserved. Intervals fail when any check in them failed. Checks count once their interval is over. Use the interval of the probe, since a shorter one leaves intervals unobserved.
+`ObjectiveReport::met` is `Some(true)` or `Some(false)` once the missing checks can no longer change the result, and `None` until then. New probes therefore have no result for most of their first window, unless they fail too often before that. Give the objective the interval of the probe, since a shorter one has intervals without a check.
 
-Its error budget is the number of intervals that can fail: 43 of 43,200 at 99.9% over 30 days with a check each minute. `ObjectiveReport::met` compares both:
-
-| [INDEX] | [MET]         | [CONDITION]                                             |
-| :-----: | :------------ | :------------------------------------------------------ |
-|  [01]   | `Some(true)`  | Failed and unobserved intervals together fit the budget |
-|  [02]   | `Some(false)` | Failed intervals alone exceed it                        |
-|  [03]   | `None`        | Unobserved intervals can change the result              |
-
-New probes therefore stay undetermined until their checks fill almost the whole window, unless they miss the objective before. `ObjectiveReport::availability` is the share among observed intervals and exists from the first one.
-
-`MonitoringStore` keeps checks for 90 days, and those since a firing alert began until it ends. `retain` changes the period, and the next check deletes what is older. `evaluate` refuses a window longer than that period. The file can be the one of a `TelemetryStore`, whose [rules for sharing](../telemetry/README.md#02-store) apply.
+`MonitoringStore` deletes checks after 90 days, and `retain` changes that. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#02-store).
 
 ## [03]-[ALERTS]
 
-Rules decide `firing` as true, false or `None`. `record_alerts` stores the decision, and queues a notification for each destination that was last told something else. `None` changes nothing, so an alert whose evidence runs out keeps firing. Between your calls nothing starts or ends.
+Alerts start and end only when you call `record_alerts`. When checks or measurements stop, the rule is undecided: no alert starts, and one that fires keeps firing. A probe that died is therefore silent, so watch it by other means.
 
-### [03.1]-[BURN_RATES]
+`Definition` names a group of rules, and must list all of them each time:
+- `record_alerts` ends the alerts of rules you left out
+- Separate programs need different names for their definitions and rules, or they end each other's alerts
+- When you stop evaluating a probe, its alert keeps firing. Call `record_alerts` once without its rule to end it
 
-`page=0.02:5m:1h` is a `BurnRateRule` named `page`. It fires when failures of the last hour exceed 2% of the error budget and the last 5 minutes fail at that rate too. It ends when either window is back within its share, even if its unobserved intervals had failed. When the probe stops, the rule is undecided and no alert fires. `ServiceLevelObjective::new` refuses a rule that could never fire.
+### [03.1]-[THRESHOLDS]
 
-### [03.2]-[THRESHOLDS]
-
-`ThresholdRule` compares numbers with a limit: `Bound::Above`, `Bound::Below`, or `Bound::Absent` for a series that stopped. This function alerts on a queue that a `TelemetryStore` measures. It needs `zirbana-telemetry` with the feature `storage`.
+`ThresholdRule` compares measurements with a limit: `Bound::Above`, `Bound::Below`, or `Bound::Absent` for a series that stopped. This function alerts on a queue that a `TelemetryStore` measures. It needs `zirbana-telemetry` with the feature `storage`.
 
 ```rust
 use std::error::Error;
@@ -133,23 +123,16 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-- `held` is the time between the first and latest sample of an unbroken breach. Zero fires on one sample
-- Read samples over more than `held` and with a `step`. Otherwise the rule cannot see how long the breach lasts and stays undecided
-- When the latest sample is older than `fresh_for`, the rule is undecided. State more than the interval between samples
-- Set `Query::limit` above the number of series. Series in `Page::omitted` are not judged, and count as absent if they were seen before
-- `Bound::Absent` knows a series once `record_alerts` stored it. One that never reported raises nothing
-- All attributes of a series identify it. With a release ID among them, `Bound::Absent` fires for each release you replaced and does not end by itself
+Some settings leave a rule silent or an alert without end:
+- Read samples over more time than `held`, which is how long the limit must be exceeded, and with a `step`
+- State a `fresh_for` longer than the time between measurements
+- Set `Query::limit` above the number of series, since the others are not judged, and `Bound::Absent` fires for them
+- `Bound::Absent` knows only series that `record_alerts` stored before, so one that never reported raises nothing
+- `Bound::Absent` with a release ID among the attributes fires for each release you replaced, and does not end
 
-### [03.3]-[DEFINITIONS]
+### [03.2]-[DELIVERY]
 
-Rule name and subject identify an alert, where the subject is a probe or a series. A new target, window, limit or webhook address continues it. `Definition` names a group of rules that you evaluate together. It has to list all of them each time, because `record_alerts` ends the alerts of its rules that are missing.
-
-- Programs that evaluate one probe separately need different names for their definitions and for their rules. Otherwise they end or overwrite each other's alerts
-- Alerts on a probe or series you no longer evaluate keep firing. To end them, call `record_alerts` once without their rule
-
-### [03.4]-[DELIVERY]
-
-`deliver` posts what a destination is owed as JSON, in order: `delivery`, `alert`, `firing`, `since`, `through` and `evidence`. `since` is the evaluation that raised the alert, and not the first failed check. The queue is stored with the alert, so a program that stops in between sends the notification with its next `deliver`.
+`deliver` posts notifications as JSON in order. They are stored with the alert, so a program that stops in between sends them with its next `deliver`. Chat services expect a body of their own and need a receiver in between.
 
 | [INDEX] | [ANSWER]                                                           | [NOTIFICATION]                           |
 | :-----: | :----------------------------------------------------------------- | :--------------------------------------- |
@@ -158,6 +141,6 @@ Rule name and subject identify an alert, where the subject is a probe or a serie
 |  [03]   | No answer, a redirect, 401, 403, 404, 405, 410, 429, 502, 503, 504 | Waits with all others of the destination |
 |  [04]   | Any other, such as 500                                             | Waits with the later ones of its alert   |
 
-Receivers get a notification again after a lost answer, a program that stopped before it recorded the answer, or overlapping calls of `deliver`. Its `delivery` stays the same and is also the header `Idempotency-Key`, so that the receiver can drop the copy.
-
-Notifications wait without an age limit. After a week away, a receiver gets the start and end of each alert of that week. To drop them, or to send them by mail or with a signature, read them with `pending` and settle each with `acknowledge`, which also settles the earlier ones of its alert.
+- Receivers can get a notification again, for example after a lost answer. Its header `Idempotency-Key` stays the same
+- Notifications wait without an age limit. After a week away, a receiver gets all of that week
+- To send them by mail, or to drop them, read them with `pending` and settle each with `acknowledge`
