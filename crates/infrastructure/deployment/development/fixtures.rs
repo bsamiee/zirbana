@@ -111,7 +111,7 @@ pub(crate) async fn describe(
     let hold = async || Ok::<_, DeploymentError>((guest::connect(home).await?, ownership::session(home, &host.engine.version, key.as_ref())?, sessions::held(&host.home, &host.engine, &key).await?));
     let described = stream::iter(requests).map(async |(subject, postgres, statements)| {
         let schema = schema(root, &postgres).await?;
-        let stated = (&host.engine.version, ServiceEngine::Postgres.image(), &postgres, schema.as_ref().map(|schema| schema.declared().approval_digest()), &statements);
+        let stated = (&host.engine.version, ServiceEngine::Postgres.image(), &postgres, schema.as_ref().map(|schema| schema.declared().digest()), &statements);
         let (stated, purpose) = (Fingerprint::of(&stated)?.to_string(), Fingerprint::of(&subject)?.to_string());
         let produce = async || {
             let (docker, owner, _) = holding.get_or_try_init(hold).await?;

@@ -15,10 +15,10 @@ use rstest::rstest;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Signal, Start, Stop};
-use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{PREFIX, first, home, service, services, sync};
+use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,6 +31,8 @@ const UNRELATED: [&str; 3] = ["/Users/dev/.example/services/example.web.env", "/
 const SOURCE: &str = "/src/run";
 
 const PERIOD: Duration = Duration::from_secs(90);
+
+const SCHEDULE: Schedule = Schedule { timing: Timing::Interval(HOURLY), within: PERIOD };
 
 fn supervisor(manager: Manager) -> ServiceManager { services(manager, Path::new(home(manager))) }
 
@@ -78,7 +80,7 @@ impl Drawn {
             logs: (has_limits && manager == Manager::Launchd).then(Logs::default),
             after: after.clone(),
             start: if is_manual { Start::Manual } else { Start::Login },
-            schedule: is_scheduled.then_some(Schedule::Interval(PERIOD)),
+            schedule: is_scheduled.then_some(SCHEDULE),
             readiness: (is_checked && !is_scheduled).then_some(Readiness::Check { check: Check::Tcp(NonZero::<u16>::MAX), within: PERIOD, runner }),
             ..sync()
         }
@@ -229,7 +231,7 @@ fn a_unit_another_file_overrides_is_left_alone_beside_the_others(#[case] path: P
 #[case::open_files_of_the_system(Manager::Systemd, opening(Scope::System, 524_289), &[])]
 #[case::open_files_of_a_whole_mac(Manager::Launchd, opening(Scope::System, 4_096), &[Field::OpenFiles])]
 #[case::supervision_of_a_timer(
-    Manager::Systemd, Service { schedule: Some(Schedule::Interval(PERIOD)), restart: Restart::Always, ..confined() }, &[Field::Attempts, Field::Readiness, Field::Restart]
+    Manager::Systemd, Service { schedule: Some(SCHEDULE), restart: Restart::Always, ..confined() }, &[Field::Attempts, Field::Readiness, Field::Restart]
 )]
 fn every_setting_its_manager_cannot_keep_is_refused_at_once(#[case] manager: Manager, #[case] stated: Service, #[case] want: &[Field]) {
     let observed = Observation { open_file_limit: Some(524_288), ..Observation::default() };

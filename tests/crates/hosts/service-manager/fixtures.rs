@@ -6,12 +6,14 @@ use nonempty_collections::NEVec;
 use serde_json::Value;
 use zirbana_machine::Machine;
 use zirbana_machine::files::Entry;
-use zirbana_service_manager::supervision::{Restart, Scope, Start};
+use zirbana_service_manager::supervision::{Period, Restart, Scope, Start};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const PREFIX: &str = "example.";
+
+pub(super) const HOURLY: Period = Period::from_mins(60).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

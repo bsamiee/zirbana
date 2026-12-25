@@ -19,10 +19,10 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Readiness, Schedule, Service, ServiceId};
+use zirbana_service_manager::{Readiness, Schedule, Service, ServiceId, Timing};
 use zirbana_ssh_tests::Container;
 
-use super::fixtures::{PARALLEL, PREFIX, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -108,7 +108,7 @@ async fn a_timer_elapses_at_the_times_its_patterns_state() -> Result<(), Box<dyn
         let crons = patterns.iter().map(|pattern| pattern.replace("HOUR", hour).parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
         let from = base.to_zoned_datetime(zone.clone());
         let stated = crons.iter().flat_map(|cron| cron.iter_after(from.clone()).take(TIMES)).map(|time| time.timestamp()).collect();
-        let schedule = Schedule::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: Some(zone) };
+        let schedule = Schedule { timing: Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: Some(zone) }, ..HOURLY };
         let export = Service { schedule: Some(schedule), restart: Restart::Never, ..sleeper("export", Scope::System, "0") };
         let written = services.files(&export)?.into_values().filter_map(|entry| if let Entry::File(bytes) = entry { Some(bytes) } else { None });
         let units = String::from_utf8(written.collect::<Vec<_>>().concat())?;

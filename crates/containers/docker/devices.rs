@@ -66,12 +66,6 @@ impl Identity {
     }
 }
 
-struct Process {
-    id: u32,
-    gpu: String,
-    containers: Vec<String>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REQUESTS]
@@ -84,14 +78,10 @@ pub(crate) fn requested(host: &HostConfig, environment: Option<&[String]>) -> Ve
         _ => Vec::new(),
     });
     let requests = requests.collect::<Vec<_>>();
-    let names = match host.runtime.as_deref() {
-        Some(runtime) if requests.is_empty() && runtime.starts_with("nvidia") => {
-            let visible = environment.unwrap_or_default().iter().rev().find_map(|pair| pair.strip_prefix("NVIDIA_VISIBLE_DEVICES="));
-            visible.into_iter().flat_map(|names| names.split(',')).map(|name| name.trim_ascii().to_owned()).collect()
-        }
-        _ => requests,
-    };
-    names.iter().filter(|name| !matches!(name.as_str(), "" | "none" | "void")).map(|name| qualified(name)).collect()
+    let is_injected = requests.is_empty() && host.runtime.as_deref().is_some_and(|runtime| runtime.starts_with("nvidia"));
+    let visible = environment.filter(|_| is_injected).and_then(|pairs| pairs.iter().rev().find_map(|pair| pair.strip_prefix("NVIDIA_VISIBLE_DEVICES=")));
+    let names = requests.iter().map(String::as_str).chain(visible.into_iter().flat_map(|names| names.split(',')).map(str::trim_ascii));
+    names.filter(|name| !matches!(*name, "" | "none" | "void")).map(qualified).collect()
 }
 
 pub(crate) fn mapped(host: &HostConfig) -> impl Iterator<Item = &Path> { host.devices.iter().flatten().filter_map(|device| device.path_on_host.as_deref()).map(Path::new) }
@@ -128,27 +118,35 @@ impl Accelerators {
         let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES], [""; 0])).await;
         let (containers, [specification, processes]) = (containers?, reports?);
         let gpus = specified(machine, &machine.require_success(specification, || SPECIFICATION.to_owned())?)?;
-        let processes = computing(machine, &machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?)?;
+        let processes = machine.require_success(processes, || "nvidia-smi --query-compute-apps".to_owned())?;
         let devices = distinct(&offered, &gpus);
         (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
-        let holder_of = |container: &ContainerInspectResponse| match workload(container) {
-            Some(name) => Holder::Workload(name.to_owned()),
-            None => Holder::Container(name_of(container).unwrap_or_default().to_owned()),
-        };
-        let assigned = containers.values().map(|container| Ok((holder_of(container), assigned(container, &gpus, &devices)?))).collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
+        let assigned = containers.iter().map(|(id, container)| {
+            let holder = workload(container).map_or_else(|| Holder::Container(name_of(container).unwrap_or_default().to_owned()), |name| Holder::Workload(name.to_owned()));
+            Ok((id.as_str(), (holder, assigned(container, &gpus, &devices)?)))
+        });
+        let assigned = assigned.collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
         let instances = gpus.iter().filter(|(name, _)| matches!(Identity::of(name), Some(Identity::Instance(_)))).flat_map(|(_, nodes)| nodes).collect::<BTreeSet<_>>();
-        let used = processes.iter().filter_map(|Process { id, gpu, containers: ids }| {
-            let holder = ids.iter().find_map(|container| containers.get(container)).map_or(Holder::Process(*id), holder_of);
-            match gpus.get(gpu) {
-                Some(nodes) => Some(Ok((holder, nodes.iter().collect()))),
-                None if assigned.get(&holder).is_some_and(|nodes| !nodes.is_empty()) => None,
-                None if instances.is_empty() => Some(Err(machine.malformed(format!("`{gpu}` of GPU compute process {id}"), None))),
-                None => Some(Ok((holder, instances.clone()))),
+        let processes = String::from_utf8_lossy(&processes);
+        let used = processes.lines().map(|line| {
+            let unknown = || machine.malformed(format!("GPU compute process `{line}`"), None);
+            let mut words = line.split_ascii_whitespace();
+            let (id, gpu) = words.next_tuple().ok_or_else(unknown)?;
+            let id = id.parse::<u32>().map_err(|_| unknown())?;
+            let container = words.find_map(|named| assigned.get(named));
+            let holder = container.map_or(Holder::Process(id), |(holder, _)| holder.clone());
+            match (gpus.get(&qualified(gpu)), container) {
+                (Some(nodes), _) => Ok((holder, nodes.iter().collect())),
+                (None, Some((_, nodes))) if !nodes.is_empty() => Ok((holder, nodes.clone())),
+                (None, _) if instances.is_empty() => Err(unknown()),
+                (None, _) => Ok((holder, instances.clone())),
             }
         });
-        let used = used.collect::<Result<Vec<_>, _>>()?;
-        let held = assigned.into_iter().chain(used).collect::<Vec<_>>();
-        let holders = |device: &BTreeSet<String>| held.iter().filter(|(_, nodes)| device.iter().all(|node| nodes.contains(node))).map(|(by, _)| by.clone()).collect();
+        let used = used.collect::<Result<Vec<_>, MachineError>>()?;
+        let holders = |device: &BTreeSet<String>| {
+            let holding = assigned.values().chain(&used).filter(|(_, nodes)| device.iter().all(|node| nodes.contains(node)));
+            holding.map(|(holder, _)| holder.clone()).collect()
+        };
         Ok(Self { devices: devices.into_iter().map(|(nodes, name)| (name.to_owned(), holders(nodes))).collect() })
     }
 }
@@ -212,16 +210,6 @@ fn specified(machine: &Machine, report: &[u8]) -> Result<BTreeMap<String, BTreeS
     let shared = paths(container_edits);
     let own = devices.into_iter().map(|device| (qualified(&device.name), &paths(device.container_edits) - &shared));
     Ok(own.filter(|(_, nodes)| !nodes.is_empty()).collect())
-}
-
-fn computing(machine: &Machine, report: &[u8]) -> Result<Vec<Process>, MachineError> {
-    let read = |line: &str| {
-        let mut words = line.split_ascii_whitespace();
-        let (id, gpu) = words.next_tuple()?;
-        Some(Process { id: id.parse().ok()?, gpu: qualified(gpu), containers: words.map(str::to_owned).collect() })
-    };
-    let report = String::from_utf8_lossy(report);
-    report.lines().map(|line| read(line).ok_or_else(|| machine.malformed(format!("GPU compute process `{line}`"), None))).collect()
 }
 
 // --- [ASSIGNMENT]
