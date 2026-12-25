@@ -1,20 +1,31 @@
 # --- [RESOURCES] -----------------------------------------------------------------------
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from json import dumps
 import os
 from re import fullmatch
-from typing import Any, cast, ClassVar, Final, Literal, LiteralString
+from typing import Any, cast, ClassVar, Final, Literal, LiteralString, override
 
 type Port = int
+type Secret = str
 
 _FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
     str: ("text", str),
+    Secret: ("text", str),
     bool: ("true or false", {"true": True, "false": False}.get),
     int: ("a whole number", lambda text: int(text) if fullmatch("-?[0-9]+", text) else None),
     Port: ("a port from 1 to 65535", lambda text: int(text) if fullmatch("[1-9][0-9]{0,4}", text) and int(text) < 65536 else None),
 }
+
+
+class _Record:
+    __slots__ = ()
+
+    @override
+    def __repr__(self) -> str:
+        shown = (f"{item.name}={getattr(self, item.name)!r}" for item in fields(cast(Any, self)) if item.type is not Secret)
+        return f"{type(self).__name__}({', '.join(shown)})"
 
 
 def _read[R](app: str, kind: type[R], values: Mapping[str, str] | None, name: str, /) -> R:
@@ -48,20 +59,20 @@ class Fixture[R]:
         return _read(self.app, self.record, values, "")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RelationalDatabase:
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class RelationalDatabase(_Record):
     host: str
     port: Port
     user: str
-    password: str = field(repr=False)
+    password: Secret
     database: str
-    url: str = field(repr=False)
-    pool_url: str = field(repr=False)
-    read_url: str = field(repr=False)
+    url: Secret
+    pool_url: Secret
+    read_url: Secret
     tls: bool
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Resources:
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class Resources(_Record):
     database: RelationalDatabase
 
 def get_database(values: Mapping[str, str] | None = None, /) -> RelationalDatabase:
@@ -70,7 +81,7 @@ def get_database(values: Mapping[str, str] | None = None, /) -> RelationalDataba
 def resources(values: Mapping[str, str] | None = None, /) -> Resources:
     return _read("fixture", Resources, values, "ZIRBANA")
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class Fixtures:
     database: Fixture[RelationalDatabase]
 
