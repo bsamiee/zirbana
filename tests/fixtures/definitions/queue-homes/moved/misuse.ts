@@ -1,7 +1,11 @@
-import { backend, container, daemon, environment, instance, place, postgres, queue, receive, route, type Supervision } from 'zirbana';
+import { app, backend, container, daemon, environment, instance, node, override, place, postgres, queue, receive, route, type Supervision } from 'zirbana';
 import { bills, host, store } from './parts.ts';
 
+const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3 } });
+
 export const accepted = [
+    environment('staging', { label: 'staging' }, host, route(crm.processes.web)),
+    override(crm, { settings: { region: 'us', limit: 4 }, resources: { db: { existing: 'crm' } } }),
     daemon('sync', { command: ['sync'], after: [daemon('net', { command: ['net'] })] }),
 ];
 
@@ -34,6 +38,18 @@ export const refused = [
     environment('production', postgres()),
     // @ts-expect-error a machine beside apps
     backend('studio', host),
+    // @ts-expect-error an option no process has
+    app('crm', node('crm'), { processes: { web: { command: ['node'] } } }),
+    // @ts-expect-error a setting its app lacks
+    override(crm, { settings: { reigon: 'us' } }),
+    // @ts-expect-error text for a setting of whole numbers
+    override(crm, { settings: { limit: 'three' } }),
+    // @ts-expect-error a request its app lacks
+    override(crm, { resources: { database: { existing: 'crm' } } }),
+    // @ts-expect-error a record no builder returned
+    environment('production', { id: 'container:search', image: 'busybox:1.37.0' }),
+    // @ts-expect-error an option of its app
+    backend('studio', crm, { settings: { region: 'eu' } }),
     // @ts-expect-error a word outside its list
     { restart: 'sometimes' } satisfies Supervision,
 ];

@@ -16,4 +16,4 @@ function network(...stated: unknown[]): unknown {
     return build({"builder":"netbird.network","kind":"Mesh","tag":"netbird.network","arguments":["endpoint"]}, stated);
 }
 
-export const netbird: { readonly network: typeof network } = { network };
+export const netbird = { network };
