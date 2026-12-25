@@ -1036,7 +1036,11 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
         stated(&failing, &third)?;
         [(zone, ""), (routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
         let withdrawn = applied(trial).await?;
-        assert_eq!((withdrawn.failures, served(trial).await), (Vec::new(), None), "an app without routes leaves the proxy");
+        let proxies = trial.workloads().await?.into_keys().filter(|name| name.contains(".ingress.")).collect::<Vec<_>>();
+        let certificates = trial.docker.volume(&format!("{proxy}.state")).await?.map(|volume| volume.name);
+        assert_eq!((withdrawn.failures, proxies, certificates), (Vec::new(), Vec::new(), None), "the proxy and its certificates go with the last route");
+        let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
+        assert!(String::from_utf8_lossy(&plan).contains("nothing to change"), "{}", String::from_utf8_lossy(&plan));
         Ok(())
     }))
     .await

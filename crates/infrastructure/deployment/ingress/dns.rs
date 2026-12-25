@@ -1,4 +1,3 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
@@ -38,17 +37,23 @@ const CONFIRMS_WITHIN: Duration = Duration::from_mins(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Published {
+pub(super) struct Published {
     gateway: Id<{ Kind::Machine }>,
     publication: Publication,
 }
 
+impl Published {
+    pub(super) fn outputs(&self) -> Result<Outputs, serde_json::Error> { Outputs::default().with(PUBLISHED, self) }
+}
+
 pub(super) struct Names<'route> {
+    pub environment: &'route Environment,
+    pub accounts: &'route Accounts,
     pub host: &'route Domain,
+    pub declared: &'route DnsZone,
     pub zone: &'route ZoneClient,
     pub gateway: &'route Id<{ Kind::Machine }>,
     pub owner: Uuid,
-    pub within: Duration,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -67,8 +72,8 @@ impl Names<'_> {
         sets.collect()
     }
 
-    pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let Self { zone, owner, within, .. } = *self;
+    pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Published, DeploymentError> {
+        let Self { zone, owner, .. } = *self;
         let bound = zone.zone().clone();
         let address = &step.change.address.clone();
         let (standing, sent) = (state.output::<Published>(address, PUBLISHED)?, step.receipt::<Published>()?);
@@ -81,7 +86,7 @@ impl Names<'_> {
                 if holds(zone, &untouched, false).await.unwrap_or(false) {
                     (Publication { desired, ..sent }, false)
                 } else {
-                    zone.settle(&sent, true, within).await?;
+                    zone.settle(&sent, true, step.remaining()?).await?;
                     (sent.next(Timestamp::now(), desired), false)
                 }
             }
@@ -91,11 +96,19 @@ impl Names<'_> {
         let published = Published { gateway: self.gateway.clone(), publication: Publication { zone: bound, owner, ..publication } };
         let sending = &published.publication;
         if resumed || sending.previous != sending.desired || !holds(zone, sending, false).await? {
-            step.idle(ready(())).await?;
+            step.remaining()?;
             step.submit(&published).await?;
         }
-        zone.settle(sending, resumed, within).await?;
-        Ok(Outputs::default().with(PUBLISHED, &published)?)
+        zone.settle(sending, resumed, step.remaining()?).await?;
+        Ok(published)
+    }
+
+    pub(super) async fn leave_edge(&self, Published { publication, .. }: &Published, state: &Snapshot) -> Result<(), DeploymentError> {
+        let Self { environment, accounts, host, declared, zone, owner, .. } = *self;
+        let rules = accounts.cache_rules(declared, zone.zone())?.filter(|_| publication.previous.iter().any(RecordSet::is_proxied));
+        let Some(rules) = rules else { return Ok(()) };
+        rules.withdraw(host.as_ref(), owner).await?;
+        super::edge::withdraw(environment, accounts, state, declared, host).await
     }
 }
 
@@ -105,7 +118,7 @@ pub(crate) async fn confirm(environment: &Environment, accounts: &Accounts, step
     let (_, bound) = serving(address, environment, accounts, &sent.publication.zone).await?;
     let is_served = holds(&bound, &sent.publication, true).await? && matches!(bound.confirm(&sent.publication, &[], CONFIRMS_WITHIN).await?, Progress::Finished | Progress::Expired);
     is_served.ok_or_else(|| refused(address, "is not served by its zone yet. Run `apply` to continue it"))?;
-    Ok(Outputs::default().with(PUBLISHED, &sent)?)
+    Ok(sent.outputs()?)
 }
 
 pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec<RecordSet>>, DeploymentError> {
@@ -156,7 +169,6 @@ pub(crate) async fn withdraw<'docker>(
     docker: impl Fn(&Id<{ Kind::Machine }>) -> Option<&'docker Docker>,
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
-    within: Duration,
 ) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let Some(leaving) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
@@ -166,17 +178,14 @@ pub(crate) async fn withdraw<'docker>(
     let host = if is_sent && holds(&bound, publication, true).await? {
         host_of(address)?
     } else {
-        step.idle(ready(())).await?;
+        step.remaining()?;
         let host = unrouted(project, docker(&leaving.gateway), address).await?;
         step.submit(&leaving).await?;
         host
     };
-    bound.settle(publication, is_sent, within).await?;
-    if let Some(rules) = accounts.cache_rules(zone, bound.zone())?.filter(|_| publication.previous.iter().any(RecordSet::is_proxied)) {
-        rules.withdraw(host.as_ref(), ownership::owner(project)).await?;
-        super::edge::withdraw(environment, accounts, state, zone, &host).await?;
-    }
-    Ok(Outputs::default())
+    bound.settle(publication, is_sent, step.remaining()?).await?;
+    let names = Names { environment, accounts, host: &host, declared: zone, zone: &bound, gateway: &leaving.gateway, owner: ownership::owner(project) };
+    names.leave_edge(&leaving, state).await.map(|()| Outputs::default())
 }
 
 fn withdrawal(address: &Address, state: &Snapshot) -> Result<Option<Published>, DeploymentError> {
