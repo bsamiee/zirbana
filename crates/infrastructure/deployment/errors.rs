@@ -6,9 +6,11 @@ use std::collections::BTreeSet;
 use std::error::Report;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use uuid::Uuid;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -16,7 +18,7 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Segment, reserved};
+use zirbana::reference::{Address, Kind, LOCAL, Segment, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -51,7 +53,7 @@ use crate::definition::DefinitionError;
 use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
-use crate::report::Plan;
+use crate::report::{Plan, Scope};
 use crate::retirement::RemovalError;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -62,13 +64,13 @@ pub(crate) mod class;
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Exchange {
-    #[display("start")]
+    #[display("did not start")]
     Start,
-    #[display("hold of the session label")]
+    #[display("does not hold this session")]
     Hold,
-    #[display("fixture exchange")]
+    #[display("could not exchange a fixture")]
     Fixture,
-    #[display("serving")]
+    #[display("could not serve")]
     Serve,
 }
 
@@ -76,9 +78,9 @@ pub enum Exchange {
 pub enum Cancel {
     #[display("was cancelled by the caller")]
     Requested,
-    #[display("passed the backend's `timeout` of {_0}")]
+    #[display("passed its time limit of {_0}")]
     Timeout(Duration),
-    #[display("took `{_0}`")]
+    #[display("received the signal `{_0}`")]
     Signal(Signal),
 }
 
@@ -125,43 +127,45 @@ pub enum DeploymentError {
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
     Foreign(Foreign),
+    #[error(transparent)]
+    Shared(#[from] Arc<Self>),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
     #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
     Undeclared { kind: Kind, name: Name, held: Vec<Name> },
     #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
     Ended { command: &'static str, cancel: Cancel },
-    #[error("restart the process under group `{GROUP}` to use Docker")]
+    #[error("this process started before its user joined the group `{GROUP}`, which opens Docker. Start it again from a new login")]
     Regroup,
-    #[error("cannot resolve a deployment machine for `{environment}`")]
-    Unplaced { environment: Name },
-    #[error("cannot select `{name}`: {reason}")]
+    #[error("the plan holds nothing for `{name}`, which a step of it needs")]
+    Unplanned { name: Name },
+    #[error("`{name}`: {reason}")]
     Destination { name: String, reason: String },
-    #[error("{target}: {reason}")]
+    #[error("`{target}`: {reason}")]
     Unsupported { target: Name, reason: String },
     #[error("{address} {reason}")]
     Resource { address: Box<Address>, reason: String },
     #[error("{0}")]
     Reported(String),
-    #[error("app {app} was not released, as {} did not finish", needs.iter().format(", "))]
+    #[error("app `{app}` was not released, as {} did not finish", needs.iter().format(", "))]
     Unreleased { app: Name, needs: BTreeSet<Address> },
     #[error(transparent)]
     Change(#[from] ChangeError<Address>),
-    #[error("some {0} remain unresolved")]
+    #[error("the report lists {0} that remain unresolved")]
     Unresolved(&'static str),
     #[error("the saved plan for `{environment}` no longer applies because {reason}")]
     Stale { environment: Name, reason: String },
-    #[error("the plan contains unresolved observations or unsatisfied placement constraints")]
+    #[error("the plan for `{}` has unresolved parts{}", _0.environment, unresolved(_0))]
     PartialPlan(Box<Plan>),
-    #[error("the session process failed during {exchange}")]
+    #[error("the session process {exchange}")]
     Session { exchange: Exchange, source: LeaseError },
-    #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
+    #[error("cannot describe the queries of app `{app}` for `{resource}` in `{}`", .directory.display())]
     QueryFiles { app: Name, resource: Key, directory: PathBuf, source: Box<Self> },
     #[error("could not reconcile the queues of database `{database}`")]
     Queues { database: String, source: JobsError },
     #[error("no retained archive for {0}")]
     NoArchive(Database),
-    #[error("one or more PostgreSQL backups failed")]
+    #[error("the report lists PostgreSQL backups that failed")]
     IncompleteBackup,
     #[error(transparent)]
     Terminal(#[from] TerminalError),
@@ -183,13 +187,12 @@ pub enum DeploymentError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
-    Unlock,
     Replan,
     ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
-    SettleRequest,
+    SettleRequest(Uuid),
 }
 
 impl DeploymentError {
@@ -198,12 +201,10 @@ impl DeploymentError {
             Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
             Self::Cleanup { failure, cleanup } => Box::new(failure.leaves().chain(cleanup.leaves())),
             Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.leaves(),
+            Self::Shared(source) => source.leaves(),
             leaf => Box::new(iter::once(leaf)),
         }
     }
-
-    #[must_use]
-    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()) } else { None }) }
 
     #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
@@ -211,23 +212,35 @@ impl DeploymentError {
             Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
                 source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
             Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
+            Self::Shared(source) => source.recovery(),
             Self::Failed(failures) => failures.iter().find_map(Self::recovery),
             Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
-            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
+            Self::PartialPlan(plan) => {
+                let (recovery, environment) = plan.inventory()?.failures.iter().find_map(Self::recovery)?;
+                Some((recovery, environment.or(Some(plan.environment.as_ref()))))
+            }
+            Self::Store(StateFailure::Held { environment, .. }) => (environment != LOCAL).then_some((Recovery::InspectState, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
-            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
+            Self::Change(ChangeError { fault: Fault::Stale, .. }) => Some((Recovery::Replan, None)),
+            Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => request.map(|request| (Recovery::SettleRequest(request), None)),
             Self::Retirement(error) => match error.as_ref() {
-                RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
-                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
-                RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
+                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::ResumeRetirement, None)),
+                RemovalError::Deploying(_) => Some((Recovery::Replan, None)),
                 _ => None,
             },
-            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
-            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.leaves().any(|leaf| match leaf {
+            Self::Store(StateFailure::Ended { .. }) => true,
+            Self::Change(ChangeError { fault: Fault::Unrecorded(source), .. }) => matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
+            _ => false,
+        })
     }
 
     #[must_use]
@@ -238,25 +251,30 @@ impl DeploymentError {
         match self {
             Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
             Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::QueryFiles { source, .. } => source.class(),
+            Self::Shared(source) => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
             Self::Terminal(TerminalError { source, .. }) => source.into(),
+            Self::Change(error) => class::change(&error.fault),
             Self::Store(error) => class::state(error),
+            Self::Session { source, .. } => class::lease(source),
             Self::Ssh(error) => class::ssh(error),
             Self::Account(error) => class::account(error),
-            Self::Repository(RepositoryError::Storage(source)) => class::provider(source),
+            Self::Repository(error) => class::repository(error),
             Self::Retirement(error) => class::removal(error),
             Self::Postgres(error) => class::postgres(error),
             Self::Queues { source, .. } => source.into(),
-            Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
-            Self::IncompleteBackup
-            | Self::PartialPlan(_)
-            | Self::Regroup
-            | Self::Reported(_)
-            | Self::Repository(_)
-            | Self::Session { .. }
-            | Self::Unreleased { .. }
-            | Self::Unresolved(_) => FailureClass::Unavailable,
-            _ => FailureClass::Refused,
+            Self::Ended { .. } => FailureClass::Retry,
+            Self::Regroup => FailureClass::Forbidden,
+            Self::Unplanned { .. } => FailureClass::Defect,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unreleased { .. } | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::Definition(_)
+            | Self::Destination { .. }
+            | Self::NoArchive(_)
+            | Self::Refused { .. }
+            | Self::Resource { .. }
+            | Self::Stale { .. }
+            | Self::Undeclared { .. }
+            | Self::Unsupported { .. } => FailureClass::Refused,
         }
     }
 
@@ -277,15 +295,12 @@ impl DeploymentError {
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
-    pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
-        Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))
-    }
-
     #[must_use]
     pub fn at(self, subject: impl Into<Subject>) -> Self {
         match (subject.into(), self) {
             (Subject::Declared(address), Self::Change(error)) if address == error.address => error.into(),
             (subject, Self::Failed(failures)) => Self::Failed(failures.into_nonempty_iter().map(|failure| failure.at(subject.clone())).collect()),
+            (subject, Self::At { subject: held, source }) if subject == held => Self::At { subject, source },
             (subject, source) => Self::At { subject, source: Box::new(source) },
         }
     }
@@ -302,7 +317,7 @@ impl DeploymentError {
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {
-            Err(error @ Self::Store(_)) => Err(error),
+            Err(error) if error.leaves().any(|leaf| matches!(leaf, Self::Store(_) | Self::Change(ChangeError { fault: Fault::Unrecorded(_), .. }))) => Err(error),
             result => Ok(result),
         }
     }
@@ -382,7 +397,7 @@ converted! {
 
 foreign! {
     io::Error => FailureClass::from,
-    std::sync::Arc<PathError> => |_| FailureClass::Unavailable,
+    Arc<PathError> => |_| FailureClass::Unavailable,
     DeviceError => class::device,
     PreparationError => |error: &PreparationError| class::machine(&error.source),
     zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
@@ -401,10 +416,10 @@ foreign! {
     },
     RecordError => |_| FailureClass::Refused,
     RegistryError => class::registry,
-    RouteError => |_| FailureClass::Unavailable,
+    RouteError => class::route,
     ServiceError => class::service,
     StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
-    ValkeyError => |_| FailureClass::Unavailable,
+    ValkeyError => |error: &_| if let ValkeyError::Snapshot { source } = error { source.into() } else { FailureClass::Unavailable },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -419,6 +434,19 @@ fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),
+        }
+    })
+}
+
+fn unresolved(plan: &Plan) -> impl fmt::Display {
+    fmt::from_fn(|out| match &plan.scope {
+        Scope::Local { failures, .. } => failures.iter().try_for_each(|failure| write!(out, "\n{}", Report::new(failure))),
+        Scope::Named { inventory, .. } => {
+            inventory.unscheduled.iter().try_for_each(|failure| write!(out, "\n{}", Report::new(failure)))?;
+            inventory.unresolved().try_for_each(|(subject, reason)| match subject {
+                Some(subject) => write!(out, "\n`{subject}`: {reason}"),
+                None => write!(out, "\n{reason}"),
+            })
         }
     })
 }

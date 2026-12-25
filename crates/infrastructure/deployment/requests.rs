@@ -195,13 +195,12 @@ impl Recovery {
     #[must_use]
     pub const fn request(self) -> &'static str {
         match self {
-            Self::Unlock => Unlock::NAME,
             Self::Replan => Plan::NAME,
             Self::ResumeRetirement => Destroy::NAME,
             Self::VerifyBackup => BackupList::NAME,
             Self::InspectState => Inspect::NAME,
             Self::RepairState => Repair::NAME,
-            Self::SettleRequest => Settle::NAME,
+            Self::SettleRequest(_) => Settle::NAME,
         }
     }
 }

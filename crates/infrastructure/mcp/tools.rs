@@ -22,7 +22,7 @@ use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::{self, Command, Effect, Reply, Request, Streams, Visitor, defined};
-use zirbana_deployment::{Cancel, DeploymentError, FailureClass};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass, Recovery};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
@@ -170,15 +170,10 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.recovery().map(|(recovery, environment)| {
-            let request = CallToolRequestParams::new(tool_name(recovery.request()));
-            match environment {
-                Some(environment) => {
-                    let contested = error.contested().map(|address| ("addresses".to_owned(), json!([address])));
-                    request.with_arguments(iter::once(("environment".to_owned(), json!(environment))).chain(contested).collect())
-                }
-                None => request,
-            }
+        let next = error.recovery().and_then(|(recovery, environment)| {
+            let named = environment.map(|environment| ("environment".to_owned(), json!(environment)));
+            let settled = if let Recovery::SettleRequest(request) = recovery { Some(("request".to_owned(), json!(request.to_string()))) } else { None };
+            (named.is_some() || recovery == Recovery::Replan).then(|| CallToolRequestParams::new(tool_name(recovery.request())).with_arguments(iter::chain(named, settled).collect()))
         });
         Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }
     }

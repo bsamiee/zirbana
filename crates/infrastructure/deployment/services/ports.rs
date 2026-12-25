@@ -55,12 +55,6 @@ const fn is_removal(step: &Step) -> bool { matches!(step.change, Change::Remove 
 const fn is_changing(step: &Step) -> bool { !matches!(step.change, Change::Keep { update: None, run: None | Some(Run::Probe), .. }) }
 
 impl Operations {
-    pub(crate) fn removals(self) -> Plan {
-        let steps = self.plan.steps.into_iter().filter(is_removal).collect::<Vec<_>>();
-        let leaving = steps.iter().flat_map(|step| step.change.resources()).collect::<BTreeSet<_>>();
-        Plan { steps: steps.into_iter().map(|step| Step { needs: &step.needs & &leaving, ..step }).collect() }
-    }
-
     pub(crate) fn without_removals(self) -> Self {
         let needed = self.plan.steps.iter().filter(|step| !is_removal(step)).flat_map(|step| step.needs.clone()).collect::<BTreeSet<_>>();
         let is_due = |step: &Step| !matches!(&step.change, Change::Remove { resource, .. } if !needed.contains(resource));
@@ -127,6 +121,9 @@ pub(crate) async fn start(
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(refused, None).await?;
     let (networks, groups) = planned.separated();
+    if !networks.steps.is_empty() || groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
+        claim.require_current().await?;
+    }
     docker.apply_plan(project, networks, bound).await?;
     let (drawn, prepare) = (&drawn, &prepare);
     let started = join_all(groups.into_iter().map(async |(owners, mut operations)| {

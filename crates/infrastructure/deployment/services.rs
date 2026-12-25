@@ -36,7 +36,7 @@ use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer};
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
-use crate::worker::{draining_receivers, exchanges};
+use crate::worker::draining_receivers;
 use crate::{DeploymentError, FailureClass, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -351,10 +351,7 @@ impl<'definition> Services<'definition> {
             kept.instances.entry(plan.source.name().clone()).and_modify(|held| held.shares.retain(|login, _| wanted.contains(login)));
             kept
         });
-        let is_exchanging = self.entries.iter().any(|plan| exchanges(plan.source, record));
-        let is_own = |instance: &Instance| self.entries.iter().any(|plan| plan.source.name() == instance.name());
-        let consulted = self.instances.iter().filter(|instance| is_own(instance) || is_exchanging && exchanges(*instance, record));
-        let draining = &draining_receivers((docker, self.project), consulted, record, self.bound).await?;
+        let draining = &draining_receivers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
         let targets = self.entries.iter().map(|plan| Ok((plan, ServiceTarget { docker, project: self.project, stored: kept.stored(plan.source.name())?, bound: self.bound })));
         let (proxies, stores): (Vec<_>, Vec<_>) = targets.collect::<Result<Vec<_>, DeploymentError>>()?.into_iter().partition(|(plan, _)| plan.is_proxy());
         let tightening = stream::iter(proxies).then(async |(plan, target)| match traefik::tighten_buckets(target, &self.overwritable).await {

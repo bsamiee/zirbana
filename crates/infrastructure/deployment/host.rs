@@ -158,7 +158,7 @@ impl Run {
 
     pub(crate) const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
 
-    async fn signalled(&self) -> Signal {
+    pub(crate) async fn signalled(&self) -> Signal {
         let Some(signals) = &self.signals else { return pending().await };
         let mut signals = signals.lock().await;
         let [interrupted, terminated] = &mut *signals;

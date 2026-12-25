@@ -57,7 +57,7 @@ async fn provision(claim: &Claim<String, Record<String>>, disks: &dyn Supplier<D
     let graph = Graph::new([disk, backup], state.iter())?;
     println!("{graph}");
 
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), events: Some(&|address, event| println!("{address}: {event:?}")), .. };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), events: Some(&|address, event| println!("{address}: {event:?}")), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let created = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
@@ -86,29 +86,33 @@ Graphs hold one change per address. Give a part its own address when something e
 - `Change::part_of` names a larger change that completes this one while it runs, such as a server that prepares each of its databases
 - `Graph::new` takes the changes and the records of what already stands
 - Unknown producers, mismatched output types and cycles are refused, and so is removal or replacement of a protected address
-- Removals wait for the changes that stop using them. One that would strand a consumer is refused
-- `select` returns the chosen changes with their dependencies and names the consumers they affect
+- Removals wait for the changes that stop using them. One that would strand a consumer is refused, also when the order of that consumer is still open
+- `select` returns the chosen changes with their dependencies and names the consumers they affect. Changes named in `after` are left out unless chosen
 - `Change::interruption` states what a change holds up. `Queries` wait for a lock, `Connections` open again and `Service` stops
-- `cost` totals charges per currency and unit. One unknown price makes the total unknown
+- `cost` totals charges per currency and unit. An empty list states that a change is free. One unknown price makes the total unknown
+- `Change::recorded` is `false` for work that keeps no record, such as starting a container engine. Its `basis` is left out
 - Graphs serialize as their changes in dependency order. They print the changes alone, with what each waits for
 
 ## [02]-[EXECUTION]
 
-Every change starts once the changes it needs are done. A failure withholds its dependents alone. `Execution` always returns completed changes with their outputs, failed ones with their errors, and withheld ones with what they waited for.
+Every change starts once the changes it needs are done. A failure withholds its dependents alone. `Execution` always returns completed changes with their outputs, failed ones with their errors, and withheld ones with what they waited for. Withheld changes that name nothing had not started when the run stopped.
 
 - `Step::input` and `Step::secret` read outputs of earlier changes
 - Plans, events and debug output leave out the value of a secret
 - `Change::scope` names the supplier account or host a change works in. No scope means this computer
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
-- `Step::settle_part` completes or fails one part. A part that its change leaves open runs by itself afterwards, or is withheld when the change failed
-- `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
+- `Step::settle_part` completes or fails one part. The first result counts and is recorded, even if something else the part needs failed
+- A part that its change leaves open runs by itself afterwards, or is withheld when the change failed
+- `Step::idle` waits for something else to finish. It gives up its place in the scope, and its time also covers the wait for a new one
 - `Step::pause` does the same for a length of time, cut to what is left of the change
-- `Step::bounded` keeps the place, for work that can be dropped when the run stops or the time of the change ends
+- `Step::bounded` keeps the place, for work that can be dropped when the run stops or the time of the change ends. After either it starts nothing
+- `Step::submitted` tells `Run::events` of an order that the work sent by itself. Supplier calls do so themselves
 - `Step::remaining` returns the time that is left, or refuses once the run stopped or that time is over. Ask it before an order that cannot be taken back
 - `Change::within` limits how long one change waits
 - Any type that converts from `ChangeError` can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
 - Cancelling `Run::stop` starts nothing new and ends each wait. Submissions under way still get their reply recorded
-- `Run::settles` records what suppliers show as finished, and submits and waits for nothing. Unrecorded changes still run
+- `Run::settles` records what suppliers show as finished, and submits and waits for nothing. It withholds requests that were never sent
+- Unrecorded changes run under `Run::settles` as well
 - Supplier calls borrow their inputs, so run an execution on the task that made it, or on a `LocalSet`
 
 ## [03]-[RECORDS]
@@ -126,26 +130,34 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 |  [05]   | Another one, while the basis stands  | Send a new request, which also repairs drift |
 
 - Requests are recorded before they are sent, and with their reason when they fail. Changes that leave everything as recorded write nothing
+- `Request::resumed` is the change that finishes an open request, whatever the plan orders now
+- Failed requests leave what stood before them, which still answers the plan that made it
 - Requests that sent nothing to a supplier give way to a corrected plan. Work without supplier calls must read the live state before it acts
 - Such work can also record what it is about to do with `Step::submit`, and read it back after an interruption with `Step::receipt`
-- Supplier calls compare the live resource with `Change::observed` before their first submission. A difference is `Fault::Stale`
+- Supplier calls compare the fields of `Change::observed` with the live resource before their first submission. A difference is `Fault::Stale`. Leave out a field that changes by itself
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done
+- `Record::intend`, `complete` and `reject` record work that no graph runs. The protection of the address stays
 - When a plan is complete, drop the records that `Record::is_vacant` names
 - `Record::redacted` leaves the secrets of inputs and outputs out, for a record that people read
 
 ## [04]-[SUPPLIERS]
 
-Feature `suppliers` adds `create`, `adopt`, `change` and `remove` to `Step`, for every `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). Each records its request, submits it once, follows it until the resource is ready and recovers it in a later run. One step can make them in order, to stop, resize and start a machine. After an interruption it continues at the call it had reached. `change` takes a stronger change to send once half the time of the step has passed, such as cutting the power of a machine that does not stop.
+Feature `suppliers` adds `create`, `adopt`, `change` and `remove` to `Step`, for every `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). Each records its request, submits it once, follows it until the resource is ready and recovers it in a later run. One step can make them in order, to stop, resize and start a machine. After an interruption it continues at the call it had reached.
 
-Creations are found again by their owner, which is the request ID. After a lost reply they are sent again only as `Supplier::replay` allows. Other calls compare the live resource first, so they can always be repeated. An object left by a failed creation, or made before a later call of its step was refused, stands in the record as failed. The next plan can change, replace or remove it.
+- `change` takes a stronger change to send if the first is declined, fails or takes half the time of the step, such as cutting a machine's power
+- Creations are found again by their owner, which is the request ID. After a lost reply they are sent again only as `Supplier::replay` allows
+- Listings can lag behind a creation. An object that is not visible counts as missing five minutes after the last sign of it
+- Other calls compare the live resource first, so they can always be repeated. One whose resource is gone ends as failed
+- Objects of a failed creation, or made or adopted before a later call was refused, stand in the record as failed
+- Plans after such a failure can change, replace or remove the object
 
 | [INDEX] | [FAULT]      | [MEANING]                                                      | [NEXT]                                         |
 | :-----: | :----------- | :------------------------------------------------------------- | :--------------------------------------------- |
 |  [01]   | `Stale`      | Record or live resource changed since the review               | Plan again                                     |
 |  [02]   | `Open`       | Another order of the address may exist at its supplier         | Finish or settle that one                      |
 |  [03]   | `Unfinished` | Its result is open, and `Pending` tells why                    | Execute again                                  |
-|  [04]   | `Unresolved` | No answer, no visible object, and a repeat could make a second | `Record::decide` with the object, or as absent |
+|  [04]   | `Unresolved` | No object is visible, and a repeat could make a second         | `Record::decide` with the object, or as absent |
 |  [05]   | `Rejected`   | Supplier refused it after accepting it                         | Correct the change                             |
 |  [06]   | `Unrecorded` | Claim ended or its store cannot be written                     | Claim again, then execute again                |
 |  [07]   | `Unusable`   | Input, output or receipt is missing or has another type        | Correct the program                            |

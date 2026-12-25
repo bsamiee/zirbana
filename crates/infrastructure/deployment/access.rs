@@ -169,7 +169,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
             });
             Ok((destinations, state.services))
         }
-        None => services.and_then(|_| DeploymentError::each(Segment::Machine, unread)).and_then(|()| Err(unavailable(address, format!("no matching deployed resource in {project}")))),
+        None => services.and_then(|_| DeploymentError::all(unread.into_iter().map(|(machine, error)| error.at(Segment::Machine(machine))))).and_then(|()| Err(unavailable(address, format!("no matching deployed resource in {project}")))),
     }
 }
 

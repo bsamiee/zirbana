@@ -656,7 +656,7 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
         };
         let web = BTreeSet::from(["web".to_owned()]);
         assert_eq!(released(trial).await?, (web.clone(), [1, 1], String::new()), "the killed run's migration finishes, and the seed runs on the new database");
-        assert_eq!(released(trial).await?, (web.clone(), [0, 0], String::new()), "the same release runs neither again");
+        assert_eq!(released(trial).await?, (BTreeSet::new(), [0, 0], String::new()), "the same release runs neither again, and nothing is released");
 
         let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
         stated(slow, quick)?;
@@ -712,7 +712,7 @@ async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_r
 
         fs_err::write(schema.join("posts.sql"), "create table posts (id int);")?;
         let second = applying().await?;
-        assert_eq!((second.released, second.failures), (BTreeSet::from(["blog".to_owned(), "web".to_owned()]), Vec::new()));
+        assert_eq!((second.released, second.failures), (BTreeSet::from(["blog".to_owned()]), Vec::new()));
         let kept = trial.workloads().await?;
         assert!(web.iter().all(|name| kept.get(name) == serving.get(name)), "the released neighbor keeps its containers");
         Ok(())
@@ -801,7 +801,7 @@ async fn a_rollback_returns_the_changed_app_alone_and_another_returns_it_forward
         assert_eq!(run(&apply).await?.released, both);
         let first = running().await?;
         fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace("before", "after"))?;
-        assert_eq!(run(&apply).await?.released, both);
+        assert_eq!(run(&apply).await?.released, BTreeSet::from(["web".to_owned()]), "the app that stayed the same is not released again");
         let second = running().await?;
         assert_eq!((words(&first), words(&second), first.first() == second.first()), ([Some("same"), Some("before"), Some("before")], [Some("same"), Some("after"), Some("after")], true));
 

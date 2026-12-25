@@ -51,7 +51,7 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 |  [11]   | Release of an app                      | Every part and route of that app                              | None       |
 |  [12]   | Unused pools, roles, containers, ports | Releases and routes that used them                            | None       |
 
-Time counts from the start of the change. `timeout` and `--timeout` alone limit the whole run. When a run is stopped, supplier requests under way get ten seconds to record their reply. The result lists what is pending.
+Time counts from the start of the change. `timeout` and `--timeout` alone limit the whole run. When a run is stopped, supplier requests under way get ten seconds to record their reply. A second signal ends that wait. The result lists what is pending.
 
 Services of a machine wait for another machine only when that machine calls them and is new in this run.
 
@@ -74,7 +74,7 @@ When `ingress` names another machine, one apply moves it. The new proxy starts w
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 
 `Outcome` holds the result of a run:
-- `released` and `removed` name apps
+- `released` names the apps whose release changed, and `removed` the apps that are gone
 - `withheld` names changes with what each waits for. An empty wait means that the run ended first
 - `failures` hold the address each error belongs to
 

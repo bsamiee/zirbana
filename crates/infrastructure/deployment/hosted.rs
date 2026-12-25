@@ -211,6 +211,7 @@ pub(crate) async fn share(
     let failed = Mutex::new(failed.collect::<BTreeMap<_, _>>());
     let fail = |database: &str, failure| drop(failed.lock().insert(database.to_owned(), failure));
     let settled = async |database: &str, result: Result<(), DeploymentError>| result.err().into_iter().for_each(|failure| fail(database, failure));
+    claim.require_current().await?;
     let left = server.apply(&planned.of(&spec, is_selected), &BTreeSet::new(), &|role| record.share_secret(role, Generated::Password), async |_, _| Ok(()), settled).await;
     DeploymentError::all(left)?;
     let open = team.pools(&cluster.identity.id).await?;
