@@ -6,10 +6,11 @@ use core::time::Duration;
 use std::process::{Command, id};
 
 use croner::Cron;
-use jiff::{ToSpan, Zoned};
+use jiff::{ToSpan, ZonedDateTime};
 use nonempty_collections::nev;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
+use zirbana_filesystem::existing;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_service_manager::plan::Action;
@@ -186,7 +187,7 @@ async fn a_schedule_waits_for_its_time_and_runs_on_request() -> Result<(), Box<d
 #[tokio::test]
 async fn a_job_of_a_leap_day_runs_at_the_dates_its_patterns_state_alone() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let due = Zoned::now().checked_add(75.seconds())?.with().second(0).subsec_nanosecond(0).build()?;
+    let due = ZonedDateTime::now().checked_add(75.seconds())?.with().second(0).subsec_nanosecond(0).build()?;
     let clock = format!("{} {}", due.minute(), due.hour());
     let (leap, today) = (format!("{clock} 29 2 *").parse::<Cron>()?, format!("{clock} {} {} *", due.day(), due.month()).parse::<Cron>()?);
     let scheduled = |name: &str, patterns| Service {
@@ -196,12 +197,11 @@ async fn a_job_of_a_leap_day_runs_at_the_dates_its_patterns_state_alone() -> Res
     };
     let jobs = [scheduled("elsewhen", nev![leap.clone()]), scheduled("today", nev![leap, today])];
     session.reconcile(&jobs).await?;
-    sleep(Zoned::now().duration_until(&due).try_into()?).await;
+    sleep(ZonedDateTime::now().duration_until(&due).try_into()?).await;
     let [elsewhen, today] = &jobs;
     assert_eq!(session.logged(today, 1).await?, ["ran"]);
-    session.logged(elsewhen, 0).await?;
     session.ended(elsewhen).await?;
-    let want = vec!["ran"; usize::from((due.month(), due.day()) == (2, 29))];
-    assert_eq!(session.logged(elsewhen, 0).await?, want, "it started on {}", due.date());
+    let ran = existing(fs_err::read_to_string(session.services.log_path(&elsewhen.id)))?.unwrap_or_default();
+    assert_eq!(ran, "ran\n".repeat(usize::from((due.month(), due.day()) == (2, 29))), "it started on {}", due.date());
     Ok(())
 }

@@ -134,7 +134,8 @@ All checkouts of the Mac share this virtual machine:
 - It gets the largest `cpus` and the largest `memory` that any checkout asks for, and starts at sign-in if any asks for that
 - Checkouts that state no size ask for the default, up to 4 processors and 4 GiB
 - Each one counts from its first command that needs Docker until its folder is gone. The next such command can then shrink the machine
-- Another size restarts the machine and stops the containers of all checkouts. `plan` names them with their folders, and `up` before it restarts
+- Another size restarts the machine, which stops the containers of all checkouts and ends their `up`
+- `plan` names these containers with their folders, and `up` before it restarts
 - When the Mac cannot give the largest size, no checkout can start the machine until the one that asks states less and runs again
 - Commands can fail while it starts or stops. Repeat them
 

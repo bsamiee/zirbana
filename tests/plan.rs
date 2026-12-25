@@ -124,7 +124,7 @@ fn change(address: &str, action: Action, reason: Reason, work: Value, (interrupt
 
 fn edit(running: bool) -> Vec<Effect> {
     let settings = Map::from_iter([("cpus".to_owned(), json!(4))]);
-    guest(&Needed { needs_tools: false, change: Some(if running { zirbana_lima::Change::Restart(settings) } else { zirbana_lima::Change::Edit(settings) }) }, &[])
+    guest(&Needed { needs_tools: false, change: Some(if running { zirbana_lima::Change::Restart(settings) } else { zirbana_lima::Change::Edit(settings) }) }, &[], false)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -381,7 +381,7 @@ fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outc
 // --- [LOCAL]
 
 #[rstest]
-#[case::start_of_a_stopped_guest(guest(&Needed { needs_tools: false, change: Some(zirbana_lima::Change::Start) }, &[]), Reason::Stopped, Interruption::None)]
+#[case::start_of_a_stopped_guest(guest(&Needed { needs_tools: false, change: Some(zirbana_lima::Change::Start) }, &[], false), Reason::Stopped, Interruption::None)]
 #[case::edit_of_a_stopped_guest(edit(false), Reason::Declared(["cpus".to_owned()].into()), Interruption::None)]
 #[case::edit_of_a_running_guest(edit(true), Reason::Declared(["cpus".to_owned()].into()), Interruption::Service)]
 #[case::removal_beside_smaller_changes(

@@ -62,6 +62,7 @@ impl Own {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn container(&self) -> String { self.project.container_name("postgres") }
 
     pub(crate) const fn server(&self) -> Server<'_> {

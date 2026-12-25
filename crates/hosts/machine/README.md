@@ -26,15 +26,17 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 
 ## [01]-[HOST_NEEDS]
 
-| [INDEX] | [FOR]                                | [NEEDS_ON_THE_HOST]                                                    |
-| :-----: | :----------------------------------- | :--------------------------------------------------------------------- |
-|  [01]   | `Privilege::Root`                    | Login as `root`, or `sudo` without a password                          |
-|  [02]   | Files over SSH                       | `sh`, `dd`, `find`, `base64` and `sha256sum`. Tests run on Debian 13   |
-|  [03]   | `install` over SSH or through `sudo` | `curl`, and access to the URL from the host                            |
-|  [04]   | `while_locked` over SSH              | `flock` from util-linux, or `lockf` on a Mac                           |
-|  [05]   | `ensure_program`                     | `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`                   |
-|  [06]   | `docker::prepare`                    | Linux distribution that Docker's install script supports, with systemd |
-|  [07]   | `Interface`, `Route`, `BlockDevice`  | `ip` from iproute2, `lsblk` from util-linux 2.37                       |
+| [INDEX] | [FOR]                                 | [NEEDS_ON_THE_HOST]                                                    |
+| :-----: | :------------------------------------ | :--------------------------------------------------------------------- |
+|  [01]   | `Privilege::Root`                     | Login as `root`, or `sudo` without a password                          |
+|  [02]   | File reads, writes over SSH or `sudo` | `sh`, `dd`, `find`, `base64`, and `sha256sum` or `shasum`              |
+|  [03]   | `install` over SSH or through `sudo`  | `curl`, and access to the URL from the host                            |
+|  [04]   | `while_locked` over SSH               | `flock` from util-linux, or `lockf` on a Mac                           |
+|  [05]   | `ensure_program`                      | `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`                   |
+|  [06]   | `docker::prepare`                     | Linux distribution that Docker's install script supports, with systemd |
+|  [07]   | `Interface`, `Route`, `BlockDevice`   | `ip` from iproute2, `lsblk` from util-linux 2.37                       |
+
+These writes need a `dd` that reads whole blocks (`iflag=fullblock`), which macOS has from 12.3. macOS before 15 has `shasum` alone. Tests run on Debian 13 and macOS 27.
 
 ## [02]-[HOST_CHANGES]
 
