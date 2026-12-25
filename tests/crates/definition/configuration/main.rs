@@ -181,13 +181,13 @@ from zirbana.jobs import Job, send, work
 
 async def handle(job: Job[Receipts]) -> None:
     first: str = job.payload["lines"][0]["name"]
-    job.payload["total"]  # ty: ignore
+    job.payload["total"]  # ty: ignore[invalid-typed-dict-key]
 
 
 async def main(connection: AsyncConnection) -> None:
     receipt: Receipts = {"id": 7, "lines": [{"name": "pen"}], "state": "open"}
     await send(connection, get_receipts(), receipt)
-    await send(connection, get_receipts(), "pen")  # ty: ignore
+    await send(connection, get_receipts(), "pen")  # ty: ignore[no-matching-overload]
     await work(get_inbox(), handle)
 
 
