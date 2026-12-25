@@ -1,4 +1,3 @@
-use core::iter;
 use core::mem::discriminant;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
@@ -41,6 +40,19 @@ impl FromStr for Endpoint {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
+#[schemars(with = "Url")]
+pub struct HttpsEndpoint(Url);
+
+impl FromStr for HttpsEndpoint {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, InvalidValue> {
+        let Endpoint(url) = text.parse()?;
+        (url.scheme() == "https").then_some(Self(url)).ok_or_else(|| InvalidValue::new("an HTTPS endpoint with a host", text))
+    }
+}
+
 // --- [CLOUD_NETWORKS]
 
 #[record]
@@ -67,9 +79,7 @@ impl Vpc {
     pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
 
     pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
-        let direct = ingress.filter(|gateway| self.contains(&gateway.machine));
-        let tls = direct.and_then(|gateway| gateway.certificates.as_ref());
-        iter::chain(direct.map(|_| Ingress::HTTP_PORT), tls.map(|_| Ingress::HTTPS_PORT))
+        ingress.filter(|gateway| self.contains(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
     }
 }
 
@@ -170,10 +180,10 @@ pub enum Mesh {
     Tailscale { tailnet: String, credential: Option<VariableName> },
     #[serde(rename = "netbird.network")]
     #[schemars(transform = builder(&["endpoint"]))]
-    #[display("NetBird {}", endpoint.origin().ascii_serialization())]
+    #[display("NetBird {}", endpoint.as_ref().origin().ascii_serialization())]
     Netbird {
-        #[schemars(with = "String", description = "Management API root, including its API path. Hosted and self-managed endpoints use the same contract.")]
-        endpoint: Url,
+        #[schemars(description = "Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.")]
+        endpoint: HttpsEndpoint,
         credential: Option<VariableName>,
     },
 }
