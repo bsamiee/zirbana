@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -79,7 +80,7 @@ async fn remove<N: Native>(project: &Project, name: &str) -> Result<Option<Opera
 
 fn is_contended(error: &ProviderError) -> bool {
     match error.status().map(|status| status.as_u16()) {
-        Some(400) => ["There is a peering operation in progress", "is not ready"].into_iter().any(|reason| error.to_string().contains(reason)),
+        Some(400) => ["There is a peering operation in progress", "is not ready"].into_iter().any(|reason| Report::new(error).to_string().contains(reason)),
         status => status == Some(412),
     }
 }
