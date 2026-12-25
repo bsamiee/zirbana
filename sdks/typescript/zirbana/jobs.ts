@@ -231,6 +231,9 @@ const performing = new AsyncLocalStorage<string>();
 
 const worded = <Stated extends { readonly reason?: string | undefined }>(stated: Stated): Stated => ({ ...stated, reason: stated.reason?.toWellFormed() });
 
+const isOutcome = (answer: unknown): answer is Outcome =>
+    answer === 'failed' || (typeof answer === 'object' && answer !== null && ['failed', 'retry'].some((key) => typeof (answer as { readonly [name: string]: unknown })[key] === 'object'));
+
 const settlement = (outcome: Outcome | 'completed'): unknown =>
     outcome === 'completed' ? outcome
     : outcome === 'failed' ? { failed: {} }
@@ -293,7 +296,8 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
 
     const handled = async (): Promise<Outcome | 'completed'> => {
         try {
-            return await handler(job, over) ?? await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
+            const answer: unknown = await handler(job, over);
+            return isOutcome(answer) ? answer : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
         } finally {
             await Promise.allSettled([turns()]);
         }

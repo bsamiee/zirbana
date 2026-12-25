@@ -214,6 +214,7 @@ await test('a handler that catches a failed step can fail the job but neither pa
     await Promise.all([
         { name: 'passes', next: ({ step }: Job) => step('mail', () => null).then(() => 'failed' as const), outcome: outcomes.failed },
         { name: 'completes', next: () => Promise.resolve(), outcome: outcomes.failed },
+        { name: 'answers something of its own', next: () => Promise.resolve({ status: 200 } as never), outcome: outcomes.failed },
         { name: 'fails', next: () => Promise.resolve('failed' as const), outcome: outcomes.rejected },
     ].map(({ name, next, outcome }) => context.test(name, { timeout: 10_000 }, async (row) => {
         row.mock.method(console, 'error', () => null);

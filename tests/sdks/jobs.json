@@ -9,7 +9,7 @@
     "completed": "completed",
     "failed": { "retry": { "delay": null, "reason": { "failure": true } } },
     "cancelled": { "retry": { "delay": null } },
-    "postponed": { "retry": { "delay": "0us" } },
+    "postponed": { "retry": { "delay": "1000us" } },
     "rejected": { "failed": {} },
     "explained": { "failed": { "reason": "no such upload" } }
   },
@@ -252,7 +252,7 @@
       "reasons": ["non-deterministic"]
     },
     {
-      "name": "a handler states a delay of zero, or that its job failed, with a reason or without",
+      "name": "a handler states a delay, or that its job failed, with a reason or without",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "answers": "postponed" }]] } }],
