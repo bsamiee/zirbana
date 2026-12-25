@@ -77,8 +77,8 @@ async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gi
     let former = listed(&held, "remove daemon:former, as nothing declares it").ok_or_else(|| held.clone())?;
     assert!(former.contains("interruption: service"), "{former}");
     assert!(listed(&held, "remove machine:web/daemon:backup, as nothing declares it").is_some(), "no database asks for the timer: {held}");
-    for (daemon, is_installed) in [("daemon:agent", true), ("daemon:backup", true), ("daemon:absent", false)] {
-        let status = run(&["daemon", "status", daemon, environment.as_ref()]).await?;
+    for (named, is_installed) in [("daemon:agent", true), ("daemon:backup", true), ("daemon:absent", false)] {
+        let status = run(&["daemon", "status", named, environment.as_ref()]).await?;
         assert_eq!(status.contains("  web · system · systemd · "), is_installed, "{status}");
     }
 
