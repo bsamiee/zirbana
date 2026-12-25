@@ -1,9 +1,11 @@
 use core::convert::identity;
+use core::fmt::Debug;
 use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -17,6 +19,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_path_to_error::Track;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::errors::{Answer, Call, ProviderError, present};
 use crate::provider::Provider;
@@ -25,29 +29,77 @@ use crate::provider::Provider;
 
 const REFUSAL_BYTES: usize = 4096;
 
+const STREAMED: &str = "a streamed body cannot be sent again";
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Grant {
+    authorization: HeaderValue,
+    until: Option<Instant>,
+}
+
+impl Grant {
+    pub fn new(provider: Provider, scheme: &str, token: &str, lifetime: Option<Duration>) -> Result<Self, ProviderError> {
+        let mut authorization = HeaderValue::from_str([scheme, token].join(" ").trim()).map_err(ProviderError::sdk(provider, "encode API authentication"))?;
+        authorization.set_sensitive(true);
+        Ok(Self { authorization, until: lifetime.and_then(|left| Instant::now().checked_add(left / 10 * 9)) })
+    }
+
+    fn is_held(&self) -> bool { self.until.is_none_or(|until| Instant::now() < until) }
+}
+
+#[async_trait]
+pub trait Issuer: Debug + Send + Sync {
+    async fn issue(&self) -> Result<Grant, ProviderError>;
+}
+
+#[derive(Debug)]
+struct Renewed {
+    issuer: Arc<dyn Issuer>,
+    held: Mutex<Option<Grant>>,
+}
+
+impl Renewed {
+    async fn authorization(&self, refused: Option<&HeaderValue>) -> Result<HeaderValue, ProviderError> {
+        let mut held = self.held.lock().await;
+        let grant = match held.take_if(|grant| !grant.is_held() || Some(&grant.authorization) == refused) {
+            None if let Some(grant) = &*held => grant.clone(),
+            _ => self.issuer.issue().await.map_err(|error| ProviderError::Unissued(Box::new(error)))?,
+        };
+        Ok(held.insert(grant).authorization.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Authorization {
+    Stated(Option<HeaderValue>),
+    Renewed(Arc<Renewed>),
+}
 
 #[derive(Debug, Clone)]
 pub struct Client {
     provider: Provider,
     http: reqwest::Client,
     endpoint: Url,
-    authorization: Option<HeaderValue>,
+    authorization: Authorization,
 }
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, endpoint, authorization: None })
+        Ok(Self { provider, http, endpoint, authorization: Authorization::Stated(None) })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
-        let mut authorization = HeaderValue::from_str(&format!("{scheme} {token}")).map_err(ProviderError::sdk(self.provider, "encode API authentication"))?;
-        authorization.set_sensitive(true);
-        Ok(Self { authorization: Some(authorization), ..self })
+        let grant = Grant::new(self.provider, scheme, token, None)?;
+        Ok(Self { authorization: Authorization::Stated(Some(grant.authorization)), ..self })
     }
+
+    #[must_use]
+    pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self { Self { authorization: Authorization::Renewed(Arc::new(Renewed { issuer, held: Mutex::default() })), ..self } }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> {
         let unusable = || self.provider.refuse(&self.endpoint, "a path segment names no resource of the API");
@@ -57,15 +109,38 @@ impl Client {
         Ok(self.at(method, url))
     }
 
-    pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
+    pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url) }
 
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request, false).await }
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, false).boxed().await }
 
-    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request, true).await }
+    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, true).boxed().await }
+
+    async fn sent(&self, unsent: RequestBuilder, is_query: bool) -> Result<Response, ProviderError> {
+        let (client, request) = built(self.provider, unsent)?;
+        let bearing = async |held: &HeaderValue| {
+            let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(&self.endpoint, STREAMED))?;
+            copy.headers_mut().insert(AUTHORIZATION, held.clone());
+            send(self.provider, client.clone(), copy, is_query).await
+        };
+        match &self.authorization {
+            Authorization::Stated(None) => send(self.provider, client, request, is_query).await,
+            Authorization::Stated(Some(held)) => bearing(held).await,
+            Authorization::Renewed(renewed) => {
+                let held = renewed.authorization(None).await?;
+                match bearing(&held).await? {
+                    refused if refused.status == StatusCode::UNAUTHORIZED => match renewed.authorization(Some(&held)).await? {
+                        same if same == held => Ok(refused),
+                        issued => bearing(&issued).await,
+                    },
+                    answer => Ok(answer),
+                }
+            }
+        }
+    }
 
     pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        read(self.provider, self.request(Method::GET, path)?.query(query)).await
+        self.send(self.request(Method::GET, path)?.query(query)).await?.decode()
     }
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
@@ -80,7 +155,7 @@ impl Client {
 
     pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        read(self.provider, self.request(method, path)?.json(body)).await.map_err(ProviderError::mutation)
+        self.send(self.request(method, path)?.json(body)).await.and_then(Response::decode).map_err(ProviderError::mutation)
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
@@ -94,7 +169,7 @@ impl Client {
         first.set_fragment(None);
         let origin = first.origin() == self.endpoint.origin() && first.username().is_empty() && first.password().is_none();
         let first = origin.then_some(first).ok_or_else(|| self.provider.refuse(&self.endpoint, "the first page is outside the API endpoint"));
-        linked(self.provider, first, str::eq, next, |url| read(self.provider, self.at(Method::GET, url)).boxed())
+        linked(self.provider, first, str::eq, next, |url| async { self.send(self.at(Method::GET, url)).await?.decode() }.boxed())
     }
 }
 
@@ -141,7 +216,6 @@ pub(crate) fn builder() -> ClientBuilder {
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_mins(1))
-        .retry(reqwest::retry::never())
 }
 
 pub(crate) fn stating(request: RequestBuilder, body: Option<&impl Serialize>) -> RequestBuilder {
@@ -158,7 +232,8 @@ pub fn client() -> Result<reqwest::Client, ProviderError> {
 
 pub async fn read<T>(provider: Provider, request: RequestBuilder) -> Result<T, ProviderError>
 where T: DeserializeOwned {
-    send(provider, request, false).await?.decode()
+    let (client, unsent) = built(provider, request)?;
+    send(provider, client, unsent, false).await?.decode()
 }
 
 pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
@@ -178,15 +253,18 @@ pub fn stated(body: Value) -> Value {
     }
 }
 
-fn send(provider: Provider, unsent: RequestBuilder, is_query: bool) -> BoxFuture<'static, Result<Response, ProviderError>> { exchanged(provider, unsent, is_query).boxed() }
+fn built(provider: Provider, unsent: RequestBuilder) -> Result<(reqwest::Client, Request), ProviderError> {
+    let (client, request) = unsent.build_split();
+    request.map_err(ProviderError::sdk(provider, "build the request")).map(|request| (client, request))
+}
 
-async fn exchanged(provider: Provider, unsent: RequestBuilder, is_query: bool) -> Result<Response, ProviderError> {
-    let (client, built) = unsent.build_split();
-    let request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
+fn send(provider: Provider, client: reqwest::Client, request: Request, is_query: bool) -> BoxFuture<'static, Result<Response, ProviderError>> { exchanged(provider, client, request, is_query).boxed() }
+
+async fn exchanged(provider: Provider, client: reqwest::Client, request: Request, is_query: bool) -> Result<Response, ProviderError> {
     let is_followed = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
     let is_read = is_query || is_followed;
     let hop = async |address: Url| {
-        let mut copy = request.try_clone().ok_or_else(|| provider.refuse(&address, "a streamed body cannot be sent again"))?;
+        let mut copy = request.try_clone().ok_or_else(|| provider.refuse(&address, STREAMED))?;
         copy.url_mut().clone_from(&address);
         let call = Call { provider, endpoint: Box::new(address) };
         let response = exchange(&client, copy, &call).await.map_err(|source| ProviderError::Exchange { call, source })?;
@@ -219,12 +297,16 @@ fn repeats(status: StatusCode, is_read: bool) -> bool {
 async fn exchange(client: &reqwest::Client, request: Request, call: &Call) -> Result<Response, reqwest::Error> {
     let mut response = client.execute(request).await?;
     let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
-    Ok(Response { call: call.clone(), status, headers, body: response.bytes().await? })
+    let body = match response.bytes().await {
+        Err(_) if status.is_client_error() => Bytes::new(),
+        body => body?,
+    };
+    Ok(Response { call: call.clone(), status, headers, body })
 }
 
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
     let milliseconds = || ["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
-    let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_secs);
+    let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after", "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after", "x-ms-ratelimit-microsoft.costmanagement-client-retry-after"].into_iter().filter_map(|name| text(name)?.parse().ok()).max().map(Duration::from_secs);
     let date = || DateTimeParser::new().parse_timestamp(text("retry-after")?).ok()?.duration_since(Timestamp::now()).try_into().ok();
     milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }

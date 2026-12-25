@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::config::Builder;
 use aws_sdk_rds::primitives::DateTime;
-use aws_sdk_rds::types::{DbInstance, DbInstanceAutomatedBackup, DbSnapshot, Filter, Tag};
+use aws_sdk_rds::types::{DbInstance, DbSnapshot, Filter, Tag};
 use aws_smithy_types_convert::date_time::DateTimeExt;
-use futures::future::join;
+use futures::future::{OptionFuture, join};
 use futures::{StreamExt, TryStreamExt};
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -37,8 +37,8 @@ impl Supplier<Server> for Account {
     fn list(&self) -> Discovery<'_, Server> { servers(self, None) }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Server>>, ProviderError> {
-        let named = if let Lookup::Id(id) = lookup { Some(filter("db-instance-id", id)) } else { None };
-        lookup.select(PROVIDER, servers(self, named)).await
+        let filters = if let Lookup::Id(id) = lookup { Some(vec![filter("db-instance-id", id)]) } else { None };
+        lookup.select(PROVIDER, servers(self, filters)).await
     }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -47,24 +47,23 @@ impl Supplier<Server> for Account {
         let (client, zone) = (writer(self, self.location()), self.location().zone.clone());
         let storage = capacity.storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
         let (standby, groups) = (has_standby(capacity, PROVIDER)?, sources.map(security_groups).transpose()?);
-        let unnamed = || PROVIDER.refuse(name, Refusal::Unsupported("RDS names its servers in a DNS zone of its own"));
-        let subnets = network.map(|network| network.dns_zone.is_none().then(|| network.id.clone()).ok_or_else(unnamed)).transpose()?;
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.engine("postgres").db_instance_class(&capacity.size).set_multi_az(standby).set_availability_zone(zone).copy_tags_to_snapshot(true).tags(tag(owner));
-                let call = call.set_db_subnet_group_name(subnets).set_publicly_accessible(network.map(|_| false)).set_vpc_security_group_ids(groups);
+                let call = call.set_db_subnet_group_name(network.map(|network| network.id.clone())).set_publicly_accessible(network.map(|_| false)).set_vpc_security_group_ids(groups);
                 let answer = call.send().await.map_err(write_error($operation))?;
                 Ok(Submission { id: answer.db_instance.and_then(|native| native.db_instance_identifier), operation: None })
             }};
         }
         match origin {
+            _ if let Some(id) = self.location().zone.as_ref().filter(|named| named.rsplit('-').next().is_some_and(|last| last.starts_with("az"))) =>
+                Err(PROVIDER.refuse(id, Refusal::Unsupported("RDS takes a zone by its name, such as us-east-1a, and not by its ID"))),
+            _ if let Some(dns_zone) = network.and_then(|network| network.dns_zone.as_ref()) => Err(PROVIDER.refuse(dns_zone, Refusal::Unsupported("RDS names its servers in a DNS zone of its own"))),
             Origin::Empty { edition: Some(edition), .. } => Err(PROVIDER.refuse(edition, Refusal::Unsupported("RDS has one edition of PostgreSQL"))),
             Origin::Empty { version, administrator, .. } => {
                 let call = client.create_db_instance().db_instance_identifier(name).set_engine_version(version.map(str::to_owned)).allocated_storage(storage.unwrap_or(20)).storage_encrypted(true);
-                let call = match administrator {
-                    Some(Login { user, password }) => call.master_username(user).master_user_password(password.expose_secret()),
-                    None => call.master_username("administrator").manage_master_user_password(true),
-                };
+                let (user, password) = administrator.map(|login| (login.user.as_str(), login.password.expose_secret().to_owned())).unzip();
+                let call = call.master_username(user.unwrap_or("administrator")).manage_master_user_password(password.is_none()).set_master_user_password(password);
                 submit!(call, "create the RDS instance")
             }
             Origin::Backup { backup, .. } => {
@@ -73,7 +72,10 @@ impl Supplier<Server> for Account {
             }
             Origin::Time { server, at } => {
                 let at = DateTime::from_jiff(at);
-                let source = restorable(&client, server, at).await?;
+                let backups = Client::new(self.config()).describe_db_instance_automated_backups().filters(filter("db-instance-id", server));
+                let listed = backups.send().await.map_err(read_error("list the automated RDS backups"))?.db_instance_automated_backups;
+                let reaching = listed.into_iter().flatten().find(|held| held.restore_window().is_some_and(|window| (window.earliest_time()..=window.latest_time()).contains(&Some(&at))));
+                let source = reaching.and_then(|held| held.dbi_resource_id).ok_or_else(|| PROVIDER.refuse(server, Refusal::State("none of its automated backups reaches the stated time")))?;
                 let call = client.restore_db_instance_to_point_in_time().target_db_instance_identifier(name).source_dbi_resource_id(source).restore_time(at).set_allocated_storage(storage);
                 submit!(call, "restore the RDS instance to a time")
             }
@@ -81,9 +83,8 @@ impl Supplier<Server> for Account {
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let client = writer(self, &found.location);
-        let arn = instance(&client, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
-        client.add_tags_to_resource().resource_name(arn).tags(tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
+        let arn = instance(self, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
+        writer(self, &found.location).add_tags_to_resource().resource_name(arn).tags(tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -91,7 +92,12 @@ impl Supplier<Server> for Account {
         let call = match change {
             Change::Resize(capacity) => {
                 let grown = capacity.growth(found).map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
-                call.db_instance_class(&capacity.size).set_multi_az(has_standby(capacity, PROVIDER)?).set_allocated_storage(grown)
+                let provisioned = |held: DbInstance| match (held.storage_type.as_deref(), held.iops) {
+                    (Some("io1" | "io2"), iops) | (Some("gp3"), iops @ Some(3001..)) => iops,
+                    _ => None,
+                };
+                let iops = OptionFuture::from(grown.map(|_| instance(self, found))).await.transpose()?.and_then(provisioned);
+                call.db_instance_class(&capacity.size).set_multi_az(has_standby(capacity, PROVIDER)?).set_allocated_storage(grown).set_iops(iops)
             }
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
         };
@@ -104,7 +110,15 @@ impl Supplier<Server> for Account {
             (Role::Primary, Some(State::Native(state)))
                 if matches!(
                     state.as_str(),
-                    "creating" | "failed" | "incompatible-create" | "incompatible-network" | "incompatible-restore" | "insufficient-capacity" | "restore-error" | "upgrade-failed"
+                    "creating"
+                        | "failed"
+                        | "inaccessible-encryption-credentials"
+                        | "incompatible-create"
+                        | "incompatible-network"
+                        | "incompatible-restore"
+                        | "insufficient-capacity"
+                        | "restore-error"
+                        | "upgrade-failed"
                 ) =>
                 call.skip_final_snapshot(true).delete_automated_backups(false),
             (Role::Primary, _) => call.final_db_snapshot_identifier(Owner::name("final", request)),
@@ -119,7 +133,7 @@ impl Access for Account {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
         let (endpoint, config) = (reachable(server, PROVIDER, private)?, self.at(&server.location));
         let login = async {
-            match instance(&Client::new(&config), server).await?.master_user_secret.and_then(|secret| secret.secret_arn) {
+            match instance(self, server).await?.master_user_secret.and_then(|secret| secret.secret_arn) {
                 None => Ok::<_, ProviderError>(None),
                 Some(arn) => {
                     let held = aws_sdk_secretsmanager::Client::new(&config).get_secret_value().secret_id(&arn).send().await.map_err(read_error("read the RDS login"))?;
@@ -162,25 +176,17 @@ fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderEr
 
 // --- [ANSWERS]
 
-fn servers(account: &Account, named: Option<Filter>) -> Discovery<'_, Server> {
+fn servers(account: &Account, filters: Option<Vec<Filter>>) -> Discovery<'_, Server> {
     account.discover(move |config| {
-        let rows = Client::new(&config).describe_db_instances().set_filters(named.clone().map(|named| vec![named])).into_paginator().items().send();
+        let rows = Client::new(&config).describe_db_instances().set_filters(filters.clone()).into_paginator().items().send();
         items(rows, "list the RDS instances").map(|native| describe(&native?)).boxed()
     })
 }
 
-async fn instance(client: &Client, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
-    let answer = client.describe_db_instances().filters(filter("dbi-resource-id", &server.identity.immutable)).send().await.map_err(read_error("read the RDS instance"))?;
+async fn instance(account: &Account, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
+    let request = Client::new(&account.at(&server.location)).describe_db_instances().filters(filter("dbi-resource-id", &server.identity.immutable));
+    let answer = request.send().await.map_err(read_error("read the RDS instance"))?;
     answer.db_instances.into_iter().flatten().next().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Absent))
-}
-
-async fn restorable(client: &Client, server: &str, at: DateTime) -> Result<String, ProviderError> {
-    let backups = client.describe_db_instance_automated_backups().filters(filter("db-instance-id", server)).into_paginator().items().send();
-    let sources = items(backups, "list the automated RDS backups").try_filter_map(async |held: DbInstanceAutomatedBackup| {
-        let window = held.restore_window.filter(|window| (window.earliest_time()..=window.latest_time()).contains(&Some(&at)));
-        Ok(window.and(held.dbi_resource_id))
-    });
-    sources.boxed().try_next().await?.ok_or_else(|| PROVIDER.refuse(server, Refusal::State("none of its automated backups reaches the stated time")))
 }
 
 async fn authority(region: &str) -> Result<String, ProviderError> {
@@ -210,14 +216,14 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
     let (size, standby, storage) = pending.map_or_default(|pending| (pending.db_instance_class(), pending.multi_az(), pending.allocated_storage()));
     let (has_standby, storage) = (standby.or(native.multi_az()) == Some(true), storage.or(native.allocated_storage()));
     let origins = [native.db_cluster_identifier(), native.read_replica_source_db_instance_identifier(), native.read_replica_source_db_cluster_identifier()];
-    let role = match origins.map(|origin| origin.is_some_and(|origin| !origin.is_empty())) {
-        [true, ..] => Role::Unknown,
-        [false, false, false] => Role::Primary,
-        [false, ..] => Role::Replica,
+    let role = match origins.map(Option::unwrap_or_default) {
+        ["", "", ""] => Role::Primary,
+        ["", ..] => Role::Replica,
+        _ => Role::Unknown,
     };
     let endpoint = native.endpoint().and_then(|endpoint| {
         let host = endpoint.address().filter(|address| !address.is_empty())?.to_owned();
-        let port = u16::try_from(endpoint.port()?).ok().filter(|&port| port > 0)?;
+        let port = endpoint.port()?.try_into().ok()?;
         Some(Endpoint { host, port, role, private: (native.publicly_accessible() == Some(false)).then_some(true), tls: None })
     });
     let observed = Server {

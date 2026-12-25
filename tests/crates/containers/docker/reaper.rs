@@ -2,7 +2,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use uuid::Uuid;
 
@@ -68,7 +68,7 @@ impl Reaper {
 pub fn own(engine: Option<&str>, objects: &[Object<'_>]) -> io::Result<()> {
     static REAPERS: Mutex<BTreeMap<Option<String>, Reaper>> = Mutex::new(BTreeMap::new());
     let engine = engine.map(str::to_owned);
-    let mut reapers = REAPERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut reapers = REAPERS.lock();
     let mut reaper = match reapers.remove(&engine) {
         Some(reaper) => reaper,
         None => Reaper::start(engine.as_deref())?,
