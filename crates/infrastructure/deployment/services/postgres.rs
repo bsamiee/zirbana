@@ -206,7 +206,7 @@ impl Review {
                 ShareKind::Database { structure: Some(structure), .. } => Some(inputs.get(instance.name(), &share.owner, structure)?),
                 _ => None,
             };
-            Some(DatabaseRequest { schema, extensions: if is_compatible { request.extensions } else { BTreeMap::new() }, ..request })
+            Some(DatabaseRequest { extensions: if is_compatible { request.extensions } else { BTreeMap::new() }, schema, ..request })
         });
         let requests = requests.collect::<Vec<_>>();
         let silent = match reached {
@@ -253,7 +253,7 @@ impl DatabaseRequest<'_> {
     fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>)) -> Live {
         let name = self.share.object();
         let concerns = |change: &DatabaseChange| match change {
-            DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
+            DatabaseChange::GrantAccess { roles } => *roles == self.roles,
             _ => !self.share.is_read(),
         };
         let changes = plan.databases.get(name).into_iter().flatten().filter(|change| concerns(change)).collect::<Vec<_>>();
@@ -299,12 +299,15 @@ impl DatabaseRequest<'_> {
                 Some(SchemaState::Pending) => compared.is_some_and(|compared| compared.is_ok_and(|compared| compared.changes.hazards.is_empty())),
                 _ => false,
             };
-        let mut shown = if is_first { self.schema.map_or(Value::Null, SchemaInput::first) } else { stated };
+        let schema = if is_first { self.schema.map_or(Value::Null, SchemaInput::first) } else { stated };
         let crowded = self.roles.runtime().into_iter().filter_map(|login| Some(format!("{} new copies find no direct connection as `{login}`", unserved.get(login)?))).collect::<Vec<_>>();
-        if !crowded.is_empty() {
-            let raised = enough.map(|enough| format!("`max_connections` of {enough} gives every copy its own"));
-            shown["release"] = crowded.into_iter().chain(raised).collect();
-        }
+        let raised = enough.map(|enough| format!("`max_connections` of {enough} gives every copy its own"));
+        let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), crowded.into_iter().chain(raised).collect()));
+        let shown = match (schema, crowded) {
+            (schema, None) => schema,
+            (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
+            (_, crowded) => crowded.into_iter().collect(),
+        };
         Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
     }
 }

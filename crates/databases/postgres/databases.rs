@@ -334,8 +334,8 @@ impl Server<'_> {
     pub async fn plan(&self, spec: &ServerSpec<'_>, observed: &LiveState, unread: BTreeMap<String, PostgresError>) -> (ServerPlan, BTreeMap<String, PostgresError>) {
         let (plan, refusals) = spec.plan(observed, self.concurrency);
         let mut failures = by_database(refusals.into_iter().map(|refusal| (refusal.database.clone(), refusal.into())).chain(unread));
-        let ServerPlan { roles, databases, pooler_limits } = plan.without(spec, |database| failures.contains_key(database));
-        let comparing = stream::iter(databases).map(async |(database, changes)| {
+        let ServerPlan { roles, databases: planned, pooler_limits } = plan.without(spec, |database| failures.contains_key(database));
+        let comparing = stream::iter(planned).map(async |(database, changes)| {
             let compared = Box::pin(self.compared_changes(&database, changes, observed)).await;
             (database, compared)
         });
@@ -357,7 +357,7 @@ impl Server<'_> {
         for change in changes {
             compared.extend(match change {
                 DatabaseChange::ApplySchema(schema) => {
-                    let altered = self.compared(database, schema, observed.databases.get(database), pending, is_early).await?;
+                    let altered = Box::pin(self.compared(database, schema, observed.databases.get(database), pending, is_early)).await?;
                     is_altered = altered.is_some();
                     altered.map(DatabaseChange::ApplySchema)
                 }
@@ -425,13 +425,13 @@ impl Server<'_> {
             administrator: Some(self.endpoints.administrator.to_owned()),
             max_connections: cluster.max_connections.cast_unsigned(),
             reserved_connections: cluster.reserved_connections.cast_unsigned(),
+            open_files,
+            free_bytes,
             library_paths: cluster.library_paths,
             pooler,
             extension_changes,
             roles,
             databases,
-            open_files,
-            free_bytes,
         };
         let withheld = withheld.into_iter().map(|name| (name.to_owned(), unowned("database", name)));
         let failures = withheld.chain(unidentified.into_iter().flatten()).chain(unread.into_iter().flatten()).chain(unresolved);

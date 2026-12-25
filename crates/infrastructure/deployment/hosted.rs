@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
-use futures::future::{OptionFuture, join_all, try_join_all};
+use futures::future::{OptionFuture, join_all};
 use ipnet::IpNet;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
@@ -102,7 +102,8 @@ impl Configuration {
             }
             (Origin::Create | Origin::Adopt(_), provider) => {
                 let machines = named.machines.iter().filter(|machine| self.machines.contains(&machine.id));
-                let answers = try_join_all(machines.map(async |machine| self.sources(accounts, machine, identities).await.map(|sources| sources.ok_or_else(|| machine.id.clone())))).await?;
+                let answers = join_all(machines.map(async |machine| self.sources(accounts, machine, identities).await.map(|sources| sources.ok_or_else(|| machine.id.clone())))).await;
+                let answers = answers.into_iter().collect::<Result<Vec<_>, _>>()?;
                 let (sources, awaited): (Vec<_>, BTreeSet<_>) = answers.into_iter().partition_result();
                 let sources = self.ranges().copied().map(Source::Network).chain(sources.into_iter().flatten()).collect::<BTreeSet<_>>();
                 let is_open = matches!(provider, HostedService::DigitaloceanPostgres(_)) && sources.is_empty() && awaited.is_empty();
@@ -329,8 +330,8 @@ pub(crate) async fn share(
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let (account, pooling) = (change.configuration.account(accounts).await?, accounts.pooling_account(name, &change.configuration.provider)?);
-    let server = change.configuration.recorded(&*account, &address, &held).await?;
-    let opened = Opened { configuration: change.configuration.clone(), account, held, server };
+    let observed = change.configuration.recorded(&*account, &address, &held).await?;
+    let opened = Opened { configuration: change.configuration.clone(), account, held, server: observed };
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
     let drawing = claim.update(|state| {
         let record = mem::take(&mut state.services);
@@ -349,14 +350,14 @@ pub(crate) async fn share(
         let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
         let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
             let Some(team) = &pooling else { return Ok(()) };
-            let (pools, database, user) = (team as &dyn Supplier<Pool>, request.native_name, &request.roles.writer);
+            let (pools, database, user) = (team as &dyn Supplier<Pool>, request.share.native_name.as_str(), &request.roles.writer);
             let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
-            let (holder, held) = pool(&opened.server.identity.id, user);
-            match pools.recorded(&held).await? {
-                Some(_) => pools.change(&held, &size, holder).await,
+            let (holder, record) = pool(&opened.server.identity.id, user);
+            match pools.recorded(&record).await? {
+                Some(_) => pools.change(&record, &size, holder).await,
                 None => pools.create(pools::Request { server: &opened.server, database, user, size }, holder).await,
             }?;
-            let pool = pools.require(&held).await?.observed;
+            let pool = pools.require(&record).await?.observed;
             let public = pool.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| unsupported_by(name, "the pool has no public endpoint"))?;
             let (at, listening) = endpoint(&address, public)?;
             Endpoints { host: &public.host, server: listening, ..server.endpoints }.verify_login(user, stored.credential(user, Generated::Password)?, &pool.connection_name).await?;
@@ -453,7 +454,7 @@ impl Opened {
     ) -> Result<T, DeploymentError> {
         let Self { configuration: Configuration { instance, provider, .. }, account, held, server } = self;
         let access = account.connection(server, false).await?;
-        let recorded = state.services.instances.get(instance).and_then(|held| held.secrets.get(&Generated::Password));
+        let recorded = state.services.instances.get(instance).and_then(|stored| stored.secrets.get(&Generated::Password));
         let login = access.login.as_ref().map(|login| (login.user.as_str(), &login.password)).or_else(|| Some((ADMINISTRATOR, recorded?)));
         let (administrator, password) = login.ok_or_else(|| refused(address, "has no administrator its provider names, and no password of one is recorded"))?;
         let endpoints = Endpoints {

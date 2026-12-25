@@ -8,7 +8,7 @@ use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::{Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, Project};
+use zirbana_docker::ContainerSpec;
 
 use super::{Configuration, Container};
 use crate::configuration;

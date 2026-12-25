@@ -77,10 +77,10 @@ impl SchemaInputs {
             })
         });
         let users = users.collect::<Vec<_>>();
-        let folders = users.iter().map(|(.., sql)| &*sql.folder).collect::<BTreeSet<_>>();
-        let reading = stream::iter(folders).map(async |folder| (folder, read(&root.join(folder)).await.map(Arc::new).map_err(Arc::new)));
+        let wanted = users.iter().map(|(.., sql)| &*sql.folder).collect::<BTreeSet<_>>();
+        let reading = stream::iter(wanted).map(async |folder| (folder, read(&root.join(folder)).await.map(Arc::new).map_err(Arc::new)));
         let folders = reading.buffered(bound.get()).collect::<BTreeMap<_, _>>().await;
-        let (inputs, failed) = users.into_iter().partition_map(|(instance, owner, sql)| match &folders[&*sql.folder] {
+        let (inputs, failed) = users.into_iter().filter_map(|user| Some((folders.get(&*user.2.folder)?, user))).partition_map(|(read, (instance, owner, sql))| match read {
             Ok(files) => Either::Left(((instance.clone(), owner.clone()), SchemaInput::Captured(CapturedSchema { files: Arc::clone(files), source: sql.clone() }))),
             Err(error) => Either::Right((owner.clone(), Arc::clone(error).into())),
         });

@@ -18,11 +18,11 @@ const PROBES: u64 = 1;
 
 #[derive(Debug)]
 pub struct ConnectionLimits<'spec> {
-    pub pooled: BTreeMap<&'spec str, u64>,
-    pub unserved: BTreeMap<&'spec str, u64>,
     pub(crate) roles: BTreeMap<&'spec str, i32>,
     pub(crate) pooler: PoolerLimits,
     pub(crate) temp_files: BTreeMap<&'spec str, i32>,
+    pub pooled: BTreeMap<&'spec str, u64>,
+    pub unserved: BTreeMap<&'spec str, u64>,
     pub(crate) available: i32,
 }
 
