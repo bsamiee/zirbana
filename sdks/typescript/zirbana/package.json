@@ -17,7 +17,10 @@
     "directory": "sdks/typescript/zirbana"
   },
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./evaluation.ts",
+    "./launcher.ts"
+  ],
   "imports": {
     "#/*": "./*.ts",
     "#manifest": "./package.json"
