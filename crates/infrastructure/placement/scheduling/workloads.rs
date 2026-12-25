@@ -75,10 +75,10 @@ impl Workloads {
     }
 
     pub(super) fn yielding(mut self, evidence: &Evidence, standing: &BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>) -> Self {
-        let here = standing.iter().filter_map(|(workload, hosts)| Some((self.get(workload)?, hosts))).flat_map(|(demand, hosts)| {
-            let compute = evidence.compute.get(&demand.workload).copied().unwrap_or(demand.compute);
-            hosts.iter().map(move |(machine, &copies)| (machine, [(demand, u128::from(compute.amount(Resource::Memory)) * copies as u128)]))
-        });
+        let here = standing
+            .iter()
+            .filter_map(|(workload, hosts)| Some((self.get(workload)?, hosts)))
+            .flat_map(|(demand, hosts)| hosts.iter().map(move |(machine, &copies)| (machine, [(demand, u128::from(demand.compute.amount(Resource::Memory)) * copies as u128)])));
         let yielded = grouped::<_, _, Vec<_>>(here).into_iter().filter_map(|(machine, held)| {
             let capacity = evidence.machines.get(machine.name())?.memory_bytes?;
             let (elastic, fixed): (Vec<_>, Vec<_>) = held.into_iter().partition(|(demand, _)| demand.elastic);
