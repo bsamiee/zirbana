@@ -62,6 +62,8 @@ impl<H: Host> Proxy<H> {
 
     pub async fn loaded(&self) -> Result<LoadedConfiguration, H::Error> { self.query(&self.administration.configuration_url()).await }
 
+    pub async fn answering(&self, within: Duration) -> Result<Option<LoadedConfiguration>, H::Error> { self.until(within, async || Ok(self.loaded().await.ok())).await }
+
     pub async fn installed(&self, file: &str) -> Result<Option<Routes>, H::Error> {
         let held = self.host.read(&self.path(file)).await?;
         Ok(held.map(|held| Routes::read(&held)).transpose()?)
@@ -104,6 +106,13 @@ impl<H: Host> Proxy<H> {
     pub async fn drain(&self, change: &Switch, within: Duration) -> Result<Drain, H::Error> {
         let disconnected = self.until(within, async || Ok(change.retired.is_disjoint(&self.host.peers().await?).then_some(()))).await?;
         Ok(disconnected.map_or(Drain::Deadline, |()| Drain::Disconnected))
+    }
+
+    pub async fn hand_over(&self, change: &Switch, routes: &Routes, loads_within: Duration, drains_within: Duration) -> Result<Drain, (H::Error, Option<H::Error>)> {
+        if let Err(failure) = self.switch(change, routes, loads_within).await {
+            return Err((failure, self.restore(change, routes, loads_within).await.err()));
+        }
+        Ok(self.drain(change, drains_within).await.unwrap_or(Drain::Deadline))
     }
 
     fn path(&self, file: &str) -> String { format!("{}/{file}.toml", self.directory) }

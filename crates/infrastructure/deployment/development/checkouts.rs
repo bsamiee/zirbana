@@ -80,10 +80,10 @@ impl Checkout {
 pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = host.lock(project).await?;
     let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
-    if claim.state().contents.checkout.is_none() {
+    if claim.state().checkout.is_none() {
         let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
         let registering = claim.update(|state| {
-            state.contents.checkout = Some(checkout);
+            state.checkout = Some(checkout);
             Ok::<_, DeploymentError>(())
         });
         registering.await?;
@@ -96,9 +96,7 @@ pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), Deplo
     released(claim, Ok(())).await
 }
 
-pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> {
-    Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.contents.checkout)
-}
+pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> { Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.checkout) }
 
 async fn is_abandoned(folder: &Path, backend: &str) -> Result<bool, DeploymentError> {
     let listed = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;

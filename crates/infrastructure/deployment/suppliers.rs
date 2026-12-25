@@ -20,8 +20,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::record::Deployed;
-use crate::state::Claim;
+use crate::state::{Claim, Snapshot};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
@@ -95,7 +94,7 @@ impl Suppliers<'_> {
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, self.project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), (step, state), within(address))).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), step, state, within(address))).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);
@@ -123,11 +122,10 @@ impl Suppliers<'_> {
             .update(|state| {
                 state.records.retain(|held, _| held == address || !address.contains(held));
                 match address.segments() {
-                    [Segment::Machine(machine)] => drop(state.contents.hosts.remove(machine)),
+                    [Segment::Machine(machine)] => drop(state.hosts.remove(machine)),
                     [Segment::Instance(_), Segment::Runtime] => {
-                        let Deployed { volumes, record, .. } = &mut state.contents;
-                        let removed = record.instances.keys().filter(|name| !volumes.contains_key(*name) && address.parent() == Some(record.address(name))).cloned().collect::<Vec<_>>();
-                        removed.iter().for_each(|name| drop(record.instances.remove(name)));
+                        let Snapshot { volumes, services, .. } = state;
+                        services.instances.retain(|name, held| volumes.contains_key(name) || address.parent() != Some(held.address(name)));
                     }
                     _ => (),
                 }

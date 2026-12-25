@@ -118,7 +118,7 @@ impl<'run> Starting<'run> {
     }
 
     pub(super) fn ended(self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Session {
-        let (session, record) = (self.session.into_inner(), self.claim.state().contents.record.clone());
+        let (session, record) = (self.session.into_inner(), self.claim.state().services.clone());
         let is_running = |name: &Name| completed.contains_key(&record.address(name).child(Segment::Runtime));
         let ports = record.instances.iter().filter(|(name, _)| is_running(name)).map(|(name, held)| (name.clone(), held.ports.clone())).collect();
         let released = completed.keys().filter_map(|address| ProcessReference::try_from(address).ok()).filter_map(|reference| {
@@ -156,7 +156,7 @@ impl<'run> Starting<'run> {
         guest::converge(document, host, needs, *bound).await?;
         let reached = if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? };
         let Some((docker, daemon)) = reached else { return Ok(()) };
-        let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().contents.checkout.clone());
+        let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().checkout.clone());
         let rebound = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
         if *lifetime != Lifetime::Kept {
             #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
@@ -169,7 +169,7 @@ impl<'run> Starting<'run> {
         }
         let binding = rebound.map(|next| {
             self.claim.update(|state| {
-                state.contents.checkout = Some(next);
+                state.checkout = Some(next);
                 Ok::<_, DeploymentError>(())
             })
         });
@@ -199,11 +199,11 @@ impl<'run> Starting<'run> {
             };
             let state = self.claim.state();
             let disposable = self.environment.disposable(observed, &state);
-            let (record, replaced, operations) = self.environment.operations(&services, docker, daemon, disposable, state.contents.record.clone(), taken).await?;
+            let (record, replaced, operations) = self.environment.operations(&services, docker, daemon, disposable, state.services.clone(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = self.claim.update(|next| {
-                next.contents.record.instances.extend(drawn);
+                next.services.instances.extend(drawn);
                 Ok::<_, DeploymentError>(())
             });
             drawing.await?;
@@ -226,7 +226,7 @@ impl<'run> Starting<'run> {
 
     async fn relay(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let mut relay = routes(&resources.instances, &document.backend)?;
         relay.retain((&self.engine()?.docker, project), &record, *bound).await?;
         let started = relay.start(&record).await?;
@@ -261,7 +261,7 @@ impl<'run> Starting<'run> {
     fn configured(&self, app: &App) -> Result<(&Runnable, Configuration), DeploymentError> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let image = self.app(app.id.name())?.1.get().ok_or_else(|| missing(&app.id))?;
-        Ok((image, configuration::local((document, &self.project), app, &resources.instances, &self.claim.state().contents.record)?))
+        Ok((image, configuration::local((document, &self.project), app, &resources.instances, &self.claim.state().services)?))
     }
 
     fn desired(&self) -> BTreeSet<String> {
@@ -278,7 +278,7 @@ impl<'run> Starting<'run> {
     }
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, app: &App, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
-        let record = self.claim.state().contents.record.clone();
+        let record = self.claim.state().services.clone();
         let device = process.gpus.map(gpu_request);
         let task = Task { host: self.host()?, app, name, process, machine: None, device, instances: &self.environment.resources.instances, record: &record };
         Box::pin(task.run(self.identity(app, process), async { self.configured(app) }, step)).await
@@ -298,7 +298,7 @@ impl<'run> Starting<'run> {
 
     async fn share(&self, instance: &Name, share: &Share) -> Result<Value, DeploymentError> {
         let state = self.claim.state();
-        let stored = state.contents.record.stored(instance)?.instance;
+        let stored = state.services.stored(instance)?.instance;
         let database = match share.kind {
             ShareKind::Database { .. } => Some(database_identity(&self.engine()?.docker, &self.environment.project, instance, share.object()).await?),
             _ => None,

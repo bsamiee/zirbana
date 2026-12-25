@@ -204,4 +204,6 @@ pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     }
 }
 
-pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.release_after(result, DeploymentError::cleanup).await }
+pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    DeploymentError::cleaned(result, claim.release().await.map_err(DeploymentError::from))
+}

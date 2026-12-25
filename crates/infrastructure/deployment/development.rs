@@ -208,14 +208,7 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>) -> Result<Session, DeploymentError> {
         let starting = Starting::new(self, claim).await?;
-        let interrupted = async {
-            tokio::select! {
-                biased;
-                lost = starting.lost() => lost,
-                cancel = run.interrupted() => run.ended(cancel),
-            }
-        };
-        let (execution, ended) = execute((graph, BTreeMap::new()), self.bound, claim, interrupted, async |step| Box::pin(starting.perform(step)).await).await;
+        let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, starting.lost(), async |step| Box::pin(starting.perform(step)).await).await;
         Ok(starting.ended(execution, ended))
     }
 
