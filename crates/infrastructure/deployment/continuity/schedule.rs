@@ -21,7 +21,7 @@ use zirbana_placement::services::Instance;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::{Backups, Coverage, Database, Failure, capture, repository, saved};
 use crate::DeploymentError;
@@ -85,7 +85,7 @@ pub(crate) fn service(backend: &Name, named: &Environment, instances: &[Instance
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: Duty::command(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(schedule.every.into())),
+            schedule: Some(Schedule { timing: Timing::Interval(schedule.every.0), within: schedule.limit().into() }),
             stop: Stop { signal: None, within: Duration::from_secs(90) },
             ..
         })
@@ -111,9 +111,9 @@ async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Opti
     Ok(manager(machine.clone(), home).reconcile(&name(project), wanted.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
-pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
+pub(crate) async fn run(run: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
-    let (run, id, project) = (&lifetime.within(Some(schedule.every)), Uuid::now_v7(), &project(&backend, &environment));
+    let (id, project) = (Uuid::now_v7(), &project(&backend, &environment));
     let connecting = async || {
         let docker = Host::socket(SYSTEM_SOCKET.as_ref()).answer().await?;
         let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
