@@ -25,7 +25,7 @@ use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
-use crate::placement::{Candidates, Placement, target};
+use crate::placement::{Candidates, Intent, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
@@ -55,7 +55,7 @@ pub struct Allocation<'placement> {
 
 #[derive(Debug)]
 pub struct Schedule {
-    candidates: Placement<Candidates, Candidates>,
+    candidates: Intent,
     gateway: Option<Demand>,
     settings: BTreeMap<String, Setting>,
     within: Subject,
@@ -132,6 +132,7 @@ impl Schedule {
     fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
         let (selection, present) = (candidates.dependencies.select(change, evidence)?, candidates.dependencies.present(evidence));
+        let brings = |address: &Address| !change.removed && selection.role(address) == Some(Role::Included);
         let kept = |address: &Address| match selection.role(address) {
             Some(Role::Included) => !change.removed,
             Some(Role::Required) => true,
@@ -148,16 +149,14 @@ impl Schedule {
         let demands = candidates.demands().map(|demand| (demand.workload.clone(), demand));
         let (covered, mut others): (BTreeMap<_, _>, BTreeMap<_, _>) = demands.partition(|(workload, _)| selection.role(workload) == Some(Role::Included));
         let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
-        let standing = evidence.hosts().into_iter().chain(gateway.clone().map(|gateway| (gateway.workload.clone(), gateway.hosts().map(|(machine, copies)| (machine.clone(), copies)).collect())));
-        let standing = standing.collect::<BTreeMap<_, _>>();
-        let neighbors = evidence.hosts().into_iter().filter(|(workload, _)| !covered.contains_key(workload));
-        let held = neighbors.map(|(workload, hosts)| {
-            let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. }).observed(evidence);
-            (workload, Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts))
+        let running = evidence.hosts();
+        let held = running.iter().filter(|(workload, _)| !covered.contains_key(*workload)).map(|(workload, hosts)| {
+            let demand = others.remove(workload).unwrap_or_else(|| Demand { workload: workload.clone(), .. }).observed(evidence);
+            (workload.clone(), Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts.clone()))
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(&present, kept) }.yielding(evidence, &standing), instances))
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept, brings) }.yielding(evidence, &running), instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
@@ -185,8 +184,7 @@ impl Schedule {
         let (solved, termination) = self.model(&candidates).solve(search, options)?;
         let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|address| solved.machine(address))).collect_vec();
         let storing = instances.iter().filter(|instance| is_proxied(instance)).filter_map(|instance| instance.placed.machine()).collect::<BTreeSet<_>>();
-        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None }));
-        let proxies = proxies.collect::<Result<Vec<_>, _>>().map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
+        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None })).collect_vec();
         instances.extend(proxies);
         none(collisions(&instances, &self.within)).map_err(PlanError::Refused)?;
         Ok(Assignment { change, candidates, solved, instances, termination })
@@ -210,7 +208,7 @@ impl Schedule {
             Some(Run { on: NEBTreeMap::try_from_map(on)?, ..run.clone() })
         });
         let processes = processes.collect();
-        let routes = self.candidates.routes.iter().filter(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some())).cloned().collect();
+        let routes = self.candidates.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(|workload| workloads.get(workload).is_some())).cloned().collect();
 
         let mut dependencies = self.candidates.dependencies.clone();
         let fronted = instances.iter().filter(|instance| is_proxied(instance)).cartesian_product(&proxies).filter(|(instance, (_, on))| instance.placed.machine() == Some(*on));
@@ -229,7 +227,7 @@ impl Schedule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Placement<Candidates, Candidates> {
+impl Intent {
     #[must_use]
     pub fn schedule(&self, document: &Document, environment: &Environment, change: Change, evidence: Evidence) -> Schedule {
         let mut candidates = self.clone();

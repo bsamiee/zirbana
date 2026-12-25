@@ -9,14 +9,18 @@ use crate::reference::Address;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{found}` is not {expected}")]
+#[error("{} is not {expected}", found.as_ref().map_or_else(|| "the value".to_owned(), |text| format!("`{text}`")))]
 pub struct InvalidValue {
     pub expected: Cow<'static, str>,
-    pub found: String,
+    pub found: Option<String>,
 }
 
 impl InvalidValue {
-    pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self { Self { expected: expected.into(), found: found.into() } }
+    pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self {
+        Self { expected: expected.into(), found: Some(found.into()).filter(|text| !text.contains(['@', '"'])) }
+    }
+
+    pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
@@ -49,7 +53,7 @@ impl Site {
     #[must_use]
     pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
-    pub(crate) fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
+    pub fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
     where Rows: IntoIterator<IntoIter: Clone> {
         let at = self.key(list);
         rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
@@ -139,11 +143,14 @@ where
     })
 }
 
-pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> {
+pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> { contested(claims, |key, _| reason(key)) }
+
+fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
     let refused = sites.into_iter().filter_map(|(key, mut related)| {
         let at = related.pop()?;
-        (!related.is_empty()).then(|| Refusal { related: related.into(), ..at.refuse(reason(&key)) })
+        let reason = reason(&key, related.first()?);
+        Some(Refusal { related: related.into(), ..at.refuse(reason) })
     });
     refused.collect()
 }
@@ -151,5 +158,5 @@ pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: imp
 pub(crate) fn led(lead: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{lead}{value}"))) }
 
 pub(crate) fn listed<K: Ord + fmt::Display>(list: &Site, keys: impl IntoIterator<Item = K>) -> Vec<Refusal> {
-    repeated(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key| format!("`{key}` is stated more than once"))
+    contested(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key, first| format!("`{key}` is in this list already, at {}", first.field))
 }

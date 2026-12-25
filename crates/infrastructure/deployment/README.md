@@ -106,7 +106,7 @@ On Linux, a local operation installs Docker if there is none and adds the user t
 Plans hold one [graph](../provisioning/README.md) with a change for each address. A change starts as soon as those it needs are done, so machines, databases and apps proceed side by side. If one fails, only what needs it is withheld. `Plan::changes` prints the order of a real plan.
 
 - Each change has a time limit of its own, counted from its start. When it is over, the change fails, and the next run continues it
-- Builds and tasks have no limit
+- Builds have no limit, and tasks only the `timeout` they state
 - `timeout` and `Run::within` limit the whole run
 - `Run::with_parallel` limits the changes at work on `machine:` addresses, for each machine. Apps, databases and orders at a supplier are not counted
 - On this computer, daemons do not wait for services, and there are no routes

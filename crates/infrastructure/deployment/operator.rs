@@ -4,7 +4,7 @@ use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
 use zirbana::errors::Refusal;
 use zirbana::literal;
-use zirbana::machine::Machine;
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -101,7 +101,7 @@ impl<'project> Operator<'project> {
 
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-        machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
+        (machine.reach() != Reach::Priced).ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
         self.open(machine, state.into()).await
     }
 

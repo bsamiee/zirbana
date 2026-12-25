@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
@@ -53,7 +52,7 @@ impl fmt::Display for InternetAccess {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn operators(environment: &Environment, network: &Vpc) -> BTreeSet<IngressRule> {
-    let ports = environment.public_ssh_ports(network).map(NonZero::get).collect::<BTreeSet<_>>();
+    let ports = environment.public_ssh(network).map(|(_, port)| port.get()).collect::<BTreeSet<_>>();
     ports.into_iter().cartesian_product(network.operators.iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source }).collect()
 }
 

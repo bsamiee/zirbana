@@ -54,7 +54,7 @@ zirbana daemon restart daemon:outbox-relay production
 ### [02.1]-[MESSAGES_SET_ASIDE]
 
 Relays set a message aside when the receiving database can never store it, and deliver those behind it. It stays in the outbox until you resolve it, and until then its queue cannot [change its database](#08-retention_and_removal). These are the causes:
-- Receiving database refuses a value that the outbox took, such as a `key` too long for its index. No job was stored, and `refusal` holds the reason
+- Database of the queue refuses a value that the outbox took, such as a `key` too long for its index. No job was stored, and `refusal` holds the reason
 - Restored sending database ran a job again, and its handler built other content under the same ID, such as a new timestamp. `refusal` is empty
 
 The second one concerns Rust handlers that send in `complete_in_transaction` or `step_in_transaction` alone. The receiver keeps the first version.
