@@ -96,6 +96,18 @@ fn a_batch_reads_what_was_there_and_is_placed_whole_or_not_at_all(#[strategy = v
 }
 
 #[test]
+fn a_batch_reaches_nothing_through_a_link_it_places() -> io::Result<()> {
+    let root = TempDir::new()?;
+    let at = |path: &str| root.path().join(path);
+    replace(&at("kept/one"), 0o600, b"kept".as_slice())?;
+    let through = |content| place([Placement { path: at("way"), content: Content::Link("kept".into()) }, Placement { path: at("way/one"), content }]);
+    assert_matches!(through(Content::File { bytes: b"leak".to_vec(), mode: 0o600 }), Err(refused) if refused.kind() == ErrorKind::NotADirectory);
+    through(Content::Copy(at("absent")))?;
+    assert_eq!((opened(&at("kept/one"))?.1.as_str(), fs_err::read_link(at("way"))?), ("kept", "kept".into()));
+    Ok(())
+}
+
+#[test]
 fn a_reader_finds_each_version_whole_with_its_mode_and_a_cut_one_never() -> io::Result<()> {
     let folder = TempDir::new()?;
     let path = folder.path().join("state");
