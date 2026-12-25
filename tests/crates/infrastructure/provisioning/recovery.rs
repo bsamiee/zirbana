@@ -12,7 +12,7 @@ use serde::Serialize;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{Recorded, Replay};
-use zirbana_faults::{Broken, Fault, interleaved, sweep};
+use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
 use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault as Refused, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
 use zirbana_provisioning::record::Record;
@@ -176,7 +176,7 @@ async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answe
 
 #[property_test]
 fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = vec(any::<Index>(), 0..400)] order: Vec<Index>, is_repeatable: bool) {
-    let cloud = drawn(async {
+    let cloud = paused(async {
         let (memory, cloud) = reached(Stage::Create, if is_repeatable { Replay::Name } else { Replay::Mark }).await?;
         let (environment, running) = (over(memory), CancellationToken::new());
         let graph = planned(&environment, Stage::Create).await?;

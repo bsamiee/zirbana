@@ -47,7 +47,7 @@ async fn readers_hold_their_own_keys_and_can_change() -> Result<(), StateFailure
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_share_cut_at_any_effect_ends_when_the_reader_who_stays_repeats_it(
-    #[values(Fault::Unsent, Fault::Unanswered, Fault::DroppedBefore, Fault::DroppedAfter, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Result<(), Box<dyn Error>> {
     let (ann, bob) = (key()?, key()?);
     sweep(fault, 1, async |line| {

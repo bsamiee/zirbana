@@ -6,14 +6,12 @@ mod orders;
 mod recovery;
 
 use std::collections::BTreeSet;
-use std::io;
 
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
 use serde::Serialize;
-use tokio::runtime::Builder;
 use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing};
 use zirbana_provisioning::execution::{ChangeError, Failure};
 use zirbana_provisioning::graph::{Action, Change, Invalid, Reason};
@@ -116,5 +114,3 @@ fn changes(nodes: &[Node]) -> Vec<Change<usize, Work>> {
 }
 
 fn change<Address, Work>(address: Address, action: Action, work: Work) -> Change<Address, Work> { Change { address, action, reason: Reason::Requested, work, .. } }
-
-fn drawn<T>(work: impl Future<Output = T>) -> io::Result<T> { Ok(Builder::new_current_thread().enable_time().start_paused(true).build()?.block_on(work)) }

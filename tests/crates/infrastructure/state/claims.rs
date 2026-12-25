@@ -15,7 +15,7 @@ use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_faults::{Line, interleaved};
+use zirbana_faults::{Line, interleaved, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
@@ -65,13 +65,13 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 
 #[property_test]
 fn an_environment_answers_every_sequence_as_a_map_with_one_writer_per_address(#[strategy = steps()] steps: Vec<Step>) {
-    drawn(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
+    paused(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
 }
 
 #[property_test(config = ProptestConfig::with_cases(32))]
 fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps()] steps: Vec<Step>) {
     let folder = TempDir::new()?;
-    drawn(follows(&over(Files::new(folder.path().to_owned())), steps))??;
+    paused(follows(&over(Files::new(folder.path().to_owned())), steps))??;
 }
 
 #[property_test]
@@ -89,7 +89,7 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<
         claim.release().await?;
         Ok::<_, StateFailure>(Some((address, beside)))
     };
-    let ended = drawn(interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())))?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let ended = paused(interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())))?.into_iter().collect::<Result<Vec<_>, _>>()?;
     prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
     let met = |(address, beside): &(&str, Vec<&str>)| beside.iter().any(|held| held.starts_with(address) || address.starts_with(held));
     prop_assert!(!ended.iter().flatten().any(met), "{:?}", ended);
@@ -97,7 +97,7 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<
 
 #[property_test]
 fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
-    let (told, found, kept) = drawn(async {
+    let (told, found, kept) = paused(async {
         let (environment, told) = (over(Memory::default()), Cell::new(0));
         let lost = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
         let writing = async {
@@ -129,7 +129,7 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
     #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), 0_u8..3, 0..4)] now: BTreeMap<&'static str, u8>,
 ) {
     let within = |state: &BTreeMap<&'static str, u8>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
-    let answer = drawn(async {
+    let answer = paused(async {
         let environment = over(Memory::default());
         let setup = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
         for (address, value) in &planned {
@@ -175,9 +175,9 @@ async fn a_change_costs_its_own_size_and_one_read_whatever_stands() -> Result<()
     let claim: Claim = over(memory.behind(&line)).claim(Scope::everything(), &holder("ann")).await?;
     let mut calls = Vec::new();
     for address in (0..64).chain([0]) {
-        let before = line.calls();
+        let before = line.met();
         claim.set(address.to_string(), Some("x".repeat(256))).await?;
-        calls.push(line.calls() - before);
+        calls.push(line.met() - before);
     }
     assert_eq!(calls, [[2; 64].as_slice(), &[1]].concat(), "one write and one read each, and an equal value writes nothing");
     let mut largest = 0;

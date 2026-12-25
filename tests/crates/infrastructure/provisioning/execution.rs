@@ -12,10 +12,11 @@ use proptest::sample::select;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
+use zirbana_faults::paused;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
 
-use crate::{Failed, Node, Work, change, changes, drawn, earlier, nodes, scope};
+use crate::{Failed, Node, Work, change, changes, earlier, nodes, scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +37,7 @@ fn a_graph_runs_as_reviewed_within_its_limits_and_starts_nothing_once_stopped(
     #[strategy = weighted(0.3, 0_u64..8)] stopped: Option<u64>,
 ) {
     let (graph, ran) = (Graph::new(changes(&nodes), [])?, RefCell::new(BTreeMap::<usize, Ran>::new()));
-    let Execution { completed, failed, withheld } = drawn(async {
+    let Execution { completed, failed, withheld } = paused(async {
         let (began, stop) = (Instant::now(), CancellationToken::new());
         let run = Run { limit: NonZero::new(limit).unwrap_or(NonZero::<usize>::MIN), stop: stop.clone(), .. };
         let running = graph.execute(&run, async |step, work| {

@@ -10,11 +10,11 @@ use rstest::rstest;
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana_faults::{Broken, Fault, interleaved, sweep};
+use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
 use zirbana_state::{Environment, Files, Scope, StateFailure, StateKey};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Claim, LEASE, drawn, held, objects};
+use crate::{Claim, LEASE, held, objects};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,7 +103,7 @@ async fn follows(steps: Vec<Step>) -> Result<(), StateFailure> {
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_move_cut_at_any_effect_leaves_one_writer_and_ends_when_repeated(
-    #[values(Fault::Unsent, Fault::Unanswered, Fault::DroppedBefore, Fault::DroppedAfter, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
         let [from, to] = [Memory::default(), Memory::default()];
@@ -174,11 +174,11 @@ async fn two_computers_that_move_to_one_store_never_lose_a_state(#[values(Fault:
 }
 
 #[property_test]
-fn a_state_lives_in_one_store_whatever_moves_and_a_store_it_left_takes_nothing_older(#[strategy = steps()] steps: Vec<Step>) { drawn(follows(steps))??; }
+fn a_state_lives_in_one_store_whatever_moves_and_a_store_it_left_takes_nothing_older(#[strategy = steps()] steps: Vec<Step>) { paused(follows(steps))??; }
 
 #[property_test]
 fn a_move_taken_over_at_any_moment_neither_loses_nor_reopens_the_state(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
-    let [stands, left] = drawn(async {
+    let [stands, left] = paused(async {
         let [from, to] = [Memory::default(), Memory::default()].map(over);
         written(&from, "w1").await?;
         let taking = async {

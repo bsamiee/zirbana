@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
 use tokio::net::TcpStream;
 use tokio::time;
-use zirbana::machine::Docker;
+use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::{configuration, connect, provision};
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};

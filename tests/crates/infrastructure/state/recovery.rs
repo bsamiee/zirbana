@@ -32,7 +32,7 @@ async fn recorded(environment: &Environment) -> Result<BTreeSet<u32>, StateFailu
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_fault_at_any_effect_of_a_change_is_made_good_by_the_next_call(
-    #[values(Fault::Unsent, Fault::Unanswered, Fault::DroppedBefore, Fault::DroppedAfter)] fault: Fault,
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped)] fault: Fault,
 ) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
         let memory = Memory::default();
@@ -46,7 +46,7 @@ async fn a_fault_at_any_effect_of_a_change_is_made_good_by_the_next_call(
             drop(line.once(record(&claim, step)).await);
         }
         match line.repeated(async || claim.release().await).await {
-            Err(StateFailure::Ended { .. }) if matches!(fault, Fault::DroppedBefore | Fault::DroppedAfter) => Ok(()),
+            Err(StateFailure::Ended { .. }) if fault == Fault::Dropped => Ok(()),
             released => released,
         }?;
         drop(claim);
