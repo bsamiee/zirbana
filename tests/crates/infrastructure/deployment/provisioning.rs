@@ -31,7 +31,7 @@ use zirbana_deployment::inspection::{Decision, decide, repair};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::execution::{ChangeError, Fault, Outputs};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::Files;
@@ -287,15 +287,16 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
 #[tokio::test]
 async fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_declaration() -> Result<(), Box<dyn Error>> {
     let mut studio = Studio::new()?;
+    let sized = |held: &Studio, size: &str| Studio::declaring(&held.host.home, Some(&json!({ "size": size })));
     let (_, disk) = studio.lost_reply().await?;
     studio.peer().volume = disk.visible(CREATED);
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
-    studio.project = Studio::project(&studio.host.home, "37GiB")?;
+    studio.project = sized(&studio, "37GiB")?;
     unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
     let resize = studio.recorded().await?;
 
-    studio.project = Studio::project(&studio.host.home, "53GiB")?;
-    assert_matches!(failure(studio.apply(&studio.project).await, &studio.disk)?, ChangeError { fault: Fault::Open, .. });
+    studio.project = sized(&studio, "53GiB")?;
+    assert_matches!(refusal(studio.apply(&studio.project).await, &studio.disk)?, DeploymentError::Change(ChangeError { fault: Fault::Open, .. }));
     studio.peer().volume = Volume { config: Config { size: "37GiB".to_owned(), ..disk.config }, ..disk }.visible(CREATED);
     let (repaired, settled) = (studio.repair().await?, studio.recorded().await?);
     assert_eq!((repaired, settled.id, matches!(settled.outcome, Some(Ok(_)))), (vec![(studio.disk.clone(), Ok(()))], resize.id, true), "the disk holds the 37 GiB it was sent");
