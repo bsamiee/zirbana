@@ -1,16 +1,21 @@
+use core::fmt;
 use core::future::poll_fn;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, ready};
+use core::time::Duration;
+use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use rustix::process::setsid;
+use shlex::bytes::Quoter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::signal::unix::{self, SignalKind};
-use tokio_util::sync::ReusableBoxFuture;
+use tokio::time::sleep;
+use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
 
 use crate::capture::Capture;
 use crate::errors::{Operation, TerminalError};
@@ -57,7 +62,7 @@ impl CommandOutput {
     pub fn success(self, command: impl FnOnce() -> String) -> Result<Vec<u8>, CommandError> {
         match self.status {
             ExitStatus::Exited(0) => Ok(self.stdout),
-            status => Err(CommandError { command: command(), status, stderr: String::from_utf8_lossy_owned(self.stderr) }),
+            status => Err(CommandError { command: command(), status, stderr: String::from_utf8_lossy(self.stderr.trim_ascii_end()).into_owned() }),
         }
     }
 }
@@ -87,6 +92,16 @@ pub struct Process<Error> {
 
 impl<Error> Unpin for Process<Error> {}
 
+impl<Error> Process<Error> {
+    fn poll_ending(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(ending) = &mut self.ending {
+            self.ended = Some(ready!(ending.poll(cx)));
+            self.ending = None;
+        }
+        Poll::Ready(())
+    }
+}
+
 impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
     pub fn spawn(
         command: &mut Command,
@@ -97,10 +112,22 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         let mut group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(&failed)?;
         let closed = || failed(ErrorKind::BrokenPipe.into());
         let (input, output, mut errors) = (group.child.stdin.take().ok_or_else(closed)?, group.child.stdout.take().ok_or_else(closed)?, group.child.stderr.take().ok_or_else(closed)?);
+        let exited = CancellationToken::new();
+        let output = Lingering { reader: output, leaving: Box::pin(lingered(exited.clone())) };
         let ending = async move {
             let mut stderr = Capture::default();
-            copy(&mut errors, &mut stderr).await.map_err(&failed)?;
-            Ok((group.wait().await.map_err(&failed)?.into(), stderr))
+            let waiting = async {
+                let _exited = exited.drop_guard_ref();
+                group.wait().await
+            };
+            let reading = async {
+                tokio::select! {
+                    read = copy(&mut errors, &mut stderr) => read.map(drop),
+                    () = lingered(exited.clone()) => Ok(()),
+                }
+            };
+            let (status, read) = tokio::join!(waiting, reading);
+            read.and(status).map(|status| (status.into(), stderr)).map_err(failed)
         };
         Ok(Self::new(name, input, output, ending, refused))
     }
@@ -157,18 +184,10 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
             biased;
             ended = &mut receiving => ended,
             sent = sending => match sent {
-                Err(source) if !matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted) => Err(source.into()),
+                Err(source) if !is_closed(&source) => Err(source.into()),
                 Ok(()) | Err(_) => receiving.await,
             },
         }
-    }
-
-    fn poll_ending(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if let Some(ending) = &mut self.ending {
-            self.ended = Some(ready!(ending.poll(cx)));
-            self.ending = None;
-        }
-        Poll::Ready(())
     }
 }
 
@@ -196,23 +215,67 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Er
 
 impl<Error> AsyncWrite for Process<Error> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let ending = self.poll_ending(cx);
         match &mut self.input {
             _ if bytes.is_empty() => Poll::Ready(Ok(0)),
-            Some(input) => input.as_mut().poll_write(cx, bytes),
-            None => Poll::Ready(Err(ErrorKind::BrokenPipe.into())),
+            Some(input) if ending.is_pending() => input.as_mut().poll_write(cx, bytes),
+            Some(_) | None => Poll::Ready(Err(ErrorKind::BrokenPipe.into())),
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.input.as_mut().map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx)) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let ending = self.poll_ending(cx);
+        self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx))
+    }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let closed = ready!(self.input.as_mut().map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_shutdown(cx)));
+        let ending = self.poll_ending(cx);
+        let closed = ready!(self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_shutdown(cx)));
         self.input = None;
         Poll::Ready(closed)
     }
 }
 
+struct Lingering<Reader> {
+    reader: Reader,
+    leaving: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+}
+
+impl<Reader: AsyncRead + Unpin> AsyncRead for Lingering<Reader> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.reader).poll_read(cx, target) {
+            Poll::Pending => self.leaving.as_mut().poll(cx).map(Ok),
+            read @ Poll::Ready(_) => read,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [COMMANDS]
+
+#[must_use]
+pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
+    let words = words.into_iter().collect::<Vec<_>>();
+    let quoted = Quoter::new().allow_nul(true).join(words.iter().map(|word| word.as_ref().as_encoded_bytes()));
+    String::from_utf8_lossy_owned(quoted.unwrap_or_default())
+}
+
+pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
+    command.kill_on_drop(true).spawn().map_err(|source| {
+        let (program, folder) = (command.as_std().get_program().display(), command.as_std().get_current_dir());
+        let within = fmt::from_fn(|out| folder.map_or(Ok(()), |folder| write!(out, " in `{}`", folder.display())));
+        io::Error::new(source.kind(), format!("could not start `{program}`{within}: {source}"))
+    })
+}
+
+#[must_use]
+pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
+
+async fn lingered(exited: CancellationToken) {
+    exited.cancelled().await;
+    sleep(Duration::from_secs(1)).await;
+}
 
 // --- [SIGNALS]
 

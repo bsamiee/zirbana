@@ -49,6 +49,7 @@ rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "system", "termios"] }
+rust_decimal.workspace = true
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
