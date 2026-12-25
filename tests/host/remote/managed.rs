@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::nonpoison::Mutex;
-use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -12,6 +11,7 @@ use http::StatusCode;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
+use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_docker_tests::docker as native;
@@ -30,11 +30,10 @@ const PASSWORD: &str = "managed-trial";
 
 const SIZE: &str = "db-s-1vcpu-1gb";
 
-const PROVIDER: [&str; 2] = ["HTTPS_PROXY", "SSL_CERT_FILE"];
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Digitalocean {
-    reached: Arc<OnceLock<(Value, String)>>,
+    endpoint: Value,
+    authority: String,
     cluster: Mutex<Option<Value>>,
     pools: Mutex<BTreeMap<String, Value>>,
 }
@@ -44,7 +43,7 @@ impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let stated = zirbana::decoding::read::<Value>(request.body()).unwrap_or_default();
         let field = |name: &str| stated.get(name).cloned().unwrap_or_default();
-        let (Some((endpoint, authority)), mut pools, mut held) = (self.reached.get(), self.pools.lock(), self.cluster.lock()) else { return reply(StatusCode::SERVICE_UNAVAILABLE, "{}") };
+        let (Self { endpoint, authority, .. }, mut held, mut pools) = (self, self.cluster.lock(), self.pools.lock());
         let connection = |database: &Value| with(endpoint.clone(), &json!({ "user": "doadmin", "password": PASSWORD, "database": database, "ssl": true }));
         let pooled = |name: &str| json!({ "name": name, "mode": "transaction", "db": field("db"), "user": field("user"), "size": field("size"), "connection": connection(&field("db")) });
         let cluster = |ordered: &Value| with(json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "rules": [], "connection": connection(&json!("defaultdb")) }), ordered);
@@ -80,7 +79,7 @@ impl Cloud for Digitalocean {
     fn is_near(&self) -> bool { false }
 }
 
-async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>)) -> Result<(Value, String), Box<dyn Error>> {
+async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>), cluster: Option<Value>) -> Result<Digitalocean, Box<dyn Error>> {
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed([host.to_owned()])?;
     let [port, _] = own.ports;
     let mut administrator = own.login(port, "postgres").await?;
@@ -98,12 +97,12 @@ async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>)) -> Re
     ] {
         sqlx::raw_sql(statement).execute(&mut administrator).await?;
     }
-    Ok((json!({ "host": host, "port": reached }), cert.pem()))
+    Ok(Digitalocean { endpoint: json!({ "host": host, "port": reached }), authority: cert.pem(), cluster: Mutex::new(cluster), pools: Mutex::default() })
 }
 
-async fn applied(machine: &Machine, inherited: &[&str]) -> Outcome {
+async fn applied(machine: &Machine) -> Outcome {
     let mut command = machine.engine(&["apply", "--json", "production"]);
-    command.envs(inherited.iter().filter_map(|name| Some((name, env::var_os(name)?)))).env("DIGITALOCEAN_TOKEN", "token");
+    command.envs(["HTTPS_PROXY", "SSL_CERT_FILE"].map(|name| (name, env::var_os(name).unwrap_or_default()))).env("DIGITALOCEAN_TOKEN", "token");
     Report::read(&timeout(WITHIN, command.output()).await??)?.whole()
 }
 
@@ -111,24 +110,26 @@ async fn applied(machine: &Machine, inherited: &[&str]) -> Outcome {
 
 #[test]
 fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_read() -> Outcome {
-    let cloud = Digitalocean { cluster: Mutex::new(Some(json!({ "name": "ledgers", "size": SIZE, "region": "nyc3" }))), ..Digitalocean::default() };
-    let reached = Arc::clone(&cloud.reached);
-    online(cloud, async move |_| {
+    let runtime = Runtime::new()?;
+    let (own, machine, cloud) = runtime.block_on(async {
         let own = Own::start("host-managed", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
         let [port, _] = own.ports;
-        reached.set(served_over_tls(&own, ("127.0.0.1", port)).await?).map_err(|_| "the cluster is stated twice")?;
+        let cloud = served_over_tls(&own, ("127.0.0.1", port), Some(json!({ "name": "ledgers", "size": SIZE, "region": "nyc3" }))).await?;
+        Ok::<_, Box<dyn Error>>((own, Machine::start("managed").await?, cloud))
+    })?;
+    online(cloud, async move |_| {
+        let [port, _] = own.ports;
         for statement in ["SET ROLE doadmin; CREATE ROLE ledger LOGIN", "CREATE DATABASE ledger", "REVOKE CONNECT ON DATABASE ledger FROM PUBLIC"] {
             sqlx::raw_sql(statement).execute(&mut own.login(port, "postgres").await?).await?;
         }
         sqlx::raw_sql("ALTER DATABASE ledger OWNER TO doadmin").execute(&mut own.login(port, "postgres").await?).await?;
 
-        let machine = Machine::start("managed").await?;
         let entering = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
             let apps = ["shop", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })));
             let overrides = readers.iter().map(|name| json!({ "app": format!("app:{name}"), "resources": { "db": { "existing": "ledger" } } })).collect::<Vec<_>>();
             let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": SIZE } } });
             machine.define(&json!(apps), &json!({ "instances": [cluster], "overrides": overrides }))?;
-            applied(&machine, &PROVIDER).await?;
+            applied(&machine).await?;
             let logins = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
             Ok(sqlx::query_scalar(logins).fetch_all(&mut own.login(port, "postgres").await?).await?)
         };
@@ -140,28 +141,27 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
 
 #[test]
 fn a_database_ordered_at_a_provider_is_filled_once_over_a_verified_connection() -> Outcome {
-    let cloud = Digitalocean::default();
-    let reached = Arc::clone(&cloud.reached);
-    online(cloud, async move |_| {
+    let image = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
+    let serve = json!({ "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } });
+    let runtime = Runtime::new()?;
+    let (own, machine, cloud) = runtime.block_on(async {
         let machine = Machine::start("ordered").await?;
-        let image = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
-        let serve = json!({ "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } });
-        let bare = with(app("web", &json!({}), &json!({ "serve": serve })), &image);
-        machine.define(&json!([bare]), &json!({}))?;
-        applied(&machine, &[]).await?;
-
+        machine.define(&json!([with(app("web", &json!({}), &json!({ "serve": serve })), &image)]), &json!({}))?;
+        machine.converge().await?;
         let own = Own::start("host-ordered", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
         let (network, server) = (machine.project.network().name, own.container());
         native(&["network", "connect", &network, &server], "")?;
         let address = native(&["inspect", &server, "--format", &format!("{{{{(index .NetworkSettings.Networks {network:?}).IPAddress}}}}")], "")?;
-        reached.set(served_over_tls(&own, (address.trim(), PORT)).await?).map_err(|_| "the cluster is stated twice")?;
-
+        let cloud = served_over_tls(&own, (address.trim(), PORT), None).await?;
+        Ok::<_, Box<dyn Error>>((own, machine, cloud))
+    })?;
+    online(cloud, async move |_| {
         let statement = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 --command='CREATE TABLE seeded AS SELECT 1 AS filled'"#;
         let processes = json!({ "serve": serve, "fill": { "entry": ["sh", "-c", statement], "run": { "seed": "db" } } });
         let web = with(app("web", &json!({ "db": { "postgres": {} } }), &processes), &image);
         machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE } }] }))?;
         for _ in 0..2 {
-            applied(&machine, &PROVIDER).await?;
+            applied(&machine).await?;
         }
         let [port, _] = own.ports;
         let rows = sqlx::query_scalar::<_, i32>("SELECT filled FROM seeded").fetch_all(&mut own.login(port, "web_db").await?).await?;

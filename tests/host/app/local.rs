@@ -1,8 +1,4 @@
 use core::error::Error;
-#[cfg(target_os = "linux")]
-use std::fs::Permissions;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
@@ -62,9 +58,12 @@ async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, H
 }
 
 #[cfg(target_os = "linux")]
-fn without_groups(trial: &Checkout, (user, group): (u32, u32), arguments: &[&str]) -> io::Result<Output> {
+fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&str]) -> io::Result<Output> {
+    const PRIVATELY: &str = r#"cp --preserve=mode "$1" "$2" && sed --in-place "$3" "$2" && mount --bind "$2" "$1" && shift 3 && exec "$@""#;
+    let (user, group) = (getuid().as_raw(), getgid().as_raw());
     let mut command = Command::new("sudo");
-    command.args(["--non-interactive", "setpriv", "--clear-groups", &format!("--reuid={user}"), &format!("--regid={group}"), "env", "--ignore-environment"]);
+    command.args(["--non-interactive", "unshare", "--mount", "sh", "-c", PRIVATELY, "sh", file]).arg(trial.home.path().join("private")).arg(edit);
+    command.args(["setpriv", "--clear-groups", &format!("--reuid={user}"), &format!("--regid={group}"), "env", "--ignore-environment"]);
     command.arg(format!("PATH={}", env::var("PATH").map_err(io::Error::other)?)).arg(format!("HOME={}", trial.home.path().display()));
     command.arg(ENGINE).args(arguments).current_dir(trial.root.path()).stdin(Stdio::null()).output()
 }
@@ -156,11 +155,11 @@ async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_de
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Box<dyn Error>> {
+    const LOCKED: (&str, &str) = ("/etc/shadow", r"s/^\([^:]*\)::/\1:*:/");
     let trial = Checkout::new(&local_docker().await?, "regroup")?;
     trial.define(&containers(&[idle("web")]))?;
-    let user = (getuid().as_raw(), getgid().as_raw());
-    Report::read(&without_groups(&trial, user, &["apply", "--json"])?)?.whole()?;
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, user, &["plan", "--json"])?)?.as_bytes())?;
+    Report::read(&without_groups(&trial, LOCKED, &["apply", "--json"])?)?.whole()?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, LOCKED, &["plan", "--json"])?)?.as_bytes())?;
     assert_eq!((trial.running().await?.len(), planned.get("observed").is_some_and(Value::is_object)), (1, true), "{planned}");
     Ok(())
 }
@@ -168,11 +167,10 @@ async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Bo
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
-    const NOBODY: (u32, u32) = (65534, 65534);
+    const EMPTIED: (&str, &str) = ("/etc/group", r"s/^\(docker:[^:]*:[^:]*:\).*/\1/");
     let trial = Checkout::new(&local_docker().await?, "outsider")?;
     trial.define(&containers(&[idle("web")]))?;
-    [&trial.root, &trial.home].into_iter().try_for_each(|folder| fs_err::set_permissions(folder.path(), Permissions::from_mode(0o755)))?;
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, NOBODY, &["plan", "--json"])?)?.as_bytes())?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, EMPTIED, &["plan", "--json"])?)?.as_bytes())?;
     let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
     let runtime = changes.filter(|change| change.get("address") == Some(&json!("machine:local/runtime"))).filter_map(|change| change.get("work")).collect::<Vec<_>>();
     assert_eq!(runtime, [&json!({ "add": ["this user to the group `docker`"] })], "{planned}");

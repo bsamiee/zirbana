@@ -15,7 +15,7 @@ use zirbana_placement::network::private_address;
 use zirbana_placement::placement::Placement;
 
 use super::gateway::Entry;
-use super::{refused, target};
+use super::refused;
 use crate::DeploymentError;
 use crate::inventory::{demand, ssh};
 use crate::state::claimed;
@@ -64,7 +64,7 @@ impl Exposure {
         Some(refused(self.machine.name(), format!("the route {} {reason}", address.fqdn)))
     }
 
-    pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> { placement.routes.iter().filter_map(|route| Some((claimed(target(route)?).into(), self.refusal(route)?))) }
+    pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> { placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?).into(), self.refusal(route)?))) }
 }
 
 impl fmt::Display for Exposure {
