@@ -5,13 +5,14 @@ use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use futures::future::join_all;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use zirbana_terminal::process::{CommandOutput, Process};
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -131,10 +132,32 @@ impl Machine {
 
 impl Machine {
     pub async fn batch<const N: usize>(&self, commands: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
-        let arguments = arguments.into_iter().collect::<Vec<_>>();
-        let running = commands.map(|command| self.run(shell(command, &arguments), &[], Privilege::User));
-        let outputs = join_all(running).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        outputs.try_into().map_err(|_| self.malformed("command batch", None))
+        const SIDE_BY_SIDE: &str = r#"
+            run() {
+                command=$2
+                shift "$(($1 + 1))"
+                failure=$(eval "$command" 2>&1 >&4 4>&-)
+                printf '\0%s\0%s' "$failure" "$?"
+            }
+            each() {
+                test "$1" -gt 0 || return 0
+                run "$@" 4>&1 3<&- </dev/null | { base64; printf '\0'; } | {
+                    left=$(($1 - 1))
+                    shift 2
+                    each "$left" "$@" | { cat <&3; exec cat; }
+                } 3<&0
+            }
+            each "$@""#;
+        let malformed = |source| self.malformed("command batch", source);
+        let words = iter::chain(iter::once(N.to_string()).chain(commands.map(str::to_owned)).map(OsString::from), arguments.into_iter().map(|argument| argument.as_ref().to_owned()));
+        let reply = self.exec(shell(SIDE_BY_SIDE, words), &[], Privilege::User).await?;
+        let outputs = self.records::<1>("command batch", &reply)?.into_iter().map(|[encoded]| {
+            let output = decoded(encoded).map_err(|source| malformed(Some(source.into())))?;
+            let [status, stderr, stdout] = output.rsplitn(3, |&byte| byte == 0).collect_array().ok_or_else(|| malformed(None))?;
+            let status = str::from_utf8(status).ok().and_then(|status| status.parse().ok()).ok_or_else(|| malformed(None))?;
+            Ok(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
+        });
+        outputs.collect::<Result<Vec<_>, MachineError>>()?.try_into().map_err(|_| malformed(None))
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(&self, subject: &str, bytes: &[u8]) -> Result<T, MachineError> {
@@ -156,3 +179,5 @@ impl Machine {
         }
     }
 }
+
+pub(crate) fn decoded(encoded: &[u8]) -> Result<Vec<u8>, base64::DecodeError> { STANDARD.decode(encoded.iter().copied().filter(|byte| !byte.is_ascii_whitespace()).collect::<Vec<_>>()) }
