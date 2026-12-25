@@ -19,7 +19,8 @@ use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_postgres::pgbouncer;
-use zirbana_provisioning::execution::{Exposed, Outputs, Step};
+use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
+use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
@@ -142,7 +143,18 @@ impl Snapshot {
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
 
-    pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
+    pub(crate) fn removable(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> {
+        let left = |order: &Request<Address>| order.object().map_err(|fault| DeploymentError::from(ChangeError { address: address.clone(), request: Some(order.id), fault }));
+        match self.held(address)? {
+            None => Ok(self.record(address).and_then(|record| record.standing.as_ref()).map(left).transpose()?.flatten()),
+            held => Ok(held),
+        }
+    }
+
+    pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> {
+        let is_adopting = self.record(address).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.action == Action::Adopt);
+        Ok(is_adopting || matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_))))
+    }
 
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Result<Origin, DeploymentError> { Ok(sustained(self.output(address, ORIGIN)?, stated)) }
 

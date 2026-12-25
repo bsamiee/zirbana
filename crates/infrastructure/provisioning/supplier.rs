@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Identity, Looks, Lookup, Observation, Operation, Progress, ProviderError, Recorded, Refusal, Replay, Resource, Standing, Submission, Supplier};
 
 use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
-use crate::record::Record;
+use crate::record::{Record, Request};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,12 +21,13 @@ pub struct Receipt {
     pub sent: Timestamp,
     pub account: Option<String>,
     pub submission: Option<Submission>,
+    pub object: Option<Recorded>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Calls {
     made: usize,
-    taken: Option<Taken>,
+    taken: Option<(Taken, Identity)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,7 +145,7 @@ impl<T: Native> Order<T> {
             }
             recorded => {
                 let stage = if recorded.is_some_and(|receipt| receipt.call > call) { Stage::Passed } else { Stage::Unsent };
-                (stage, Receipt { call, sent: wall, account: None, submission: None })
+                (stage, Receipt { call, sent: wall, account: None, submission: None, object: None })
             }
         };
         let heard = now.checked_sub(Duration::try_from(wall.duration_since(receipt.sent)).unwrap_or_default());
@@ -220,13 +221,12 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     pub async fn abandoned<T: Native>(&mut self, supplier: &dyn Supplier<T>) -> Result<Vec<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
-        let failed = self.standing.iter().filter(|request| matches!(request.outcome, Some(Err(_)))).chain(&self.left);
-        let looking = failed.map(async |earlier| {
-            let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
-            if found.is_none() {
-                let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
-                supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
-            }
+        let looking = self.standing.iter().chain(&self.left).map(async |earlier| {
+            let Some(object) = earlier.object().map_err(|fault| self.refused(fault))? else { return Ok(None) };
+            let found = match supplier.recorded(&object).await {
+                Err(error) if matches!(error.refusal(), Some(Refusal::Replaced | Refusal::Foreign)) => None,
+                found => found.map_err(Failure::Effect)?,
+            };
             Ok(found.map(|found| (earlier.id, found)))
         });
         let found = join_all(looking).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, Failure<Address, ProviderError>>>()?;
@@ -270,14 +270,15 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 Err(error) => {
                     let is_gone = matches!(error.refusal(), Some(Refusal::Absent | Refusal::Replaced));
                     if is_gone && !order.is_recent(now) {
-                        self.reject(Report::new(&error).to_string(), false).await?;
+                        self.reject(supplier, Report::new(&error).to_string(), None).await?;
                     }
                     return Err(Failure::Effect(error));
                 }
             };
             match order.next(standing, replay, now, Timestamp::now()) {
                 Next::Done => {
-                    self.calls.taken = wanted.taken(supplier).or(self.calls.taken);
+                    let taken = wanted.taken(supplier).zip(order.seen.as_ref().map(|seen| seen.identity.clone()));
+                    self.calls.taken = taken.or_else(|| self.calls.taken.take());
                     if let Wanted::Removed(held) = &wanted {
                         self.left.retain(|request| Some(request.id) != held.owner);
                     }
@@ -296,7 +297,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                         let is_declined = error.refusal().is_some() || error.status().is_some_and(|status| matches!(status.as_u16(), 400 | 405 | 409 | 422 | 501));
                         if !(error.rejected() && is_declined && self.insist(supplier, &mut wanted, &mut order).await?) {
                             if error.rejected() && (is_first || replay.is_none()) {
-                                self.reject(Report::new(&error).to_string(), false).await?;
+                                self.reject(supplier, Report::new(&error).to_string(), None).await?;
                             }
                             return Err(Failure::Effect(error));
                         }
@@ -304,7 +305,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 }
                 Next::Fail(reason) =>
                     if !self.insist(supplier, &mut wanted, &mut order).await? {
-                        self.reject(reason.clone(), replay.is_some() && order.seen.is_some()).await?;
+                        self.reject(supplier, reason.clone(), replay.and(order.seen).map(|seen| seen.identity)).await?;
                         return Err(self.refused(Fault::Rejected(reason)).into());
                     },
                 Next::Unresolved => return Err(self.refused(Fault::Unresolved("its supplier shows no object of it".to_owned())).into()),
@@ -363,20 +364,22 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         Ok(is_within(reviewed, &live))
     }
 
-    async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
+    async fn reject<T: Native>(&mut self, supplier: &dyn Supplier<T>, reason: String, left: Option<Identity>) -> Result<(), Failure<Address, ProviderError>> {
+        let Some((taken, identity)) = self.calls.taken.clone().or_else(|| left.map(|identity| (Taken::Created, identity))) else {
+            return Ok(self.settle(Err(reason), false).await?);
+        };
         let id = self.request.id;
-        if matches!(taken, Some(Taken::Created)) && self.standing.as_ref().is_some_and(|earlier| earlier.id != id) {
+        let object = supplier.record(identity, Some(id)).await.map_err(Failure::Effect)?;
+        let receipt = self.receipt::<Receipt>()?.map(|receipt| Receipt { object: Some(object), ..receipt });
+        self.request.receipt = receipt.map(serde_json::to_value).transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
+        if matches!(taken, Taken::Created) && self.standing.as_ref().is_some_and(|earlier| earlier.id != id) {
             self.request.settle(Err(reason));
             self.left.retain(|earlier| earlier.id != id);
             self.left.push(self.request.clone());
-            return self.save(Record { standing: self.standing.clone(), left: self.left.clone(), latest: None }).await;
+            return Ok(self.save(Record { standing: self.standing.clone(), left: self.left.clone(), latest: None }).await?);
         }
-        let stands = taken.is_some();
-        self.settle(Err(reason), stands).await?;
-        if stands {
-            self.standing = Some(self.request.clone());
-        }
+        self.settle(Err(reason), true).await?;
+        self.standing = Some(self.request.clone());
         Ok(())
     }
 }
@@ -388,13 +391,21 @@ fn is_within(reviewed: &Value, live: &Value) -> bool {
     }
 }
 
+impl<Address> Request<Address> {
+    pub fn object(&self) -> Result<Option<Recorded>, Fault> {
+        let failed = self.receipt.as_ref().filter(|_| matches!(self.outcome, Some(Err(_))));
+        let receipt = failed.map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source))?;
+        Ok(receipt.and_then(|receipt| receipt.object))
+    }
+}
+
 impl<Address> Record<Address> {
     pub fn decide(&mut self, request: Uuid, object: Option<&str>) -> Result<(), Fault> {
         let open = self.latest.as_mut().filter(|held| held.id == request && held.outcome.is_none()).ok_or(Fault::Stale)?;
         let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source));
         let next = match (object, sent) {
             (Some(object), sent) => {
-                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None });
+                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None, object: None });
                 Some(Receipt { submission: Some(Submission::new(object, None)), ..receipt })
             }
             (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, sent: open.at, submission: None, ..receipt }),

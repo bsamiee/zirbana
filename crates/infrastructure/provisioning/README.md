@@ -223,7 +223,7 @@ Creation is the one call that can buy twice. The others read the object first, a
 
 What the supplier itself refuses arrives as `Failure::Effect` with its `ProviderError`. If it refused the order, the next run sends a new one. After a timeout or a server error the order stays open, and the next run looks for the object.
 
-When an order fails beside an object that stands, the next plan can order again at once. Until you remove it, the failed object can cost money: `Step::abandoned` finds each one, and `Step::remove` takes it off the record.
+When an order fails beside an object that stands, the next plan can order again at once. Until you remove it, the failed object can cost money. `Request::object` names it, `Step::abandoned` finds each one, and `Step::remove` takes it off the record.
 
 `Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
