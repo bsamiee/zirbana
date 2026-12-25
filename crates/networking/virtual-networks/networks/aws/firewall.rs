@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
@@ -12,7 +12,7 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native as _, filter, owner_tags};
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
-use super::routes::{destination, is_associated, is_internet, is_main, route_at, write};
+use super::routes::{destination, is_associated, is_exit, is_internet, is_main, route_at, write};
 use super::{PROVIDER, held_ranges, missing};
 use crate::networks::each;
 use crate::resources::{Firewall, INTERNET, IngressRule, NextHop, Perimeter, Ports, Protocol};
@@ -37,14 +37,9 @@ impl Boundary {
         own.filter(|table| !is_diverted(table)).or_else(|| self.tables.iter().find(|table| is_main(table)))
     }
 
-    fn leads(&self, table: &RouteTable, internet: IpNet) -> bool {
-        let gateway = self.attached().and_then(InternetGateway::internet_gateway_id);
-        gateway.zip(route_at(table, internet)).is_some_and(|(gateway, route)| route.state() == Some(&RouteState::Active) && route.gateway_id() == Some(gateway))
-    }
-
     fn covers(&self, subnet: &Subnet, prefix: IpNet, private: &BTreeSet<IpNet>) -> bool {
-        let is_led = || subnet.subnet_id().and_then(|id| self.exit(id, internet(prefix))).is_some_and(|table| self.leads(table, internet(prefix)));
-        has_addresses(subnet) == is_addressed(prefix, private) && (private.contains(&prefix) || is_led())
+        let route = || route_at(self.exit(subnet.subnet_id()?, internet(prefix))?, internet(prefix));
+        readdressed(subnet, prefix, private).is_none() && (private.contains(&prefix) || route().is_some_and(is_exit))
     }
 
     fn observe(&self, asked: Option<Uuid>, private: &BTreeSet<IpNet>) -> Observation<Firewall> {
@@ -56,16 +51,16 @@ impl Boundary {
         Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, Firewall::new(owner, Some(subnets.collect()), rules))
     }
 
-    fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<Vec<(IpNet, &RouteTable)>, ProviderError> {
+    fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<BTreeMap<(IpNet, Option<&str>), &RouteTable>, ProviderError> {
         let public = wanted.subnets.iter().filter(|(prefix, _)| !wanted.private.contains(*prefix));
         let exits = public.map(|(prefix, subnet)| {
             let internet = internet(*prefix);
             let table = self.exit(subnet, internet).ok_or_else(|| missing(&self.network))?;
-            let is_free = route_at(table, internet).is_none_or(|route| is_internet(route) || is_main(table) && route.state() == Some(&RouteState::Blackhole));
-            let is_led = self.leads(table, internet);
-            let is_open = is_led || is_free && is_managed(table);
+            let route = route_at(table, internet);
+            let is_led = route.is_some_and(is_exit);
+            let is_open = is_led || is_managed(table) && route.is_none_or(|route| is_internet(route) || is_main(table) && route.state() == Some(&RouteState::Blackhole));
             is_open.ok_or_else(|| PROVIDER.refuse(subnet, Refusal::State("its route table belongs to another owner and leads nowhere, or elsewhere than to the internet gateway")))?;
-            Ok((!is_led).then_some((internet, table)))
+            Ok((!is_led).then_some(((internet, table.route_table_id()), table)))
         });
         exits.filter_map(Result::transpose).collect()
     }
@@ -142,10 +137,9 @@ async fn admit(account: &Account, location: &Location, wanted: &Perimeter<'_>, o
     let is_begun = each(false, opened).await?;
     let changed = boundary.subnets.iter().filter_map(|subnet| {
         let (prefix, _) = wanted.subnets.iter().find(|(_, id)| subnet.subnet_id() == Some(**id))?;
-        let is_addressed = is_addressed(*prefix, &wanted.private);
-        let assigned = AttributeBooleanValue::builder().value(is_addressed).build();
+        let assigned = AttributeBooleanValue::builder().value(readdressed(subnet, *prefix, &wanted.private)?).build();
         let request = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id.clone()).map_public_ip_on_launch(assigned);
-        (has_addresses(subnet) != is_addressed).then(|| async { request.send().await.map(drop).map_err(write_error("assign public addresses in the subnet")) }.boxed())
+        Some(async { request.send().await.map(drop).map_err(write_error("assign public addresses in the subnet")) }.boxed())
     });
     let led = (!exits.is_empty()).then(|| lead(client, &boundary, &exits, owner).boxed());
     let is_begun = each(is_begun, changed.chain(led)).await?;
@@ -154,21 +148,20 @@ async fn admit(account: &Account, location: &Location, wanted: &Perimeter<'_>, o
 
 // --- [INTERNET_GATEWAYS]
 
-async fn lead(client: &Client, boundary: &Boundary, exits: &[(IpNet, &RouteTable)], owner: Uuid) -> Result<(), ProviderError> {
+async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Option<&str>), &RouteTable>, owner: Uuid) -> Result<(), ProviderError> {
     let held = boundary.attached().or_else(|| boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner)));
-    let made = match held {
-        Some(gateway) => gateway.internet_gateway_id.clone(),
+    let gateway = match held {
+        Some(gateway) => Some(gateway.clone()),
         None => {
             let creation = client.create_internet_gateway().tag_specifications(owner_tags(ResourceType::InternetGateway, owner));
-            ec2::made(creation.send().await.map_err(write_error("create the internet gateway"))?.internet_gateway.and_then(|gateway| gateway.internet_gateway_id), owner)?.id
+            creation.send().await.map_err(write_error("create the internet gateway"))?.internet_gateway
         }
     };
-    let id = made.ok_or_else(|| missing(&boundary.network))?;
+    let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(&boundary.network).unconfirmed())?;
     let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error("attach the internet gateway")) };
     let is_begun = each(held.is_none(), boundary.attached().is_none().then_some(attachment)).await?;
     let hop = &NextHop::InternetGateway(id);
-    let distinct = exits.iter().unique_by(|(internet, table)| (*internet, table.route_table_id.clone()));
-    each(is_begun, distinct.map(|(internet, table)| write(client, table, *internet, Some(hop)))).await.map(drop)
+    each(is_begun, exits.iter().map(|((internet, _), table)| write(client, table, *internet, Some(hop)))).await.map(drop)
 }
 
 async fn detach(client: &Client, boundary: &Boundary, gateway: &InternetGateway) -> Result<(), ProviderError> {
@@ -186,9 +179,10 @@ fn marked(gateway: &InternetGateway) -> Option<Uuid> { ec2::owner(gateway.tags()
 
 fn is_managed(table: &RouteTable) -> bool { is_main(table) || ec2::owner(table.tags()).is_some() }
 
-fn has_addresses(subnet: &Subnet) -> bool { subnet.map_public_ip_on_launch() == Some(true) }
-
-fn is_addressed(prefix: IpNet, private: &BTreeSet<IpNet>) -> bool { matches!(prefix, IpNet::V4(_)) && !private.contains(&prefix) }
+fn readdressed(subnet: &Subnet, prefix: IpNet, private: &BTreeSet<IpNet>) -> Option<bool> {
+    let is_addressed = prefix.addr().is_ipv4() && !private.contains(&prefix);
+    (subnet.map_public_ip_on_launch().unwrap_or_default() != is_addressed).then_some(is_addressed)
+}
 
 fn internet(prefix: IpNet) -> IpNet { if prefix.addr().is_ipv4() { INTERNET[0] } else { INTERNET[1] } }
 
@@ -203,7 +197,7 @@ fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<Option
     let name = native.ip_protocol().unwrap_or_default();
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
     let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).map(|(first, last)| Ports { first, last }) };
-    let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.into_iter().exactly_one().ok());
+    let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.pop());
     let text = |source: &str| format!("{name} {first}-{last} from {source}");
     let rule = |source: &str| {
         let range = source.parse::<IpNet>().ok()?;
