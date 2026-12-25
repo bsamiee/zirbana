@@ -57,7 +57,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             .map_or_else(|| failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."), |held| answered(StatusCode::OK, &json!({ (singular(collection)): held }))),
         ("GET", [.., collection]) => {
             let is_asked = |held: &&Value| match *collection {
-                "droplets" => call.asks("type") != Some("gpus"),
+                "droplets" => held["size_slug"].as_str().is_some_and(|size| size.starts_with("gpu-")) == (call.asks("type") == Some("gpus")),
                 "snapshots" => call.asks("resource_type").is_none_or(|kind| held["resource_type"] == kind),
                 "records" => {
                     let zone = path.get(1).copied().unwrap_or_default();
@@ -67,8 +67,11 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
                 _ => true,
             };
             let listed = objects.within(&place).filter(is_asked).collect_vec();
-            let rows = Some(&listed).filter(|rows| *collection != "databases" || !rows.is_empty());
-            answered(StatusCode::OK, &json!({ (*collection): rows, "links": {}, "meta": { "total": listed.len() } }))
+            let [page, size] = [("page", 1), ("per_page", 20)].map(|(field, default)| call.asks(field).and_then(|count| count.parse().ok()).unwrap_or(default));
+            let kept = call.query.iter().filter(|(field, _)| *field != "page").format_with("", |(field, value), line| line(&format_args!("&{field}={value}")));
+            let links = if page * size < listed.len() { json!({ "pages": { "next": format!("https://api.digitalocean.com/v2/{place}?page={}{kept}", page + 1) } }) } else { json!({}) };
+            let rows = Some(listed.iter().skip((page - 1) * size).take(size).collect_vec()).filter(|rows| *collection != "databases" || !rows.is_empty());
+            answered(StatusCode::OK, &json!({ (*collection): rows, "links": links, "meta": { "total": listed.len() } }))
         }
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
         _ => failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
@@ -118,7 +121,10 @@ fn created(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
     let place = format!("{collection}/{}", id.as_str().map_or_else(|| id.to_string(), str::to_owned));
     objects.hold(&place, object.clone());
     match kind.as_str() {
-        "domains" => drop(created(objects, &format!("{place}/records"), &json!({}))),
+        "domains" => {
+            let servers = ["ns1", "ns2", "ns3"].map(|server| json!({ "data": format!("{server}.digitalocean.com") }));
+            servers.into_iter().chain([json!({ "type": "SOA", "data": null })]).for_each(|record| drop(created(objects, &format!("{place}/records"), &record)));
+        }
         "vpcs" => drop(created(objects, &format!("{place}/subnets"), &json!({ "name": "default", "ip_range": at(&object, "/ip_range"), "region": at(&object, "/region"), "default": true }))),
         _ => (),
     }

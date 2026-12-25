@@ -78,7 +78,7 @@ impl Folder {
     }
 
     fn spec<'held>(&'held self, declared: &'held Declared<'_>) -> DatabaseSpec<'held> {
-        DatabaseSpec { schema: Some(Declaration { files: &self.files, allowed_hazards: &self.allowed, lock_timeout: self.lock_timeout }), ..declared.spec() }
+        DatabaseSpec { schema: Some(Declaration { files: &self.files, allowed_hazards: &self.allowed, lock_timeout: self.lock_timeout }.into()), ..declared.spec() }
     }
 }
 

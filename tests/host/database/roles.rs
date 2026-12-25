@@ -163,7 +163,7 @@ async fn each_login_does_what_its_role_states_and_no_more_whatever_was_granted_o
     let declared = Declared { extensions: BTreeMap::from([("vector".to_owned(), None)]), ..Declared::new(&shared, "tests", &password) };
     let [guest, stranger] = ["guests", "tests"].map(|owner| Declared::new(&shared, owner, &password));
     let (files, hazards) = (BTreeMap::from([(PathBuf::from("schema.sql"), OBJECTS.as_bytes().to_vec())]), BTreeSet::new());
-    let owning = DatabaseSpec { schema: Some(Declaration { files: &files, allowed_hazards: &hazards, .. }), ..declared.spec() };
+    let owning = DatabaseSpec { schema: Some(Declaration { files: &files, allowed_hazards: &hazards, .. }.into()), ..declared.spec() };
     let reading = DatabaseSpec { name: &declared.name, acquisition: Acquisition::Read, ..guest.spec() };
     stranger.reconcile(stranger.spec()).await?;
     declared.reconcile(declared.spec()).await?;

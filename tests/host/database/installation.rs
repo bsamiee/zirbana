@@ -47,7 +47,7 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
     let (pool, fresh) = (server.pool("upgrade").await?, server.pool("fresh").await?);
     let mut owner = pool.acquire().await?;
     assert_eq!(reconcile(&mut owner, &former.schema_objects()).await?, SchemaChange::Created, "the former schema");
-    sqlx::query("SELECT jobs.define_queue('orders', false, '7 days', '{}')").execute(&pool).await?;
+    Schema::default().define(&pool, &local("orders")).await?;
     sqlx::query(SEND).bind("held").execute(&pool).await?;
     let (id, delivery) = sqlx::query_as::<_, (String, String)>("SELECT id::text, delivery::text FROM jobs.lease('orders', ARRAY[uuidv7()], 5, '10 min', NULL)").fetch_one(&pool).await?;
     let mut open = pool.begin().await?;

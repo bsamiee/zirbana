@@ -12,7 +12,7 @@ use proptest::sample::select;
 use proptest::strategy::Strategy;
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::schema::changes::HazardKind;
-use zirbana_postgres::schema::{Declaration, read};
+use zirbana_postgres::schema::{Declaration, Desired, read};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, PostgresError};
 
@@ -62,14 +62,18 @@ async fn a_folder_supplies_all_of_its_sql_or_the_failure_that_hides_some() -> Re
 
 #[test]
 fn a_schema_that_would_be_read_in_part_or_taken_over_is_refused() {
-    let [gaining, losing, nested, cased] = ["gaining", "losing", "nested", "cased"].map(roles);
+    let [gaining, losing, nested, cased, newer, gone] = ["gaining", "losing", "nested", "cased", "newer", "gone"].map(roles);
     let [usual, below, upper] = ["init.sql", "archive/init.sql", "init.SQL"].map(|path| files(&[(path, "select 1;")]));
-    let declaring = |names, sql| DatabaseSpec { schema: Some(Declaration { files: sql, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(names) };
-    let wanted = [declaring(&gaining, &usual), requested(&losing), declaring(&nested, &below), declaring(&cased, &upper)];
-    let held = [("gaining", SchemaState::Unmanaged), ("losing", SchemaState::Applied(String::new()))];
+    let declaring = |names, sql| DatabaseSpec { schema: Some(Declaration { files: sql, allowed_hazards: const { &BTreeSet::new() }, .. }.into()), ..requested(names) };
+    let applied = |names| DatabaseSpec { schema: Some(Desired::Applied("earlier")), ..requested(names) };
+    let wanted = [declaring(&gaining, &usual), requested(&losing), declaring(&nested, &below), declaring(&cased, &upper), applied(&newer), applied(&gone)];
+    let held = [("gaining", SchemaState::Unmanaged), ("losing", SchemaState::Applied(String::new())), ("newer", SchemaState::Applied("later".to_owned()))];
     let databases = held.map(|(name, schema)| (name.to_owned(), Database { owner: name.to_owned(), schema, ..Database::default() })).into();
     let (_, refusals) = spec(&wanted).plan(&LiveState { databases, ..server(100) }, NonZero::<usize>::MIN);
     let managed = |database: &str| DatabaseRefusal::SchemaManagement { database: database.to_owned() };
     let misplaced = |database: &str, path: &str| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into() };
-    assert_eq!(refusals, [managed("gaining"), managed("losing"), misplaced("nested", "archive/init.sql"), misplaced("cased", "init.SQL")]);
+    let changed = DatabaseRefusal::SchemaChanged { database: "newer".to_owned(), expected: "earlier".to_owned(), found: Some("later".to_owned()) };
+    assert_eq!(refusals, [managed("gaining"), managed("losing"), misplaced("nested", "archive/init.sql"), misplaced("cased", "init.SQL"), changed, DatabaseRefusal::Absent {
+        database: "gone".to_owned()
+    }]);
 }

@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use super::{Call, Objects, at, json as answered, merged};
 use crate::internet::{Reply, reply};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RECORD_SETS: usize = 100;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
@@ -22,7 +26,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", [.., "firewallRules"]) => answered(StatusCode::OK, &json!({ "value": objects.within(&place).collect_vec() })),
         ("GET", [zone @ .., "all"]) => {
             let zone = format!("{}/", zone.iter().join("/").to_ascii_lowercase());
-            answered(StatusCode::OK, &json!({ "value": objects.held.iter().filter(|(held, _)| held.starts_with(&zone)).map(|(_, set)| set).collect_vec() }))
+            let sets = objects.held.iter().filter(|(held, _)| held.starts_with(&zone)).map(|(_, set)| set).collect_vec();
+            let first = call.asks("$skipToken").and_then(|token| token.parse().ok()).unwrap_or(0_usize);
+            let next = (first + RECORD_SETS < sets.len()).then(|| format!("https://management.azure.com/{}?api-version=2018-05-01&$skipToken={}", path.iter().join("/"), first + RECORD_SETS));
+            answered(StatusCode::OK, &json!({ "value": sets.into_iter().skip(first).take(RECORD_SETS).collect_vec(), "nextLink": next }))
         }
         ("GET", _) => whole(objects, &place).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
         _ if !is_current(objects.held.get(&place), call) => answered(StatusCode::PRECONDITION_FAILED, &json!({ "error": { "code": "PreconditionFailed", "message": "The condition was not met." } })),
@@ -38,6 +45,9 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
                 "properties": { "uniqueId": number.to_string(), "resourceGuid": number.to_string(), "vmId": number.to_string() }
             });
             let object = merged(objects.like(kind, &call.body), &if kind.eq_ignore_ascii_case("virtualMachines") { merged(identity, &launched(objects, &path, &call.body)) } else { identity });
+            if kind.eq_ignore_ascii_case("dnsZones") {
+                delegated(objects, &place, &object);
+            }
             objects.hold(place, object.clone());
             answered(StatusCode::CREATED, &object)
         }
@@ -68,7 +78,7 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
     };
     let properties = match place.split('/').nth_back(1)? {
         "virtualnetworks" => json!({ "subnets": list("subnets"), "virtualNetworkPeerings": list("virtualnetworkpeerings") }),
-        "networksecuritygroups" => json!({ "securityRules": list("securityrules"), "subnets": users("networkSecurityGroup") }),
+        "networksecuritygroups" => json!({ "subnets": users("networkSecurityGroup") }),
         "routetables" => json!({ "subnets": users("routeTable") }),
         "virtualnetworkpeerings" => {
             let network = place.split("/virtualnetworkpeerings/").next()?;
@@ -80,6 +90,19 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
         _ => json!({}),
     };
     Some(merged(held, &json!({ "properties": properties })))
+}
+
+fn delegated(objects: &mut Objects, place: &str, zone: &Value) {
+    let servers = at(zone, "/properties/nameServers").as_array().into_iter().flatten().map(|server| json!({ "nsdname": server })).collect_vec();
+    let authority = json!({
+        "host": at(zone, "/properties/nameServers/0"), "email": "azuredns-hostmaster.microsoft.com", "serialNumber": 1,
+        "refreshTime": 3_600, "retryTime": 300, "expireTime": 2_419_200, "minimumTTL": 300
+    });
+    for (kind, properties) in [("NS", json!({ "TTL": 172_800, "NSRecords": servers })), ("SOA", json!({ "TTL": 3_600, "SOARecord": authority }))] {
+        let id = format!("{}/{kind}/@", zone["id"].as_str().unwrap_or_default());
+        let set = json!({ "id": id, "name": "@", "type": format!("Microsoft.Network/dnsZones/{kind}"), "etag": zone["etag"], "properties": properties });
+        objects.hold(format!("{place}/{}/@", kind.to_ascii_lowercase()), set);
+    }
 }
 
 fn launched(objects: &mut Objects, machine: &[&str], body: &Value) -> Value {

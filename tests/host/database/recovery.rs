@@ -198,7 +198,7 @@ async fn a_recovery_cut_at_any_step_names_no_partial_database_and_its_repeat_sta
         server.administered(format!("CREATE ROLE {} SUPERUSER LOGIN PASSWORD '{}'", quoted(&target), shared::PASSWORD)).await?;
         let opened = before.clone().into_iter().chain(stock.standing(&target).await?).collect();
         let socket = folder.path().join("docker.sock");
-        let _commands = wire::http(&socket, engine, line, |method| !method.is_safe())?;
+        let _commands = wire::http(&socket, engine, line, |method, _| !method.is_safe())?;
         let (port, _answers) = wire::postgres(upstream.clone(), line).await?;
         let docker = Docker::connect(Host::socket(&socket))?;
         let container = direct.endpoints.container.map(|held| Container { docker: &docker, ..held });

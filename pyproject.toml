@@ -11,7 +11,7 @@ members = ["sdks/python/zirbana"]
 [tool.ruff]
 cache-dir      = ".cache/.build/ruff"
 extend         = ".cache/lint/ruff/ruff.toml"
-extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,_records,aws,azure,backblaze,cloudflare,database,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", "tests/host/fixtures/{bases,queries}", "tests/host/fixtures/borrow.py"]
+extend-exclude = ["sdks/python/zirbana/python/zirbana/{__init__,_records,aws,azure,backblaze,cloudflare,database,digitalocean,doppler,github,google,hostinger,incus,netbird,tailscale}.py", "tests/host/fixtures"]
 target-version = "py315"
 
 [tool.ruff.lint.isort]
@@ -32,7 +32,7 @@ include = ["sdks/python/zirbana/python/zirbana/_values.py"]
 rules   = { missing-override-decorator = "ignore" }
 
 [tool.ty.src]
-exclude = ["tests/host/fixtures/bases", "tests/host/fixtures/queries", "tests/host/fixtures/borrow.py"]
+exclude = ["tests/host/fixtures"]
 
 # --- [TESTS] ----------------------------------------------------------------------------
 

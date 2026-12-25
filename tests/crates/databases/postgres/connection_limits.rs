@@ -130,7 +130,7 @@ fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_
         replicas,
         reserved_connections: reserved,
         temp_file_percent: NonZero::new(percent),
-        schema: is_structured.then_some(Declaration { files: &folder, allowed_hazards: const { &BTreeSet::new() }, .. }),
+        schema: is_structured.then_some(Declaration { files: &folder, allowed_hazards: const { &BTreeSet::new() }, .. }.into()),
         ..requested(held)
     });
     let databases = databases.collect::<Vec<_>>();

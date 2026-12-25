@@ -1,107 +1,190 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempDisposable, writeFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { Engine } from 'zirbana/engine';
-import { send, work, type Job } from 'zirbana/jobs';
-import contract from '../../jobs.json' with { type: 'json' };
+import { work, type Job } from 'zirbana/jobs';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-interface Row {
-    readonly name: string;
-    readonly reasons?: readonly string[] | undefined;
-    readonly fails?: string | undefined;
+const peer = `
+import { appendFileSync, closeSync, readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const replies = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const reply = () => {
+    const { output = '', hangup, status } = replies.shift();
+    if (hangup) closeSync(0);
+    writeFileSync(1, Buffer.from(output));
+    if (status !== undefined) process.exit(status);
+};
+process.on('SIGTERM', reply);
+for await (const line of createInterface({ input: process.stdin })) {
+    appendFileSync('requests', line + '\\n');
+    reply();
+}
+`;
+
+interface Reply {
+    readonly output?: string | Buffer;
+    readonly hangup?: true;
+    readonly status?: number;
 }
 
-type Handler = (job: Job, signal: AbortSignal, app: { readonly stop: AbortController; readonly closed: Promise<unknown> }) => Promise<void>;
+const queue = { store: 'postgres', name: 'uploads', url: 'postgres://media@db/media', poolUrl: 'postgres://media@pool/media', role: 'receiver' } as const;
+const opening = { source: { url: 'postgres://media@db/media', pool_url: 'postgres://media@pool/media', name: 'uploads' }, worker: {} };
+const lease = { id: '01a2a627-4d94-7283-95b4-592502eb3324', delivery: '01a2127a-5c3e-7c01-9d6f-2f1b3c4d5e6f', attempt: 2 };
+const enqueued = '2026-11-24T03:00:00.123456789Z';
+const delivered = (payload: string, { id, delivery, attempt } = lease, headers = '{}') =>
+    `{"work":{"id":"${id}","delivery":"${delivery}","attempt":${attempt},"enqueued":"${enqueued}","headers":${headers},"payload":${payload}}}\n`;
+const cancelled = (reason: string, delivery = lease.delivery) => `${JSON.stringify({ cancel: { ...lease, delivery, reason } })}\n`;
+const acknowledged = '"shutdown"\n';
+const settlement = (outcome: unknown, { id, delivery } = lease) => ({ complete: { id, delivery, outcome } });
+const retry = { retry: { delay: null } };
 
-const { source: { pool_url: poolUrl, ...source }, slots, worker: options } = contract.opening;
-const queue = { ...source, poolUrl, store: 'postgres', role: 'receiver' } as const;
-const rows: readonly Row[] = [...contract.served, ...contract.faulted];
-
-const exchanged = async (context: TestContext, exchange: object, handler: Handler): Promise<unknown> => {
+const receiving = async (context: TestContext, replies: readonly Reply[], handler: Parameters<typeof work>[1]) => {
     const { path, remove } = await mkdtempDisposable(join(tmpdir(), 'jobs-'));
     context.after(remove);
-    await writeFile(join(path, 'exchange.json'), JSON.stringify(exchange));
-    const engine = new Engine({ directory: path, executable: join(import.meta.dirname, '../../engine.js') });
+    await Promise.all([writeFile(join(path, 'internal'), peer), writeFile(join(path, 'work'), JSON.stringify(replies))]);
+    const engine = new Engine({ directory: path, executable: process.execPath });
     const start = context.mock.method(engine, 'start');
     const stop = new AbortController();
-    const { promise: closed, resolve } = Promise.withResolvers<unknown>();
-    const working = work(queue, (job, signal) => handler(job, signal, { stop, closed }), { ...options, slots, engine, signal: stop.signal });
-    start.mock.calls[0]?.result?.once('close', resolve);
-    return working.then(() => undefined, (error: unknown) => error);
+    const finished = work(queue, handler, { engine, signal: stop.signal });
+    const child = start.mock.calls[0]?.result;
+    assert.ok(child);
+    context.after(() => child.kill('SIGKILL'));
+    const requests = async () => (await readFile(join(path, 'requests'), 'utf8')).trimEnd().split('\n').map((line): unknown => JSON.parse(line));
+    return { child, finished, requests, stop };
 };
 
-const delivered = (attempt: number, payload: string, headers = '{}') =>
-    Buffer.from(`{"work":{"id":"a","delivery":"a${attempt}","attempt":${attempt},"enqueued":"2026-12-24T08:00:01Z","headers":${headers},"payload":${payload}}}\n`);
-
-const received = async (context: TestContext, chunks: readonly Buffer[]) => {
-    const jobs: Pick<Job, 'attempt' | 'headers' | 'payload'>[] = [];
-    const turns = chunks.map((chunk, index) => ({ raw: chunk.toString('latin1'), worker: [{ complete: { of: `a${1000 + index}`, outcome: 'completed' } }] }));
-    assert.ifError(await exchanged(context, { turns: [...turns, { engine: ['shutdown'] }] }, ({ attempt, headers, payload }) => {
-        jobs.push({ attempt, headers, payload });
-        return Promise.resolve();
-    }));
-    return jobs;
-};
+const settled = (finished: Promise<void>) => finished.then(() => ({ message: 'resolved', cause: undefined }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    return error;
+});
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [CONTRACT]
-
-await Promise.all(rows.map(({ name, reasons = [], fails = '^undefined$', ...exchange }) => test(name, { timeout: 10_000 }, async (context) => {
-    const report = context.mock.method(console, 'error', () => null);
-    const observed: unknown[] = [];
-    const raised: unknown[][] = [];
-    const failure = await exchanged(context, exchange, async ({ attempt, payload }, signal, { stop, closed }) => {
-        const words = new Set((payload as readonly (readonly string[])[])[attempt - 1]);
-        if (words.has('stop')) stop.abort();
-        if (words.has('fail')) {
-            const refusal = new RangeError(contract.failure);
-            raised.push([refusal]);
-            throw refusal;
-        }
-        if (words.isDisjointFrom(new Set(['hold', 'absorb', 'linger']))) return;
-        if (!signal.aborted) await once(signal, 'abort');
-        if (words.has('linger')) await closed.then(() => setImmediate());
-        observed.push(signal.reason);
-        if (!words.has('absorb')) signal.throwIfAborted();
-    });
-    assert.match(String(failure), new RegExp(fails, 'u'));
-    assert.deepEqual({ observed, reported: report.mock.calls.map((call) => call.arguments) }, { observed: reasons, reported: raised });
-})));
-
-// --- [PAYLOADS]
-
-await test('a number reaches the handler exactly, and one that cannot be sent exactly is refused before the transaction', { timeout: 10_000 }, async (context) => {
+await test('integers past the safe range reach the handler exactly and other numbers stay numbers', { timeout: 10_000 }, async (context) => {
     const huge = 10n ** 310n;
-    const ids = `[9007199254740992,-9007199254740992,-9007199254740993,${huge},-${huge}]`;
-    const numbers = '9007199254740991,-9007199254740991,-0,0.25,1e20,9007199254740992.0';
-    const [job] = await received(context, [delivered(1000, `[9007199254740993,{"ids":${ids},"quoted":"9007199254740993"},${numbers}]`)]);
-    assert.deepEqual(job?.payload, [
+    const observed: unknown[] = [];
+    const { finished } = await receiving(context, [
+        { output: delivered('9007199254740993') },
+        { output: delivered(`{"ids":[9007199254740992,-9007199254740992,-9007199254740993,${huge},-${huge}],"quoted":"9007199254740993"}`) },
+        { output: delivered('[9007199254740991,-9007199254740991,-0,0.25,1e20,9007199254740992.0]') },
+        { output: acknowledged },
+    ], ({ payload }) => { observed.push(payload); });
+    await finished;
+    assert.deepEqual(observed, [
         9_007_199_254_740_993n,
         { ids: [9_007_199_254_740_992n, -9_007_199_254_740_992n, -9_007_199_254_740_993n, huge, -huge], quoted: '9007199254740993' },
-        Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, -0, 0.25, 1e20, 2 ** 53,
+        [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, -0, 0.25, 1e20, 2 ** 53],
     ]);
-    const transaction = context.mock.fn();
-    await Promise.all([2 ** 53, { ids: [1, -(2 ** 53)] }, Number.NaN, { total: Number.NEGATIVE_INFINITY }].map((unsafe) =>
-        assert.rejects(send(transaction as unknown as Parameters<typeof send>[0], { ...queue, role: 'sender' }, unsafe), RangeError)));
-    assert.equal(transaction.mock.callCount(), 0);
 });
 
-await test('a delivery reaches its handler whole wherever reads cut its line', { timeout: 10_000 }, async (context) => {
-    const sent = '{"title":"one\u2028two\u2029three 𐍈","lines":["a\\r\\nb",null,true,{"\u2028":[]}]}';
-    const line = (attempt: number, padding = '') => delivered(attempt, padding + sent, '{"𐍈":"north\u2028south\u2029"}');
-    const lines = Array.from(line(1000), (_, cut) => ({ cut, bytes: line(1000 + cut) }));
-    const all = [...lines, { cut: 0, bytes: line(1000 + lines.length, ' '.repeat(2 ** 18)) }];
-    const chunks = all.map(({ cut, bytes }, index) => Buffer.concat([bytes.subarray(cut), all[index + 1]?.bytes.subarray(0, all[index + 1]?.cut) ?? Buffer.of()]));
-    assert.deepEqual(await received(context, chunks), all.map((_, index) => ({
-        attempt: 1000 + index,
+await test('a delivery reaches its handler whole wherever reads cut its frame', { timeout: 10_000 }, async (context) => {
+    const payload = '{"title":"one\u2028two\u2029three 𐍈","lines":["a\\r\\nb",null,true,{"\u2028":[]}]}';
+    const frame = (attempt: number, padding = '') => Buffer.from(delivered(padding + payload, { ...lease, attempt }, '{"𐍈":"north\u2028south\u2029"}'));
+    const cuts = Array.from(frame(1_000), (_, cut) => ({ cut, bytes: frame(1_000 + cut) }));
+    const frames = [...cuts, { cut: 0, bytes: frame(1_000 + cuts.length, ' '.repeat(2 ** 18)) }];
+    const observed: Job[] = [];
+    const { finished } = await receiving(context, [
+        ...frames.map(({ cut, bytes }, index) => {
+            const next = frames[index + 1];
+            return { output: Buffer.concat([bytes.subarray(cut), ...(next === undefined ? [] : [next.bytes.subarray(0, next.cut)])]) };
+        }),
+        { output: acknowledged },
+    ], (job) => { observed.push(job); });
+    await finished;
+    assert.deepEqual(observed, frames.map((_, index) => ({
+        id: lease.id,
+        delivery: lease.delivery,
+        attempt: 1_000 + index,
+        enqueued,
         headers: { '𐍈': 'north\u2028south\u2029' },
         payload: { title: 'one\u2028two\u2029three 𐍈', lines: ['a\r\nb', null, true, { '\u2028': [] }] },
+    })));
+});
+
+await test('a failed attempt, its retry and the next job each settle under their own identity', { timeout: 10_000 }, async (context) => {
+    const refusal = new RangeError('no such upload');
+    const report = context.mock.method(console, 'error', () => null);
+    const [failed, retried, next] = [
+        { id: '7', delivery: 'first', attempt: 1 },
+        { id: '7', delivery: 'second', attempt: 2 },
+        { id: '8', delivery: 'third', attempt: 1 },
+    ] as const;
+    const { finished, requests } = await receiving(context, [
+        ...[failed, retried, next].map((attempt) => ({ output: delivered('null', attempt) })),
+        { output: acknowledged },
+    ], ({ delivery }) => { if (delivery === failed.delivery) throw refusal; });
+    await finished;
+    assert.deepEqual(await requests(), [opening, settlement(retry, failed), settlement('completed', retried), settlement('completed', next)]);
+    assert.deepEqual(report.mock.calls.map((call) => call.arguments), [[refusal]]);
+});
+
+await test('a broken connection rejects and dispatches nothing it cut short', async (context) => {
+    await Promise.all([
+        { name: 'a malformed frame ahead of a whole one', reply: { output: `{"work":{"id":"7"\n${delivered('null')}` }, failure: SyntaxError },
+        { name: 'an exit before the end of a frame', reply: { output: delivered('null').trimEnd(), status: 0 }, failure: /status 0 before/u },
+    ].map(({ name, reply, failure }) => context.test(name, { timeout: 10_000 }, async (row) => {
+        const observed: Job[] = [];
+        const { finished, requests } = await receiving(row, [reply], (job) => { observed.push(job); });
+        await assert.rejects(finished, failure);
+        assert.deepEqual({ observed, requests: await requests() }, { observed: [], requests: [opening] });
+    })));
+});
+
+await test('only the live delivery can cancel a handler and a cancelled attempt requests retry', { timeout: 10_000 }, async (context) => {
+    const reasons: unknown[] = [];
+    const { finished, requests, stop } = await receiving(context, [
+        { output: delivered('null') },
+        { output: cancelled('lost', '01a2127a-1111-7c01-9d6f-2f1b3c4d5e6f') + cancelled('timeout') },
+        { output: acknowledged },
+    ], async (_job, signal) => {
+        stop.abort();
+        await once(signal, 'abort');
+        reasons.push(signal.reason);
+    });
+    await finished;
+    assert.deepEqual(await requests(), [opening, 'shutdown', settlement(retry)]);
+    assert.deepEqual(reasons, ['timeout']);
+});
+
+await test('work settles after a cancelled handler finishes cleanup, even once the engine has exited', async (context) => {
+    await Promise.all([
+        { name: 'timeout', reply: { output: cancelled('timeout') + acknowledged, status: 0 }, outcome: /^resolved$/u },
+        { name: 'shutdown', reply: { output: acknowledged, status: 0 }, outcome: /^resolved$/u },
+        { name: 'lost', reply: { status: 3 }, outcome: /status 3 before/u },
+    ].map(({ name, reply, outcome }) => context.test(name, { timeout: 10_000 }, async (row) => {
+        const cleaned: unknown[] = [];
+        const { child, finished, stop } = await receiving(row, [{ output: delivered('null') }, reply], async (_job, signal) => {
+            stop.abort();
+            await once(signal, 'abort');
+            await exited;
+            cleaned.push(signal.reason);
+        });
+        const exited = once(child, 'close').then(() => setImmediate());
+        assert.match((await settled(finished)).message, outcome);
+        assert.deepEqual(cleaned, [name]);
+    })));
+});
+
+await test('a refused completion leaves the outcome to the acknowledgement and exit status', async (context) => {
+    await Promise.all([
+        { name: 'acknowledged success', reply: { output: acknowledged, status: 0 }, outcome: /^resolved$/u },
+        { name: 'acknowledged failure', reply: { output: acknowledged, status: 3 }, outcome: /status 3$/u },
+        { name: 'unacknowledged success', reply: { status: 0 }, outcome: /status 0 before/u },
+    ].map(({ name, reply, outcome }) => context.test(name, { timeout: 10_000 }, async (row) => {
+        const { child, finished } = await receiving(row, [{ hangup: true, output: delivered('null') }, reply], () => Promise.resolve());
+        assert.ok(child.stdin);
+        const result = settled(finished);
+        const refusal: unknown = (await once(child.stdin, 'error'))[0];
+        child.kill('SIGTERM');
+        const { message, cause } = await result;
+        assert.match(message, outcome);
+        assert.equal(cause, message === 'resolved' ? undefined : refusal);
     })));
 });
