@@ -1,18 +1,20 @@
-use core::num::NonZero;
+use core::future::pending;
 use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Lookup, Observation, Recorded, Supplier};
-use zirbana_docker::{Docker, Project};
-use zirbana_provisioning::execution::{Execution, Outputs, Run, Step};
+use zirbana_accounts::{Lookup, Observation, Recorded, Standing, Supplier, is_same};
+use zirbana_docker::Docker;
+use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::supplier::Native;
 
 use crate::application::task::{self, Attempt};
+use crate::apply::execute;
+use crate::host::Run;
 use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
@@ -24,14 +26,12 @@ use crate::{DeploymentError, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
 pub(crate) struct Suppliers<'run> {
-    pub topology: Topology<'run>,
+    pub backend: &'run Name,
     pub connections: &'run Connections<'run>,
-    pub project: &'run Project,
-    pub ingress: Option<&'run Ingress>,
     pub claim: &'run Claim,
-    pub dockers: &'run BTreeMap<Id<{ Kind::Machine }>, Docker>,
+    pub ingress: Option<&'run Ingress> = None,
+    pub dockers: &'run BTreeMap<Id<{ Kind::Machine }>, Docker> = const { &BTreeMap::new() },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -47,27 +47,41 @@ pub(crate) async fn obtain<T: Native>(
     create: impl AsyncFnOnce(&mut Step<'_, Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
 ) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
-    let owner = Some(step.request.id);
-    let (found, owner) = match (origin, &held) {
-        (Origin::Existing(id), _) => (stated(id).await?, None),
-        (_, Some(held)) => (supplier.require(held).await?, held.owner),
-        (Origin::Adopt(id), None) => (step.adopt(supplier, &stated(id).await?.identity).await?, owner),
-        (Origin::Create, None) => (create(step).await?, owner),
-    };
+    let request = Some(step.request.id);
+    let earlier = step.change.basis.filter(|_| held.is_none() && step.standing().is_none());
+    let left = OptionFuture::from(earlier.map(|earlier| supplier.read(Lookup::Owner(earlier)))).await.transpose()?.flatten();
+    let left = left.filter(|left| T::removal(left) != Standing::Settled).map(|Observation { identity, failure, .. }| {
+        let is_stated = origin.id().is_none_or(|id| [&identity.id, &identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
+        match failure.or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
+            None => Ok(Recorded { identity, owner: earlier }),
+            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", identity.id))),
+        }
+    });
+    let (found, owner) = match (origin, held.or(left.transpose()?)) {
+        (Origin::Existing(id), _) if step.request.receipt.is_some() => {
+            let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
+            Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))
+        }
+        (Origin::Existing(id), _) => Ok((stated(id).await?, None)),
+        (_, Some(held)) => Ok((supplier.require(&held).await?, held.owner)),
+        (Origin::Adopt(id), None) => Ok((step.adopt(supplier, &stated(id).await?.identity).await?, request)),
+        (Origin::Create, None) => Ok((create(step).await?, request)),
+    }?;
     Ok((Recorded { identity: found.identity.clone(), owner }, found))
 }
 
 impl Suppliers<'_> {
     pub(crate) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>, login: Option<&zirbana_ssh::Client>) -> Result<Outputs, DeploymentError> {
-        let (address, action, state) = (&step.change.address.clone(), step.change.action, self.claim.state());
-        let (Topology { environment, accounts, .. }, state) = (self.topology, &*state);
+        let Connections { project, environment, accounts, .. } = *self.connections;
+        let topology = Topology { backend: self.backend, environment, accounts };
+        let (address, action, state) = (&step.change.address.clone(), step.change.action, &*self.claim.state());
         match (address.segments(), action) {
             (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
-            ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(self.topology.close(network, self.ingress, step, state)).await,
-            ([Segment::Network(_), ..], Action::Remove) => Box::pin(self.topology.retire(step, state)).await,
-            ([Segment::Network(_), ..], _) => Box::pin(self.topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
+            ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(topology.close(network, self.ingress, step, state)).await,
+            ([Segment::Network(_), ..], Action::Remove) => Box::pin(topology.retire(step, state)).await,
+            ([Segment::Network(_), ..], _) => Box::pin(topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
             ([asset @ (Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)), part @ ..], _) => {
-                let asset = Box::pin(AssetWork::open(&asset.clone().into(), environment, accounts, state)).await?;
+                let asset = AssetWork::open(&asset.clone().into(), environment, accounts, state).await?;
                 match (part, action) {
                     ([], Action::Remove) => Box::pin(asset.remove(step)).await,
                     ([], _) => Box::pin(asset.acquire(step)).await,
@@ -82,37 +96,35 @@ impl Suppliers<'_> {
             }
             ([Segment::Machine(name)], _) => {
                 let machine = environment.machines.iter().find(|machine| machine.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?;
-                let attachments = self.topology.attachments(state)?;
+                let attachments = topology.attachments(state)?;
                 Box::pin(servers::converge(self.connections, machine, attachments.get(name), step, state)).await
             }
-            ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(self.topology.forward(&name.clone().try_into()?, login, step, state)).await,
+            ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(topology.forward(&name.clone().try_into()?, login, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(accounts, step, state)).await,
             ([Segment::Zone(_)], Action::Remove) => Box::pin(dns::release(accounts, step, state)).await,
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
-            ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, self.project), accounts, self.dockers.values(), step, state)).await,
+            ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), step, state)).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, project, accounts, |machine| self.dockers.get(machine), step, state, within(address))).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);
                 let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::observe(docker, step)).await
             }
+            ([.., Segment::Queue(_) | Segment::Stream(_)], _) => Ok(Outputs::default()),
             _ => Err(refused(address, "names nothing a supplier holds")),
         }
     }
 
-    pub(crate) async fn execute(&self, graph: Graph<Address, Value>, stop: CancellationToken, limit: NonZero<usize>) -> Execution<Address, DeploymentError> {
-        let run = Run { limit, stop, records: self.claim.into(), events: Some(&|address, event| crate::apply::reported(address, &event)), .. };
-        Box::pin(graph.execute(&run, async |step, _| Box::pin(self.perform(step, None)).await)).await
-    }
-
-    pub(crate) async fn settle(&self, change: Change<Address, Value>) -> Result<(), DeploymentError> {
-        let address = change.address.clone();
-        let graph = Graph::new([change], []).map_err(|invalid| refused(&address, invalid.to_string()))?;
-        failed(self.execute(graph, CancellationToken::new(), NonZero::<usize>::MIN).await)
+    pub(crate) async fn settle(&self, run: &Run, change: Change<Address, Value>) -> Result<(), DeploymentError> {
+        let graph = Graph::new([change], [])?;
+        let (executed, ended) = execute(run, graph, BTreeMap::new(), self.claim, false, pending(), async |step| Box::pin(self.perform(step, None)).await).await;
+        ended.map_or_else(|| failed(executed), Err)
     }
 }
 
-pub(crate) fn failed(Execution { failed, .. }: Execution<Address, DeploymentError>) -> Result<(), DeploymentError> { DeploymentError::all(failed.into_iter().map(|(address, error)| error.at(address))) }
+pub(crate) fn failed(Execution { failed, .. }: Execution<Address, DeploymentError>) -> Result<(), DeploymentError> {
+    DeploymentError::all(failed.into_iter().map(|(address, error)| error.at(address)))
+}

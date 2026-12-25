@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;
@@ -21,7 +20,7 @@ pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub vpc: Option<String>,
@@ -70,6 +69,8 @@ struct Interface {
 
 #[async_trait]
 impl Kind<Team> for Machine {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "droplets", listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
     const REPLAY: Replay = Replay::Mark;
 

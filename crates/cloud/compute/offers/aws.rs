@@ -88,6 +88,10 @@ async fn machine_prices(account: &Account, size: Option<&str>) -> Listing {
 
 // --- [SPECIFICATIONS]
 
+pub(crate) async fn instance_type(account: &Account, client: &Client, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
+    account.cached(&format!("{region}/{name}"), async || Ok(instance_types(client, vec![name.into()]).await?.into_values().next())).await
+}
+
 pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) -> Result<BTreeMap<String, InstanceTypeInfo>, ProviderError> {
     let batches = names.chunks(100).map(async |batch| client.describe_instance_types().set_instance_types(Some(batch.to_vec())).include_unsupported_in_region(true).send().await);
     let answers = join_all(batches).await.into_iter().collect::<Result<Vec<_>, _>>().map_err(read_error("describe the EC2 instance types"))?;

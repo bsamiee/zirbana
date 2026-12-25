@@ -162,7 +162,7 @@ impl Retirement {
         let removing = Removing {
             plan: self,
             inputs,
-            suppliers: Suppliers { topology: inputs.topology(), connections: &connections, project, ingress: None, claim, dockers: &ids },
+            suppliers: Suppliers { backend: &self.backend, connections: &connections, claim, dockers: &ids, .. },
             machines: &machines,
             found,
             is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring())),
@@ -246,7 +246,7 @@ impl Removing<'_> {
         }
         if let [Segment::Machine(name), Segment::Ingress] = address.segments() {
             let machine = self.inputs.named.machines.iter().find(|machine| machine.id.name() == name).ok_or(RemovalError::Drift)?;
-            return crate::ingress::detach(self.suppliers.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
+            return crate::ingress::detach(self.suppliers.connections.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
         }
         let (target, effect) = self.plan.actions.iter().find(|(target, _)| *target == Target::Resource(address.clone())).ok_or(RemovalError::Drift)?;
         self.require(target, effect)?;
@@ -259,7 +259,7 @@ impl Removing<'_> {
                 let zirbana_docker::Host::Ssh(connection) = self.runtime(name)?.docker.host() else {
                     return Err(RemovalError::refused(format!("the supervisor on {name} has no SSH connection")).into());
                 };
-                let (machine, project) = (Machine::from(connection.clone()), self.suppliers.project);
+                let (machine, project) = (Machine::from(connection.clone()), self.suppliers.connections.project);
                 let home = machine.home().await?;
                 let is_included = |daemon: &_| state.protection(&Address::from(daemon)).is_none();
                 match part {
@@ -281,7 +281,7 @@ impl Removing<'_> {
         let Some((server, ..)) = held.first() else { return Ok(()) };
         let owners = held.iter().map(|(_, owner, ..)| *owner).collect();
         let Cleared { settled, unnamed } =
-            server.clear(&owners, &state, (self.suppliers.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
+            server.clear(&owners, &state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
             let whole = server.whole();
