@@ -56,7 +56,7 @@ struct CopyFailure {
     error_message: String,
 }
 
-// --- [DISKS] ---------------------------------------------------------------------------
+// --- [DISKS]
 
 #[async_trait]
 impl Kind<Subscription> for Disk {
@@ -126,7 +126,7 @@ fn attachments(disk: &Resource<Value>, machines: &BTreeMap<String, Resource<Virt
     users(disk).map(|user| Attachment { machine: user.to_owned(), interface: slot(user) }).collect()
 }
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [SNAPSHOTS]
 
 #[async_trait]
 impl Kind<Subscription> for Snapshot {

@@ -246,7 +246,7 @@ fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
     Some(vec![Charge { amount: price.amount.normalize(), currency: price.currency.clone(), per }])
 }
 
-// --- [DECISIONS] -----------------------------------------------------------------------
+// --- [DECISIONS]
 
 pub(crate) struct Decisions<'run> {
     pub state: &'run Snapshot,
@@ -431,7 +431,7 @@ pub(crate) fn joined(left: Value, right: Value) -> Value {
     }
 }
 
-// --- [WORKLOADS] -----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
@@ -512,7 +512,7 @@ pub(crate) fn apps<'app, On: Serialize>(
     wanted.collect()
 }
 
-// --- [ADDRESSES] -----------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Protections(BTreeMap<Address, bool>);
 

@@ -23,7 +23,7 @@ pub(crate) mod connections;
 pub mod daemons;
 pub(crate) mod servers;
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Target {
     pub instances: Vec<Instance>,

@@ -70,7 +70,7 @@ async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
     Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
 }
 
-// --- [DAMAGE] --------------------------------------------------------------------------
+// --- [DAMAGE]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Content {

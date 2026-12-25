@@ -70,7 +70,7 @@ impl<N: Native> Natives<Attachable<N>> for Project {
     }
 }
 
-// --- [DISKS] ---------------------------------------------------------------------------
+// --- [DISKS]
 
 #[async_trait]
 impl Kind<Project> for Disk {
@@ -140,7 +140,7 @@ pub(crate) fn performance(zone: &str, kind: Option<&DiskKind>) -> (Option<String
     (kind.map(|kind| format!("zones/{zone}/diskTypes/{}", kind.name)), count(kind.and_then(|kind| kind.iops)), count(kind.and_then(|kind| kind.throughput)))
 }
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [SNAPSHOTS]
 
 #[async_trait]
 impl Kind<Project> for Snapshot {
