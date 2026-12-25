@@ -14,7 +14,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
+use zirbana_accounts::azure::{
+    COMPUTE_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource, ResourceId, ResourceType, Subscription, VIRTUAL_MACHINES,
+};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
@@ -26,9 +28,6 @@ use crate::offers::azure::{ResourceSku, location_name, sku};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const PROVIDER: Provider = Provider::Azure;
-
-pub(crate) const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
-pub(crate) const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -143,19 +142,6 @@ struct HardwareProfile {
     details: Value,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct NetworkProfile {
-    network_interfaces: Vec<Resource<InterfaceSettings>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InterfaceSettings {
-    primary: Option<bool>,
-    delete_option: Option<DeleteOption>,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageProfile {
@@ -182,13 +168,6 @@ struct AttachedDisk {
     diff_disk_settings: Option<Value>,
     #[serde(flatten)]
     rest: Map<String, Value>,
-}
-
-#[derive(PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) enum DeleteOption {
-    Delete,
-    #[serde(other)]
-    Detach,
 }
 
 impl From<&AttachedDisk> for MachineDisk {
