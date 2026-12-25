@@ -15,7 +15,7 @@ use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::labels;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, Host as Endpoint, Label, Project};
+use zirbana_docker::{Docker, DockerError, Host as Endpoint, Label, Project};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::replacement::{Content, Placement, place};
