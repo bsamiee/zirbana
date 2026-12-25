@@ -177,7 +177,10 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 
 #[rstest]
 #[case::the_only_process_that_listens(r#"{"web":{"port":3000},"work":{}}"#, "", &[("example.com", "app:shop/process:web")])]
-#[case::none_of_two_that_listen(r#"{"web":{"port":3000},"admin":{"port":4000}}"#, "", &[])]
+#[case::none_of_two_that_listen(
+    r#"{"web":{"port":3000},"admin":{"port":4000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("search.example.com", "container:search")]
+)]
+#[case::where_its_own_route_leads(r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"app:shop/process:web","subdomain":"www"}]"#, &[("www.example.com", "app:shop/process:web")])]
 #[case::beside_a_route_at_another_host(
     r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("example.com", "app:shop/process:web"), ("search.example.com", "container:search")]
 )]

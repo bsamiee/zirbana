@@ -238,7 +238,12 @@ impl<'plan> Index<'plan> {
             .collect::<Result<Vec<_>, DockerError>>()?;
         let endpoints = self.requests.keys().filter_map(|name| Some((name, *self.networks.get(name.as_str())?)));
         let endpoints = endpoints.flat_map(|(name, network)| {
-            let foreign = self.members(network).into_iter().flatten().filter(|id| !self.observed.containers.iter().any(|held| held.id.as_ref() == Some(id) && !self.is_foreign_network(labels(held))));
+            let foreign = self
+                .members(network)
+                .into_iter()
+                .flatten()
+                .filter(|id| !self.observed.helpers.contains(*id))
+                .filter(|id| !self.observed.containers.iter().any(|held| held.id.as_ref() == Some(id) && !self.is_foreign_network(labels(held))));
             foreign.map(|id| (name.clone(), ConflictOwner::ForeignEndpoint(id.clone())))
         });
         let foreign = |name: &String| self.observed.networks.iter().any(|held| held.name.as_ref() == Some(name) && self.is_foreign_network(held.labels.as_ref()));

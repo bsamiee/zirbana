@@ -15,7 +15,8 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::{AddressedRoute, Backups, Environment, Scheduling};
+use zirbana::environment::{Backups, Environment, Scheduling};
+use zirbana::route::Addressed;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
@@ -109,7 +110,7 @@ pub enum Scope {
         backup: Option<Box<Backups>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
         backup_coverage: Option<Coverage>,
-        routes: Vec<AddressedRoute>,
+        routes: Vec<Addressed>,
         #[serde_as(as = "Vec<DisplayFromStr>")]
         images: Vec<PinnedImage>,
         #[serde(flatten)]

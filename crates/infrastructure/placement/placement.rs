@@ -7,7 +7,6 @@ use microlp::TerminationReason;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
 use zirbana::app::App;
 use zirbana::daemon::Scope;
-pub use zirbana::environment::AddressedRoute;
 use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
 use zirbana::hosting::{Place, Replicas, Workload};
@@ -16,6 +15,7 @@ use zirbana::network::check_operators;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
+pub use zirbana::route::Addressed;
 use zirbana::route::Target;
 
 use crate::catalog::ServiceEngine;
@@ -35,7 +35,7 @@ use crate::supervision::supervised;
 pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     pub resources: Resources<Machines, InstancePlacement<Machines>>,
     pub processes: Vec<Run<Processes>>,
-    pub routes: Vec<AddressedRoute>,
+    pub routes: Vec<Addressed>,
     pub ingress: Option<Id<{ Kind::Machine }>>,
     pub dependencies: Dependencies,
     pub selection: Selection,
@@ -129,8 +129,8 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused, choices: BTreeMap::new(), paths, termination: None, workloads })
 }
 
-fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute>, Vec<Refusal>) {
-    let claim = |route: &AddressedRoute| (route.route.visibility, route.address.fqdn.clone());
+fn routes(document: &Document, environment: &Environment) -> (Vec<Addressed>, Vec<Refusal>) {
+    let claim = |route: &Addressed| (route.route.visibility, route.address.fqdn.clone());
     let (here, refused) = environment.addressed_routes(&document.apps);
     let held = here.iter().map(|(at, route)| (claim(route), at)).rev().collect::<BTreeMap<_, _>>();
     let elsewhere = document
@@ -144,7 +144,7 @@ fn routes(document: &Document, environment: &Environment) -> (Vec<AddressedRoute
     (here.into_iter().map(|(_, route)| route).collect(), iter::chain(refused, across).collect())
 }
 
-pub(crate) fn target(AddressedRoute { route, .. }: &AddressedRoute) -> Option<Address> {
+pub(crate) fn target(Addressed { route, .. }: &Addressed) -> Option<Address> {
     match &route.target {
         Target::Declared(address) => Some(address.clone()),
         Target::Identity => None,

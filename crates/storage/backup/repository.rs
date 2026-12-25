@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -71,7 +72,12 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         let fields = [(self.format.metadata_name, String::from_utf8_lossy(&json.into_inner()).into_owned()), (DIGEST, digest.clone())];
         let uploaded = self.store.create(&key, Contents { file, content_type: self.format.content_type, metadata: &fields, retain_until }).await;
         match (self.read(subject, id).await, uploaded) {
-            (Ok(Some((object, Some((held, stored))))), _) if object.bytes == bytes && held == *metadata && stored == digest => Ok(Archive::new(subject.clone(), id, &object)),
+            (Ok(Some((object, Some((held, stored))))), _) if object.bytes == bytes && held == *metadata && stored == digest => {
+                let archive = Archive::new(subject.clone(), id, &object);
+                let version = ObjectVersion { key: object.key, version: object.version };
+                OptionFuture::from(retain_until.map(|until| self.store.retain_until(&version, until))).await.transpose()?;
+                Ok(archive)
+            }
             (Ok(Some(_)), _) => Err(RepositoryError::Conflict { subject: subject.clone(), id }),
             (Ok(None), Ok(())) => Err(missing(subject, id)),
             (Ok(None), Err(refused)) => Err(refused.into()),

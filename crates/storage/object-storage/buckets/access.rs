@@ -22,12 +22,14 @@ impl Access {
     pub fn is_public(&self) -> bool {
         match self {
             Self::Switch(is_public) => *is_public,
-            Self::Policy(policy) => {
-                let statements = policy.as_ref().and_then(|policy| policy.get("Statement"));
-                let listed = statements.into_iter().flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
-                listed.into_iter().any(|statement| is_anonymous(statement) && !is_denial(statement))
-            }
+            Self::Policy(policy) => Self::is_anonymous(policy.as_ref()),
         }
+    }
+
+    pub(super) fn is_anonymous(policy: Option<&Value>) -> bool {
+        let statements = policy.and_then(|policy| policy.get("Statement"));
+        let listed = statements.into_iter().flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
+        listed.into_iter().any(|statement| is_anonymous(statement) && !is_denial(statement))
     }
 }
 
@@ -75,10 +77,10 @@ pub(super) fn public_read_change(current: Option<&Value>, bucket: &str, public: 
     Ok(Some(BucketChange::PutPolicy((!is_empty).then_some(document))))
 }
 
-pub(super) fn opened(block: Option<&PublicAccessBlockConfiguration>) -> Option<PublicAccessBlockConfiguration> {
-    let held = block.filter(|block| block.block_public_policy == Some(true) || block.restrict_public_buckets == Some(true))?;
-    let open = PublicAccessBlockConfiguration::builder().block_public_policy(false).restrict_public_buckets(false);
-    Some(open.set_block_public_acls(held.block_public_acls).set_ignore_public_acls(held.ignore_public_acls).build())
+pub(super) fn switched(block: Option<&PublicAccessBlockConfiguration>, blocks: bool) -> Option<PublicAccessBlockConfiguration> {
+    let held = block.filter(|block| [block.block_public_policy, block.restrict_public_buckets].iter().any(|flag| flag.unwrap_or_default() != blocks))?;
+    let stated = PublicAccessBlockConfiguration::builder().block_public_policy(blocks).restrict_public_buckets(blocks);
+    Some(stated.set_block_public_acls(held.block_public_acls).set_ignore_public_acls(held.ignore_public_acls).build())
 }
 
 fn is_denial(statement: &Value) -> bool { statement.get("Effect").and_then(Value::as_str) == Some("Deny") }
