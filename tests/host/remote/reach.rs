@@ -1,12 +1,13 @@
 use core::error::Error;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
-use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, connected, reply};
+use zirbana_accounts::digitalocean::{Client, network_tag};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
 
-use crate::support::machine::{Machine, app, with};
+use crate::support::machine::{Machine, app, unrouted, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,12 +20,38 @@ struct Mesh(String);
 
 #[async_trait::async_trait]
 impl Cloud for Mesh {
-    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }]).to_string()) }
+    async fn answer(&self, _: Request<Bytes>) -> Reply {
+        reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }]).to_string())
+    }
+
+    fn is_near(&self) -> bool { false }
+}
+
+#[derive(Debug)]
+struct Digitalocean(Shelf);
+
+#[async_trait::async_trait]
+impl Cloud for Digitalocean {
+    async fn answer(&self, request: Request<Bytes>) -> Reply { self.0.answer(request).await }
+
+    async fn reset(&self) -> Outcome { self.0.reset().await }
 
     fn is_near(&self) -> bool { false }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Machine) -> C, credential: &str, run: impl AsyncFnOnce(&Machine) -> Outcome) -> Outcome {
+    let beside = Runtime::new()?;
+    let machine = beside.block_on(Machine::start(purpose))?;
+    let known = fs_err::read(env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()))?;
+    connected(cloud(&machine), |_, runtime| {
+        let both = machine.path("authorities.pem");
+        fs_err::write(&both, [known, fs_err::read(env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?)?].join(&b'\n'))?;
+        let variables = [(credential, Some("token".into())), ("SSL_CERT_FILE", Some(both.into_os_string())), ("NO_PROXY", Some("public.ecr.aws,.cloudfront.net".into()))];
+        temp_env::with_vars(variables, || runtime.block_on(run(&machine)))
+    })
+}
 
 fn answering(word: &str, port: u16) -> Value {
     let script = format!("mkdir /www && printf '{word}' > /www/index.html && exec httpd -f -p {port} -h /www");
@@ -69,27 +96,89 @@ async fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Re
 }
 
 #[test]
-fn a_private_route_is_served_over_a_mesh_alone() -> Result<(), Box<dyn Error>> {
-    let beside = Runtime::new()?;
-    let started = beside.block_on(Machine::start("mesh"))?;
-    let served = |runtime: &Runtime| {
-        runtime.block_on(async {
-            let environment = with(started.routed("app:web/process:serve"), &json!({ "networks": [] }));
-            started.define_in(&json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }), &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("a page", 8080) }))]), &environment)?;
-            let plan = started.plan().await?;
-            assert_eq!(plan.pointer("/exposure/private"), Some(&json!([started.private])), "{:?} {plan}", texts(&plan, "notes"));
-            started.converge().await?;
-            assert_eq!(started.served("example.org").await?, "a page");
+fn a_private_route_is_served_over_a_mesh_alone() -> Outcome {
+    supplied(
+        "mesh",
+        |machine| Mesh(machine.private.clone()),
+        "NETBIRD_TOKEN",
+        async |machine| {
+            let environment = with(machine.routed("app:web/process:serve"), &json!({ "networks": [] }));
+            machine.define_in(
+                &json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }),
+                &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("a page", 8080) }))]),
+                &environment,
+            )?;
+            let plan = machine.plan().await?;
+            assert_eq!(plan.pointer("/exposure/private"), Some(&json!([machine.private])), "{:?} {plan}", texts(&plan, "notes"));
+            machine.converge().await?;
+            assert_eq!(machine.served("example.org").await?, "a page");
             Ok(())
-        })
-    };
-    let known = fs_err::read(env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()))?;
-    connected(Mesh(started.private.clone()), |_, runtime| {
-        let both = started.path("authorities.pem");
-        fs_err::write(&both, [known, fs_err::read(env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?)?].join(&b'\n'))?;
-        let variables = [("NETBIRD_TOKEN", Some("token".into())), ("SSL_CERT_FILE", Some(both.into_os_string())), ("NO_PROXY", Some("public.ecr.aws,.cloudfront.net".into()))];
-        temp_env::with_vars(variables, || served(runtime))
-    })
+        },
+    )
+}
+
+#[test]
+fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
+    const APART: &str = "198.51.100.0/24";
+    supplied(
+        "operators",
+        |_| Digitalocean(Shelf::digitalocean(|_| ())),
+        "DIGITALOCEAN_TOKEN",
+        async |machine| {
+            machine.exec(&["/usr/sbin/sshd", "-o", &format!("ListenAddress={}:2222", machine.private)])?;
+            let supplier = Client::connect("token")?;
+            let ordered = supplier.write::<Value>(http::Method::POST, ["droplets"], &json!({ "networks": { "v4": [{ "ip_address": machine.private, "type": "public" }], "v6": [] } })).await?;
+            let named = machine.named("machine:web");
+            let droplet = json!({
+                "existing": ordered.pointer("/droplet/id").ok_or("the supplier names the droplet")?.to_string(),
+                "capacity": { "digitalocean.droplet": { "region": "nyc3", "size": "s-1vcpu-1gb" } },
+                "connection": with(named.get("connection").cloned().unwrap_or_default(), &json!({ "port": 2222 })),
+            });
+            let web = with(named, &droplet);
+            let define = |word: &str, operators: &str| {
+                let subnet = json!({ "cidr": "192.168.40.0/24", "machines": ["machine:web"] });
+                let office = json!({ "id": "network:office", "provider": { "digitalocean.vpc": { "region": "nyc3" } }, "blocks": ["192.168.40.0/24"], "operators": [operators], "subnets": [subnet] });
+                machine.define(&json!([app("web", &json!({}), &json!({ "serve": unrouted(word) }))]), &json!({ "machines": [web], "networks": [office] }))
+            };
+            let is_told = |failures: &[String]| !failures.is_empty() && failures.iter().all(|failure| failure.contains("network:office") && failure.contains(&machine.private));
+            let planned = async |operators: &str, is_refused: bool| -> Outcome {
+                define("first", operators)?;
+                let failures = texts(&machine.plan().await?, "failures");
+                assert_eq!((failures.is_empty(), is_told(&failures)), (!is_refused, is_refused), "{operators}: {failures:?}");
+                Ok(())
+            };
+            let admitted = async || -> Outcome<BTreeSet<String>> {
+                let firewalls = supplier.list::<Value>(["firewalls"], []).await?;
+                let rules = firewalls.iter().filter_map(|firewall| firewall.get("inbound_rules")?.as_array()).flatten().filter(|rule| rule.get("ports") == Some(&json!("2222")));
+                Ok(rules.filter_map(|rule| rule.pointer("/sources/addresses")?.as_array()).flatten().filter_map(Value::as_str).map(str::to_owned).collect())
+            };
+
+            define("first", "203.0.113.0/24")?;
+            machine.converge().await?;
+            planned(APART, false).await?;
+
+            define("first", "10.0.0.0/8")?;
+            machine.converge().await?;
+            assert_eq!(admitted().await?, BTreeSet::from(["10.0.0.0/8".to_owned()]), "the former rule never admitted this login, so it closed");
+            planned(&format!("{}/32", machine.private), false).await?;
+            planned(APART, true).await?;
+
+            let before = machine.running().await?;
+            define("second", APART)?;
+            let applied = machine.apply().await?;
+            assert!(is_told(&applied.failures), "{applied:?}");
+            assert_eq!(admitted().await?, BTreeSet::from(["10.0.0.0/8", APART].map(str::to_owned)), "the old rule stands beside the new one: {applied:?}");
+            let after = machine.running().await?;
+            let replaced = before.get("app.web.serve.1").zip(after.get("app.web.serve.1")).map(|(former, next)| former != next);
+            assert_eq!((replaced, applied.withheld.len()), (Some(true), 0), "the app does not wait for the rule: {applied:?}");
+
+            let networks = supplier.list::<Value>(["vpcs"], []).await?;
+            let tags = networks.iter().filter_map(|network| network.get("id")?.as_str()).map(network_tag).collect::<Vec<_>>();
+            let theirs = json!({ "name": "theirs", "tags": tags, "inbound_rules": [{ "protocol": "tcp", "ports": "2222", "sources": { "addresses": ["10.0.0.0/8"] } }] });
+            supplier.submit(http::Method::POST, ["firewalls"], Some(&theirs)).await?;
+            planned(APART, false).await
+        },
+    )
 }
 
 #[tokio::test]
