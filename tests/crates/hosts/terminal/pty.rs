@@ -53,7 +53,7 @@ async fn a_command_gets_the_terminal_of_its_caller_and_its_signals(#[case] signa
     }
     let (pty, peer) = Pty::open()?;
     pty.resize(Winsize { ws_row: 31, ws_col: 97, ws_xpixel: 0, ws_ypixel: 0 })?;
-    let script = r#"for name in TERM HUP INT QUIT; do trap "kill \$!; echo $name; exit 3" $name; done; sleep 60 & stty size <&1; wait"#;
+    let script = r#"for name in TERM HUP INT QUIT; do trap "echo $name; exit 3" $name; done; stty size <&1; while :; do sleep 0.01; done"#;
     let mut child = caller(script)?.stdout(peer).spawn()?;
     let (output, shown) = duplex(4096);
     let relaying = pty.relay(output, pending());
@@ -78,11 +78,12 @@ async fn a_stopped_command_ends_with_every_process_it_started() -> Result<(), Bo
     }
     let folder = tempfile::TempDir::new()?;
     Command::new("mkfifo").arg("started").arg("held").current_dir(&folder).status().await?.exit_ok()?;
-    let started = pipe::OpenOptions::new().read_write(true).open_receiver(folder.path().join("started"))?;
+    let started = folder.path().join("started");
+    let ends = (pipe::OpenOptions::new().open_receiver(&started)?, pipe::OpenOptions::new().open_sender(&started)?);
     let mut held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
     let script = "exec 9>held; sleep 60 & echo >started; wait";
     let status = timeout(DEADLINE, caller(script)?.stdout(Stdio::null()).current_dir(&folder).status()).await??;
-    drop(started);
+    drop(ends);
     status.exit_ok()?;
     assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
     Ok(())

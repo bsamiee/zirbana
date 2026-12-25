@@ -25,7 +25,7 @@ pub struct Group {
 }
 
 impl Drop for Group {
-    fn drop(&mut self) { Self::signal(self.child.id(), self.is_elevated, Signal::KILL).unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command")); }
+    fn drop(&mut self) { self.signal(Signal::KILL).unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command")); }
 }
 
 impl Group {
@@ -55,29 +55,34 @@ impl Group {
         interrupted: impl Future<Output = Reason>,
     ) -> io::Result<Result<ExitStatus, Reason>> {
         let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())))?;
-        let (mut stdin, leader, is_elevated, mut group) = (group.child.stdin.take(), group.child.id(), group.is_elevated, group);
+        let (mut stdin, mut group) = (group.child.stdin.take(), group);
         let receiving = async {
             let (printed, reported) = tokio::join!(async move { copy(&mut output, &mut stdout).await }, async move { copy(&mut errors, &mut stderr).await });
             printed.and(reported).map(drop)
         };
-        let mut ending = pin!(async {
-            let (status, relayed) = tokio::join!(biased; group.wait(), converse(input.unwrap_or_default(), stdin.as_mut(), receiving));
-            relayed.and(status)
-        });
+        let (mut relaying, mut relayed) = (pin!(converse(input.unwrap_or_default(), stdin.as_mut(), receiving)), None);
         tokio::select! {
             biased;
             reason = interrupted => {
-                let asked = Self::signal(leader, is_elevated, Signal::TERM);
-                timeout(grace, ending).await.map_or(asked, |ended| ended.map(drop)).map(|()| Err(reason))
+                let asked = group.signal(Signal::TERM);
+                let ending = async {
+                    match relayed {
+                        Some(relayed) => relayed,
+                        None => relaying.await,
+                    }?;
+                    group.wait().await.map(drop)
+                };
+                timeout(grace, ending).await.unwrap_or(asked).map(|()| Err(reason))
             }
-            ended = &mut ending => ended.map(|status| Ok(status.into())),
+            (status, ()) = async { tokio::join!(biased; group.wait(), async { relayed = Some(relaying.as_mut().await) }) } =>
+                relayed.unwrap_or(Ok(())).and(status).map(|status| Ok(status.into())),
         }
     }
 
-    fn signal(leader: Option<u32>, is_elevated: bool, signal: Signal) -> io::Result<()> {
-        match leader.and_then(|leader| Pid::from_raw(leader.cast_signed())) {
+    fn signal(&self, signal: Signal) -> io::Result<()> {
+        match self.child.id().and_then(|leader| Pid::from_raw(leader.cast_signed())) {
             None => Ok(()),
-            Some(group) if is_elevated => {
+            Some(group) if self.is_elevated => {
                 let mut sending = std::process::Command::new("sudo");
                 sending.args(["-n", "kill", &format!("-{}", signal.as_raw()), "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 sending.status()?.success().ok_or_else(|| ErrorKind::PermissionDenied.into())
