@@ -8,7 +8,7 @@ use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Period, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Control, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, Severity, Timing};
+use zirbana_service_manager::{Control, Folders, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceManager, Severity, Timing};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
@@ -69,6 +69,27 @@ async fn an_interrupted_change_stops_an_older_plan_and_a_user_unit_returns_with_
     container.exec(&["systemctl", "stop", "user@1000.service"])?;
     let next = manager(Machine::from(container.connect().await?)).await?;
     assert_matches!(next.status(Scope::User, &web.id.name).await?.unwrap_or_default().process, ProcessState::Running { .. });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_home_its_manager_does_not_read_gets_its_services_installed_and_reaches_none_of_another_home() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let own = manager(Machine::from(client)).await?;
+    let web = sleeper("web", Scope::User, "600");
+    own.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
+    let process = async || own.status(Scope::User, &web.id.name).await.map(|status| status.unwrap_or_default().process);
+    let running = process().await?;
+    assert_matches!(running, ProcessState::Running { .. });
+
+    let home = own.home.join("other");
+    let user = Folders { state: home.join("services"), programs: home.join("programs"), logs: home.join("logs"), working: home.clone() };
+    let (other, export) = (ServiceManager { home, user, ..own.clone() }, [sleeper("export", Scope::User, "600")]);
+    other.reconcile(PREFIX, &export, PARALLEL).await.map_err(first)?;
+    let settled = other.plan(PREFIX, &export, &other.observe(PREFIX, &export).await.map_err(first)?).map_err(first)?;
+    assert_eq!((actions(&settled), process().await?), (vec![Action::Unchanged], running));
+    let [export] = export;
+    assert_matches!(other.control(&export.id, Control::Restart).await, Err(ServiceError::Offline { .. }));
     Ok(())
 }
 
