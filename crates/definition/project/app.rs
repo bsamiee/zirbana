@@ -104,6 +104,12 @@ impl App {
         processes.chain(requests).chain(settings)
     }
 
+    pub(crate) fn unreadable(&self, value: &postgres::Setting) -> Option<&'static str> {
+        const SAFE: u64 = (1 << 53) - 1;
+        matches!(value, postgres::Setting::Integer(number) if self.source.is_javascript() && number.unsigned_abs() > SAFE)
+            .then_some("a JavaScript app reads whole numbers from -9007199254740991 to 9007199254740991")
+    }
+
     #[must_use]
     pub fn stated(&self) -> Self {
         let resources = self.resources.iter().map(|(key, request)| (key.clone(), request.clone().managed(ResourceOptions::default())));
@@ -182,8 +188,11 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
         let keys = repeated(stated().map(|(key, at)| (key.as_ref().replace('_', "").to_ascii_lowercase(), at)), |key| {
             format!("the key `{key}` names more than one resource or setting after case and underscore conversion")
         });
-        let members = stated().filter(|(key, _)| matches!(app.source, Source::Base(Base::Dotnet(_))) && key.is_dotnet_member());
-        let members = members.map(|(key, at)| at.refuse(format!("the generated C# interface already has a member `{key}`")));
+        let is_member = |key: &Key| match &app.source {
+            Source::Base(Base::Dotnet(_)) => key.is_dotnet_member(),
+            _ => app.source.is_javascript() && key.is_javascript_member(),
+        };
+        let members = stated().filter(|(key, _)| is_member(key)).map(|(key, at)| at.refuse(format!("the generated interface already has a member `{key}`")));
         let databases = app.resources.keys().filter_map(|key| app.publishing_database(key).err());
         let tasks = app.processes.iter().filter(|(_, process)| process.run.is_task()).flat_map(|(name, process)| {
             let at = root.key("processes").key(name);
@@ -210,9 +219,10 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
             .iter()
             .filter(|(_, value)| matches!((&app.source, value), (Source::Files(_), Setting::Secret {})))
             .map(|(key, _)| setting(key).refuse("a file server only publishes public settings"));
+        let unsafe_numbers = app.settings.iter().filter_map(|(key, value)| if let Setting::Plain(value) = value { Some(setting(key).refuse(app.unreadable(value)?)) } else { None });
         let owned = app.source.base().into_iter().flat_map(|base| base.package().env.keys()).filter(|name| [SOURCE, SOURCE_DATE_EPOCH].contains(&name.as_ref()));
         let owned = owned.map(|name| root.key("source").refuse(format!("the engine sets `{name}` in every build")));
-        variables.into_iter().chain(keys).chain(members).chain(owned).chain(databases).chain(tasks).chain(requests).chain(unpublished).collect_vec()
+        variables.into_iter().chain(keys).chain(members).chain(owned).chain(databases).chain(tasks).chain(requests).chain(unpublished).chain(unsafe_numbers).collect_vec()
     });
     within.chain(check_sharing(apps, &Subject::Backend)).chain(folders).collect()
 }

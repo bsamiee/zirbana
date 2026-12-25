@@ -68,6 +68,8 @@ impl Source {
         }
     }
 
+    pub(crate) const fn is_javascript(&self) -> bool { matches!(self, Self::Files(_) | Self::Base(Base::Node(_))) }
+
     #[must_use]
     pub const fn base(&self) -> Option<&Base> {
         match self {

@@ -1,75 +1,21 @@
-use core::num::NonZero;
 use core::ops::RangeInclusive;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::{Either, Itertools};
 use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::{IntoIteratorExt, NonEmptyIterator};
 use strum::VariantArray;
 use zirbana::errors::grouped;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Id, Kind};
 
-use super::evidence::{Compute, Evidence, Limits, Resource};
+use super::evidence::{Evidence, Limits, Resource};
 use super::solver::Program;
+use super::workloads::{Demand, Workloads};
 use crate::PlanError;
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Demand {
-    pub workload: Address,
-    pub copies: usize,
-    pub machines: BTreeMap<Id<{ Kind::Machine }>, RangeInclusive<usize>>,
-    pub compute: Compute = Compute { .. },
-    pub port: Option<NonZero<u16>> = None,
-}
-
-impl Demand {
-    pub(super) fn pinned(workload: Address, machine: &Id<{ Kind::Machine }>) -> Self { Self { workload, copies: 1, machines: BTreeMap::from([(machine.clone(), 1..=1)]), .. } }
-
-    pub(super) fn assigned(self, hosts: impl IntoIterator<Item = (Id<{ Kind::Machine }>, usize)>) -> Self {
-        let machines = hosts.into_iter().map(|(machine, copies)| (machine, copies..=copies)).collect::<BTreeMap<_, _>>();
-        Self { copies: total(machines.values().map(RangeInclusive::end)), machines, ..self }
-    }
-
-    pub(super) fn observed(self, evidence: &Evidence) -> Self { Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self } }
-
-    pub(super) fn hosts(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.machines.iter().map(|(machine, copies)| (machine, *copies.start())).filter(|(_, copies)| *copies > 0) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Prerequisite {
-    pub workload: Address,
-    pub target: Address,
-    pub private: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Workloads {
-    pub requested: BTreeMap<Address, Demand>,
-    pub held: BTreeMap<Address, Demand>,
-    pub prerequisites: BTreeSet<Prerequisite>,
-}
-
-impl Workloads {
-    pub(super) fn get(&self, workload: &Address) -> Option<&Demand> { self.requested.get(workload).or_else(|| self.held.get(workload)) }
-
-    pub(super) fn hosts(&self, workload: &Address) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.get(workload).into_iter().flat_map(Demand::hosts) }
-
-    pub(super) fn machine(&self, workload: &Address) -> Option<Id<{ Kind::Machine }>> { self.hosts(workload).next().map(|(machine, _)| machine.clone()) }
-
-    pub(super) fn demands(&self) -> impl Iterator<Item = &Demand> { self.requested.values().chain(self.held.values()).filter(|demand| demand.workload.kind() != Kind::Machine) }
-
-    pub(super) fn connections(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &Id<{ Kind::Machine }>)> {
-        let ends = self.prerequisites.iter().filter(|edge| edge.private).map(|edge| match edge.target.kind() {
-            Kind::Machine => (&edge.target, &edge.workload),
-            _ => (&edge.workload, &edge.target),
-        });
-        ends.flat_map(|(source, target)| self.hosts(source).cartesian_product(self.hosts(target).collect_vec())).map(|((source, _), (target, _))| (source, target))
-    }
-}
 
 pub(super) struct Eligible<'model> {
     pub(super) demand: &'model Demand,
@@ -104,9 +50,7 @@ pub(super) struct Model<'model> {
 }
 
 impl<'model> Model<'model> {
-    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, private: bool) -> bool {
-        self.paths.reachable(source, target, private, self.evidence, self.provisional)
-    }
+    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, private: bool) -> bool { source == target || private && self.paths.reachable(source, target) }
 
     pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> {
         self.workloads.held.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
@@ -129,7 +73,7 @@ impl<'model> Model<'model> {
                 short.then(|| PlacementConflict::Capacity { machine: machine.name().clone(), resource, required: needed, held: held(), observed: limits.capacity(resource) })
             });
             let publishing = demands.iter().map(|&(demand, _)| (demand, true)).chain(self.neighbors(machine).map(|(demand, _)| (demand, false)));
-            let ports = grouped::<_, _, Vec<_>>(publishing.filter_map(|(demand, added)| Some((demand.port?, [(&demand.workload, added)]))));
+            let ports = grouped::<_, _, Vec<_>>(publishing.flat_map(|(demand, added)| demand.ports.iter().map(move |&port| (port, [(&demand.workload, added)]))));
             let occupied = ports.into_iter().filter(|(_, claims)| claims.len() > 1 && claims.iter().any(|(_, added)| *added));
             let occupied = occupied.filter_map(|(port, claims)| {
                 Some(PlacementConflict::Port { machine: machine.name().clone(), port, workloads: claims.into_iter().map(|(workload, _)| workload.clone()).try_into_nonempty_iter()?.collect() })
@@ -206,7 +150,7 @@ impl<'model> Model<'model> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn total<'copies>(copies: impl IntoIterator<Item = &'copies usize>) -> usize { copies.into_iter().copied().fold(0, usize::saturating_add) }
+pub(super) fn total<'copies>(copies: impl IntoIterator<Item = &'copies usize>) -> usize { copies.into_iter().copied().fold(0, usize::saturating_add) }
 
 fn required<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
     placed.into_iter().map(|(demand, copies)| u128::from(demand.compute.amount(resource)).saturating_mul(copies as u128)).fold(0, u128::saturating_add)
