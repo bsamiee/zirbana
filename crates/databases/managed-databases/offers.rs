@@ -48,11 +48,11 @@ impl dyn Catalog + '_ {
         let region = self.location().region.as_deref().unwrap_or("the account");
         let unsupported = || self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"));
         let offer = listed.ok_or_else(unsupported)?;
-        let versions = match major {
-            _ if offer.versions.is_empty() => Some(Doubt::Unversioned),
-            Some(major) if !offer.versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Doubt::Unlisted { major: *major }),
+        let versions = offer.versions.as_ref().and_then(|versions| match major {
+            _ if versions.is_empty() => Some(Doubt::Unversioned),
+            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Doubt::Unlisted { major: *major }),
             _ => None,
-        };
+        });
         let unreported = offer.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
         Ok(Offer { notes: offer.notes.into_iter().chain(unreported).collect(), doubts: offer.doubts.into_iter().chain(versions).collect(), ..offer })
     }
@@ -62,7 +62,7 @@ impl dyn Catalog + '_ {
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     pub engine: Engine,
-    pub versions: BTreeSet<String>,
+    pub versions: Option<BTreeSet<String>>,
     pub zones: BTreeSet<String> = BTreeSet::new(),
     pub storage: BTreeSet<String> = BTreeSet::new(),
     pub high_availability: Option<bool> = None,
@@ -92,15 +92,15 @@ pub enum Doubt {
 
 impl Offer {
     #[must_use]
-    pub fn latest_major(&self) -> Option<NonZero<u16>> { self.versions.iter().filter_map(|version| major_version(version)).max() }
+    pub fn latest_major(&self) -> Option<NonZero<u16>> { self.versions.iter().flatten().filter_map(|version| major_version(version)).max() }
 }
 
 impl fmt::Display for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.engine)?;
-        [("versions", &self.versions), ("zones", &self.zones), ("storage", &self.storage)]
+        [("versions", self.versions.as_ref()), ("zones", Some(&self.zones)), ("storage", Some(&self.storage))]
             .into_iter()
-            .filter(|(_, values)| !values.is_empty())
+            .filter_map(|(name, values)| Some((name, values.filter(|values| !values.is_empty())?)))
             .try_for_each(|(name, values)| write!(formatter, ", {name} [{}]", values.iter().format(", ")))?;
         self.vcpus.iter().try_for_each(|count| write!(formatter, ", {count} vCPUs"))?;
         self.memory_bytes.iter().try_for_each(|bytes| write!(formatter, ", {} memory", ByteSize(*bytes)))?;

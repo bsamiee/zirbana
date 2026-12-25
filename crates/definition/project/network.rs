@@ -75,8 +75,7 @@ pub struct Vpc {
 }
 
 impl Vpc {
-    #[must_use]
-    pub fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
+    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.machines.contains(machine)) }
 }
 
 #[record]

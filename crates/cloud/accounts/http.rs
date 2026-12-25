@@ -20,10 +20,15 @@ use serde_json::Value;
 use serde_path_to_error::Track;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
 use crate::provider::Provider;
 use crate::reach::{look, reached, unreached};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const REPEATS: usize = 3;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,16 +53,21 @@ pub trait Issuer: Debug + Send + Sync {
 
 #[derive(Debug, Default)]
 struct Login {
-    issuer: Option<Arc<dyn Issuer>>,
+    issuer: Option<(String, Arc<dyn Issuer>)>,
     held: Mutex<Option<Grant>>,
 }
 
 impl Login {
-    async fn authorization(&self, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
+    async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
         let mut held = self.held.lock().await;
         let is_over = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if let Some(issuer) = &self.issuer && held.as_ref().is_none_or(is_over) {
-            *held = Some(issuer.issue().await.map_err(|error| ProviderError::Unissued(Box::new(error)))?);
+        if let Some((desk, issuer)) = &self.issuer && held.as_ref().is_none_or(is_over) {
+            look(desk).transpose()?;
+            let unissued = |error| match ProviderError::Unissued(Box::new(error)) {
+                error if causes(&error).any(is_unconnected) => unreached(provider, desk, error),
+                error => error,
+            };
+            *held = Some(issuer.issue().await.map_err(unissued)?);
         }
         Ok(held.as_ref().map(|grant| grant.authorization.clone()))
     }
@@ -88,7 +98,7 @@ impl Client {
     #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
         let held = Arc::into_inner(self.login).map_or_default(|login| login.held);
-        Self { login: Arc::new(Login { issuer: Some(issuer), held }), ..self }
+        Self { login: Arc::new(Login { issuer: Some((Uuid::new_v4().to_string(), issuer)), held }), ..self }
     }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
@@ -117,33 +127,21 @@ impl Client {
         let answered = async move {
             let (client, request) = unsent.build_split();
             let request = request.map_err(ProviderError::sdk(self.provider, "build the request"))?;
-            look(&self.host).transpose()?;
-            let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
-            let asking = async {
-                let held = self.login.authorization(None).await?;
-                let answer = self.exchanged(&client, &request, held.as_ref(), (is_safe, is_query || is_safe)).await?;
-                if answer.status != StatusCode::UNAUTHORIZED {
-                    return Ok(answer);
-                }
-                let issued = self.login.authorization(held.as_ref()).await?;
-                if issued == held { Ok(answer) } else { self.exchanged(&client, &request, issued.as_ref(), (is_safe, is_query || is_safe)).await }
-            };
-            let is_unanswered = |error: &ProviderError| (is_query || is_safe) && matches!(error, ProviderError::Exchange { source, .. } if !source.is_builder());
-            match asking.await {
-                Err(error) if is_unanswered(&error) || causes(&error).any(is_unconnected) => Err(unreached(self.provider, &self.host, error)),
-                answer => answer.inspect(|_| reached(&self.host)),
+            let held = self.login.authorization(self.provider, None).await?;
+            let answer = self.exchanged(&client, &request, held.as_ref(), is_query).await?;
+            if answer.status != StatusCode::UNAUTHORIZED {
+                return Ok(answer);
             }
+            let issued = self.login.authorization(self.provider, held.as_ref()).await?;
+            if issued == held { Ok(answer) } else { self.exchanged(&client, &request, issued.as_ref(), is_query).await }
         };
         answered.boxed()
     }
 
-    async fn exchanged(
-        &self,
-        client: &reqwest::Client,
-        request: &Request,
-        authorization: Option<&HeaderValue>,
-        (is_safe, is_read): (bool, bool),
-    ) -> Result<Response, ProviderError> {
+    async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_query: bool) -> Result<Response, ProviderError> {
+        let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+        let is_read = is_query || is_safe;
+        look(&self.host).transpose()?;
         let hop = async |address: &Url| {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
             copy.url_mut().clone_from(address);
@@ -158,16 +156,20 @@ impl Client {
                 answer => Ok(answer),
             }
         };
+        let is_repeatable = |failure: &reqwest::Error| is_read || Answer::of(failure).is_unsent;
         let is_due = |left: &Result<Response, ProviderError>| match left {
             Ok(_) => true,
-            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && (is_read || Answer::of(source).is_unsent) && !matches!(look(&self.host), Some(Err(_))),
+            Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && is_repeatable(source) && !matches!(look(&self.host), Some(Err(_))),
             Err(_) => false,
         };
         let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
             Some(asked) => planned.and(Some(asked)).filter(|asked| *asked <= Duration::from_mins(1)),
             None => planned,
         };
-        attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_due).adjust(wait).await.or_else(identity)
+        match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await.or_else(identity) {
+            Err(ProviderError::Exchange { call, source }) if source.is_request() && is_repeatable(&source) => Err(unreached(self.provider, &self.host, ProviderError::Exchange { call, source })),
+            answer => answer.inspect(|_| reached(&self.host)),
+        }
     }
 
     pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>

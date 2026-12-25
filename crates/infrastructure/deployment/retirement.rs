@@ -266,7 +266,7 @@ impl Retirement {
             self.require_reviewed(&state, &scope, &gone)?;
             self.require_settled(&state, &scope)?;
             let graph = self.remaining(&state, &gone)?;
-            let discovery = run.bounded(async || self.discovery(run, &inputs, &state, &gone).await).await?;
+            let discovery = run.observing(async || self.discovery(run, &inputs, &state, &gone).await).await?;
             Box::pin(self.execute(run, &inputs, discovery, graph, claim)).await
         });
         removing.await

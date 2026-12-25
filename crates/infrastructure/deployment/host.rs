@@ -123,7 +123,7 @@ impl Run {
         }
     }
 
-    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || look_once(Box::pin(work())).await).await }
+    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || look_once(work()).await).await }
 
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }

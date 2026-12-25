@@ -34,7 +34,7 @@ State a server that already exists by its native ID, as [`existing` or `adopt`](
 
 Changes show `cost: unknown` when the catalog lists more than one price for a size, such as each prepaid term of Hostinger, or none, as for some sizes of Azure and Google Cloud. `apply` orders them all the same. Disks, addresses, snapshots, images and NAT gateways always show it. One unknown price makes the total unknown.
 
-Orders wait when the catalog does not answer or no location offers the size. A quota, reservation or price that the supplier does not report is a note, and it can still refuse the order. `plan` gives the reason, and what needs the machine waits with it. Nothing is ordered beyond the remaining quota.
+Orders wait when the catalog does not answer or no location offers the size. `plan` gives the reason, and what needs the machine waits with it. A quota, reservation or price that the supplier does not report is a note and holds nothing back, so the supplier can still refuse such an order. Nothing is ordered beyond the remaining quota.
 
 For each new machine, `apply` does this:
 1. Save the order under its own ID, send it, and wait up to 15 minutes until the server runs

@@ -116,7 +116,7 @@ Restoring creates another server and leaves the source as it is. Order it with `
 
 DigitalOcean has connection pools for PostgreSQL. `Supplier<Pool>` creates one in transaction mode for a server, database and user. Its size is the one thing you can change. Pools take no tag, and their name holds the owner instead. `pools::held` lists the pools of one server.
 
-`offers::Catalog::offer` describes a size before you order it: versions, zones, storage, extensions and price of one node. Suppliers leave gaps, which `Offer::notes` names. `Offer::doubts` says why the supplier can refuse the order. Cloud SQL lists neither price nor zones.
+`offers::Catalog::offer` describes a size before you order it: versions, zones, storage, extensions and price of one node. Suppliers leave gaps, which `Offer::notes` names, and `versions` is `None` where the releases were not read. `Offer::doubts` says why the supplier can refuse the order. Cloud SQL lists neither price nor zones.
 
 ## [06]-[PERMISSIONS]
 

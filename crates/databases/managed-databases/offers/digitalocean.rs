@@ -64,7 +64,7 @@ impl Catalog for Team {
             let (prices, unpriced) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
             Some(Offer {
                 engine: terms.engine.clone(),
-                versions: &offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>(),
+                versions: Some(&offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>()),
                 high_availability: Some(nodes > 1),
                 memory_bytes: count("gb").parse::<u64>().ok().map(|memory| memory * GIB),
                 vcpus: count("vcpu").parse().ok(),

@@ -6,12 +6,10 @@ use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
 use futures::future::OptionFuture;
-use ipnet::IpNet;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgSslMode;
 use url::Host;
@@ -33,13 +31,13 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKin
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
 use zirbana_postgres::{Endpoints, connection};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
+use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::application::task::intend_seeds;
-use crate::changes::{Live, Standing, acquisition};
+use crate::changes::acquisition;
 use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, draw_credentials};
@@ -134,12 +132,13 @@ impl Change {
         Ok(Self { configuration, held, observed, action })
     }
 
-    pub(crate) fn order(&self) -> Option<Live> {
-        let shown = json!({ "accepts": openness(&admitted()) });
-        (self.action == Action::Create).then_some(Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown })
+    pub(crate) fn openness(&self) -> Option<String> {
+        let ordered = admitted();
+        let sources = self.observed.as_ref().map_or(Some(&ordered), |server| server.observed.sources.as_ref())?;
+        let guarded = "connections from every address, with its password and TLS as the only protection";
+        let advice = "Trusted sources set at DigitalOcean restrict it. The first one shuts out every other address, that of this computer included";
+        sources.iter().any(Source::is_everyone).then(|| format!("{guarded}. {advice}"))
     }
-
-    pub(crate) fn openness(&self) -> Option<String> { openness(self.observed.as_ref()?.observed.sources.as_ref()?) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -260,13 +259,7 @@ pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>,
     Ok(())
 }
 
-fn openness(sources: &BTreeSet<Source>) -> Option<String> {
-    let guarded = "connections from every address, with its password and TLS as the only protection";
-    let advice = "Trusted sources set at DigitalOcean restrict it. The first one shuts out every other address, that of this computer included";
-    sources.iter().any(Source::is_everyone).then(|| format!("{guarded}. {advice}"))
-}
-
-fn admitted() -> BTreeSet<Source> { [Source::Network(IpNet::default())].into() }
+fn admitted() -> BTreeSet<Source> { [Source::EVERYONE].into() }
 
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
     if let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting { Some(provider) } else { None }

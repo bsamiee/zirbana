@@ -43,7 +43,7 @@ impl Catalog for Account {
         let failures = [incomplete, unread].into_iter().flatten().map(|error| Report::new(error).to_string());
         Ok(Some(Offer {
             engine: terms.engine.clone(),
-            versions,
+            versions: Some(versions),
             zones: options.iter().flat_map(|row| row.availability_zones()).filter_map(|zone| zone.name().map(str::to_owned)).collect(),
             storage: options.iter().filter_map(|row| row.storage_type().map(str::to_owned)).collect(),
             high_availability: supported(OrderableDbInstanceOption::multi_az_capable),

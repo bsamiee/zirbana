@@ -1,12 +1,13 @@
 use core::fmt;
 #[cfg(any(feature = "digitalocean", feature = "google"))]
 use core::net::IpAddr;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -175,6 +176,8 @@ pub enum Source {
 }
 
 impl Source {
+    pub const EVERYONE: Self = Self::Network(IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)));
+
     #[must_use]
     pub fn is_everyone(&self) -> bool { matches!(self, Self::Network(network) if network.prefix_len() == 0) }
 

@@ -28,8 +28,8 @@ pub struct InternetAccess {
 impl InternetAccess {
     pub(super) fn of(environment: &Environment, network: &Vpc, desired: BTreeSet<IngressRule>, ready: bool, found: &Observation<Resource>) -> Option<Self> {
         let observed = found.observed.try_as_firewall_ref()?.clone();
-        let guarded = environment.machines.iter().filter(|machine| network.contains(&machine.id) && !machine.capacity.security_groups().is_empty());
-        let guarded = guarded.map(|machine| (machine.id.name().clone(), machine.capacity.security_groups().to_vec())).collect();
+        let guarded = environment.members(network).map(|machine| (machine.id.name().clone(), machine.capacity.security_groups().to_vec()));
+        let guarded = guarded.filter(|(_, groups)| !groups.is_empty()).collect();
         Some(Self { operators: operators(environment, network), desired, ready, observed, guarded })
     }
 

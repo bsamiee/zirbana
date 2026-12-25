@@ -198,7 +198,7 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `write`, `submit` and `delete` are repeated only after a 429, or when no connection was opened
 - `Retry-After` is followed up to one minute. After a longer one, the error holds it in `retry_after`
 - `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
-- `look_once` runs work that looks once at each host. One that never answered fails each later request with the same `Unreachable`
+- `look_once` runs work that looks once at each host and each issuer of credentials. One that never answered fails each later request with the same `Unreachable`
 - Hosts that answered are asked again after a failure. All APIs of Google Cloud count as one host
 - Tasks that the work of `look_once` spawns look for themselves
 - Requests end after one minute. Redirects are followed for reads, and only on the same host

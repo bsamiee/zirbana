@@ -105,9 +105,9 @@ fn a_network_opens_ports_for_the_machines_its_rules_reach(#[case] groups: Value,
     let network = json!({ "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "operators": ["203.0.113.7/32"], "subnets": [{ "cidr": "10.0.0.0/24", "machines": ["machine:web"] }] });
     let document = decode(&production(&format!(r#""machines":[{web}],"networks":[{network}],"ingress":{{"machine":"machine:web"}}"#)))?;
     let environment = document.environments.first().ok_or("the environment")?;
-    let network = environment.networks.first().ok_or("the network")?;
-    let opened = environment.public_ssh_ports(network).map(NonZero::get).collect_vec();
-    assert_eq!((opened.as_slice(), environment.ingress_ports(network, environment.ingress.as_ref()).collect_vec().as_slice()), (logins, public));
+    let vpc = environment.networks.first().ok_or("the network")?;
+    let opened = environment.public_ssh_ports(vpc).map(NonZero::get).collect_vec();
+    assert_eq!((opened.as_slice(), environment.ingress_ports(vpc, environment.ingress.as_ref()).collect_vec().as_slice()), (logins, public));
     Ok(())
 }
 

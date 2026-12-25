@@ -59,15 +59,13 @@ pub struct Holdings {
 
 impl Held {
     fn unreachable(&self) -> Option<ProviderError> {
-        fn read<T>(survey: &Survey<T>) -> (bool, &[ProviderError]) { (survey.resources.is_empty(), &survey.failures) }
-        let read = match self {
-            Self::Compute(stock) => vec![Some(read(&stock.machines)), stock.disks.as_ref().map(read), stock.snapshots.as_ref().map(read), stock.images.as_ref().map(read), stock.addresses.as_ref().map(read)],
-            Self::Networks { networks, subnets } => vec![Some(read(networks)), Some(read(subnets))],
-            Self::Databases(servers) => vec![Some(read(servers))],
-            Self::Zones(zones) => vec![Some(read(zones))],
+        let failures = match self {
+            Self::Compute(stock) => &stock.machines.failures,
+            Self::Networks { networks, .. } => &networks.failures,
+            Self::Databases(servers) => &servers.failures,
+            Self::Zones(zones) => &zones.failures,
         };
-        let is_empty = read.iter().flatten().all(|(is_empty, _)| *is_empty);
-        read.into_iter().flatten().flat_map(|(_, failures)| failures).filter(|_| is_empty).find_map(|failure| ProviderError::unreachable(failure))
+        failures.iter().find_map(|failure| ProviderError::unreachable(failure))
     }
 }
 

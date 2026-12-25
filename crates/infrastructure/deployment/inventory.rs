@@ -11,6 +11,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::Serialize;
+use serde_json::json;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas};
@@ -358,7 +359,9 @@ fn gone(address: &Address, origin: &Origin, state: &Snapshot) -> Option<Deployme
     recorded.or_else(|| origin.id().map(|id| format!("{id} is gone at its supplier"))).map(|reason| unread(address.clone(), reason))
 }
 
-fn is_about(held: &Subject, subject: &Subject) -> bool { held == subject || matches!((held, subject), (Subject::Declared(held), Subject::Declared(part)) if held.contains(part)) }
+fn is_about(held: Option<&Subject>, subject: Option<&Subject>) -> bool {
+    held == subject || matches!((held, subject), (Some(Subject::Declared(held)), Some(Subject::Declared(part))) if held.contains(part))
+}
 
 fn causes(failure: &DeploymentError) -> Vec<(Option<&Subject>, String)> {
     match failure {
@@ -376,18 +379,16 @@ impl Inventory {
     fn fail(&mut self, failures: impl IntoIterator<Item = DeploymentError>) {
         for failure in failures {
             let told = causes(&failure);
-            let is_known = |(subject, reason): &(Option<&Subject>, String)| {
-                self.failures.iter().flat_map(causes).any(|(held, known)| known == *reason && (held == *subject || held.zip(*subject).is_some_and(|(held, subject)| is_about(held, subject))))
-            };
+            let is_told = |(subject, reason): &(Option<&Subject>, String)| self.failures.iter().flat_map(causes).any(|(held, known)| known == *reason && is_about(held, *subject));
             let is_explained = matches!(&failure, DeploymentError::At { subject, source: DeploymentError::Account(error) } if self.explains(subject, error));
-            if is_explained || told.iter().all(is_known) {
+            if is_explained || told.iter().all(is_told) {
                 continue;
             }
             let tells = |address: Address, error: &AccountError| {
                 let (subject, reason) = (Subject::from(address), Report::new(error).to_string());
-                told.iter().any(|(held, known)| *known == reason && held.is_some_and(|held| is_about(&subject, held)))
+                told.iter().any(|(held, known)| *known == reason && is_about(Some(&subject), *held))
             };
-            self.unoffered.retain(|name, error| !self.instances.get(name).is_some_and(|address| tells(address.clone(), error)));
+            self.unoffered.retain(|name, error| self.instances.get(name).is_none_or(|address| !tells(address.clone(), error)));
             self.machines.iter_mut().for_each(|(name, machine)| drop(machine.catalog_error.take_if(|error| tells(Segment::Machine(name.clone()).into(), error))));
             self.failures.push(failure);
         }
@@ -395,7 +396,7 @@ impl Inventory {
 
     fn explains(&self, subject: &Subject, error: &AccountError) -> bool {
         let AccountError::MissingCredential { credential, .. } = error else { return false };
-        self.missing.iter().any(|refusal| is_about(&refusal.at.subject, subject) && refusal.reason.contains(&credential.to_string()))
+        self.missing.iter().any(|refusal| is_about(Some(&refusal.at.subject), Some(subject)) && refusal.reason.contains(&credential.to_string()))
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
@@ -520,8 +521,11 @@ impl Inventory {
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
-            self.notes.extend(change.openness().map(|openness| format!("{} accepts {openness}", instance.address())));
-            self.live.extend(change.order().map(|order| (runtime.clone(), order)));
+            match (change.openness(), &change.observed) {
+                (Some(openness), None) => drop(self.live.insert(runtime.clone(), Live::ordered(json!({ "accepts": openness })))),
+                (Some(openness), Some(_)) => self.notes.push(format!("{} accepts {openness}", instance.address())),
+                (None, _) => (),
+            }
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }

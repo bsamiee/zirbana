@@ -71,7 +71,7 @@ impl ProviderError {
 
     #[must_use]
     pub fn unreachable(failure: &(dyn error::Error + 'static)) -> Option<Self> {
-        causes(failure).find_map(|cause| match cause.downcast_ref()? {
+        causes(failure).find_map(|cause| match cause.downcast_ref().or_else(|| cause.downcast_ref::<Box<Self>>().map(AsRef::as_ref))? {
             Self::Unreachable { provider, source } => Some(Self::Unreachable { provider: *provider, source: Arc::clone(source) }),
             _ => None,
         })
