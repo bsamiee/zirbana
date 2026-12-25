@@ -134,9 +134,9 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |
 |  [12]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left         |
 
-Name apps to change them alone, as in `zirbana apply production app:shop`. Their dependencies come with them and other apps keep running. `plan` lists each change with its reason and effects, and names who else is affected.
+Name apps to change them alone, as in `zirbana apply production app:shop`. Their dependencies come with them and other apps keep running. `plan` lists each change with its reason and effects, and names who else is affected. A change to a database shows its [statements and the tables they lock](design/postgresql.md#03-declarative_schema), and a change to a daemon [what differs on its host](design/processes.md#05-host_supervisors).
 
-Save a plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. A plan whose inputs changed is refused with the address that changed.
+Save a plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. A plan whose inputs or live objects changed is refused with the address that changed.
 
 Apps built from source are identified by a digest of their captured inputs, which `plan` prints. With `registry: 'ghcr.io/acme/shop'` on the backend or an environment, images go to that repository with the source each was built from. Anyone who can pull from it can read that source. A second runner then deploys the plan without the source or another build. Without `registry`, the image is built on a machine of the environment and copied to the others.
 
@@ -165,7 +165,6 @@ Named requests identify shared data. Repeating an unnamed request under another 
 - Existing resources grant access. Adoption establishes management and records which fields the engine owns
 - Aliases move recorded addresses. Protection survives a missing declaration until an explicit change releases it
 - Provider-native resources expose typed input properties and outputs. The provider defines replacement, field ownership and replay behavior
-- Saved plans bind the document, engine, state, live identities, artifacts and inputs. A selection includes its dependencies
 - Automation clients receive typed progress, receipts, failures and an outcome for each operation
 - Fixtures, workers and generated access share the production resource contracts in all four languages
 - Local mail, SMS and payment requests use captures or test accounts. An environment sending real events names the supplier
