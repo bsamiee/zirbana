@@ -65,7 +65,8 @@
                 pkgs.local.ruff
                 pkgs.local.ty
                 pkgs.shellcheck
-              ];
+              ]
+              ++ lib.optional isLinux pkgs.local.docker;
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -136,9 +137,8 @@
                   '';
                 }
                 {
-                  name = "docker";
-                  check = "docker info >/dev/null 2>&1";
-                  run = "timeout 180 sh -c 'until docker info >/dev/null 2>&1; do sleep 1; done'";
+                  name = "sysctl";
+                  run = "sudo sysctl -qw fs.inotify.max_user_instances=524288 fs.inotify.max_user_watches=524288";
                 }
               ];
               ensure = [
@@ -167,6 +167,31 @@
                   timeout_seconds = 3600;
                   check = "test -x .venv/bin/python && test -e node_modules/zirbana/package.json && test -e node_modules/typescript/package.json";
                   run = "flakenv exec -- dev-setup";
+                }
+                {
+                  name = "docker";
+                  check = ''test "$(docker version --format '{{.Server.Version}}' 2>/dev/null)" = ${pkgs.local.docker.version}'';
+                  run = ''
+                    set -eu
+                    engine="$(flakenv exec -- sh -c 'readlink -f "$(command -v dockerd)"')"
+                    printf '%s\n' '${
+                      builtins.toJSON {
+                        default-address-pools = [
+                          {
+                            base = "172.16.0.0/12";
+                            size = 24;
+                          }
+                        ];
+                        log-driver = "local";
+                        userland-proxy = false;
+                      }
+                    }' | sudo install -D -m 644 /dev/stdin /etc/docker/daemon.json
+                    printf '[Service]\nExecStart=\nExecStart=%s -H fd:// --containerd=/run/containerd/containerd.sock\n' "$engine" |
+                        sudo install -D -m 644 /dev/stdin /etc/systemd/system/docker.service.d/engine.conf
+                    sudo systemctl daemon-reload
+                    sudo systemctl reset-failed docker.service docker.socket
+                    sudo systemctl restart docker.socket docker.service
+                  '';
                 }
               ];
               base = {
