@@ -1,5 +1,4 @@
 use core::error::Error;
-use core::iter;
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 
@@ -11,20 +10,18 @@ use tempfile::TempDir;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::development::guest::Needed;
-use zirbana_deployment::host::Run;
 use zirbana_deployment::inventory::Inventory;
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::{DeploymentError, Recovery};
-use zirbana_docker::projects::plan::Resource;
+use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
-use zirbana_placement::selection::{self};
+use zirbana_placement::selection;
 use zirbana_placement_tests::{changed, deployed, observed};
 use zirbana_project_tests::decode;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
-use zirbana_state::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -127,7 +124,7 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
 
 #[test]
 fn a_plan_shows_neither_a_credential_nor_the_value_of_a_setting() -> Result<(), Box<dyn Error>> {
-    let (plan, pull) = (reviewed(Inventory::default())?, Effect::of(&Docker::Pull(signed()?)));
+    let (plan, pull) = (reviewed(Inventory::default())?, Effect::of(&plan::Change::Pull(signed()?)));
     let shown = format!("{plan}{plan:?}{}{pull:?}", serde_json::to_string(&plan)?);
     let exposed = ["registry-reader", "pull-only-fixture", "value withheld"].into_iter().filter(|value| shown.contains(value)).collect::<Vec<_>>();
     assert_eq!((pull.is_some(), exposed), (true, Vec::new()), "{shown}");
@@ -152,9 +149,9 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 #[case::edit_of_a_running_guest(edit(true), Reason::Declared(["cpus".to_owned()].into()), Interruption::Service)]
 #[case::removal_beside_smaller_changes(
     [
-        Docker::CreateVolume(Box::<VolumeCreateRequest>::default()),
-        Docker::Settle { name: "web".to_owned(), handover: Handover::Complete },
-        Docker::Remove { resource: Resource::Container("old".to_owned()), id: "old".to_owned() },
+        plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
+        plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
+        plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
     ].iter().filter_map(Effect::of).collect(),
     Reason::Requested,
     Interruption::Service
