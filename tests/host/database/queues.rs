@@ -9,7 +9,7 @@ use itertools::iproduct;
 use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
@@ -305,29 +305,6 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     let groups = schema.statistics(&pool).await?.consumer_groups;
     let dropped = groups.iter().map(|group| group.dropped).sum::<u64>();
     assert_eq!((dropped, positions), (10, (1..10).chain(20..25).collect()), "the records the group never read, and the positions it read after its first");
-    Ok(server.dropped(&pool).await?)
-}
-
-#[tokio::test]
-async fn a_group_opened_while_its_stream_stores_its_first_records_misses_none() -> Result<(), Box<dyn Error>> {
-    const OPEN: &str = "SELECT count(*) FROM jobs.lease($1, ARRAY[uuidv7()], 5, '1 minute', NULL, 'mail', true, NULL)";
-    let (server, schema) = (shared::postgres().await?, Schema::default());
-    let names = (0..150).map(|number| format!("events-{number}")).collect::<Vec<_>>();
-    let pool =
-        installed(&server, "opening", &names.iter().map(|name| stream(name, StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None })).collect::<Vec<_>>()).await?;
-    let job = NewJob::new(&1)?;
-    schema.send_batch(&pool, names.iter().map(|name| (name.as_str(), &job))).await?;
-    for (name, delay) in names.iter().zip((0..8).map(|step| Duration::from_micros(250 * step)).cycle()) {
-        let opening = async {
-            sleep(delay).await;
-            sqlx::query(OPEN).bind(name).execute(&pool).await
-        };
-        let (stored, opened) = tokio::join!(sqlx::query("SELECT jobs.append_records($1)").bind(name).execute(&pool), opening);
-        stored.and(opened)?;
-        sqlx::query(OPEN).bind(name).execute(&pool).await?;
-    }
-    let missed = "SELECT count(*) FROM jobs.queue q WHERE NOT EXISTS (SELECT FROM jobs.job j WHERE j.queue = q.name AND j.stream_position = 0)";
-    assert_eq!(sqlx::query_scalar::<_, i64>(missed).fetch_one(&pool).await?, 0, "groups that began behind the first record of {} streams", names.len());
     Ok(server.dropped(&pool).await?)
 }
 

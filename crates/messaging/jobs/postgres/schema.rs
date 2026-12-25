@@ -17,12 +17,6 @@ use crate::errors::JobsError;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DEFAULT_NAME: &str = "jobs";
-const ROWS: &str = "
-insert into jobs.installation default values on conflict (one) do nothing;
-lock table jobs.stream in exclusive mode;
-update jobs.stream h set first_position = kept.position
-    from (select s.name, coalesce((select min(r.position) from jobs.stream_record r where r.stream = s.name), s.next_position) as position from jobs.stream s) kept
-    where kept.name = h.name and h.first_position < kept.position";
 const DECLARATION: &str = concat!(
     include_str!("schema/objects.sql"),
     include_str!("schema/lookup.sql"),
@@ -131,7 +125,7 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [declaration, rows] = [DECLARATION, ROWS].map(|text| self.qualify(text));
+        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text));
         Definition { name: Arc::clone(&self.0), declaration, rows }
     }
 
