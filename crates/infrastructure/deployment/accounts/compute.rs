@@ -1,4 +1,5 @@
 use core::fmt;
+use std::error::Report;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -64,7 +65,7 @@ impl Accounts {
         let account = self.compute(capacity, None).await?;
         let catalog: &dyn Catalog = account.stock();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
-        let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {error}");
+        let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {}", Report::new(error));
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;

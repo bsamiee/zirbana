@@ -1,6 +1,7 @@
 use core::iter;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
@@ -129,7 +130,7 @@ pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted
     let (project, config) = (&document.backend, named.secret_configuration());
     let held = match (is_managed, &host.doppler_token) {
         (true, _) if wanted.is_empty() => Ok(Secrets::default()),
-        (true, Some(token)) => Secrets::read(token, project, config).await.map_err(|error| error.to_string()),
+        (true, Some(token)) => Secrets::read(token, project, config).await.map_err(|error| Report::new(error).to_string()),
         (true, None) => Err(format!("needs {DOPPLER_TOKEN} for Doppler project {project}, config {config}")),
         (false, _) => {
             let values = input_variables(&wanted).into_iter().filter_map(|name| Some((name.to_string(), std::env::var(name.as_ref()).ok()?.into())));

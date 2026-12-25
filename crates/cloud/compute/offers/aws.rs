@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
@@ -44,7 +45,7 @@ impl Catalog for Account {
             (None, _) | (_, Some("availability-zone")) => machine_prices(self, size).await,
             (Some(zone), _) => PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone")).into(),
         };
-        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(ToString::to_string).collect::<Vec<_>>();
+        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let offers = types.iter().filter_map(|spec| {
             let kind = spec.instance_type()?;
             let offered = offered.as_ref().ok().map(|rows| rows.iter().filter(|row| row.instance_type() == Some(kind)).filter_map(|row| row.location()).collect());

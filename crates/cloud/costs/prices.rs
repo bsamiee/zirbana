@@ -1,6 +1,7 @@
 use core::fmt;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::error::Report;
 
 use itertools::Itertools;
 use rust_decimal::Decimal;
@@ -138,7 +139,7 @@ impl Listing {
     pub fn quote(&self, subject: &str, sells: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
         let sold = self.products.iter().filter(|product| sells(product)).collect::<Vec<_>>();
         let prices = sold.iter().flat_map(|product| product.prices.iter().cloned()).collect::<Vec<_>>();
-        let unread = self.failure.iter().chain(sold.iter().flat_map(|product| &product.unread)).map(ToString::to_string).collect::<Vec<_>>();
+        let unread = self.failure.iter().chain(sold.iter().flat_map(|product| &product.unread)).map(|failure| Report::new(failure).to_string()).collect::<Vec<_>>();
         let missing = (prices.is_empty() && unread.is_empty()).then(|| format!("The catalog names no price for {subject}"));
         (prices, unread.into_iter().chain(missing).collect())
     }

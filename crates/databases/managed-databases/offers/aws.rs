@@ -1,3 +1,5 @@
+use std::error::Report;
+
 use async_trait::async_trait;
 use aws_sdk_rds::Client;
 use aws_sdk_rds::types::{self, OrderableDbInstanceOption};
@@ -38,7 +40,7 @@ impl Catalog for Account {
         let extensions = catalog.map(|names| names.split(',').map(|name| name.trim().to_owned()).collect());
         let uncatalogued = extensions.is_none().then(|| "RDS reports no extension catalog for the requested version".to_owned());
         let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
-        let failures = [incomplete, unread].into_iter().flatten().map(|error| error.to_string());
+        let failures = [incomplete, unread].into_iter().flatten().map(|error| Report::new(error).to_string());
         Ok(Some(Offer {
             engine: terms.engine.clone(),
             versions,

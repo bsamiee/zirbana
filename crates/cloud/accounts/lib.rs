@@ -1,4 +1,4 @@
-#![feature(once_cell_try, type_changing_struct_update)]
+#![feature(error_reporter, once_cell_try, type_changing_struct_update)]
 #![cfg_attr(feature = "google-compute", feature(macro_metavar_expr_concat))]
 
 // --- [MODULES] -------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 use core::error::Error;
-use core::iter;
 use core::time::Duration;
+use std::error::Report;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -172,8 +172,7 @@ impl Accounts {
 
     async fn issuing<C: CredentialProvider>(&self, credentials: C, sets: CredentialSets, store: &Store) -> Result<Arc<C>, AccountError> {
         let refused = |source: object_store::Error| {
-            let causes = iter::successors(source.source(), |&cause| cause.source()).map(ToString::to_string);
-            let reason = causes.reduce(|held, cause| if held.contains(&cause) { held } else { format!("{held}: {cause}") }).unwrap_or_else(|| source.to_string());
+            let reason = source.source().map_or_else(|| source.to_string(), |cause| Report::new(cause).to_string());
             AccountError::Unissued { target: store.to_string(), credential: Secret::credential(self.prefix(), sets), reason }
         };
         credentials.get_credential().await.map_err(refused)?;
