@@ -84,7 +84,7 @@ impl ServerSample {
             [("write", sender.write_lag), ("flush", sender.flush_lag), ("replay", sender.replay_lag)]
                 .map(|(operation, elapsed)| Some(series("postgresql.wal.delay", "s", Gauge).point(Value::AsDouble(elapsed?), [KeyValue::new("operation", operation), client(sender)])))
         });
-        let known = |states: &'static [&'static str]| self.has_monitor_privileges.then_some(states).unwrap_or_default();
+        let known = |states: &'static [&'static str]| if self.has_monitor_privileges { states } else { &[] };
         let senders = series("postgresql.wal_sender.count", "{process}", UpDownCounter).states(
             "postgresql.wal_sender.state",
             known(&["startup", "backup", "catchup", "streaming", "stopping"]),

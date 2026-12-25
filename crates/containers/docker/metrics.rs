@@ -26,7 +26,7 @@ impl ContainerUsage {
 impl ContainerState {
     fn points(&self) -> impl Iterator<Item = (Series, NumberDataPoint)> {
         let series = |name, unit, instrument| Series { time: self.time, start: None, name, unit, instrument };
-        let status = series("container.state.status", "{status}", UpDownCounter).states(
+        let lifecycle = series("container.state.status", "{status}", UpDownCounter).states(
             "container.state.status",
             &["created", "running", "paused", "restarting", "removing", "exited", "dead", "stopping", "stopped"],
             [self.status.as_ref()],
@@ -41,7 +41,7 @@ impl ContainerState {
             ("container.memory.usage.limit", "By", UpDownCounter, self.memory_limit_bytes.map(number)),
             ("container.pids.limit", "{pids}", UpDownCounter, self.task_limit.map(number)),
         ];
-        readings.into_iter().filter_map(move |(name, unit, instrument, value)| Some(series(name, unit, instrument).point(value?, []))).chain(status).chain(health.into_iter().flatten())
+        readings.into_iter().filter_map(move |(name, unit, instrument, value)| Some(series(name, unit, instrument).point(value?, []))).chain(lifecycle).chain(health.into_iter().flatten())
     }
 }
 
@@ -55,10 +55,10 @@ impl Measurements {
         let available = container.and_then(|held| held.memory_limit_bytes).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
         let cores = |part: fn(Cores) -> Option<f64>| self.cores.and_then(part).map(Value::AsDouble);
         let window = Series { start: self.cores.map(|used| used.since), ..series(CONTAINER_CPU_USAGE, "{cpu}", Gauge) };
-        let (time, faults) = (series(CONTAINER_CPU_TIME, "s", Counter), series(CONTAINER_MEMORY_PAGING_FAULTS, "{fault}", Counter));
+        let (spent, faults) = (series(CONTAINER_CPU_TIME, "s", Counter), series(CONTAINER_MEMORY_PAGING_FAULTS, "{fault}", Counter));
         let split = [
-            (time, CPU_MODE, "user", seconds(self.cpu.usage_in_usermode)),
-            (time, CPU_MODE, "system", seconds(self.cpu.usage_in_kernelmode)),
+            (spent, CPU_MODE, "user", seconds(self.cpu.usage_in_usermode)),
+            (spent, CPU_MODE, "system", seconds(self.cpu.usage_in_kernelmode)),
             (window, CPU_MODE, "user", cores(|cores| cores.user)),
             (window, CPU_MODE, "system", cores(|cores| cores.system)),
             (faults, SYSTEM_PAGING_FAULT_TYPE, "minor", self.minor_faults.map(number)),

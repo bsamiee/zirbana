@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::database::UnixNanos;
 use super::{Page, Query, RECORD, ServiceIdentity, StoreError, TelemetryStore};
-use crate::signals::{Batch, attribute, text, timestamp};
+use crate::signals::{Batch, attribute, severity, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -153,13 +153,12 @@ impl fmt::Display for ErrorGroup {
             Evidence::Exception => write!(out, "{} · {} span events and {} log records", self.exception.kind.as_deref().unwrap_or_default(), self.span_events, self.log_records),
             Evidence::FailedSpan { span } => write!(out, "failed span {}", span.name),
             Evidence::ErrorLog { log } => {
-                let severity = Some(log.severity_text.as_str()).filter(|name| !name.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
                 let body = log.body.as_ref().and_then(|body| match body.value.as_ref()? {
                     Value::StringValue(body) => Some(body.as_str()),
                     _ => None,
                 });
                 let detail = [Some(log.event_name.as_str()), body].into_iter().flatten().find(|detail| !detail.is_empty()).unwrap_or("log");
-                write!(out, "{severity} {detail}")
+                write!(out, "{} {detail}", severity(log).unwrap_or_default())
             }
         }
     }

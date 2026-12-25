@@ -78,7 +78,7 @@ impl Host {
             read(pressure).flat_map(move |pressure| iter::once((some, &pressure.some)).chain(full.zip(pressure.full.as_ref())))
         });
         let pressure = pressure.map(|(name, record)| (name, "s", Counter, Value::AsDouble(Duration::from_micros(record.total).as_secs_f64()), Vec::new()));
-        let booted = read(&self.activity.uptime_seconds).find_map(|&uptime| observed.checked_sub(SignedDuration::try_from_secs_f64(uptime).ok()?).ok());
+        let booted = read(&self.activity.uptime_seconds).find_map(|&elapsed| observed.checked_sub(SignedDuration::try_from_secs_f64(elapsed).ok()?).ok());
         let points = uptime.chain(cpus).chain(modes).chain(load).chain(memory).chain(disks).chain(interfaces).chain(filesystems).chain(pressure);
         let points =
             points.map(|(name, unit, instrument, value, attributes)| Series { time: observed, start: booted.filter(|_| instrument == Counter), name, unit, instrument }.point(value, attributes));

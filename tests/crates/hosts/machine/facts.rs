@@ -31,15 +31,18 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
             Some(MachineError::Command { host: observed, source: CommandError { command, status: ExitStatus::Exited(4), stderr } })
                 if observed == &name && command == "cat /proc/pressure/io" && stderr == "pressure accounting unavailable");
         let report = serde_json::to_string(&observed)?.parse::<serde_json::Value>()?;
-        assert_eq!(["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&serde_json::Value::Null)), [
-            &json!("arm64"),
-            &json!("linux"),
-            &json!("6.19.12-edge"),
-            &json!(3),
-            &json!({"totalBytes":8_389_632,"availableBytes":0,"swap":{"totalBytes":4096,"freeBytes":1024}}),
-            &json!({"id":"edge","version":"39.2","name":"Edge Linux"}),
-            &json!([0.5, 1.25, 0.75]),
-        ],);
+        assert_eq!(
+            ["architecture", "operatingSystem", "kernel", "cpus", "memory", "distribution", "load"].map(|key| report.get(key).unwrap_or(&serde_json::Value::Null)),
+            [
+                &json!("arm64"),
+                &json!("linux"),
+                &json!("6.19.12-edge"),
+                &json!(3),
+                &json!({"totalBytes":8_389_632,"availableBytes":0,"swap":{"totalBytes":4096,"freeBytes":1024}}),
+                &json!({"id":"edge","version":"39.2","name":"Edge Linux"}),
+                &json!([0.5, 1.25, 0.75]),
+            ],
+        );
         assert_eq!(report.pointer("/pressure/cpu").ok_or("missing cpu pressure")?, &json!({"some":{"avg10":4.2,"avg60":7.5,"avg300":1.2,"total":360_009}}));
         assert_eq!(
             report.pointer("/pressure/memory").ok_or("missing memory pressure")?,
@@ -137,43 +140,46 @@ async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Resu
                 format!("{} {} {state} {value}", metric.name, metric.unit)
             })
         });
-        assert_eq!(points.filter(|point| !point.contains("/snap/core/1")).collect::<Vec<_>>(), [
-            "system.uptime s  4210.57",
-            "system.cpu.logical.count {cpu}  3",
-            "system.cpu.time s cpu.mode=idle 9",
-            "system.cpu.time s cpu.mode=iowait 0.3",
-            "system.cpu.time s cpu.mode=nice 0.01",
-            "system.cpu.time s cpu.mode=system 0.02",
-            "system.cpu.time s cpu.mode=user 1.8",
-            "system.cpu.load_average.1m {thread}  0.5",
-            "system.cpu.load_average.5m {thread}  1.25",
-            "system.cpu.load_average.15m {thread}  0.75",
-            "system.memory.limit By  8389632",
-            "system.memory.usage By system.memory.state=used 8389632",
-            "system.memory.usage By system.memory.state=available 0",
-            "system.memory.utilization 1 system.memory.state=used 1",
-            "system.memory.utilization 1 system.memory.state=available 0",
-            "system.paging.usage By system.paging.state=used 3072",
-            "system.paging.usage By system.paging.state=free 1024",
-            "system.paging.utilization 1 system.paging.state=used 0.75",
-            "system.paging.utilization 1 system.paging.state=free 0.25",
-            "system.memory.linux.available By  0",
-            "system.disk.io By system.device=vda,disk.io.direction=read 1024000",
-            "system.disk.io By system.device=vda,disk.io.direction=write 8192",
-            "system.disk.operations {operation} system.device=vda,disk.io.direction=read 120",
-            "system.disk.operations {operation} system.device=vda,disk.io.direction=write 7",
-            "system.network.io By network.interface.name=eth7,network.io.direction=receive 9001",
-            "system.network.io By network.interface.name=eth7,network.io.direction=transmit 512",
-            "system.network.errors {error} network.interface.name=eth7,network.io.direction=receive 2",
-            "system.network.errors {error} network.interface.name=eth7,network.io.direction=transmit 1",
-            "system.filesystem.limit By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw 1024000",
-            "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=used 614400",
-            "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=free 358400",
-            "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=reserved 51200",
-            "system.cpu.linux.pressure.some_time s  0.360009",
-            "system.memory.linux.pressure.some_time s  0.002242",
-            "system.memory.linux.pressure.full_time s  0.001997",
-        ],);
+        assert_eq!(
+            points.filter(|point| !point.contains("/snap/core/1")).collect::<Vec<_>>(),
+            [
+                "system.uptime s  4210.57",
+                "system.cpu.logical.count {cpu}  3",
+                "system.cpu.time s cpu.mode=idle 9",
+                "system.cpu.time s cpu.mode=iowait 0.3",
+                "system.cpu.time s cpu.mode=nice 0.01",
+                "system.cpu.time s cpu.mode=system 0.02",
+                "system.cpu.time s cpu.mode=user 1.8",
+                "system.cpu.load_average.1m {thread}  0.5",
+                "system.cpu.load_average.5m {thread}  1.25",
+                "system.cpu.load_average.15m {thread}  0.75",
+                "system.memory.limit By  8389632",
+                "system.memory.usage By system.memory.state=used 8389632",
+                "system.memory.usage By system.memory.state=available 0",
+                "system.memory.utilization 1 system.memory.state=used 1",
+                "system.memory.utilization 1 system.memory.state=available 0",
+                "system.paging.usage By system.paging.state=used 3072",
+                "system.paging.usage By system.paging.state=free 1024",
+                "system.paging.utilization 1 system.paging.state=used 0.75",
+                "system.paging.utilization 1 system.paging.state=free 0.25",
+                "system.memory.linux.available By  0",
+                "system.disk.io By system.device=vda,disk.io.direction=read 1024000",
+                "system.disk.io By system.device=vda,disk.io.direction=write 8192",
+                "system.disk.operations {operation} system.device=vda,disk.io.direction=read 120",
+                "system.disk.operations {operation} system.device=vda,disk.io.direction=write 7",
+                "system.network.io By network.interface.name=eth7,network.io.direction=receive 9001",
+                "system.network.io By network.interface.name=eth7,network.io.direction=transmit 512",
+                "system.network.errors {error} network.interface.name=eth7,network.io.direction=receive 2",
+                "system.network.errors {error} network.interface.name=eth7,network.io.direction=transmit 1",
+                "system.filesystem.limit By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw 1024000",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=used 614400",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=free 358400",
+                "system.filesystem.usage By system.device=/dev/vda1,system.filesystem.mountpoint=/my data,system.filesystem.type=ext4,system.filesystem.mode=rw,system.filesystem.state=reserved 51200",
+                "system.cpu.linux.pressure.some_time s  0.360009",
+                "system.memory.linux.pressure.some_time s  0.002242",
+                "system.memory.linux.pressure.full_time s  0.001997",
+            ],
+        );
         Ok(())
     })
     .await

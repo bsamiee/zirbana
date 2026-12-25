@@ -3,7 +3,7 @@ use core::fmt;
 use jiff::SignedDuration;
 use jiff::fmt::friendly::{Direction, SpanPrinter};
 use opentelemetry_proto::tonic::common::v1::KeyValue;
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME};
 use serde_json::Value;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::errors::is_failed;
 use super::{ErrorGroup, Latency, LatencyChange, Page, QueryResult, RouteStatistics, Sample, StoredBatch, StoredSeries};
 use crate::metrics::{Point, Reading, points};
-use crate::signals::{Batch, json, record_time, text, timestamp};
+use crate::signals::{Batch, json, record_time, severity, text, timestamp};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -111,10 +111,8 @@ impl<T> Page<T> {
 // --- [RECORDS]
 
 fn line(log: &LogRecord) -> impl fmt::Display {
-    let number = Some(log.severity_number()).filter(|number| *number != SeverityNumber::Unspecified);
-    let severity = stated(&log.severity_text).or_else(|| number?.as_str_name().strip_prefix("SEVERITY_NUMBER_"));
     let body = log.body.as_ref().map(json);
-    fmt::from_fn(move |out| write!(out, "{}{}{}{}{}", part(severity), part(stated(&log.event_name)), part(body.as_ref()), labelled(&log.attributes), part(trace(&log.trace_id))))
+    fmt::from_fn(move |out| write!(out, "{}{}{}{}{}", part(severity(log)), part(stated(&log.event_name)), part(body.as_ref()), labelled(&log.attributes), part(trace(&log.trace_id))))
 }
 
 fn operation(span: &Span) -> impl fmt::Display {
