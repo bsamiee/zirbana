@@ -1,6 +1,8 @@
 use core::iter;
 
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::StreamExt;
+use futures::future::join_all;
+use itertools::Itertools;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use zirbana_accounts::digitalocean::Client;
@@ -38,34 +40,54 @@ struct Rate {
     amount: Decimal,
     unit: String,
     monthly_cap: Option<Decimal>,
+    #[serde(rename = "price_attributes", default)]
+    conditions: Vec<Attribute>,
 }
 
 impl From<Listed> for Product {
     fn from(Listed { sku, attributes, prices }: Listed) -> Self {
-        let quoted = prices.into_iter().filter_map(|Rate { currency, amount, unit, monthly_cap }| {
-            let (measure, period) = match unit.as_str() {
-                "ITEM_PER_SECOND" => (Measure::Item, Period::Second),
-                "ITEM_PER_HOUR" => (Measure::Item, Period::Hour),
-                "GIB_PER_HOUR" => (Measure::Gibibyte, Period::Hour),
-                _ => return None,
-            };
-            let usage = Price { product: sku.clone(), currency, amount, measure, period, .. };
-            let cap = monthly_cap.filter(|cap| *cap > Decimal::ZERO).map(|cap| Price { amount: cap, charge: Charge::Cap, period: Period::Month, ..usage.clone() });
-            Some(iter::once(usage).chain(cap))
+        let rates = prices.into_iter().flat_map(|Rate { currency, amount, unit, monthly_cap, conditions }| match measured(&unit).filter(|_| conditions.is_empty()) {
+            Some((measure, period)) => {
+                let usage = Price { product: sku.clone(), currency, amount, measure, period, .. };
+                let cap = monthly_cap.filter(|cap| *cap > Decimal::ZERO).map(|cap| Price { amount: cap, charge: Charge::Cap, period: Period::Month, ..usage.clone() });
+                [Some(Ok(usage)), cap.map(Ok)]
+            }
+            None => {
+                let limits = conditions.iter().format_with("", |limit, write| write(&format_args!(", {} {}", limit.name, limit.value)));
+                [Some(Err(ProviderError::sdk(Provider::Digitalocean, "read a price")(format!("{sku}: {amount} {currency} per {unit}{limits}")))), None]
+            }
         });
-        Self { attributes: attributes.into_iter().map(|attribute| (attribute.name, attribute.value)).collect(), prices: quoted.flatten().collect() }
+        Self::new(attributes.into_iter().map(|attribute| (attribute.name, attribute.value)).collect(), rates.flatten())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn skus(client: &Client, groups: &[&str]) -> Listing {
-    let listed = stream::iter(groups.iter().copied()).flat_map(|group| pages(Provider::Digitalocean, None, move |token| page(client, group, token)));
-    gather(listed.map_ok(|skus| stream::iter(skus).map(Product::from).map(Ok)).try_flatten().boxed()).await.into()
+    let reads = groups.iter().copied().map(|group| gather(pages(Provider::Digitalocean, None, move |token| page(client, group, token)).boxed()));
+    let (rows, failures): (Vec<_>, Vec<_>) = join_all(reads).await.into_iter().unzip();
+    let products = rows.into_iter().flatten().flatten().unique_by(|listed| listed.sku.clone()).map(Product::from);
+    Listing { products: products.collect(), failure: failures.into_iter().flatten().next() }
 }
 
 async fn page(client: &Client, group: &str, token: Option<String>) -> Result<(Vec<Listed>, Result<Option<Option<String>>, ProviderError>), ProviderError> {
     let query = iter::once(("page_size", "100")).chain(token.as_deref().map(|token| ("page_token", token))).collect::<Vec<_>>();
     let page = client.get::<Page>(["catalog", "product-groups", group, "skus"], &query).await?;
     Ok((page.skus, Ok(page.next_page_token.filter(|next| !next.is_empty()).map(Some))))
+}
+
+fn measured(unit: &str) -> Option<(Measure, Period)> {
+    let (measure, period) = unit.split_once("_PER_")?;
+    let measure = match measure {
+        "ITEM" => Some(Measure::Item),
+        "GIB" => Some(Measure::Gibibyte),
+        "GB" => Some(Measure::Gigabyte),
+        _ => None,
+    };
+    let period = match period {
+        "SECOND" => Some(Period::Second),
+        "HOUR" => Some(Period::Hour),
+        _ => None,
+    };
+    measure.zip(period)
 }
