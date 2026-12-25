@@ -65,7 +65,7 @@ impl Trial {
 }
 
 fn with_id(mut named: Value) -> Value {
-    named["id"] = "environment:production".into();
+    named.as_object_mut().into_iter().for_each(|held| drop(held.insert("id".to_owned(), "environment:production".into())));
     named
 }
 
