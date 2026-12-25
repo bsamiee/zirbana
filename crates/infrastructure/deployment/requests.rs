@@ -18,7 +18,7 @@ use self::daemons::{Daemon, DaemonAction};
 use self::development::{Config, Generate, Prune, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
-use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
+use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention};
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
 use crate::{Cancel, Definition, DeploymentError, Recovery};
@@ -206,7 +206,7 @@ operations! {
         "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";
         "telemetry query" ReadLocal Query => telemetry::query, "Read retained OpenTelemetry evidence or project a service or error report";
         "telemetry probe" Create Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
-        "telemetry slo" Change Objective => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
+        "telemetry slo" Change Evaluation => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
         "telemetry releases" Change ReleaseImport => telemetry::import, "Import recorded release operations from a named environment into observation history";
         "telemetry retention" Replace Retention => telemetry::retain, "Show or change how long the observation history keeps each signal and probe checks";
     }
