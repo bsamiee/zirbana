@@ -41,7 +41,7 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 
 `WorkingTree::capture` selects what the application needs. It refuses unmerged files, Git LFS pointers, submodules without a checkout and nested repositories with uncommitted work, if they are among the files it selects.
 
-Python, .NET and Rust projects are read by uv, MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
+Python, .NET and Rust projects are read by uv, MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Evaluator::retain` lets go of the answers that none of the named applications asks for. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
 
 ### [01.1]-[DIGEST]
 
