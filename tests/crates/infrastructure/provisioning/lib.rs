@@ -31,7 +31,6 @@ struct Held<T> {
     objects: BTreeMap<String, (Observation<T>, Instant)>,
     sent: Vec<Instant>,
     unreadable: Option<Refusal>,
-    unwritable: Option<Refusal>,
     fate: Option<(Progress, bool)>,
     looks: Option<usize>,
 }
@@ -43,7 +42,7 @@ impl<T: Resource + Clone> Clone for Cloud<T> {
 impl<T: Resource + Clone> Cloud<T> {
     #[must_use]
     pub fn new(replay: Replay, made: fn(T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> Result<T, Refusal>) -> Self {
-        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, unwritable: None, fate: None, looks: None };
+        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, fate: None, looks: None };
         Self { replay, replies: Duration::ZERO, finishes: Duration::ZERO, made, changed, held: Arc::new(Mutex::new(held)), line: Arc::new(Line::intact()) }
     }
 
@@ -54,14 +53,14 @@ impl<T: Resource + Clone> Cloud<T> {
     pub fn slowed(&self, replies: Duration, finishes: Duration) -> Self { Self { replies, finishes, ..self.clone() } }
 
     #[must_use]
-    pub fn objects(&self) -> Vec<Observation<T>> { self.held().objects.values().map(|(found, finished)| Observation { ready: found.failure.is_none() && Instant::now() >= *finished, ..found.clone() }).collect() }
+    pub fn objects(&self) -> Vec<Observation<T>> {
+        self.held().objects.values().map(|(found, finished)| Observation { ready: found.failure.is_none() && Instant::now() >= *finished, ..found.clone() }).collect()
+    }
 
     #[must_use]
     pub fn sent(&self) -> Vec<Instant> { self.held().sent.clone() }
 
     pub fn refuse_reads(&self, refusal: impl Into<Option<Refusal>>) { self.held().unreadable = refusal.into(); }
-
-    pub fn refuse_changes(&self, refusal: impl Into<Option<Refusal>>) { self.held().unwritable = refusal.into(); }
 
     pub fn end_operations(&self, fate: Progress, takes_effect: bool) { self.held().fate = Some((fate, takes_effect)); }
 
@@ -87,7 +86,6 @@ impl<T: Resource + Clone> Cloud<T> {
     async fn send<U: Send>(&self, effect: impl FnOnce() -> Result<U, Refusal> + Send) -> Result<(Option<U>, Option<Operation>), ProviderError> {
         let (takes_effect, order) = {
             let mut held = self.held();
-            held.unwritable.map_or(Ok(()), |refusal| Err(Provider::Digitalocean.refuse("the order", refusal)))?;
             held.sent.push(Instant::now());
             let order = (held.fate.is_some() || !self.finishes.is_zero()).then(|| Operation::new(Provider::Digitalocean, json!(held.sent.len() - 1)));
             (held.fate.as_ref().is_none_or(|(_, takes_effect)| *takes_effect), order)
@@ -143,7 +141,9 @@ impl<T: Resource + Clone> Cloud<T> {
         self.send(|| (self.changed)(&found.observed, change).map(|observed| self.alter(&found.identity.id, |held| held.observed = observed))).await.map(|(_, operation)| operation)
     }
 
-    pub async fn delete(&self, found: &Observation<T>) -> Result<Option<Operation>, ProviderError> { self.send(|| Ok(self.held().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation) }
+    pub async fn delete(&self, found: &Observation<T>) -> Result<Option<Operation>, ProviderError> {
+        self.send(|| Ok(self.held().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation)
+    }
 
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asking = async {
@@ -179,26 +179,15 @@ macro_rules! supplies {
 
             fn replay(&self) -> Replay { self.0.replay }
 
-            async fn create(&self, request: <$resource as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-                self.0.create(request, owner).await
-            }
+            async fn create(&self, request: <$resource as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { self.0.create(request, owner).await }
 
-            async fn mark(&self, found: &Observation<$resource>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-                self.0.mark(found, owner).await
-            }
+            async fn mark(&self, found: &Observation<$resource>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.0.mark(found, owner).await }
 
-            async fn apply(
-                &self,
-                found: &Observation<$resource>,
-                change: &<$resource as Resource>::Change<'_>,
-                _: Uuid,
-            ) -> Result<Option<Operation>, ProviderError> {
+            async fn apply(&self, found: &Observation<$resource>, change: &<$resource as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
                 self.0.apply(found, change).await
             }
 
-            async fn delete(&self, found: &Observation<$resource>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-                self.0.delete(found).await
-            }
+            async fn delete(&self, found: &Observation<$resource>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.0.delete(found).await }
         }
     };
 }

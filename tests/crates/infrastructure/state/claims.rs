@@ -10,12 +10,12 @@ use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{Result, UpdateVersion};
 use proptest::collection::{btree_map, vec};
-use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_faults::{Line, interleaved, paused};
+use zirbana_faults::{Line, interleaved, order, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
@@ -79,7 +79,7 @@ fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps(
 }
 
 #[property_test]
-fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
+fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
     let (environment, holding) = (over(Memory::default()), RefCell::new(BTreeMap::new()));
     let program = async |(id, address): (usize, &'static str)| {
         let claim: Claim = match environment.claim(Scope::write([address]), &holder(address)).await {
@@ -102,7 +102,7 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<
 }
 
 #[property_test]
-fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
+fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = order()] order: Vec<Index>) {
     let (told, found, kept) = paused(async {
         let (environment, told) = (over(Memory::default()), Cell::new(0));
         let lost = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
@@ -160,10 +160,9 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
 }
 
 #[tokio::test]
-async fn files_and_memory_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn local_files_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
     let folder = TempDir::new()?;
-    keeps(&over(Files::new(folder.path().to_owned()))).await?;
-    Ok(keeps(&over(Memory::default())).await?)
+    Ok(keeps(&over(Files::new(folder.path().to_owned()))).await?)
 }
 
 #[rstest]

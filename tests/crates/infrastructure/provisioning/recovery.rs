@@ -3,8 +3,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use futures::FutureExt;
-use proptest::collection::vec;
-use proptest::prelude::{any, prop_assert_eq};
+use proptest::prelude::prop_assert_eq;
 use proptest::property_test;
 use proptest::sample::Index;
 use rstest::rstest;
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use zirbana_accounts::{Observation, Recorded, Replay};
-use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
+use zirbana_faults::{Broken, Fault, interleaved, order, paused, sweep};
 use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault as Refused, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
 use zirbana_provisioning::record::{Record, Request};
@@ -37,7 +36,15 @@ impl Stage {
             basis: state.get(address).and_then(Record::basis),
             outputs: if self == Self::Remove { [].into() } else { [("made".to_owned(), Output::of::<Recorded>())].into() },
             scope: Some("account".to_owned()),
-            ..change(address.clone(), match self { Self::Create => Action::Create, Self::Resize => Action::Update, Self::Remove => Action::Remove }, self)
+            ..change(
+                address.clone(),
+                match self {
+                    Self::Create => Action::Create,
+                    Self::Resize => Action::Update,
+                    Self::Remove => Action::Remove,
+                },
+                self,
+            )
         };
         let inputs = if self == Self::Remove { [].into() } else { [("disk".to_owned(), Input::of::<Recorded>(disk.clone(), "made"))].into() };
         Ok(Graph::new([Change { inputs, ..planned(&server) }, planned(&disk)], state.iter())?)
@@ -188,7 +195,7 @@ async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answe
 }
 
 #[property_test]
-fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = vec(any::<Index>(), 0..400)] order: Vec<Index>, is_repeatable: bool) {
+fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[strategy = order()] order: Vec<Index>, is_repeatable: bool) {
     let cloud = paused(async {
         let (memory, cloud) = reached(Stage::Create, if is_repeatable { Replay::Name } else { Replay::Mark }).await?;
         let (environment, running) = (over(memory), CancellationToken::new());
