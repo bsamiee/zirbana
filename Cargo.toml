@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/faults", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/faults", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -52,7 +52,9 @@ zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
 zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
 zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-accounts-tests = { path = "tests/crates/cloud/accounts" }
 zirbana-docker-tests = { path = "tests/crates/containers/docker" }
+zirbana-faults = { path = "tests/faults" }
 zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
 zirbana-placement-tests = { path = "tests/crates/infrastructure/placement" }
 zirbana-project-tests = { path = "tests/crates/definition/project" }
@@ -326,6 +328,7 @@ rstest = { version = "0.29.1", default-features = false }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 tiny_http = { version = "0.12.0", default-features = false }
+temp-env = { version = "0.3.6", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
 
 # --- [LINTS] ----------------------------------------------------------------------------
@@ -527,9 +530,6 @@ trim-paths = "all"
 debug = false
 
 [profile.dev.package.hmac-sha256]
-opt-level = 3
-
-[profile.dev.package.microlp]
 opt-level = 3
 
 [profile.dev.package.zirbana-cli]
