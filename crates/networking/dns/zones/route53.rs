@@ -8,7 +8,7 @@ use aws_sdk_route53::config::retry::{RetryConfig, RetryMode};
 use aws_sdk_route53::error::BuildError;
 use aws_sdk_route53::operation::list_resource_record_sets::ListResourceRecordSetsOutput;
 use aws_sdk_route53::types::{
-    Change, ChangeAction, ChangeBatch, ChangeInfo, ChangeStatus, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType,
+    Change, ChangeAction, ChangeBatch, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType,
 };
 use futures::future::{OptionFuture, join};
 use futures::stream::TryChunksError;
@@ -20,7 +20,8 @@ use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, read_error, write_error};
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::http::pages;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission, Supplier, present};
+use zirbana_accounts::route53::submitted;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier, present};
 
 use super::{Visibility, Zone, ZoneProvider, made, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, sequence};
@@ -98,17 +99,6 @@ impl Supplier<Zone> for Account {
         unused(self, found).await?;
         let answer = present(writer(self).delete_hosted_zone().id(&found.identity.id).send().await.map_err(write_error("delete the Route 53 hosted zone")))?;
         Ok(answer.and_then(|answer| answer.change_info).as_ref().map(submitted))
-    }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<String>(PROVIDER)?;
-        let answer = present(client(self).get_change().id(&id).send().await.map_err(read_error("read the Route 53 change")))?;
-        match answer.map(|answer| answer.change_info.map(|change| change.status)) {
-            None => Ok(Progress::Expired),
-            Some(Some(ChangeStatus::Insync)) => Ok(Progress::Finished),
-            Some(Some(ChangeStatus::Pending)) => Ok(Progress::Pending { after: None }),
-            Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Route 53 change")(format!("{id} reported {status:?}"))),
-        }
     }
 }
 
@@ -194,8 +184,6 @@ fn observed(held: &HostedZone, marks: &BTreeMap<String, Owner>, delegation: Opti
 fn visibility(held: &HostedZone) -> Option<Visibility> { held.config().map(|config| if config.private_zone() { Visibility::Private } else { Visibility::Public }) }
 
 fn identifier(id: &str) -> &str { id.strip_prefix("/hostedzone/").unwrap_or(id) }
-
-fn submitted(change: &ChangeInfo) -> Operation { Operation::new(PROVIDER, change.id().into()) }
 
 // --- [REQUESTS]
 

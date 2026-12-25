@@ -64,7 +64,6 @@ zirbana-virtual-networks  = { path = "crates/networking/virtual-networks", versi
 # --- [ARCHIVES]
 
 flate2   = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-rawzip   = { version = "0.5.3", default-features = false, features = ["std"] }
 smol-tar = { version = "0.2.0", default-features = false }
 tar      = { version = "0.4.47", default-features = false }
 
@@ -193,16 +192,17 @@ sha1        = { version = "0.11.0", default-features = false }
 
 # --- [HTTP]
 
-axum           = { version = "0.8.9", default-features = false }
-http           = { version = "1.6.0", default-features = false, features = ["std"] }
-http-body-util = { version = "0.1.5", default-features = false }
-hyper          = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
-hyper-util     = { version = "0.1.22", default-features = false, features = ["tokio"] }
-negotiator     = { version = "0.1.0", default-features = false }
-reqwest        = { version = "0.13.5", default-features = false }
-tower          = { version = "0.5.3", default-features = false, features = ["util"] }
-tower-service  = { version = "0.3.3", default-features = false }
-url            = { version = "2.5.9", default-features = false, features = ["std"] }
+axum              = { version = "0.8.9", default-features = false }
+http              = { version = "1.6.0", default-features = false, features = ["std"] }
+http-body-util    = { version = "0.1.5", default-features = false }
+http-range-header = "1.1.0"
+hyper             = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util        = { version = "0.1.22", default-features = false, features = ["tokio"] }
+negotiator        = { version = "0.1.0", default-features = false }
+reqwest           = { version = "0.13.5", default-features = false }
+tower             = { version = "0.5.3", default-features = false, features = ["util"] }
+tower-service     = { version = "0.3.3", default-features = false }
+url               = { version = "2.5.9", default-features = false, features = ["std"] }
 
 # --- [IDENTIFIERS]
 
@@ -239,10 +239,10 @@ tracing-subscriber                 = { version = "0.3.24", default-features = fa
 
 # --- [PACKAGES]
 
-cargo-util-schemas = { version = "0.16.0", default-features = false }
-cargo_metadata     = { version = "0.23.1", default-features = false }
-nodejs-semver      = { version = "8.0.1", default-features = false, features = ["serde"] }
-semver             = { version = "1.0.28", default-features = false }
+cargo-lock     = { version = "11.1.0", default-features = false, features = ["dependency-tree"] }
+cargo_metadata = { version = "0.23.1", default-features = false }
+nodejs-semver  = { version = "8.0.1", default-features = false, features = ["serde"] }
+semver         = { version = "1.0.28", default-features = false }
 
 # --- [RPC]
 
