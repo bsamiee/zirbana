@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 
 use futures::future::join_all;
 use sqlx::{AssertSqlSafe, PgPool};
-use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Definition, Schema, StreamStorage};
 use zirbana_jobs::{InitialPosition, JobsError, NewJob, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, install, is_current, reconcile};
 
-use super::queue::{installed, local};
+use super::queue::{installed, local, stream};
 use super::server::{cut_at_each_statement, described};
 use crate::support::shared::{self, Shared};
 
@@ -119,7 +119,7 @@ async fn an_installation_is_refused_before_it_touches_a_function_or_a_schema_of_
         sqlx::raw_sql("DROP SCHEMA billing CASCADE").execute(&mut *owner).await?;
     }
     assert!(billing.install(&mut owner).await?, "under a name that is free again");
-    billing.define(&pool, &QueueDefinition { stream: Some(StreamStorage::default()), ..local("orders") }).await?;
+    billing.define(&pool, &stream("orders", StreamStorage::default())).await?;
     billing.send(&pool, "orders", &NewJob::new(&"kept")?).await?;
     let reader = Postgres::new(pool.clone(), billing).stream("orders".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(work(&reader).await?.decode::<&str>()?, "kept", "a record in the schema of another name");
