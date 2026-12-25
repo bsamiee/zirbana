@@ -218,8 +218,8 @@ async fn saved(
 }
 
 async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
-    let (subject, state) = (database.subject(), claim.state());
-    let pending = state.record(owner).and_then(Record::open).map(|request| request.id);
+    let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
+    let pending = state.record(address).and_then(Record::open).map(|request| request.id);
     let archive = match OptionFuture::from(pending.map(|id| storage.find(&subject, id))).await.transpose()?.flatten() {
         Some(archive) => archive,
         None => {
@@ -232,13 +232,13 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snaps
                     storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
                     id
                 }
-                None => claim.record(owner, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
+                None => claim.record(address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
             };
             storage.save(&subject, id, &captured, file.path(), None).await?
         }
     };
     let outputs = Outputs::default().with("archive", &storage.key(&subject, archive.id))?;
-    claim.record(owner, |held| held.complete(outputs)).await?;
+    claim.record(address, |held| held.complete(outputs)).await?;
     Ok(archive)
 }
 
