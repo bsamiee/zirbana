@@ -1,11 +1,14 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::process::Output;
 
+use bollard::models::ExecConfig;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use zirbana::decoding::read;
+use zirbana_placement::catalog::ServiceEngine;
 
 use super::{ENTRY, Partial, Trial, WITHIN, prepared, source, succeeded};
 
@@ -15,16 +18,17 @@ impl Trial {
     fn define(&self, apps: &[Value], instances: &[Value], overrides: &[Value]) -> Result<(), Box<dyn Error>> {
         let path = self.author.path().join("backend.ts");
         let mut definition = read::<Value>(fs_err::read_to_string(&path)?.trim_start_matches("export default ").trim_end_matches(";\n").as_bytes())?;
-        definition["apps"] = json!(apps);
-        definition["environments"][0]["instances"] = json!(instances);
-        definition["environments"][0]["overrides"] = json!(overrides);
+        for (at, stated) in [("", vec![("apps", apps)]), ("/environments/0", vec![("instances", instances), ("overrides", overrides)])] {
+            let held = definition.pointer_mut(at).and_then(Value::as_object_mut).ok_or("the definition states no environment")?;
+            held.extend(stated.into_iter().map(|(key, stated)| (key.to_owned(), json!(stated))));
+        }
         Ok(fs_err::write(path, format!("export default {definition};\n"))?)
     }
 
     async fn run(&self, arguments: &[&str]) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.command(&self.author, arguments).output()).await??) }
 
     async fn converge(&self) -> Result<(), Box<dyn Error>> {
-        assert_eq!(read::<Partial>(&succeeded(self.run(&["apply", "--json", self.environment.as_ref()]).await?)?)?.failures, Vec::<String>::new());
+        assert_eq!(read::<Partial>(&succeeded(self.run(&["apply", "--json", self.environment.as_ref()]).await?)?)?.failures, Vec::<String>::new(), "apply of {}", self.project);
         Ok(())
     }
 
@@ -39,6 +43,11 @@ impl Trial {
     }
 
     async fn holds(&self, address: &str) -> Result<bool, Box<dyn Error>> { Ok(self.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some())) }
+
+    async fn inside(&self, unit: &str, script: &str) -> Result<String, Box<dyn Error>> {
+        let command = ExecConfig { cmd: Some(["sh", "-ec", script].map(str::to_owned).into()), ..ExecConfig::default() };
+        Ok(String::from_utf8(self.docker.output(unit, command).await?)?)
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

@@ -34,7 +34,7 @@ pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) ->
     connected(target, async |server| Ok(server.other_data(known).await?)).await
 }
 
-pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
+pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let is_wanted = |user: &str| requests.iter().any(|request| request.share.native_name == user);
