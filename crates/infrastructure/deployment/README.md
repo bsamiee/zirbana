@@ -59,8 +59,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [03]   | `rollout::apply`                             | Releases without showing a plan                                  |
 |  [04]   | `plan::Executable::apply`                    | Releases a plan you saved                                        |
 |  [05]   | `rollback::plan`, then `Rollback::restore`   | Returns to an earlier release                                    |
-|  [06]   | `retirement::plan`, then `Retirement::apply` | Removes apps, data or an environment                             |
-|  [07]   | `development::Session::start`, then `hold`   | Runs the backend on this computer                                |
+|  [06]   | `retirement::plan`, then `Retirement::apply` | Removes apps, data or an environment, and empties former servers |
+|  [07]   | `development::Session::start`, then `follow` | Runs the backend on this computer and follows edits              |
 |  [08]   | `continuity::backup`                         | Archives databases and key-value stores on your machines         |
 |  [09]   | `continuity::removal::plan`, then `apply`    | Removes one archive                                              |
 |  [10]   | `continuity::verify`, `continuity::recover`  | Restores a copy into a temporary server, to test it              |
@@ -89,12 +89,16 @@ Stop a run through its `Run`: with a signal after `with_signals`, a time limit i
 
 After `with_signals`, `SIGINT` and `SIGTERM` stop the run and not your program.
 
+`defined` closes the SSH connections of its work before it returns, also after a failure, and waits until commands that still run on a server got `TERM`. For calls outside `defined`, put them in `Run::connected`, which does the same, and pass on the `Run` that it gives you.
+
 ## [02]-[LOCAL_APPLY]
 
 `Session::start` runs services and apps on this computer, and `rollout::apply` with `Target::Local` runs services, containers and daemons without the apps. [Development](../../../docs/design/development.md) says what stays afterwards.
 
-- Keep the `Session`. Its containers go 10 seconds after the last holder ended, and `hold` keeps it until the run is stopped
-- Print `Session::outcome` before `hold`. `start` succeeds when one app serves, even if others failed
+- Keep the `Session`. Its containers go 10 seconds after the last holder ended, and `follow` keeps it until the run is stopped
+- `follow` hands your `Reply` the session, then its state after each edit
+- Read `Session::outcome`. `start` succeeds when one app serves, even if others failed
+- Call `Edits::open` before you load the definition, so that `follow` also sees edits made during the start. With `None`, it follows no edits
 - On Linux, Docker is installed if there is none, and your user joins the group `docker`. A plan names both and does neither
 - When `DeploymentError::needs_group` is true, start your program again with `zirbana_machine::docker::with_group`
 

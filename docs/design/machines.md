@@ -4,7 +4,7 @@ Machines are Linux servers that the engine reaches over SSH. You name a server y
 
 ## [01]-[DECLARATION]
 
-Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password.
+Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. When a host name has more than one address, the engine tries the next after 250 ms and keeps the first that connects.
 
 Builders such as `digitalocean.droplet` order a server once you state what it starts with, as in `launch: { image: 'debian-13-x64' }`. AWS takes `launch.ami`, and Hostinger `order`. Without that option, `plan` prints the price of the size and `apply` creates nothing. New servers accept the key you supply for the [machine](../../cli/README.md#02-options). Their boot disk has the size of the image or plan, and the definition has no option for it.
 
@@ -13,6 +13,8 @@ State a server that already exists by its native ID, as [`existing` or `adopt`](
 When you state another port than 22 in `connection.port`, a new server listens for SSH on that port alone from its first boot. In a network you made yourself, open the port too: the `default` network of Google Cloud lets in 22 alone. To change the port or the login after the order, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
 
 `connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
+
+Every connection reads `known_hosts` again and refuses the keys of its `@revoked` lines, also one that `connection.host` states. Once the recorded key is revoked, only another key or an `@cert-authority` line for this host replaces it, and `apply` records the key it presents. Without that line, the engine refuses each new key. While the recorded key is not revoked, other keys in `known_hosts` change nothing, as a new key can mean that the server was [reinstalled](#07-loss).
 
 ## [02]-[ORDER]
 
@@ -49,7 +51,7 @@ On every server, also one you own, the engine changes this beside the containers
 
 Docker has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images.
 
-No command removes Docker or the engine from a host. Once no daemon, relay or backup runs there, delete both paths of the fourth row.
+`destroy` undoes the first, third and fourth row on a server you own once it [left the definition](#09-servers_you_keep). On an ordered server they go with it. Its login stays in the group `docker`.
 
 ## [04]-[CHANGES]
 
@@ -111,7 +113,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
 3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
+Take a server you own out of the definition and add `--delete machine:web` to the second step. `destroy` then forgets the server and its named data without a connection, so a volume stays there if the machine still exists.
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
@@ -155,7 +157,26 @@ After `destroy`, suppliers still bill these objects. Find them in the supplier's
 
 `detached: true` takes a disk or address off its server and keeps it. Stop the server first for a disk.
 
-## [09]-[NOT_BUILT]
+## [09]-[SERVERS_YOU_KEEP]
+
+Take a server you own out of the definition to end its use, and run `apply`, which moves the apps. `plan` lists it as `undeclared:` from then on. `destroy production` shows what goes, and `destroy production --apply` empties the server, which runs on:
+1. Containers and networks of the environment and the images of its releases, once cached DNS answers that led there have expired
+2. Units of the environment, such as daemons, the message relay and the backup schedule
+3. Engine, its timer and its folders, unless a unit or expiring container of another environment needs them
+4. Docker, if the engine installed it and no container, volume or unit is left on the server
+
+- Volumes stay until `--delete` names their data, and Docker stays with them
+- Until then the server stays recorded, so that a later `destroy --delete` reaches the data
+- What daemons wrote to `/var/lib/zirbana` stays, and so do images in `/var/lib/docker` and `/var/lib/containerd`
+- Nothing on the server goes while a declared app, service or route still uses it, or while something protected runs there
+- After a failure, repeat the command. It removes what is left
+- While a machine of the definition does not answer, the server waits, as both names can lead to the same one
+- A server that is declared under another name is only forgotten under the old one
+- `--delete machine:web` forgets the server and changes nothing on it, for one that is gone or that you empty yourself
+
+`destroy` reaches the server with the address and login of the last complete `apply`, so keep its key set until then. A server that no complete `apply` recorded, and one under `existing`, are not emptied. Declare it again and run `destroy production --workloads --apply`, which removes its containers and units.
+
+## [10]-[NOT_BUILT]
 
 - K3s runs without its own ingress and registry, as routes and images must work the same on Docker and on a cluster
 - Daemons stay units of a declared machine and never become pods, as they need its host

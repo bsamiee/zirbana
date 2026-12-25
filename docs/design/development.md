@@ -17,9 +17,24 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Agents use the `up` tool of `zirbana mcp`. Its session lasts until `down`, the next `up` there or the end of that server
 - `up` shows no logs, which `zirbana logs app:api --follow` does. The collector in `telemetry` of the backend gets the signals of processes and tasks
 
-`up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. A schema change that loses data needs [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment.
+A second `up` in another terminal shares the containers, which follow the definition that was read last. The session ends with the last `up` or `exec` of the checkout.
 
-Both terminals share the containers, which follow the definition that was read last. The session ends with the last `up` or `exec` of the checkout.
+### [01.1]-[EDITS]
+
+`up` follows the files it [captures](builds.md#02-capture), the definition and the schema folders. Once you stop writing, it reads the definition again, builds what changed, brings the databases to the declared schema and replaces the processes that differ. It prints only what is new:
+
+```text
+app:api/process:web waits for app:api/artifacts
+app:api/process:web stays at its earlier version
+failed app:api/artifacts: …
+```
+
+- When the definition, a build, a schema or a `release` task fails, the old processes serve until an edit succeeds
+- Each burst of writes counts once, such as a change of branch. It ends when readings 0.2 seconds apart find the same content
+- Ignored files are not followed, except in schema folders. Ignore a file that a program writes all the time, as `up` waits for it to rest
+- Settings come from the shell that started `up`. For a new value, start it again there
+- A schema change that loses data needs [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment. No edit deletes data without it
+- When the system refuses to watch more folders, `up` warns and goes on. On Linux, raise `fs.inotify.max_user_watches` and start it again
 
 ## [02]-[WHAT_STAYS]
 
@@ -58,7 +73,17 @@ To remove a whole checkout, end its sessions, delete the folder and run `zirbana
 
 Checkouts are told apart by the path of their folder. Clones and Git worktrees start with empty databases. So does a folder you moved or renamed, and `prune` stops what ran for the old path. Move the folder back to get its data again.
 
-Each record names the Docker engine that holds the data, and commands that need Docker refuse another one. If that engine lost its data, delete the record.
+Each record names the Docker engine that holds the data, and commands that need Docker refuse another one. If the engine is the same and its volumes are gone, `up` says so and starts empty servers.
+
+An engine that was reset or replaced has a new ID. The refusal then prints the command that gives up the old engine and binds the checkout to the one in use, also for a deleted folder, which `prune` can forget afterwards:
+
+```sh
+zirbana rebind 5f3c1a52-8d0e-4b7a-9c55-2f6f0c1f7f0a --folder /home/ada/shop
+```
+
+- While the old engine answers with containers or volumes of the checkout, `rebind` refuses and names its socket and these objects
+- A stopped engine looks like a removed one. Start it if you want its data, as the `up` after `rebind` draws new passwords, which old volumes refuse
+- When the old socket exists and cannot be asked, such as after a timeout or without permission, `rebind` changes nothing
 
 ## [04]-[COMMANDS]
 
@@ -70,6 +95,8 @@ zirbana exec app:api -- pnpm test
 
 - `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
 - When one process of the app serves, the program gets its port as `PORT`, so the server of the app runs under `exec` while no `up` holds that port
+- After a `KILL` of `exec`, its program gets `TERM`, and `KILL` 10 seconds later, so that it does not run on with the secrets of the app
+- In a terminal, a `KILL` in the instant in which `exec` starts the program leaves it running
 - It starts no app. A command that calls another app needs `up` beside it, and a declared `port` on the called process
 - `OTEL_EXPORTER_OTLP_` variables come from the definition and not from your shell
 
@@ -101,7 +128,14 @@ Local environments run on this computer. If `DOCKER_HOST` or the Docker context 
 - Macs use the selected socket, then Docker Desktop. If neither exists, Zirbana creates a Linux virtual machine in `~/.zirbana/lima`
 - This virtual machine needs macOS 13, or 15.5 on an Intel Mac. Once it exists, it is used before Docker Desktop
 - It starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
-- Set its size with `cpus` and `memory` in the same place. A change restarts it and stops the containers in it, which `plan` names first
+- Set its size with `cpus` and `memory` in the same place
+
+All checkouts of the Mac share this virtual machine:
+- It gets the largest `cpus` and the largest `memory` that any checkout asks for, and starts at sign-in if any asks for that
+- Checkouts that state no size ask for the default, up to 4 processors and 4 GiB
+- Each one counts from its first command that needs Docker until its folder is gone. The next such command can then shrink the machine
+- Another size restarts the machine and stops the containers of all checkouts. `plan` names them with their folders, and `up` before it restarts
+- When the Mac cannot give the largest size, no checkout can start the machine until the one that asks states less and runs again
 - Commands can fail while it starts or stops. Repeat them
 
 If the virtual machine hangs, end it as a power loss would. Its disk stays, and the next command starts it again:
@@ -114,7 +148,6 @@ One background process for each user and engine version removes ended sessions a
 
 ## [07]-[NOT_BUILT]
 
-- Settings of the Mac's virtual machine for all backends together. The backend that ran last decides `cpus` and `memory`, and its restart stops the containers of the others
 - Copy of data into a new checkout: create new passwords and ports, and leave out unsent messages, which both checkouts would deliver
 - Mail, SMS and payments: deliver to a local capture unless the definition names a supplier here, so that no test reaches a customer
 - Fixtures of other services: share one server and isolate each test in it, by bucket and key or by prefix and login

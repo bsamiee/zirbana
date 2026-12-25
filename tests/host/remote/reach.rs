@@ -20,8 +20,9 @@ struct Mesh(String);
 
 #[async_trait::async_trait]
 impl Cloud for Mesh {
-    async fn answer(&self, _: Request<Bytes>) -> Reply {
-        reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }]).to_string())
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let peers = request.uri().path().ends_with("/peers").then(|| json!({ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }));
+        reply(http::StatusCode::OK, Value::from_iter(peers).to_string())
     }
 
     fn is_near(&self) -> bool { false }

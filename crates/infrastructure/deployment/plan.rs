@@ -251,7 +251,8 @@ async fn observe<'project>(
         let leaving = planner.operator.topology(named).obsolete(state);
         let undeclared = undeclared.into_iter().filter(|address| !leaving.contains(address));
         let awaited = inventory.awaited.iter().map(|name| (state.services.address(name), Stays::Awaited));
-        let departed = state.departed(named).map(|machine| (machine, Stays::Read));
+        let former = state.former(named).map(|machine| ((&machine.id).into(), Stays::Former));
+        let departed = state.departed(named).map(|machine| (machine, Stays::Read)).chain(former);
         inventory.undeclared = undeclared.map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));

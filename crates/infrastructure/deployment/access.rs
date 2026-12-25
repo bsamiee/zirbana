@@ -235,9 +235,7 @@ impl Destination {
         match self {
             Self::Machine(connection) => {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
-                let attended = run.bounded(async || Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)).await;
-                connection.disconnect().await;
-                attended
+                run.bounded(async || Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)).await
             }
             Self::Container(container) => {
                 let (docker, id, execution) = *container;

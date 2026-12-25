@@ -13,6 +13,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_registry::Client;
 use zirbana_registry::credentials::InvalidHost;
+use zirbana_ssh::ConnectionGroup;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::{Scope, load_inputs, required};
@@ -38,6 +39,7 @@ pub(crate) struct Operator<'project> {
     pub missing: Vec<Refusal>,
     pub accounts: Accounts,
     store: OnceCell<ClaimStore>,
+    group: ConnectionGroup,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,7 +54,7 @@ impl<'project> Operator<'project> {
             };
             held.unread.take_if(|_| !is_planned).map_or(Ok(()), Err)?;
             let accounts = Accounts::new(&held.names, native);
-            Ok(Self { document, environment, host, project, held, missing, accounts, store: OnceCell::new() })
+            Ok(Self { document, environment, host, project, held, missing, accounts, store: OnceCell::new(), group: run.connections.clone() })
         })
         .await
     }
@@ -85,7 +87,9 @@ impl<'project> Operator<'project> {
         run.bounded(async || self.store().await).await?.claimed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
-    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
+    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> {
+        Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names, self.group.clone())
+    }
 
     pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
         Suppliers { backend: &self.document.backend, connections, claim, state, .. }

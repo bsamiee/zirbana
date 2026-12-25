@@ -121,6 +121,10 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Missed calendar times are made up by one run, under systemd at the next boot, under launchd after sleep alone
 - `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours, so 36 hours is none
 
+launchd also starts an entry for 29 February on 1 April of each common year. A job with that day therefore looks at the date before it runs your program, and ends at once, with success, when launchd moved the start:
+- Missed runs are still made up after sleep, however long it lasted
+- Runs you start with `control`, and repeats of a failed run, start your program on any date
+
 Under launchd, `within` ends a run with the signal `ALRM`, so the program has to leave that signal alone. A `background` service there also runs each time it is loaded.
 
 ## [05]-[CONTROL_AND_LOGS]

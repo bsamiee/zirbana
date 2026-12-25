@@ -147,7 +147,13 @@ impl Inputs<'_> {
         let asking = (server.is_none() && (is_named || !is_data)).then(|| Box::pin(self.unnamed(state, target, data, bound)));
         let looking = async {
             match &server {
-                Some(server) => Ok(Ok(server.describe(target, data, machines)?)),
+                Some(server) => match server.unread(machines) {
+                    None => Ok(Ok(server.describe(target, data, machines)?)),
+                    Some(name) => {
+                        let machine = crate::changes::machine(name, None);
+                        Ok(Err(Reason::Unnamed(format!("{machine} left the definition and was not read. Run `destroy` once it answers, or forget both with `--delete {target} --delete {machine}`"))))
+                    }
+                },
                 None => Box::pin(self.look(state, target)).await.map(|found| found.map(Effect::Object)),
             }
         };

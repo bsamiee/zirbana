@@ -17,7 +17,7 @@ bench = false
 [dependencies]
 derive_more = { workspace = true, features = ["debug", "display"] }
 fs-err.workspace = true
-futures.workspace = true
+futures = { workspace = true, features = ["alloc"] }
 hmac.workspace = true
 nix = { workspace = true, features = ["signal"] }
 russh.workspace = true

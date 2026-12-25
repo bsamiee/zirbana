@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bollard::models::{ContainerInspectResponse, Mount, MountType};
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rstest::rstest;
@@ -96,6 +96,15 @@ impl Trial {
     fn serving(&self, revision: &str, aside: &[(&str, bool)]) -> Held {
         let aside = aside.iter().map(|&(earlier, running)| (None, earlier.to_owned(), running));
         aside.chain(self.names.iter().map(|&name| (Some(name), revision.to_owned(), true))).sorted().collect()
+    }
+
+    async fn successor(&self, starts: &mut (impl Stream<Item = Result<(String, String), bollard::errors::Error>> + Unpin)) -> Outcome<ContainerInspectResponse> {
+        loop {
+            let (_, started) = starts.try_next().await?.ok_or("Docker ended its events")?;
+            if let Some(held) = self.engine.container(&started).await?.filter(|held| revision(held) == "second") {
+                break Ok(held);
+            }
+        }
     }
 
     async fn interrupted(&self, line: &Arc<Line>) -> Outcome<Held> {
@@ -218,19 +227,53 @@ async fn a_successor_stays_though_its_predecessor_ends_while_it_starts() -> Outc
     }
     let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
     let ending = async {
-        let successor = loop {
-            let (_, started) = starts.try_next().await?.ok_or("Docker ended its events")?;
-            if trial.engine.container(&started).await?.is_some_and(|held| revision(&held) == "second") {
-                break started;
-            }
-        };
+        let successor = trial.successor(&mut starts).await?;
         trial.engine.stop(&web).await?;
-        Outcome::Ok(trial.engine.output(&successor, shell("touch /tmp/ready")).await?)
+        Outcome::Ok(trial.engine.output(id_of(&successor)?, shell("touch /tmp/ready")).await?)
     };
     let (replaced, ended) = tokio::join!(trial.apply(&trial.engine, &specs, BTreeSet::new()), ending);
     ended?;
     replaced.map_err(shown)?;
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successor_whose_address_changes_runs_its_start_command_once() -> Outcome<()> {
+    let trial = Trial::new(BESIDE)?;
+    let (gate, opened) = (trial.home.path().join("gate"), trial.home.path().join("gate/open"));
+    fs_err::create_dir(&gate)?;
+    fs_err::write(&opened, "")?;
+    let once = |revision: &str| {
+        let mut spec = trial.specs(revision)?.pop().ok_or("a trial has a container")?;
+        spec.body.entrypoint = Some(["sh", "-c", &format!("mkdir /tmp/once && exec nc -lk -p {PORT} -e cat")].map(str::to_owned).into());
+        spec.probe.check = Some(check("test -e /gate/open"));
+        let mount = Mount { typ: Some(MountType::BIND), source: gate.to_str().map(str::to_owned), target: Some("/gate".to_owned()), read_only: Some(true), ..Mount::default() };
+        spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
+        Outcome::Ok(spec)
+    };
+    let network = trial.project.network().name;
+    let address = |held: &ContainerInspectResponse| held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&network)?.ip_address.clone());
+    let joining = json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): {} } } });
+    let neighbor = trial.engine.converge(&stated(echoing(&trial.project, "neighbor"), &joining)?).await.map_err(shown)?;
+    trial.engine.converge(&once("first")?).await.map_err(shown)?;
+    fs_err::remove_file(&opened)?;
+    let second = once("second")?;
+    let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
+    let leaving = async {
+        let started = trial.successor(&mut starts).await?;
+        trial.engine.stop_and_remove(&neighbor).await?;
+        fs_err::write(&opened, "")?;
+        Outcome::Ok(started)
+    };
+    let (replaced, started) = tokio::join!(trial.engine.converge(&second), timeout(ENDING, leaving));
+    let (started, serving) = (started??, replaced.map_err(shown)?);
+    let now = trial.engine.container(&serving).await?.ok_or("the successor is gone")?;
+    assert_eq!(
+        (now.id == started.id, address(&now) == address(&started), trial.held().await?),
+        (true, false, trial.serving("second", &[])),
+        "the container that started serves under the address its lower neighbor left"
+    );
     Ok(())
 }
 

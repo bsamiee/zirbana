@@ -23,6 +23,10 @@ pub const DEBIAN_13: [Image; 2] = [
     },
 ];
 
+pub const DEFAULT_CPUS: Option<NonZero<u16>> = NonZero::new(4);
+
+pub const DEFAULT_MEMORY: Option<NonZero<u64>> = NonZero::new(4 << 30);
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
