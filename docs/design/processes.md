@@ -117,6 +117,8 @@ Definitions are refused when they ask for what the supervisor cannot do:
 
 One daemon runs on one machine. In a named environment it runs as `root`, unless `user` names another, and starts at boot. On your computer it runs as you and starts at login. Keep the system scope on servers. There, a daemon with `scope: 'user'` stops with the last session of its user and does not start at boot.
 
+On a Linux computer without a systemd of the user, as in most containers, `apply` installs your daemons, warns and starts none. The same happens under another `HOME` than the one of that systemd.
+
 Daemons have no second copy during a change. A new unit, variable or uploaded program stops the running one and starts the new one, and `plan` prints `interruption: service`. When the new one does not start or become ready in time, the previous unit and program return and start again. Daemons named in `after` start first, and one that fails holds back those that name it. Apps do not wait for daemons. HTTP checks of a daemon state their port, as in `:7000/health`, and ask `localhost`.
 
 When files of others override a unit, as `systemctl edit` writes them, the plan names those files and `apply` leaves that daemon alone. After you update a program that the host itself supplies, run [`daemon restart`](../../cli/README.md), as no plan notices the update.

@@ -177,7 +177,7 @@ pub(crate) struct Bus {
 }
 
 impl Bus {
-    pub(crate) async fn connect(machine: &Machine, scope: Scope, privilege: Privilege) -> Result<Option<Self>, ServiceError> {
+    pub(crate) async fn connect(machine: &Machine, scope: Scope, privilege: Privilege, folder: &Path) -> Result<Option<Self>, ServiceError> {
         const OFFLINE: u8 = b'o';
         const PRIVATE: u8 = b'p';
         const BRIDGE: &str = r#"
@@ -195,10 +195,12 @@ impl Bus {
             let connection = if route == PRIVATE { builder.p2p() } else { builder }.build().await?;
             ManagerProxy::builder(&connection).cache_properties(CacheProperties::No).build().await
         };
-        match route {
-            OFFLINE => Ok(None),
-            _ => Ok(Some(Self { manager: connecting.await.map_err(failed("answer its message interface"))?, scope })),
+        if route == OFFLINE {
+            return Ok(None);
         }
+        let manager = connecting.await.map_err(failed("answer its message interface"))?;
+        let searched = manager.unit_path().await.map_err(failed("name the folders it reads units from"))?;
+        Ok(searched.iter().any(|read| Path::new(read) == folder).then_some(Self { manager, scope }))
     }
 
     async fn unit(&self, unit: &str) -> Result<Option<Unit>, ServiceError> {

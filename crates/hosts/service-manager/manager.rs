@@ -88,14 +88,16 @@ impl ServiceManager {
     pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
         Ok(match self.manager {
             Manager::Launchd => Some(Box::new(Domain::connect(self, scope).await?)),
-            Manager::Systemd => Bus::connect(&self.machine, scope, privilege).await?.map(|bus| Box::new(bus) as Box<dyn Supervisor>),
+            Manager::Systemd => Bus::connect(&self.machine, scope, privilege, &self.unit_folder(scope)).await?.map(|bus| Box::new(bus) as Box<dyn Supervisor>),
         })
     }
 
     pub async fn control(&self, ServiceId { name, scope }: &ServiceId, action: Control) -> Result<(), ServiceError> {
         let supervisor = self.connect(*scope, (*scope).into()).await?;
-        supervisor.ok_or_else(|| ServiceError::Offline { manager: self.manager, scope: *scope })?.control(name, action).await
+        supervisor.ok_or_else(|| self.offline(*scope))?.control(name, action).await
     }
+
+    pub(crate) fn offline(&self, scope: Scope) -> ServiceError { ServiceError::Offline { manager: self.manager, scope, folder: self.unit_folder(scope) } }
 }
 
 // --- [FILES]
@@ -132,15 +134,21 @@ impl ServiceManager {
         }
     }
 
+    fn unit_folder(&self, scope: Scope) -> PathBuf {
+        match (self.manager, scope) {
+            (Manager::Launchd, Scope::User) => self.home.join("Library/LaunchAgents"),
+            (Manager::Launchd, Scope::System) => PathBuf::from("/Library/LaunchDaemons"),
+            (Manager::Systemd, Scope::User) => self.home.join(".config/systemd/user"),
+            (Manager::Systemd, Scope::System) => PathBuf::from("/etc/systemd/system"),
+        }
+    }
+
     #[must_use]
     pub fn unit_path(&self, id: &ServiceId, start: Start) -> PathBuf {
-        let ServiceId { name, scope } = id;
-        match (self.manager, scope, start) {
-            (Manager::Launchd, _, Start::Manual) => self.state_path(id, "plist"),
-            (Manager::Launchd, Scope::User, _) => self.home.join(format!("Library/LaunchAgents/{name}.plist")),
-            (Manager::Launchd, Scope::System, _) => PathBuf::from(format!("/Library/LaunchDaemons/{name}.plist")),
-            (Manager::Systemd, Scope::User, _) => self.home.join(format!(".config/systemd/user/{name}.service")),
-            (Manager::Systemd, Scope::System, _) => PathBuf::from(format!("/etc/systemd/system/{name}.service")),
+        match (self.manager, start) {
+            (Manager::Launchd, Start::Manual) => self.state_path(id, "plist"),
+            (Manager::Launchd, Start::Boot | Start::Login) => self.unit_folder(id.scope).join(format!("{}.plist", id.name)),
+            (Manager::Systemd, _) => self.unit_folder(id.scope).join(format!("{}.service", id.name)),
         }
     }
 

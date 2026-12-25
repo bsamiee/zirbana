@@ -23,8 +23,8 @@ pub enum ServiceError {
     Unsupported { service: String, field: Field, manager: Manager, found: String },
     #[error("`{service}` was not ready within {} at {check}", duration(*within))]
     NotReady { service: String, check: Check, within: Duration, source: Box<CheckError> },
-    #[error("{manager} has no {scope} instance running")]
-    Offline { manager: Manager, scope: Scope },
+    #[error("{manager} has no {scope} instance that reads `{}`", .folder.display())]
+    Offline { manager: Manager, scope: Scope, folder: PathBuf },
     #[error("systemd could not {operation}: {error}{}", causes(error))]
     Bus { operation: String, error: Box<zbus::Error> },
     #[error(
