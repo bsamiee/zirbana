@@ -133,7 +133,6 @@ Private zones open by their ID. `apply` writes them, and `private_resolution` as
 
 - `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` are supported. DNSSEC records are not
 - Azure DNS has no `HTTPS` and `SVCB`. DigitalOcean has neither them nor `PTR`, and no `TXT` value that needs a backslash
-- Cloudflare and DigitalOcean refuse a TTL below 30 seconds
 - `Ttl::Automatic` and `proxied` are for Cloudflare. Proxied records take no TTL in seconds
 
 `present_challenge` and `clean_up_challenge` plan the `TXT` value a certificate authority asks for. Values of others at that name stay, whoever owns them. Send each plan with `settle`.

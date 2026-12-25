@@ -2,9 +2,10 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::uri::PathAndQuery;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use zirbana::app::process::{Http as HttpProbe, HttpPath, Probe, Ready};
+use zirbana::app::process::{Http as HttpProbe, Probe, Ready};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
 use zirbana_reverse_proxy::RouteError;
@@ -31,7 +32,7 @@ pub(crate) const ADMINISTRATION: Administration = Administration { port: NonZero
 
 const PING_PORT: NonZero<u16> = NonZero::new(8081).unwrap();
 
-pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PING_PORT, Ready::Probe { probe: Probe::Http(HttpProbe { port: PING_PORT, path: HttpPath::from_static("/ping") }), .. });
+pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PING_PORT, Ready::Probe { probe: Probe::Http(HttpProbe { port: PING_PORT, path: PathAndQuery::from_static("/ping") }), .. });
 
 pub(super) const RESERVED_PORTS: [NonZero<u16>; 2] = [ADMINISTRATION.port, PING_PORT];
 

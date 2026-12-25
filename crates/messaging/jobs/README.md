@@ -52,12 +52,10 @@ Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends stream
 - `NewJob` holds the payload with an optional deduplication key, delay and headers
 - Sends whose key a waiting or running job holds add nothing and return that job's ID. The key is free again once the job ends
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
-- `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version, schedules and the grace period of a shutdown
-- `Worker::run` renews leases, retries with backoff and releases interrupted jobs during shutdown. A handler that panics is retried
+- Handlers that panic are retried
 - Handlers answer an `Outcome` or a `Result<(), E>`, whose error asks for a retry. `RetryPolicy` never waits longer than its `cap`
 - `Outcome::Retry` can state its own delay, zero included
-- Its future stays on the task that polls it. Join workers of different queues with `tokio::join!`
-- Leases whose reply was lost are asked for again by name, so no attempt is spent on a job that no handler saw
+- Futures of `Worker::run` stay on the task that polls them. Join workers of different queues with `tokio::join!`
 - Workers ride out a lost connection, a restart or a restore of their database, and end with an error the database will keep giving
 - `IncompleteShutdown` reports settlements the database did not confirm before the deadline
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
@@ -79,8 +77,6 @@ let config = WorkerConfig { schedules: vec![schedule], ..WorkerConfig::default()
 
 ### [01.1]-[TRANSACTIONS]
 
-- `Delivery::complete_in_transaction` runs its effect in a transaction and commits job completion with it
-- `Delivery::step_in_transaction` commits a step's result with its effect. Later attempts read the result back
 - Handler transactions can outlast the lease. The worker renews over connections of its own and lifts the session's idle transaction limit
 - PostgreSQL ends the transaction of a machine that disappears within 30 seconds, and its job goes to another worker
 - Handler transactions use the pool passed to `Postgres::new`. Give it a connection for each slot that opens one
@@ -120,7 +116,6 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - Sleeping for zero passes at once
 - `Schema::signal` resumes the jobs waiting for a name and keeps the signal for a later wait. The first signal of a name stands
 - Signals outlive the queue's retention while an earlier job is unfinished. A wait stays suspended while its signal's transaction is open
-- `idempotency_key` names an outside effect the same way on every attempt
 - Runs stay with the `version` that recorded their first step while a worker of it is present, then go to the newest one present
 - `route_to_version` hands running workflows to a worker version
 - Runs that meet another step than they recorded, or complete with recorded steps unread, end as `Diverged`
@@ -130,12 +125,13 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 
 - `Postgres::stream` gives each consumer group its own position and every record of a stream
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
-- Failing records hold back their key alone, until they succeed or become dead letters
+- Failing records hold back their key until they succeed or become dead letters
+- Groups read one partition of records beyond their oldest unfinished one, and then stop for every key until it ends
 - `seek` moves a group, including to a position future appends have yet to reach
 - It answers `Busy` while a worker holds one of the group's records, and `Absent` when there is no such group
 - Records that a group reads again after `seek` start without their earlier steps
 - `delete_group` removes a group with its waiting records and dead letters, and answers like `seek`
-- `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
+- `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions, read or not
 
 ## [04]-[POSTGRESQL]
 
@@ -145,7 +141,6 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `Schema::retire` stops new sends at that database. The relay can still deliver a send already committed at its source. `define` reopens the name
 - Retire and drain before changing a queue's purpose. Reopening for the same purpose preserves cursors. Changing it resets them
 - `definition`, `Schema::WORKER` and `Schema::PRODUCER` give the same objects and grants as data for a tool that applies schemas
-- Operations on an installed schema take a pool, a connection or an open transaction
 - `with_notifications` listens on a direct connection and sleeps until the next job is due. Transaction pooling polls
 - `Schema::maintain` runs one pass of retention and stream upkeep and returns the wait before the next. Workers and relays call it
 - `Schema::relay_work` identifies local work, receiving queues and destinations with retained messages or receipts to remove
@@ -187,9 +182,9 @@ async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Fu
 - Relays retry with backoff, up to 30 seconds apart after a lost connection and up to an hour apart after a refusal such as a rejected login
 - `RelayGroup::failures` holds the current failure of each source and database, and drops it on recovery
 - Second relays of one source wait on their connection and take over when the first one ends
-- Each source has its own receipt position for restoring lost messages
 - `conflicts` lists the messages a relay set aside, and those behind them go on. They repeat an ID with changed content, or were refused
 - Refused messages carry the words of their destination in `refusal`
+- Messages set aside stay until `resolve_conflict` discards them or sends them under a new ID
 - `forget_destination` drops the receipts of a queue whose destination no longer exists. `define` then takes a new one
 
 ## [05]-[OTHER_LANGUAGES]
@@ -229,7 +224,6 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 - Closing the input or the output counts each open delivery as a failed attempt
 - Unreadable lines that name a delivery are refused with `invalid-argument`. The job fails for good, with the decode error as reason
 - Unreadable lines that name none end the exchange with the error
-- `WorkerOptions`, `Request` and `Response` derive the JSON Schema of each line
 
 ## [06]-[FEATURES]
 

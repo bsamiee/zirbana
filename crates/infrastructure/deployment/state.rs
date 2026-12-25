@@ -160,7 +160,7 @@ impl Snapshot {
     }
 
     pub(crate) fn declaration(&self, current: &Environment) -> Environment {
-        let unrecorded = Environment::new(current.id.clone());
+        let unrecorded = Environment { id: current.id.clone(), .. };
         let prior = self.declared.as_deref().unwrap_or(&unrecorded);
         let live = |address: &Address| self.record(address).is_some_and(|record| !record.is_vacant());
         let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<BTreeSet<_>>();
@@ -183,7 +183,8 @@ impl Snapshot {
             routes: with_kept(&routes, &prior.routes, |route| is_published && routes.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))),
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
             retire_machines: current.retire_machines.clone(),
-            ..Environment::new(current.id.clone())
+            id: current.id.clone(),
+            ..
         }
     }
 
@@ -201,7 +202,7 @@ impl Snapshot {
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.filter_map(|name| Some(reverse_proxy(self.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()
+        fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
     }
 
     pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {

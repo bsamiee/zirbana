@@ -72,11 +72,9 @@ Pass an `identity` to repeat a call safely. The same identity with the same cont
 
 Each signal stays for 7 days, counted from the `received` time you pass and not from the times in its records. `retain` changes that for everybody who uses the file. Each `record` deletes what is too old, and `expire` does so without one.
 
-Nothing limits the size of the file. It grows with what you record, and shrinks when batches are deleted. On a full disk `record` fails and the stored batches stay. Free space elsewhere first, since deleting from the file needs some too.
+Nothing limits the size of the file. It grows with what you record, and shrinks when batches are deleted. When the disk is full, free space elsewhere first, since deleting from the file needs some too.
 
 Processes on one computer can share a file. They write in turn, and a write that waits for more than 5 seconds fails. All of them need the same version of this package: opening a file with another schema converts it, which keeps the rows and drops unknown columns.
-
-Queries on a file that does not exist find nothing and do not create it.
 
 ## [03]-[EXPORT]
 
@@ -161,15 +159,13 @@ Queries cover the hour before `now` unless `since` and `until` say otherwise. Fi
 Steps without a measurement have no sample. The store fills in no value, and it cannot tell why one is missing. After a gap, the rate is the average since the last measurement before it. In each period, the first measurement has no rate.
 
 - Without `step`, a series holds its latest value alone
-- Rates continue when a counter starts again from zero
 - Histograms and summaries become the series `<name>_count` and `<name>_sum`
 - Copies of a span count once in `errors` and `latencies`, and copies of a measurement do not change its series
 - Copies of a log record count each time
 - `latencies` counts the server and consumer spans it holds. When apps sample their traces, it counts the sample
-- Error groups name their first occurrence and its deployment while the store holds any occurrence, also when the first one is deleted
 
 ## [07]-[PROMETHEUS]
 
-`prometheus::scrape` reads an endpoint once with your `reqwest` client, within the time and size you pass, and returns a `Batch` for `record` or `send`. When the endpoint is away, answers with an error or exceeds the size, you get an `Err`. Nothing is retried.
+`prometheus::scrape` reads an endpoint once with your `reqwest` client, within the time and size you pass, and returns a `Batch` for `record` or `send`. Nothing is retried.
 
 Series that OTLP cannot hold, such as a histogram with fractional counts, are left out and named in `Scrape::refused` with the reason. The rest of the answer is kept. Labels `job` and `instance` and those of `target_info` describe the resource and win over the attributes you pass.
