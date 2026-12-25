@@ -15,15 +15,15 @@ doctest = false
 bench = false
 
 [[test]]
+name = "contents"
+path = "../../../tests/crates/networking/virtual-networks/contents.rs"
+required-features = ["azure", "digitalocean", "google"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/networking/virtual-networks/host/main.rs"
 test = false
 required-features = ["aws"]
-
-[[test]]
-name = "contents"
-path = "../../../tests/crates/networking/virtual-networks/contents.rs"
-required-features = ["azure", "digitalocean", "google"]
 
 [[test]]
 name = "suppliers"
