@@ -19,7 +19,7 @@ pub(crate) const LANGUAGE: Language = Language {
         env!("CARGO_PKG_NAME"),
         " from a JSON Schema. Change the schema, never this file.\n\n// --- [DECLARATIONS] --------------------------------------------------------------------\n\n"
     ),
-    file,
+    files,
 };
 
 const RUNTIME: &str = "#/values";
@@ -28,7 +28,7 @@ const RUNTIME: &str = "#/values";
 
 // --- [MODULES]
 
-fn file(site: Site<'_, '_>) -> (PathBuf, String) {
+fn files(site: Site<'_, '_>) -> Vec<(PathBuf, String)> {
     let builders = &site.builders().collect::<Vec<_>>();
     let handles = site.children().filter_map(|child| Some((handle(homed(child.row).1), child.row, site.read.shape(child.row)?, Some(child.kind.to_owned()))));
     let shapes = site.shapes().map(|(name, node)| (homed(name).1.to_owned(), name, node, declared(site, name))).chain(handles).collect::<Vec<_>>();
@@ -53,7 +53,7 @@ fn file(site: Site<'_, '_>) -> (PathBuf, String) {
             export const $provider = { $(for built in builders join (, ) => $(&built.name)) };
         )
     };
-    (PathBuf::from(stem(site.module)).with_extension("ts"), formatted(&tokens))
+    vec![(PathBuf::from(stem(site.module)).with_extension("ts"), formatted(&tokens))]
 }
 
 // --- [NAMES]
