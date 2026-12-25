@@ -36,16 +36,16 @@ bytes.workspace = true
 docker_credential.workspace = true
 derive_more = { workspace = true, features = ["debug", "display"] }
 flate2 = { workspace = true, optional = true }
-fs-err = { workspace = true, features = ["tokio"] }
+fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 http-range-header = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
-hyper-util = { workspace = true, features = ["service"], optional = true }
+hyper-util = { workspace = true, features = ["service", "tokio"], optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 oci-client.workspace = true
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["distribution", "image"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_jcs.workspace = true

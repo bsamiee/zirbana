@@ -1,50 +1,60 @@
-use core::fmt;
+use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{fmt, future, mem};
 use std::error::Report;
-use std::io;
+use std::io::{self, Read};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::{self, DefaultBodyLimit, FromRequest, Path, Request, State};
-use axum::http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE, VARY};
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body;
+use axum::extract::{self, Path, Request, State};
+use axum::http::header::{ACCEPT, CONTENT_TYPE, VARY};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures::FutureExt;
-use futures::future::BoxFuture;
+use axum::serve::Listener;
+use flate2::bufread::MultiGzDecoder;
+use futures::{TryStreamExt, stream};
+use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use jiff::Timestamp;
 use negotiator::preferred_media_types;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use prometheus_client::encoding::{EncodeLabelSet, prometheus_text, text};
+use prometheus_client::encoding::{prometheus_text, text};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::{Registry, Unit};
-use prost::Message;
+use prost::bytes::Bytes;
+use serde_json::json;
 use strum::VariantArray;
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
+use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout};
-use tonic::codec::CompressionEncoding;
-use tonic::server::UnaryService;
+use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming};
+use tonic::service::Routes;
+use tonic::transport::Server;
 use tonic::{Code, Status};
-use tonic_prost::ProstCodec;
-use tower_http::decompression::RequestDecompressionLayer;
+use tonic_prost::ProstEncoder;
+use tonic_types::{BadRequest, StatusExt};
 
-use crate::signals::{Batch, Protocol, Signal};
-use crate::storage::{Query, QueryKind, StoreError, TelemetryStore};
+use crate::http::EncodedMessage;
+use crate::signals::{Batch, Protocol, Signal, read};
+use crate::storage::{Query, QueryKind, QueryResult, StoreError, TelemetryStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
-    pub body_bytes: NonZero<u32> = const { NonZero::new(4 * 1024 * 1024).unwrap() },
+    pub body_bytes: NonZero<u32> = const { NonZero::new(64 * 1024 * 1024).unwrap() },
     pub requests: NonZero<u16> = const { NonZero::new(8).unwrap() },
     pub timeout: Duration = Duration::from_secs(10),
+}
+
+impl Limits {
+    fn remaining(&self, started: Instant) -> Duration { self.timeout.saturating_sub(started.elapsed()) }
 }
 
 #[derive(Debug, Clone)]
@@ -54,20 +64,55 @@ pub struct OtlpReceiver(Arc<Shared>);
 struct Shared {
     store: TelemetryStore,
     limits: Limits,
-    exports: Semaphore,
+    exports: Arc<Semaphore>,
     queries: Semaphore,
     registry: Registry,
-    accepted: Family<SignalLabel, Counter>,
-    refused: Family<SignalLabel, Counter>,
-    duration: Family<SignalLabel, Histogram, fn() -> Histogram>,
+    accepted: Family<[(&'static str, &'static str); 1], Counter>,
+    refused: Family<[(&'static str, &'static str); 2], Counter>,
+    waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+    duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct SignalLabel {
-    signal: &'static str,
+#[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum Refusal {
+    #[error("Expected OTLP in protobuf or JSON, plain or packed with gzip")]
+    Format,
+    #[error("{0}")]
+    Content(String),
+    #[error("Expected at most {limit} bytes, packed and unpacked")]
+    Size { limit: NonZero<u32> },
+    #[error("Telemetry receiver is busy")]
+    Capacity,
+    #[error("Request ended before its body")]
+    Interrupted,
+    #[error("Timed out receiving and storing OTLP telemetry")]
+    Time(#[from] Elapsed),
+    #[error("Could not store OTLP telemetry")]
+    Storage,
 }
 
-struct Ingestion(Arc<Shared>);
+impl Refusal {
+    const fn codes(&self) -> (Code, StatusCode) {
+        match self {
+            Self::Format => (Code::Unimplemented, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            Self::Content(_) => (Code::InvalidArgument, StatusCode::BAD_REQUEST),
+            Self::Size { .. } => (Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE),
+            Self::Capacity | Self::Interrupted | Self::Time(_) | Self::Storage => (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
+    fn malformed(error: impl fmt::Display) -> Self {
+        let mut problem = error.to_string();
+        problem.truncate(problem.floor_char_boundary(4096));
+        Self::Content(problem)
+    }
+
+    fn unstored(error: impl Error) -> Self {
+        tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");
+        Self::Storage
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -76,24 +121,31 @@ impl OtlpReceiver {
     pub fn new(store: TelemetryStore, limits: Limits) -> Self {
         let [exports, queries] = [(); 2].map(|()| Semaphore::new(NonZero::<usize>::from(limits.requests).get()));
         let (accepted, refused) = <(Family<_, _>, Family<_, _>)>::default();
-        let duration = Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16)));
+        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
         let mut registry = Registry::with_prefix("otlp_receiver");
         registry.register("accepted_records", "Metric points, log records or spans accepted into storage", accepted.clone());
-        registry.register("refused_batches", "Batches rejected before storage", refused.clone());
+        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
+        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
         registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
-        Self(Arc::new(Shared { store, limits, exports, queries, registry, accepted, refused, duration }))
+        Self(Arc::new(Shared { store, limits, exports: Arc::new(exports), queries, registry, accepted, refused, waiting, duration }))
     }
 
     pub async fn serve(self, listener: TcpListener, shutdown: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
-        axum::serve(listener, self.router()).with_graceful_shutdown(shutdown).await
+        let receiver = Arc::clone(&self.0);
+        let (requests, within) = (NonZero::<u32>::from(receiver.limits.requests).get(), receiver.limits.timeout);
+        let connections = stream::unfold(listener, async |mut open: TcpListener| {
+            let (connection, _) = Listener::accept(&mut open).await;
+            Some((Ok::<_, !>(connection), open))
+        });
+        let server = Server::builder().accept_http1(true).max_concurrent_streams(requests).initial_connection_window_size(i32::MAX.cast_unsigned()).http2_keepalive_interval(Some(within));
+        server.serve_with_incoming_shutdown(Routes::from(self.router()), connections, shutdown).await.map_err(io::Error::other)?;
+        receiver.exports.acquire_many(requests).await.map(drop).map_err(io::Error::other)
     }
 
     pub fn router(self) -> Router {
-        let max_bytes = self.0.limits.body_bytes.get() as usize;
-        let bounded = (RequestDecompressionLayer::new().pass_through_unaccepted(true), DefaultBodyLimit::max(max_bytes));
         let routes = Signal::VARIANTS.iter().fold(Router::new(), |routes, &signal| {
             let handler = move |receiver, request| receive(receiver, signal, request);
-            routes.route(&format!("/v1/{signal}"), post(handler).layer(bounded.clone())).route(signal.grpc_path(), post(handler))
+            routes.route(&format!("/v1/{signal}"), post(handler)).route(signal.grpc_path(), post(handler))
         });
         #[cfg(feature = "viewer")]
         let routes = routes.route("/", get(async || axum::response::Html(include_str!("viewer.html"))));
@@ -116,9 +168,13 @@ async fn exposition(State(receiver): State<Arc<Shared>>, headers: HeaderMap) -> 
     (status, [(CONTENT_TYPE, content_type), (VARY, "Accept")], body).into_response()
 }
 
-async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKind>, extract::Query(query): extract::Query<Query>) -> Result<Response, (StatusCode, String)> {
-    let _slot = receiver.queries.try_acquire().map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Query capacity is busy".to_owned()))?;
-    receiver.store.search(kind, &query, Timestamp::now()).await.map(|result| axum::Json(result).into_response()).map_err(|error| {
+async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKind>, extract::Query(query): extract::Query<Query>) -> Result<axum::Json<QueryResult>, (StatusCode, String)> {
+    let search = async {
+        let _slot = receiver.queries.acquire().await;
+        receiver.store.search(kind, &query, Timestamp::now()).await
+    };
+    let found = timeout(receiver.limits.timeout, search).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "The query did not finish in time. Narrow its period or filters".to_owned()))?;
+    found.map(axum::Json).map_err(|error| {
         let status = if matches!(error, StoreError::Query(_)) { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
         (status, Report::new(&error).to_string())
     })
@@ -127,92 +183,104 @@ async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKi
 // --- [INGESTION]
 
 async fn receive(State(receiver): State<Arc<Shared>>, signal: Signal, request: Request) -> Response {
-    let (labels, started) = (SignalLabel { signal: signal.into() }, Instant::now());
-    let is_grpc = request.uri().path() == signal.grpc_path();
-    let protocol =
-        if is_grpc { Some(Protocol::Grpc) } else { request.headers().get(CONTENT_TYPE).and_then(|media| Protocol::from_content_type(media.to_str().ok()?)).filter(|stated| *stated != Protocol::Grpc) };
-    let response = match receiver.exports.try_acquire() {
-        Ok(_slot) => {
-            let work = async {
-                match signal {
-                    _ if !is_grpc => answer(protocol, receiver.post(signal, protocol, request).await),
-                    Signal::Metrics => unary::<ExportMetricsServiceRequest>(&receiver, request).await,
-                    Signal::Logs => unary::<ExportLogsServiceRequest>(&receiver, request).await,
-                    Signal::Traces => unary::<ExportTraceServiceRequest>(&receiver, request).await,
-                }
-            };
-            timeout(receiver.limits.timeout, work).await.unwrap_or_else(|_| answer(protocol, Err(Status::unavailable("Timed out receiving OTLP telemetry"))))
-        }
-        Err(_) => answer(protocol, Err(Status::unavailable("Telemetry receiver is busy"))),
-    };
-    if response.status().is_success() && Status::from_header_map(response.headers()).is_none_or(|status| status.code() == Code::Ok) {
-        receiver.duration.get_or_create(&labels).observe(started.elapsed().as_secs_f64());
-    } else {
-        receiver.refused.get_or_create(&labels).inc();
-    }
-    response
-}
-
-async fn unary<Export>(receiver: &Arc<Shared>, request: Request) -> Response
-where
-    Export: Message + Default + 'static,
-    Batch: From<Export>,
-{
-    let grpc = tonic::server::Grpc::new(ProstCodec::<(), Export>::default()).max_decoding_message_size(receiver.limits.body_bytes.get() as usize);
-    grpc.accept_compressed(CompressionEncoding::Gzip).send_compressed(CompressionEncoding::Gzip).unary(Ingestion(Arc::clone(receiver)), request).await.map(Body::new)
-}
-
-impl<Export: Send + 'static> UnaryService<Export> for Ingestion
-where Batch: From<Export>
-{
-    type Response = ();
-    type Future = BoxFuture<'static, Result<tonic::Response<()>, Status>>;
-
-    fn call(&mut self, request: tonic::Request<Export>) -> Self::Future {
-        let Self(receiver) = self;
-        let receiver = Arc::clone(receiver);
-        async move { receiver.ingest(request.into_inner().into()).await.map(tonic::Response::new) }.boxed()
-    }
-}
-
-fn answer(protocol: Option<Protocol>, outcome: Result<(), Status>) -> Response {
-    let protocol = protocol.unwrap_or_default();
-    let media = [(CONTENT_TYPE, protocol.content_type())];
-    let status = |refusal: &Status| match refusal.code() {
-        Code::InvalidArgument => StatusCode::BAD_REQUEST,
-        Code::ResourceExhausted => StatusCode::PAYLOAD_TOO_LARGE,
-        Code::Unimplemented => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    match (protocol, outcome) {
-        (Protocol::HttpJson, Ok(())) => (media, "{}").into_response(),
-        (Protocol::Grpc | Protocol::HttpProtobuf, Ok(())) => (media, "").into_response(),
-        (Protocol::Grpc, Err(refusal)) => refusal.into_http(),
-        (Protocol::HttpJson, Err(refusal)) => (status(&refusal), axum::Json(serde_json::json!({ "code": i32::from(refusal.code()), "message": refusal.message() }))).into_response(),
-        (Protocol::HttpProtobuf, Err(refusal)) => {
-            let body = tonic_types::Status { code: refusal.code().into(), message: refusal.message().to_owned(), ..tonic_types::Status::default() };
-            (status(&refusal), media, body.encode_to_vec()).into_response()
+    let (started, (head, mut body)) = (Instant::now(), request.into_parts());
+    let is_grpc = head.uri.path() == signal.grpc_path();
+    let encoding = head.headers.get(CONTENT_TYPE).and_then(|media| Protocol::from_content_type(media.to_str().ok()?));
+    let protocol = encoding.filter(|encoding| (*encoding == Protocol::Grpc) == is_grpc);
+    let outcome = receiver.ingest(started, signal, protocol, &head.headers, &mut body).await;
+    let label = ("signal", signal.into());
+    match &outcome {
+        Ok(()) => receiver.duration.get_or_create(&[label]).observe(started.elapsed().as_secs_f64()),
+        Err(refusal) => {
+            receiver.refused.get_or_create(&[label, ("reason", refusal.into())]).inc();
+            let unread = body.into_data_stream().try_for_each(|_| future::ready(Ok(())));
+            drop(timeout(receiver.limits.remaining(started), unread).await);
         }
     }
+    answer(protocol.unwrap_or_default(), outcome)
 }
 
 impl Shared {
-    async fn post(&self, signal: Signal, protocol: Option<Protocol>, request: Request) -> Result<(), Status> {
-        let protocol = protocol.ok_or_else(|| Status::unimplemented("Expected application/x-protobuf or application/json"))?;
-        request.headers().get(CONTENT_ENCODING).is_none_or(|coding| coding == "identity").ok_or_else(|| Status::unimplemented("Expected gzip or identity encoding"))?;
-        let payload = Bytes::from_request(request, &()).await.map_err(|error| match error.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => Status::resource_exhausted(error.body_text()),
-            _ => Status::invalid_argument(error.body_text()),
-        })?;
-        self.ingest(Batch::decode(signal, protocol, &payload).map_err(|error| Status::invalid_argument(error.to_string()))?).await
+    async fn ingest(self: &Arc<Self>, started: Instant, signal: Signal, protocol: Option<Protocol>, headers: &HeaderMap, body: &mut Body) -> Result<(), Refusal> {
+        let (limits, label) = (self.limits, [("signal", signal.into())]);
+        let protocol = protocol.ok_or(Refusal::Format)?;
+        let coding = match headers.get(if protocol == Protocol::Grpc { "grpc-encoding" } else { "content-encoding" }).map(HeaderValue::as_bytes) {
+            None | Some(b"identity") => Ok(None),
+            Some(b"gzip") => Ok(Some(CompressionEncoding::Gzip)),
+            Some(_) => Err(Refusal::Format),
+        }?;
+        let slot = timeout(limits.remaining(started), Arc::clone(&self.exports).acquire_owned()).await.ok().and_then(Result::ok).ok_or(Refusal::Capacity)?;
+        self.waiting.get_or_create(&label).observe(started.elapsed().as_secs_f64());
+        let (payload, packed) = timeout(limits.remaining(started), payload(protocol, coding, limits.body_bytes, body)).await??;
+        let receiver = Arc::clone(self);
+        let stored = spawn_blocking(move || {
+            let _slot = slot;
+            let payload = if packed { unpacked(limits.body_bytes, &payload)? } else { payload };
+            let batch = Batch::decode(signal, protocol, &payload).map_err(Refusal::malformed)?;
+            let record = async {
+                match protocol {
+                    Protocol::HttpJson => receiver.store.record(&batch, Timestamp::now(), None, &[]).await,
+                    Protocol::Grpc | Protocol::HttpProtobuf => receiver.store.record_encoded(&batch, payload, Timestamp::now(), None, &[]).await,
+                }
+            };
+            Handle::current().block_on(async { timeout(limits.remaining(started), record).await })?.map_err(Refusal::unstored)?;
+            receiver.accepted.get_or_create(&label).inc_by(batch.record_count() as u64);
+            Ok(())
+        });
+        stored.await.map_err(Refusal::unstored)?
     }
+}
 
-    async fn ingest(&self, batch: Batch) -> Result<(), Status> {
-        self.store.record(&batch, Timestamp::now(), None, &[]).await.map_err(|error| {
-            tracing::error!(error = %Report::new(error), "Could not store OTLP telemetry");
-            Status::unavailable("Could not store OTLP telemetry")
-        })?;
-        self.accepted.get_or_create(&SignalLabel { signal: batch.signal().into() }).inc_by(batch.record_count() as u64);
-        Ok(())
+async fn payload(protocol: Protocol, coding: Option<CompressionEncoding>, limit: NonZero<u32>, body: &mut Body) -> Result<(Bytes, bool), Refusal> {
+    let bytes = limit.get() as usize;
+    match protocol {
+        Protocol::Grpc => {
+            let mut messages = Streaming::new_request(EncodedMessage, mem::take(body), coding, Some(bytes));
+            let refused = |status: Status| match status.code() {
+                Code::OutOfRange | Code::ResourceExhausted => Refusal::Size { limit },
+                _ => Refusal::malformed(status.message()),
+            };
+            match (messages.message().await.map_err(refused)?, messages.message().await.map_err(refused)?) {
+                (Some(message), None) => Ok((message, false)),
+                (None, _) | (Some(_), Some(_)) => Err(Refusal::malformed("Expected one message")),
+            }
+        }
+        Protocol::HttpProtobuf | Protocol::HttpJson => {
+            let collected = Limited::new(body, bytes).collect().await.map(Collected::to_bytes);
+            collected.map(|payload| (payload, coding.is_some())).map_err(|error| if error.is::<LengthLimitError>() { Refusal::Size { limit } } else { Refusal::Interrupted })
+        }
+    }
+}
+
+fn unpacked(limit: NonZero<u32>, packed: &[u8]) -> Result<Bytes, Refusal> {
+    let plain = read(MultiGzDecoder::new(packed).take(u64::from(limit.get()) + 1)).map_err(Refusal::malformed)?;
+    (plain.len() <= limit.get() as usize).then(|| plain.into()).ok_or(Refusal::Size { limit })
+}
+
+fn answer(protocol: Protocol, outcome: Result<(), Refusal>) -> Response {
+    let media = [(CONTENT_TYPE, protocol.content_type())];
+    match outcome {
+        Ok(()) => {
+            let body = match protocol {
+                Protocol::Grpc => Body::new(EncodeBody::new_server(ProstEncoder::<()>::default(), stream::iter([Ok::<_, Status>(())]), None, SingleMessageCompressionOverride::Disable, None)),
+                Protocol::HttpProtobuf => Body::empty(),
+                Protocol::HttpJson => "{}".into(),
+            };
+            (media, body).into_response()
+        }
+        Err(refusal) => {
+            let ((code, status), message) = (refusal.codes(), refusal.to_string());
+            let is_malformed = matches!(refusal, Refusal::Content(_));
+            let described = || Status::with_error_details_vec(code, &message, is_malformed.then(|| BadRequest::with_violation("", &message).into()));
+            let refused = match protocol {
+                Protocol::Grpc => described().into_http(),
+                Protocol::HttpProtobuf => (status, media, described().details().to_vec()).into_response(),
+                Protocol::HttpJson => {
+                    let violation = is_malformed.then(|| json!({ "@type": BadRequest::TYPE_URL, "fieldViolations": [{ "description": message }] }));
+                    (status, axum::Json(json!({ "code": i32::from(code), "message": message, "details": violation.as_slice() }))).into_response()
+                }
+            };
+            ([("accept-encoding", "gzip"), ("grpc-accept-encoding", "gzip")], refused).into_response()
+        }
     }
 }

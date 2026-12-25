@@ -64,7 +64,7 @@ Aliases take effect in the first apply that reads them. One write moves what the
 
 `protect` covers the declaration and everything below it. The plan refuses a replacement of a protected object. `apply` and `destroy` keep one whose declaration is gone and name it. Declare it again with `protect: false` and apply that before it can go.
 
-Data outlasts the last app that uses it. Removing a database, key-value store or bucket from the definition leaves the data and its credentials. The plan lists them. `zirbana destroy production --delete app:shop/database:db` disposes of one. On a shared server that drops the database and its roles. A server of its own goes with its volume.
+Data outlasts the last app that uses it. Removing a database, key-value store or bucket from the definition leaves the data and its credentials. The plan lists them. `zirbana destroy production --delete app:shop/database:db` disposes of one. That drops the database and its roles. When the definition no longer declares its server, the volume goes with the last data on it.
 
 `existing` records which object a declaration names and never changes or removes it. The plan refuses one that differs from the declaration, such as a smaller disk or an address on another machine. Subnets and databases can be created inside an existing network or server. Once the declaration is gone, the next apply forgets the object. Declaring `existing` for an object the engine manages lets go of it.
 
