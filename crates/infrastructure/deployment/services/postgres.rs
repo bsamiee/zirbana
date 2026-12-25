@@ -11,13 +11,14 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
-use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
+use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::Share;
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server};
+use zirbana_postgres::server::PORT;
+use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server, pgbouncer};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -137,7 +138,7 @@ pub(crate) fn invalid(instance: &Name) -> impl Fn(InvalidSettings) -> Deployment
 pub(crate) const fn server(endpoints: Endpoints<'_>, concurrency: NonZero<usize>) -> Server<'_> { Server { endpoints, owner: OWNER, reserved_schemas: RESERVED_SCHEMAS, concurrency, .. } }
 
 pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, RecordError> {
-    Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(POOLER_PORT)?), password: stored.secret(Generated::Password)?, .. })
+    Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(pgbouncer::PORT)?), password: stored.secret(Generated::Password)?, .. })
 }
 
 pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {

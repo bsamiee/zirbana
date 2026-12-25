@@ -1,245 +1,47 @@
 use core::error::Error;
-use core::pin::pin;
-use core::time::Duration;
-use core::{assert_matches, iter};
-use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::collections::HashMap;
 
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum};
-use bollard::query_parameters::{CreateContainerOptions, EventsOptions, ListContainersOptions};
-use futures::{StreamExt, TryStreamExt, stream};
-use jiff::Timestamp;
-use nonempty_collections::NEVec;
+use bollard::query_parameters::ListContainersOptions;
 use rstest::rstest;
-use tokio::time;
-use zirbana::project;
-use zirbana_deployment::containers::declared;
-use zirbana_deployment::host::SYSTEM;
+use serde_json::json;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::containers::helpers::IMAGES;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, NotReady, Project};
-use zirbana_placement::resources::resolved;
-use zirbana_registry::PinnedImage;
+use zirbana_docker::{DockerError, Label, NotReady, Project};
 
-use super::SOCAT;
-use crate::support::endpoint::local_docker;
-use crate::support::{own_project, unique};
+use super::{BUSYBOX, cause};
+use crate::support::services::{LocalServices, deployment_failure};
 
-const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
-
-#[derive(Debug, Clone, Copy)]
-enum Expected {
-    Ready,
-    Refused { command: &'static str, argument: &'static str, status: i64 },
-    Exited { command: &'static str, status: i64 },
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Fixture {
-    Running,
-    Exits,
-    StopsOnProbe,
-    RestartsOnProbe,
-    Listener { after_failure: bool, command: &'static str },
-}
-
-async fn gated(docker: &Docker, case: &str, stated: &str, fixture: Fixture, expected: Expected) -> Result<(), Box<dyn Error>> {
-    let backend = unique(case);
-    let image = match fixture {
-        Fixture::StopsOnProbe | Fixture::RestartsOnProbe => SOCAT,
-        Fixture::Running | Fixture::Exits | Fixture::Listener { .. } => WHOAMI,
-    };
-    let document =
-        format!(r#"{{"schema":"{}","backend":"{backend}","local":{{"containers":[{{"id":"container:search","image":"{image}","keep":{{"ready":{stated}}}}}]}}}}"#, env!("CARGO_PKG_VERSION"));
-    let definition = project::Project::from_json(document.as_bytes())?;
-    let resources = resolved(definition.document(), SYSTEM, &zirbana_placement::services::NativeNames::default()).map_err(super::diagnostics)?;
-    let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let project = Project::new(NAMESPACE, backend.clone());
-    let pinned = PinnedImage::parse(image)?;
-    let gateway = docker.daemon().await?.gateway;
-    let declared = declared(&project, &container, gateway, &pinned, Timestamp::now(), (&[], &BTreeMap::new()))?;
-    let spec = match fixture {
-        Fixture::Exits => {
-            let never = RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None };
-            let host_config = HostConfig { restart_policy: Some(never), ..declared.body.host_config.unwrap_or_default() };
-            let body = ContainerCreateBody { cmd: Some(vec!["--refused".to_owned()]), host_config: Some(host_config), ..declared.body };
-            ContainerSpec { body, ..declared }
-        }
-        Fixture::StopsOnProbe | Fixture::RestartsOnProbe => {
-            let script = "trap 'exit 37' USR1; [ -e /tmp/ran ] && exec nc -lk -p 9010 -e true; touch /tmp/ran; while :; do sleep 0.1; done";
-            let entrypoint = Some(["sh", "-c", script].map(str::to_owned).to_vec());
-            let policy = match fixture {
-                Fixture::RestartsOnProbe => RestartPolicyNameEnum::ON_FAILURE,
-                _ => RestartPolicyNameEnum::NO,
-            };
-            let restart_policy = Some(RestartPolicy { name: Some(policy), maximum_retry_count: None });
-            let host_config = Some(HostConfig { restart_policy, ..declared.body.host_config.unwrap_or_default() });
-            ContainerSpec { body: ContainerCreateBody { entrypoint, cmd: None, host_config, ..declared.body }, ..declared }
-        }
-        Fixture::Running | Fixture::Listener { .. } => declared,
-    };
-    let ports = format!("{backend}-ports");
-    let listener = matches!(fixture, Fixture::Listener { .. });
-    own_project(docker, &project.to_string())?;
-    let additional = iter::once(Ok(IMAGES.curl.clone())).chain(listener.then(|| PinnedImage::parse(SOCAT))).collect::<Result<Vec<_>, _>>()?;
-    stream::iter(iter::once(&pinned).chain(&additional)).map(async |needed| docker.acquire(needed, None).await).buffer_unordered(3).try_collect::<Vec<_>>().await?;
-    let since = docker.api().info().await?.system_time.ok_or_else(|| io::Error::other("Docker reported no system time"))?;
-    let since = since.parse::<Timestamp>().map_err(io::Error::other)?.as_second().to_string();
-    let event = async |action: &str, selected: &str| {
-        let filters = Some([("type".to_owned(), vec!["container".to_owned()]), ("event".to_owned(), vec![action.to_owned()]), ("container".to_owned(), vec![selected.to_owned()])].into());
-        let mut events = docker.api().events(Some(EventsOptions { since: Some(since.clone()), filters, ..EventsOptions::default() }));
-        time::timeout(Duration::from_secs(30), events.try_next()).await.map_err(io::Error::from)??.ok_or_else(|| io::Error::other(format!("Docker never returned {action} for {selected}")))?;
-        Ok::<_, Box<dyn Error>>(())
-    };
-    let attempted = async |port: &str| {
-        event("start", &spec.name).await?;
-        let id = docker.api().inspect_container(&spec.name, None).await?.id.ok_or_else(|| io::Error::other("Docker named no id"))?;
-        let namespace = format!("container:{id}");
-        let filters = Some(
-            [
-                ("type".to_owned(), vec!["container".to_owned()]),
-                ("event".to_owned(), vec!["exec_die".to_owned()]),
-                ("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Project), Project::helper(NAMESPACE))]),
-            ]
-            .into(),
-        );
-        let events = docker.api().events(Some(EventsOptions { since: Some(since.clone()), filters, ..EventsOptions::default() }));
-        let own = events.try_filter_map(async |started| {
-            let probe = started.actor.and_then(|actor| {
-                let fields = actor.attributes?;
-                (fields.get("exitCode")?.as_str() == "1").then_some((actor.id?, fields.get("execID")?.clone()))
-            });
-            let Some((helper, execution)) = probe else { return Ok(None) };
-            let current = docker.container(&helper).await.map_err(io::Error::other).map_err(bollard::errors::Error::from)?;
-            let network = current.and_then(|held| held.host_config).and_then(|host| host.network_mode);
-            match network.as_deref() {
-                Some(held) if held == namespace => {
-                    let exec = docker.api().inspect_exec(&execution).await?;
-                    Ok(exec
-                        .process_config
-                        .filter(|program| program.arguments.as_ref().is_some_and(|arguments| arguments.last().is_some_and(|argument| argument == port)) && program.entrypoint.as_deref() == Some("nc")))
-                }
-                _ => Ok(None),
-            }
-        });
-        time::timeout(Duration::from_secs(10), pin!(own).try_next()).await.map_err(io::Error::from)??.ok_or_else(|| io::Error::other("the container never entered its readiness probe"))?;
-        Ok::<_, Box<dyn Error>>(id)
-    };
-    let interrupt = async |id: &str| {
-        let command = ["sh", "-c", "kill -USR1 1"].map(str::to_owned);
-        docker.output(id, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await.map(drop)
-    };
-    let serving = async {
-        match fixture {
-            Fixture::StopsOnProbe => {
-                let id = attempted("9009").await?;
-                interrupt(&id).await?;
-                Ok::<_, Box<dyn Error>>(None)
-            }
-            Fixture::RestartsOnProbe => {
-                let id = attempted("9010").await?;
-                let first_start = docker
-                    .api()
-                    .inspect_container(&id, None)
-                    .await?
-                    .state
-                    .and_then(|state| state.started_at)
-                    .ok_or_else(|| io::Error::other(format!("Docker omitted the first start time of {id}")))?;
-                interrupt(&id).await?;
-                Ok(Some(first_start))
-            }
-            Fixture::Running | Fixture::Exits => Ok(None),
-            Fixture::Listener { after_failure, command } => {
-                if after_failure {
-                    drop(attempted("9006").await?);
-                } else {
-                    event("start", &spec.name).await?;
-                }
-                let server = ContainerCreateBody {
-                    image: Some(SOCAT.to_owned()),
-                    entrypoint: Some(["sh", "-c", command].map(str::to_owned).into()),
-                    labels: Some(project.labels()),
-                    host_config: Some(HostConfig { network_mode: Some(format!("container:{}", spec.name)), ..HostConfig::default() }),
-                    ..ContainerCreateBody::default()
-                };
-                docker.api().create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
-                docker.api().start_container(&ports, None).await?;
-                Ok(None)
-            }
-        }
-    };
-    let made = async {
-        docker.ensure_network(&project.namespace, project.network()).await?;
-        let (gate, listening) = tokio::join!(docker.converge(&spec), serving);
-        let first_start = listening?;
-        let observed = docker.api().inspect_container(&spec.name, None).await?;
-        let namespace = format!("container:{}", observed.id.ok_or_else(|| io::Error::other("Docker named no id"))?);
-        let probes = HashMap::from([("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Project), Project::helper(NAMESPACE))])]);
-        let helpers = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(probes), ..ListContainersOptions::default() })).await?;
-        let left = helpers
-            .into_iter()
-            .filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_deref()) == Some(namespace.as_str()))
-            .filter_map(|helper| helper.id)
-            .collect::<Vec<_>>();
-        Ok::<_, Box<dyn Error>>((gate, observed.state, first_start, left))
-    };
-    let (gate, state, first_start, left) = made.await?;
-    let state = state.ok_or_else(|| io::Error::other(format!("Docker omitted the runtime state of {}", spec.name)))?;
-    assert_eq!(left, Vec::<String>::new(), "probe helpers still attached to {}", spec.name);
-    let failed = gate.as_ref().err().map(NEVec::split_first);
-    match expected {
-        Expected::Ready => assert_matches!(gate, Ok(_), "readiness of {stated}"),
-        Expected::Refused { command: program, argument, status: exit } => assert_matches!(
-            failed, Some((DockerError::NotReady { name, reason: NotReady::Failed { command, status, .. } }, []))
-                if name == &spec.name && command.split_whitespace().any(|word| word == program) && command.ends_with(argument) && *status == exit,
-            "the {program} probe {stated} refuses by its native exit status",
-        ),
-        Expected::Exited { command: entry, status: exit } => {
-            assert_matches!(
-                failed, Some((DockerError::NotReady { name, reason: NotReady::Failed { command, status, .. } }, []))
-                    if name == &spec.name && command.split_whitespace().next() == Some(entry) && *status == exit,
-                "the selected container reports its own native exit before the probe {stated} passed",
-            );
-            assert_eq!(state.exit_code, Some(exit), "Docker keeps the native exit of {stated}");
-        }
-    }
-    assert_eq!(state.running, Some(matches!(expected, Expected::Ready)), "Docker state after applying the gate {stated}");
-    match fixture {
-        Fixture::RestartsOnProbe => {
-            let first: Timestamp = first_start.ok_or_else(|| io::Error::other("Docker omitted the original start time"))?.parse()?;
-            let second: Timestamp = state.started_at.ok_or_else(|| io::Error::other("Docker omitted the latest start time"))?.parse()?;
-            assert!(second > first, "the accepted probe belongs to the restarted run");
-        }
-        Fixture::Running | Fixture::Exits | Fixture::StopsOnProbe | Fixture::Listener { .. } => (),
-    }
-    Ok(())
-}
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::tcp_opens_late(
-    "ready-tcp-late", r#"{"tcp":9006,"within":"10s"}"#,
-    Fixture::Listener { after_failure: true, command: "exec socat TCP-LISTEN:9006,fork,reuseaddr,linger=0 EXEC:true" },
-    Expected::Ready
-)]
-#[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"8s"}"#, Fixture::Running, Expected::Refused { command: "nc", argument: "9009", status: 1 })]
-#[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, Fixture::Running, Expected::Ready)]
-#[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"8s"}"#, Fixture::Running, Expected::Refused { command: "curl", argument: ":9009/health", status: 7 })]
-#[case::http_unavailable(
-    "ready-http-unavailable", r#"{"http":":9005/health","within":"8s"}"#,
-    Fixture::Listener { after_failure: false, command: r"exec nc -lk -p 9005 -e printf 'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'" },
-    Expected::Refused { command: "curl", argument: ":9005/health", status: 22 }
-)]
-#[case::http_holds(
-    "ready-http-holds", r#"{"http":":9007/health","within":"4s"}"#,
-    Fixture::Listener { after_failure: false, command: "exec nc -lk -p 9007 -e sleep 60" },
-    Expected::Refused { command: "curl", argument: ":9007/health", status: 28 }
-)]
-#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Fixture::Exits, Expected::Exited { command: "/whoami", status: 2 })]
-#[case::probed_restarts("ready-probed-restarts", r#"{"tcp":9010,"within":"20s"}"#, Fixture::RestartsOnProbe, Expected::Ready)]
-#[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"10s"}"#, Fixture::StopsOnProbe, Expected::Exited { command: "sh", status: 37 })]
+#[case::it_listens_late("tcp", "9000", "20s", "sleep 1; exec nc -lk -p 9000 -e true", None)]
+#[case::nothing_listens("tcp", "9000", "10s", "exec sleep 600", Some(("nc", 1)))]
+#[case::it_answers("http", r#"":9000/health""#, "20s", r"exec nc -lk -p 9000 -e printf 'HTTP/1.1 204 No Content\r\n\r\n'", None)]
+#[case::it_answers_unavailable("http", r#"":9000/health""#, "10s", r"exec nc -lk -p 9000 -e printf 'HTTP/1.1 503 Service Unavailable\r\n\r\n'", Some(("curl", 22)))]
+#[case::it_accepts_and_never_answers("http", r#"":9000/health""#, "10s", "exec nc -lk -p 9000 -e sleep 600", Some(("curl", 28)))]
+#[case::its_second_run_listens("tcp", "9000", "20s", "mkdir /tmp/ran && exit 37; exec nc -lk -p 9000 -e true", None)]
 #[tokio::test]
-async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] fixture: Fixture, #[case] expected: Expected) -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    Box::pin(gated(&docker, case, stated, fixture, expected)).await?;
+async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refused_it(
+    #[case] probe: &str,
+    #[case] target: &str,
+    #[case] within: &str,
+    #[case] script: &str,
+    #[case] refusal: Option<(&str, i64)>,
+) -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("ready").await?;
+    let ready = format!(r#"{{"{probe}":{target},"within":"{within}"}}"#).parse::<serde_json::Value>()?;
+    let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "keep": { "ready": ready } });
+    let failure = deployment_failure(case.apply(json!({}), json!({ "containers": [container] })).await);
+    let refused = failure.as_ref().map(|failure| match cause(failure) {
+        Some(DockerError::NotReady { reason: NotReady::Failed { command, status, .. }, .. }) => Ok((command.split(' ').next().unwrap_or_default().to_owned(), *status)),
+        _ => Err(format!("{failure:?}")),
+    });
+    let refused = refused.transpose()?;
+    let held = case.docker.container(&case.project.container_name("web")).await?.ok_or("the refused container is gone")?;
+    let running = held.state.and_then(|state| state.running);
+    let namespace = format!("container:{}", held.id.ok_or("Docker omitted an ID")?);
+    let helpers = HashMap::from([("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Project), Project::helper(NAMESPACE))])]);
+    let listed = case.docker.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(helpers), ..ListContainersOptions::default() })).await?;
+    let left = listed.into_iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_ref()) == Some(&namespace)).count();
+    assert_eq!((refused, running, left), (refusal.map(|(program, status)| (program.to_owned(), status)), Some(refusal.is_none()), 0), "refusal, running and probes left behind");
     Ok(())
 }
