@@ -99,6 +99,8 @@ impl Application {
         self.images.clone().map_or_else(|| select().map(|[builder, runtime]| BaseImages { builder: builder.clone(), runtime: runtime.clone() }), Ok)
     }
 
+    fn trusted(&self, bundle: &str) -> Option<String> { self.images.is_none().then(|| format!("COPY --from={} /etc/ssl/certs/ca-certificates.crt {bundle}", IMAGES.certificates.reference)) }
+
     fn custom(&self) -> Option<String> { self.command.as_ref().map(|words| exec_form(words.iter().map(String::as_str))) }
 }
 
@@ -110,6 +112,7 @@ pub struct BaseImages {
 
 #[derive(Deserialize)]
 pub(crate) struct Images {
+    pub(crate) certificates: PinnedImage,
     pub(crate) debian: PinnedImage,
     pub(crate) dotnet_runtime: Vec<PinnedImage>,
     pub(crate) dotnet_sdk: Vec<PinnedImage>,
