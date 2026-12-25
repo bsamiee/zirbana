@@ -16,7 +16,6 @@ use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::{select, subsequence};
 use proptest::{option, prop_assert, prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
