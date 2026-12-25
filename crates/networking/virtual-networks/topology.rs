@@ -196,11 +196,11 @@ where
         };
         let standing = self.request.as_ref().map_or(Standing::Differs, |request| T::compare(&found, request, provider));
         match (standing, self.source) {
+            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
             (_, Source::Adopt(_)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
             (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
             (Standing::Refused(refusal), _) => refused(refusal),
             (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
-            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
             _ if self.known().is_none() => Ok(Some(Action::Update)),
             (Standing::Settled, _) => Ok(None),
             (Standing::Differs, Source::Read(_)) => refused(Refusal::Foreign),
@@ -410,6 +410,13 @@ impl Topology {
             return Ok(observed);
         }
 
+        let gone = dropped.iter().filter_map(|key| leaving.get(key)).map(|found| &found.identity.id).collect_vec();
+        let emptied = dropped.iter().filter(|key| key.part == Part::Network).filter_map(|key| Some((key, earlier.supplier(&key.network)?, leaving.get(key)?)));
+        let emptied = join_all(emptied.map(async |(key, networks, found)| {
+            let mut others = networks.contents(&found.identity.id).await?.into_iter().map(|held| held.identity.id).filter(|id| !gone.contains(&id)).peekable();
+            others.peek().is_none().ok_or_else(|| networks.provider().refuse(format_args!("{} inside {key}", others.join(", ")), Refusal::Foreign))
+        }));
+        emptied.await.into_iter().collect::<Result<(), ProviderError>>()?;
         stated.converge(Goal::Stated, &pending, observed, limit).await?;
         earlier.converge(Goal::Absent, &dropped, leaving, limit).await?;
         if dropped.is_empty() { stated.observe(kept).await } else { Box::pin(stated.reconcile(None, limit)).await }

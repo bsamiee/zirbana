@@ -90,18 +90,17 @@ Some work cannot run beside writes and stays in the transaction: exclusion const
 
 Apply refuses a change that loses data, or shows rows to more readers, until `allow` names its kind. That refusal lists each object, as in `requires approval of drop-column at public.orders.note`. Nothing changes in the database or the apps that use it.
 
-| [INDEX] | [ALLOW]             | [PERMITS]                                                        |
-| :-----: | :------------------ | :--------------------------------------------------------------- |
-|  [01]   | `drop-table`        | Drop a table with its rows                                       |
-|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type               |
-|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                  |
-|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays          |
-|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                    |
-|  [06]   | `alter-column-type` | Cast every value of a column to another type                     |
-|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits |
-|  [08]   | `expose-rows`       | Show rows to more readers                                        |
+| [INDEX] | [ALLOW]             | [PERMITS]                                                          |
+| :-----: | :------------------ | :----------------------------------------------------------------- |
+|  [01]   | `drop-table`        | Drop a table with its rows                                         |
+|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type                 |
+|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                    |
+|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays            |
+|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                      |
+|  [06]   | `alter-column-type` | Cast every value of a column to another type                       |
+|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits   |
+|  [08]   | `expose-rows`       | Disable or no longer force row security, drop a restrictive policy |
 
-- Rows show to more readers when row security goes or is no longer forced, a restrictive policy goes or changes, a permissive one that reads comes or changes, or a view loses `security_invoker`
 - Allowed kinds cover every object of the database, at every apply, until you remove them from `allow`
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
@@ -158,7 +157,7 @@ List an extension by name, or as `{ name, version }`. Dependencies come with it.
 
 - Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
 - After such an update, indexes and stored values that the extension computed stay as they were. Read its release notes for what to rebuild
-- The image holds PostGIS 3.7.1. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask for a `REINDEX` of affected `geography` indexes
+- PostGIS is at 3.7.1 in the image. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask to `REINDEX` some `geography` indexes
 - Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before that `REINDEX`
 - Those notes also name expression and partial indexes, generated columns and materialized views
 - `pg_trgm`, `pg_textsearch` and `rum` search text, `vector` and `vchord` compare embeddings
