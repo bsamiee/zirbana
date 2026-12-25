@@ -159,7 +159,7 @@ fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_leaves_w
     },
     Difference::NETWORKS
 )]
-#[case::it_has_a_limit_nobody_states(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig".into()))]
+#[case::it_has_a_limit_nobody_states(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
 fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut ContainerInspectResponse), #[case] reason: Difference) -> Result<(), Box<dyn core::error::Error>> {
     let services = Services::from([("web", Service { port: None, folder: None, revision: 0 })]);
     let mut held = observed(&services)?;
