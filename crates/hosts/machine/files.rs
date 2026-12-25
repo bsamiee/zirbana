@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tokio::io::AsyncRead;
-use zirbana_filesystem::Download;
+use tokio::task::spawn_blocking;
+use zirbana_filesystem::{Download, replacement};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
 use crate::commands::{Privilege, shell};
@@ -26,8 +27,15 @@ pub enum Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub path: PathBuf,
-    pub entry: Option<Entry>,
-    pub mode: u32,
+    pub content: Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Absent,
+    File { bytes: Vec<u8>, mode: u32 },
+    Link(PathBuf),
+    Copy(PathBuf),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -138,11 +146,18 @@ const SHA256: &str = "sha256() { if command -v sha256sum >/dev/null 2>&1; then s
 
 impl Machine {
     pub async fn write(&self, path: &Path, bytes: &[u8], mode: u32, privilege: Privilege) -> Result<(), MachineError> {
+        if self.is_own(privilege) {
+            return self.place(vec![Placement { path: path.to_owned(), content: Content::File { bytes: bytes.to_vec(), mode } }], privilege).await;
+        }
         self.put([["stream".into(), path.into(), octal(mode), bytes.len().to_string().into()]], bytes, privilege).await
     }
 
     pub async fn upload(&self, source: &Path, path: &Path, mode: u32, privilege: Privilege) -> Result<(), MachineError> {
         let file = fs_err::tokio::File::open(source).await?;
+        if self.is_own(privilege) {
+            let file = file.into_std().await;
+            return self.placed(path.to_owned(), move |path| replacement::create(path, mode, file)).await;
+        }
         let length = file.metadata().await?.len().to_string();
         self.put([["stream".into(), path.into(), octal(mode), length.into()]], file, privilege).await
     }
@@ -153,47 +168,87 @@ impl Machine {
     }
 
     pub async fn link(&self, target: &Path, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
-        self.place([&Placement { path: path.to_owned(), entry: Some(Entry::Link(target.to_owned())), mode: 0 }], privilege).await
+        self.place(vec![Placement { path: path.to_owned(), content: Content::Link(target.to_owned()) }], privilege).await
     }
 
-    pub async fn remove(&self, path: &Path, privilege: Privilege) -> Result<(), MachineError> { self.place([&Placement { path: path.to_owned(), entry: None, mode: 0 }], privilege).await }
+    pub async fn remove(&self, path: &Path, privilege: Privilege) -> Result<(), MachineError> { self.place(vec![Placement { path: path.to_owned(), content: Content::Absent }], privilege).await }
 
-    pub async fn place(&self, placements: impl IntoIterator<Item = &Placement>, privilege: Privilege) -> Result<(), MachineError> {
+    pub async fn place(&self, placements: Vec<Placement>, privilege: Privilege) -> Result<(), MachineError> {
+        if self.is_own(privilege) {
+            for Placement { path, content } in placements {
+                let placing = move |at: &Path| match content {
+                    Content::Absent => replacement::remove(at),
+                    Content::File { bytes, mode } => replacement::create(at, mode, bytes.as_slice()),
+                    Content::Link(target) => replacement::link(&target, at),
+                    Content::Copy(source) => replacement::copy(&source, at),
+                };
+                self.placed(path, placing).await?;
+            }
+            return Ok(());
+        }
         let mut lines = String::new();
-        let placed = placements.into_iter().map(|Placement { path, entry, mode }| match entry {
-            None => ["absent".into(), path.into(), OsString::new(), OsString::new()],
-            Some(Entry::Link(target)) => ["link".into(), path.into(), OsString::new(), target.into()],
-            Some(Entry::File(bytes)) => {
+        let placed = placements.into_iter().map(|Placement { path, content }| match content {
+            Content::Absent => ["absent".into(), path.into(), OsString::new(), OsString::new()],
+            Content::File { bytes, mode } => {
                 STANDARD.encode_string(bytes, &mut lines);
                 lines.push('\n');
-                ["line".into(), path.into(), octal(*mode), OsString::new()]
+                ["line".into(), path.into(), octal(mode), OsString::new()]
             }
+            Content::Link(target) => ["link".into(), path.into(), OsString::new(), target.into()],
+            Content::Copy(source) => ["copy".into(), path.into(), OsString::new(), source.into()],
         });
         let placed = placed.collect::<Vec<_>>();
         self.put(placed, lines.as_bytes(), privilege).await
     }
 
+    async fn placed(&self, path: PathBuf, placing: impl FnOnce(&Path) -> io::Result<()> + Send + 'static) -> Result<(), MachineError> {
+        let operation = format!("place `{}`", path.display());
+        let placing = spawn_blocking(move || placing(&path)).await.map_err(io::Error::from).flatten();
+        placing.map_err(|source| self.failed(operation, Some(source.into())))
+    }
+
     async fn put(&self, placed: impl IntoIterator<Item = [OsString; 4]>, input: impl AsyncRead, privilege: Privilege) -> Result<(), MachineError> {
         const PUT: &str = r#"
-            set -e
             system=$(uname -s)
-            persist() { case $system in Linux) sync "$1";; *) sync;; esac; }
-            staged=
-            trap 'rm -f -- "$staged"' EXIT
-            trap 'exit 1' HUP INT TERM
-            while test $# -gt 0; do
-                kind=$1 target=$2 mode=$3 detail=$4
-                shift 4
-                case $target in /*) ;; *) target=./$target;; esac
-                case ${target##*/} in ''|.|..) printf '%s: not a file path\n' "$target" >&2; exit 1;; esac
-                parent=${target%/*}
-                parent=${parent:-/}
-                if test "$kind" = absent; then rm -rf -- "$target"; test ! -d "$parent" || persist "$parent"; continue; fi
-                if test "$kind" = fetch && test -x "$target" && test ! -L "$target"; then
-                    case $(sha256 < "$target") in "${detail%% *}"*) continue;; esac
-                fi
+            token=$(mktemp -u XXXXXXXXXX)
+            persist() { case $system in Linux) sync "$1";; esac; }
+            flush() { case $system in Linux) ;; *) sync;; esac; }
+            each() {
+                step=$1
+                shift
+                while test $# -gt 0; do
+                    kind=$1 target=$2 mode=$3 detail=$4
+                    shift 4
+                    case $target in /*) ;; *) target=./$target;; esac
+                    case ${target##*/} in ''|.|..) printf '%s: not a file path\n' "$target" >&2; exit 1;; esac
+                    parent=${target%/*}
+                    parent=${parent:-/}
+                    staged=$parent/.${target##*/}.$token
+                    "$step"
+                done
+            }
+            stage() {
+                case $kind in
+                    absent) return;;
+                    copy)
+                        rm -rf -- "$target"
+                        test -e "$detail" || test -L "$detail" || return 0
+                        mkdir -p -- "$parent"
+                        cp -al -- "$detail" "$target" 2>/dev/null || {
+                            rm -rf -- "$target"
+                            cp -a -- "$detail" "$target"
+                            case $system in Linux) sync -f "$parent";; esac
+                        }
+                        persist "$parent"
+                        return;;
+                    fetch)
+                        if test -x "$target" && test ! -L "$target"; then
+                            case $(sha256 < "$target") in "${detail%% *}"*) return;; esac
+                        fi;;
+                esac
                 mkdir -p -- "$parent"
-                staged=$(mktemp "$parent/.${target##*/}.XXXXXX")
+                if test "$kind" = link; then ln -s -- "$detail" "$staged"; return; fi
+                (umask 077; set -C; : > "$staged")
                 case $kind in
                     line) IFS= read -r encoded; printf '%s' "$encoded" | base64 -d > "$staged";;
                     stream)
@@ -204,13 +259,23 @@ impl Machine {
                         curl --fail --silent --show-error --location --output "$staged" -- "${detail#* }"
                         found=$(sha256 < "$staged")
                         test "${found%% *}" = "${detail%% *}" || { printf '%s has SHA-256 %s, expected %s\n' "${detail#* }" "${found%% *}" "${detail%% *}" >&2; exit 1; };;
-                    link) rm -f -- "$staged"; ln -s -- "$detail" "$staged";;
                 esac
-                test "$kind" = link || { chmod "$mode" "$staged"; persist "$staged"; }
-                case $system in Linux) mv -fT -- "$staged" "$target";; *) mv -fh -- "$staged" "$target";; esac
-                staged=
-                persist "$parent"
-            done"#;
+                chmod "$mode" "$staged"
+                persist "$staged"
+            }
+            commit() {
+                if test "$kind" = absent; then rm -rf -- "$target"
+                elif test -e "$staged" || test -L "$staged"; then
+                    case $system in Linux) mv -fT -- "$staged" "$target";; *) mv -fh -- "$staged" "$target";; esac
+                else return 0; fi
+                test ! -d "$parent" || persist "$parent"
+            }
+            discard() { rm -f -- "$staged"; }
+            trap : HUP INT TERM
+            (set -e; each stage "$@"; flush; each commit "$@"; flush)
+            status=$?
+            each discard "$@" 2>/dev/null
+            exit "$status""#;
         let placed = placed.into_iter().flatten().collect::<Vec<_>>();
         if placed.is_empty() {
             return Ok(());

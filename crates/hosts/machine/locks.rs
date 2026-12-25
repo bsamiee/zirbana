@@ -21,7 +21,7 @@ impl Machine {
         "#;
         let work = Box::pin(work);
         async move {
-            if matches!(self, Self::Local) && (privilege == Privilege::User || rustix::process::geteuid().is_root()) {
+            if self.is_own(privilege) {
                 let _guard = Lock::acquire_async(path, Access::Exclusive).await.map_err(|source| failed(source.into()))?;
                 return work.await;
             }

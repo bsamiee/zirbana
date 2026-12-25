@@ -13,7 +13,7 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 }
 ```
 
-`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them. The lock file stays in place so waiters and other processes lock the same file.
+`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::create` does the same and gives the file to its caller, whoever owned the former one. `replacement::link`, `copy` and `remove` point a name at a target, put a file or folder at a second path and take one away, each synced to disk. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged. Locks end with the value or the process holding them. The lock file stays in place so waiters and other processes lock the same file.
 
 `Cache` removes the lock file of a key once its entry is stored, since each waiter reads the entry again.
 
