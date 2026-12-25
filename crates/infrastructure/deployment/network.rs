@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all, try_join_all};
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -361,7 +361,7 @@ impl<'deployment> Topology<'deployment> {
         let inside = self.client(state, address, name).await?.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
         let subnets = state.standing().filter(|held| matches!(held.segments(), [Segment::Network(parent), Segment::Subnet(_)] if parent == name));
         let defaults = subnets.map(|subnet| Ok(state.is_default(subnet)?.then_some(subnet))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let occupants = try_join_all(defaults.into_iter().map(|subnet| self.occupants(state, subnet, name, retiring))).await?;
+        let occupants = join_all(defaults.into_iter().map(|subnet| self.occupants(state, subnet, name, retiring))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).chain(occupants.into_iter().flatten()).collect())
     }
 

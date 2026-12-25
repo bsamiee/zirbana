@@ -15,7 +15,6 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, reply};
 use zirbana_docker_tests::{Object, docker};
