@@ -231,7 +231,7 @@ pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZ
             let records = EngineHome::User(home).path(Location::Checkout { project: &project });
             give_up(answering.as_ref(), held, &Project::new(NAMESPACE, &project), folder, records, bound).await?;
             let recording = claim.update(|state| {
-                state.checkout.iter_mut().for_each(|held| held.docker = Some(current.clone()));
+                state.checkout.iter_mut().for_each(|record| record.docker = Some(current.clone()));
                 Ok::<_, DeploymentError>(())
             });
             recording.await.map(|()| true)

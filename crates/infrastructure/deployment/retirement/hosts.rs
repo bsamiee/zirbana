@@ -6,7 +6,7 @@ use std::error::Report;
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana_docker::{Docker, Host};
@@ -47,8 +47,10 @@ impl Inputs<'_> {
             Ok::<_, DeploymentError>((manager(host, &home), runtime))
         };
         let opened = stream::iter(self.departing()).map(async |machine| (machine.id.name(), open(machine).await)).buffered(bound.get()).collect::<Vec<_>>().await;
-        let opened = opened.into_iter().map(|(name, opened)| opened.map(|(services, runtime)| (name.clone(), services, runtime)).map_err(|error| Err(unread(name, error))));
-        let (read, lost): (Vec<_>, Vec<_>) = opened.partition_result();
+        let (read, lost): (Vec<_>, Vec<_>) = opened.into_iter().partition_map(|(name, opened)| match opened {
+            Ok((services, runtime)) => Either::Left((name.clone(), services, runtime)),
+            Err(error) => Either::Right(Err(unread(name, error))),
+        });
         let engines = read.iter().filter_map(|(name, _, runtime)| Some((name.clone(), runtime.as_ref()?.engine.clone()))).collect::<Vec<_>>();
         let is_known = |name: &Name, engine: &str| reached.values().any(|held| held.engine == engine) || engines.iter().any(|(other, held)| held == engine && other < name);
         let (known, standing): (Vec<_>, Vec<_>) = read.into_iter().partition(|(name, _, runtime)| runtime.as_ref().is_some_and(|runtime| is_known(name, &runtime.engine)));

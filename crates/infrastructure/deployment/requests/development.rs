@@ -1,5 +1,6 @@
 use core::fmt;
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use clap::ValueHint;
 use schemars::JsonSchema;

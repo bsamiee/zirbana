@@ -2,12 +2,11 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use futures::future::OptionFuture;
 use backon::{ConstantBuilder, Retryable};
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use semver::Version;
 use serde::{Deserialize, Serialize};

@@ -125,14 +125,14 @@ impl Removing<'_> {
 
     async fn empty(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let (address, claim, state) = (&step.change.address, self.suppliers.claim, self.suppliers.state);
-        let machine = self.inputs.recorded.machines.iter().find(|machine| Address::from(&machine.id) == *address).ok_or(RemovalError::Drift)?;
+        let machine = self.inputs.recorded.machines.iter().find(|machine| Address::from(&machine.id) == *address).ok_or_else(|| self.plan.stale(Difference::Observed))?;
         let (name, effect) = (machine.id.name(), self.reviewed(address)?);
         if let Effect::Host(reviewed) = effect {
             let runtime = self.machines.contains_key(name).then(|| self.runtime(address)).transpose()?;
             let host = Machine::from(self.suppliers.connections.open(machine, state.into()).await?);
             let services = manager(host.clone(), &host.home().await?);
             claim.admit().await?;
-            let emptying = reviewed.complete(&services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), within(address) / 2, self.bound);
+            let emptying = reviewed.complete(|| self.plan.stale(Difference::Observed).into(), &services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), within(address) / 2, self.bound);
             step.bounded(Box::pin(emptying)).await??;
         }
         let is_forgotten = matches!(effect, Effect::Abandoned(_));

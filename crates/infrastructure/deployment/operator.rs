@@ -12,8 +12,8 @@ use zirbana::reference::LOCAL;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::PlanError;
 use zirbana_registry::Client;
-use zirbana_ssh::ConnectionGroup;
 use zirbana_registry::credentials::InvalidHost;
+use zirbana_ssh::ConnectionGroup;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::{Scope, load_inputs, required};

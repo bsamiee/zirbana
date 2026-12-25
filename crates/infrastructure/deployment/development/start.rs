@@ -146,14 +146,7 @@ impl<'run> Starting<'run> {
             Some(Launch::completed(reference, name, acquired.get()?.image.reference.digest.clone()))
         });
         let launched = session.processes.into_iter().sorted_by(|left, right| left.reference.cmp(&right.reference));
-        Session {
-            processes: released.chain(launched).collect(),
-            ports,
-            schemas: Kept(self.inputs.folders()),
-            record: Kept(record),
-            outcome: Outcome::unfinished(failed, withheld, ended),
-            ..session
-        }
+        Session { processes: released.chain(launched).collect(), ports, schemas: Kept(self.inputs.folders()), record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
     }
 
     fn app(&self, name: &Name) -> Result<&LocalApp<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| missing(name)) }

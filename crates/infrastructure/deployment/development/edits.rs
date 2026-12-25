@@ -111,9 +111,9 @@ impl Edits {
         self.folders = listing.await.unwrap_or_default();
         let (watched, mode) = cfg_select! {
             target_os = "macos" => (iter::chain([&self.root], schemas), RecursiveMode::Recursive),
-            _ => (&self.folders, RecursiveMode::NonRecursive),
+            _ => (self.folders.iter(), RecursiveMode::NonRecursive),
         };
-        let refused = watched.into_iter().filter_map(|folder| self.watcher.watch(folder, mode).err()).filter(|failure| !matches!(failure.kind, ErrorKind::PathNotFound)).collect::<Vec<_>>();
+        let refused = watched.filter_map(|folder| self.watcher.watch(folder, mode).err()).filter(|failure| !matches!(failure.kind, ErrorKind::PathNotFound)).collect::<Vec<_>>();
         if let Some(failure) = refused.first().filter(|_| !self.is_partial) {
             tracing::warn!(error = %Report::new(failure), "could not watch every folder of the checkout, so some edits need another `up`");
         }
