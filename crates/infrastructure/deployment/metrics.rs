@@ -10,10 +10,10 @@ use futures::{StreamExt, stream};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::metrics::v1::ResourceMetrics;
+use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME, DEPLOYMENT_ENVIRONMENT_NAME, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE};
+use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME};
 use serde::Serialize;
 use serde_with::serde_as;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
@@ -26,9 +26,9 @@ use zirbana::network::Endpoint;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_machine::{Machine, facts};
-use zirbana_telemetry::Batch;
 use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, scrape};
 use zirbana_telemetry::signals::resource_metrics;
+use zirbana_telemetry::{Batch, ServiceIdentity};
 
 use self::containers::{ContainerSamples, SampleFailure};
 use crate::DeploymentError;
@@ -103,44 +103,16 @@ impl Collection {
     #[must_use]
     pub fn batch(&self) -> Batch {
         let machines = self.machines.iter().flat_map(|(name, sample)| {
-            let machine = (name.as_ref() != LOCAL).then(|| name.as_ref());
-            let containers = sample.containers.iter().flat_map(move |samples| self.container_metrics(machine, samples));
-            containers.chain(sample.host.iter().flatten().filter_map(move |host| self.resource(machine, [], host.facts.metrics(host.observed))))
+            let host = (name.as_ref() != LOCAL).then(|| name.to_string());
+            let machine = ServiceIdentity { namespace: Some(self.namespace.to_string()), environment: Some(self.environment.to_string()), host, ..ServiceIdentity::default() };
+            let hosts = sample.host.iter().flatten().filter_map(|host| resource(&machine, [], host.facts.metrics(host.observed))).collect::<Vec<_>>();
+            sample.containers.iter().flat_map(move |samples| container_metrics(machine.clone(), samples)).chain(hosts)
         });
         let scraped = self.prometheus.iter().filter_map(|sample| match &sample.outcome {
             Ok(Batch::Metrics(request)) => Some(request.resource_metrics.clone()),
             _ => None,
         });
         Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: machines.chain(scraped.flatten()).collect() })
-    }
-
-    fn container_metrics(&self, machine: Option<&str>, samples: &ContainerSamples) -> impl Iterator<Item = ResourceMetrics> {
-        let project = samples.project.to_string();
-        samples.containers.iter().filter_map(move |(id, container)| {
-            let application = container.application.as_ref();
-            let service = application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone());
-            let attributes = [
-                Some(KeyValue::new(CONTAINER_ID, id.clone())),
-                Some(KeyValue::new("zirbana.project", project.clone())),
-                container.name.as_ref().map(|name| KeyValue::new(CONTAINER_NAME, name.clone())),
-                application.map(|process| KeyValue::new(APPLICATION, process.hostname().to_string())),
-                Some(KeyValue::new(SERVICE_INSTANCE_ID, id.clone())),
-                Some(KeyValue::new(SERVICE_NAME, service)),
-            ];
-            self.resource(machine, attributes.into_iter().flatten(), container.metrics())
-        })
-    }
-
-    fn resource(
-        &self,
-        machine: Option<&str>,
-        attributes: impl IntoIterator<Item = KeyValue>,
-        metrics: impl Iterator<Item = opentelemetry_proto::tonic::metrics::v1::Metric>,
-    ) -> Option<ResourceMetrics> {
-        let metrics = metrics.collect::<Vec<_>>();
-        let shared = [KeyValue::new(SERVICE_NAMESPACE, self.namespace.to_string()), KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, self.environment.to_string())];
-        let host = machine.map(|name| KeyValue::new(HOST_NAME, name.to_owned()));
-        (!metrics.is_empty()).then(|| resource_metrics(shared.into_iter().chain(host).chain(attributes), metrics))
     }
 }
 
@@ -196,6 +168,26 @@ impl Sampling {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn container_metrics(machine: ServiceIdentity, samples: &ContainerSamples) -> impl Iterator<Item = ResourceMetrics> {
+    let project = samples.project.to_string();
+    samples.containers.iter().filter_map(move |(id, container)| {
+        let application = container.application.as_ref();
+        let name = application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone());
+        let attributes = [
+            Some(KeyValue::new(CONTAINER_ID, id.clone())),
+            Some(KeyValue::new("zirbana.project", project.clone())),
+            container.name.as_ref().map(|name| KeyValue::new(CONTAINER_NAME, name.clone())),
+            application.map(|process| KeyValue::new(APPLICATION, process.hostname().to_string())),
+        ];
+        resource(&ServiceIdentity { name: Some(name), instance: container.name.clone(), ..machine.clone() }, attributes.into_iter().flatten(), container.metrics())
+    })
+}
+
+fn resource(service: &ServiceIdentity, attributes: impl IntoIterator<Item = KeyValue>, metrics: impl Iterator<Item = Metric>) -> Option<ResourceMetrics> {
+    let metrics = metrics.collect::<Vec<_>>();
+    (!metrics.is_empty()).then(|| resource_metrics(service.attributes().chain(attributes), metrics))
+}
 
 fn elapsed(operation: &str) -> DeploymentError { DeploymentError::Reported(format!("metrics deadline elapsed while attempting to {operation}")) }
 
@@ -269,12 +261,7 @@ async fn endpoints(document: &Document, environment: &Environment, sampling: &Sa
     let client = reqwest::Client::builder().build().map_err(|source| Arc::new(ScrapeError::from(source)));
     let scraping = stream::iter(&environment.prometheus).map(async |target| {
         let scraped = async {
-            let attributes = Attributes::from([
-                KeyValue::new(SERVICE_NAMESPACE, document.backend.to_string()),
-                KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.id.name().to_string()),
-                KeyValue::new(SERVICE_NAME, target.service.to_string()),
-            ])
-            .0;
+            let attributes = Attributes::from(ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), target.service.as_ref()).attributes()).0;
             let resource = Resource { attributes, ..Resource::default() };
             let timeout = Duration::from(target.timeout.or(document.timeout).unwrap_or_else(Ready::within));
             let remaining = sampling.until.map_or(timeout, |until| timeout.min(until.saturating_duration_since(Instant::now())));

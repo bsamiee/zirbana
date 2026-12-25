@@ -9876,7 +9876,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
- "percent-encoding",
  "proptest",
  "rand 0.10.5",
  "reqwest",

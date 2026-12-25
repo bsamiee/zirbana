@@ -8,12 +8,14 @@ use opentelemetry_proto::tonic::collector::{logs, metrics, trace};
 use opentelemetry_proto::tonic::common::v1::AnyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
 use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics, ScopeMetrics};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::SCHEMA_URL;
+use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
+use percent_encoding::{CONTROLS, utf8_percent_encode};
 use prost::Message;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "export", feature = "receive"))]
@@ -102,6 +104,50 @@ signals!(
     trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
 );
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "storage", derive(sqlx::FromRow))]
+pub struct ServiceIdentity {
+    pub namespace: Option<String>,
+    #[serde(rename = "service")]
+    #[cfg_attr(feature = "storage", sqlx(rename = "service"))]
+    pub name: Option<String>,
+    pub environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", sqlx(default))]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", sqlx(default))]
+    pub deployment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", sqlx(default))]
+    pub instance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "storage", sqlx(default))]
+    pub host: Option<String>,
+}
+
+impl ServiceIdentity {
+    #[must_use]
+    pub fn new(namespace: &str, environment: &str, name: &str) -> Self {
+        let [namespace, environment, name] = [namespace, environment, name].map(|part| Some(part.to_owned()));
+        Self { namespace, environment, name, ..Self::default() }
+    }
+
+    pub fn attributes(&self) -> impl Iterator<Item = opentelemetry::KeyValue> {
+        let Self { namespace, name, environment, version, deployment, instance, host } = self;
+        let stated = [
+            (SERVICE_NAMESPACE, namespace),
+            (SERVICE_NAME, name),
+            (DEPLOYMENT_ENVIRONMENT_NAME, environment),
+            (SERVICE_VERSION, version),
+            (DEPLOYMENT_ID, deployment),
+            (SERVICE_INSTANCE_ID, instance),
+            (HOST_NAME, host),
+        ];
+        stated.into_iter().filter_map(|(key, value)| Some(opentelemetry::KeyValue::new(key, value.clone()?)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
 pub enum Protocol {
@@ -163,6 +209,26 @@ impl Batch {
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
+}
+
+#[must_use]
+pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
+    let reserved = const { &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\') };
+    let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), reserved), utf8_percent_encode(&pair.value.as_str(), reserved)));
+    pairs.collect::<Vec<_>>().join(",")
+}
+
+#[must_use]
+pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: String, attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> LogRecord {
+    LogRecord {
+        time_unix_nano: unix_nanos(at),
+        severity_number: severity.into(),
+        severity_text: severity.as_str_name().trim_start_matches("SEVERITY_NUMBER_").to_owned(),
+        event_name: event.to_owned(),
+        body: Some(opentelemetry::Value::from(body).into()),
+        attributes: Attributes::from(attributes).0,
+        ..LogRecord::default()
+    }
 }
 
 fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
