@@ -2,6 +2,7 @@ use core::fmt;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
@@ -109,13 +110,20 @@ pub enum PriceScope {
     Account,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Product {
     pub attributes: BTreeMap<String, String>,
     pub prices: Vec<Price>,
+    pub unread: Vec<ProviderError>,
 }
 
 impl Product {
+    #[must_use]
+    pub fn new(attributes: BTreeMap<String, String>, rates: impl IntoIterator<Item = Result<Price, ProviderError>>) -> Self {
+        let (prices, unread) = rates.into_iter().partition_result();
+        Self { attributes, prices, unread }
+    }
+
     #[must_use]
     pub fn has(&self, attribute: &str, value: &str) -> bool { self.attributes.get(attribute).is_some_and(|held| held.eq_ignore_ascii_case(value)) }
 }
@@ -128,13 +136,17 @@ pub struct Listing {
 
 impl Listing {
     pub fn quote(&self, subject: &str, sells: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
-        let prices = self.products.iter().filter(|product| sells(product)).flat_map(|product| product.prices.iter().cloned()).collect::<Vec<_>>();
-        let missing = (prices.is_empty() && self.failure.is_none()).then(|| format!("The catalog names no price for {subject}"));
-        let warnings = self.failure.as_ref().map(ToString::to_string).into_iter().chain(missing).collect();
-        (prices, warnings)
+        let sold = self.products.iter().filter(|product| sells(product)).collect::<Vec<_>>();
+        let prices = sold.iter().flat_map(|product| product.prices.iter().cloned()).collect::<Vec<_>>();
+        let unread = self.failure.iter().chain(sold.iter().flat_map(|product| &product.unread)).map(ToString::to_string).collect::<Vec<_>>();
+        let missing = (prices.is_empty() && unread.is_empty()).then(|| format!("The catalog names no price for {subject}"));
+        (prices, unread.into_iter().chain(missing).collect())
     }
 
-    pub fn prices(self) -> Result<Vec<Price>, ProviderError> { self.failure.map_or_else(|| Ok(self.products.into_iter().flat_map(|product| product.prices).collect()), Err) }
+    pub fn prices(self) -> Result<Vec<Price>, ProviderError> {
+        let rates = self.products.into_iter().flat_map(|product| product.unread.into_iter().map(Err).chain(product.prices.into_iter().map(Ok)));
+        self.failure.into_iter().map(Err).chain(rates).collect()
+    }
 }
 
 impl From<ProviderError> for Listing {

@@ -21,9 +21,9 @@ path = "host/main.rs"
 test = false
 
 [dependencies]
-rand = { workspace = true, features = ["sys_rng"] }
+rand.workspace = true
 russh.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 zirbana-docker-tests.workspace = true
 zirbana-ssh.workspace = true
 
@@ -33,7 +33,7 @@ futures.workspace = true
 jiff.workspace = true
 proptest.workspace = true
 rstest.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 zirbana-faults.workspace = true
 zirbana-terminal.workspace = true

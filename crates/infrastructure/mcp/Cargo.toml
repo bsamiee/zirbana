@@ -24,12 +24,12 @@ derive_more = { workspace = true, features = ["debug"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-rmcp.workspace = true
-schemars.workspace = true
+rmcp = { workspace = true, features = ["local", "server"] }
+schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-util = { workspace = true, features = ["rt"] }
 zirbana.workspace = true
 zirbana-deployment.workspace = true

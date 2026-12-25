@@ -58,7 +58,7 @@ async fn a_publish_cut_at_any_write_leaves_a_tag_that_names_a_whole_image_and_is
         let repository = format!("apps-{}", uuid::Uuid::new_v4().simple());
         let (client, tag) = (client(), named(&host, &repository, "current"));
         client.publish(&old, &tag).await?;
-        let (relay, _wire) = wire::http_over_tcp(server, line, |method| !matches!(*method, Method::GET | Method::HEAD)).await?;
+        let (relay, _wire) = wire::http_over_tcp(server, line, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
         drop(line.until_killed(Client::new(AuthConfig::default()).publish(&new, &named(&relay.to_string(), &repository, "current"))).await);
         let found = client.inspect(&tag).await?;
         let content = if found.image.digest == *old.digest() { "old" } else { "new" };
@@ -67,7 +67,7 @@ async fn a_publish_cut_at_any_write_leaves_a_tag_that_names_a_whole_image_and_is
             assert_eq!(program(&client, &image).await?, content, "{image} after {line}");
         }
         assert_eq!(client.publish(&new, &tag).await?.digest, *new.digest(), "the next publish after {line}");
-        let (repeating, _repeated) = wire::http_over_tcp(server, &Arc::new(Line::new(Fault::Unsent, 1)), |method| !matches!(*method, Method::GET | Method::HEAD)).await?;
+        let (repeating, _repeated) = wire::http_over_tcp(server, &Arc::new(Line::new(Fault::Unsent, 1)), |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
         Client::new(AuthConfig::default()).publish(&new, &named(&repeating.to_string(), &repository, "current")).await?;
         Outcome::Ok(())
     };
@@ -80,7 +80,7 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_the_image() -> O
     let image = client.publish(&packed(images(&["linux/arm64"]), "relay").await?, &named(&from, "apps/relay", "built")).await?;
     let kind = "application/x.capture+json";
     let artifact = packed([Kind::Artifact(MediaType::from(kind), b"{}".to_vec())], "source").await?;
-    let attached = client.attach(&image, &artifact).await?;
+    let attached = client.attach(&image, &client.publish(&artifact, &named(&from, "apps/relay", "capture")).await?).await?;
     for target in [named(&from, "apps/released", "stable"), named(&to, "relay", "stable")] {
         let copied = client.copy(&image, &target).await?;
         assert_eq!((client.find(&target).await?.map(|held| held.digest), program(&client, &copied).await?.as_str()), (Some(image.digest.clone()), "relay"), "{target}");

@@ -31,16 +31,17 @@ fn a_failed_step_withholds_its_dependents_alone_and_the_bound_holds(
         for _ in 0..*pauses {
             yield_now().await;
         }
-        log.borrow_mut().push((resource.clone(), false));
-        if *fails { Err(NEVec::new(())) } else { Ok(vec![(resource, String::new())]) }
+        log.borrow_mut().push((resource, false));
+        if *fails { Err(NEVec::new(())) } else { Ok(vec![String::new()]) }
     });
     let Progress { completed, failed, withheld } = Builder::new_current_thread().build()?.block_on(applying);
     let log = log.into_inner();
     let turns = |wanted: &Resource, begins: bool| log.iter().enumerate().filter(|(_, held)| *held == &(wanted.clone(), begins)).map(|(turn, _)| turn).collect::<Vec<_>>();
     for ((resource, needs), (_, fails, _)) in edges.iter().zip(&drawn) {
-        let is_met = needs.iter().all(|need| completed.contains_key(need));
-        let ended = (completed.contains_key(resource), failed.iter().any(|(held, ())| held == resource), withheld.contains(resource));
-        prop_assert_eq!(ended, (is_met && !fails, is_met && *fails, !is_met), "{}", resource);
+        let unmet = needs.iter().filter(|need| !completed.contains_key(*need)).cloned().collect::<BTreeSet<_>>();
+        let is_met = unmet.is_empty();
+        let ended = (completed.contains_key(resource), failed.iter().any(|(held, ())| held == resource), withheld.get(resource).cloned());
+        prop_assert_eq!(ended, (is_met && !fails, is_met && *fails, (!is_met).then_some(unmet)), "{}", resource);
         let began = turns(resource, true);
         prop_assert_eq!(began.len(), usize::from(is_met), "{} runs once", resource);
         for turn in began {

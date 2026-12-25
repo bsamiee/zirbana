@@ -2,7 +2,7 @@ use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
@@ -54,9 +54,9 @@ impl<'held> Declared<'held> {
 
     pub(super) async fn apply(&self, plan: &ServerPlan) -> Result<(), PostgresError> {
         let failed = Mutex::new(Vec::new());
-        let settled = async |_: &str, result: Result<(), PostgresError>| failed.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err());
+        let settled = async |_: &str, result: Result<(), PostgresError>| failed.lock().extend(result.err());
         let left = self.server.apply(plan, &BTreeSet::new(), &|role| self.credentials.get(role).copied(), async |_, _| Ok(()), settled).await;
-        failed.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().chain(left).next().map_or(Ok(()), Err)
+        failed.into_inner().into_iter().chain(left).next().map_or(Ok(()), Err)
     }
 
     pub(super) async fn dropped(&self) -> Result<(), PostgresError> { self.server.drop_database(&self.name, &self.roles).await }
@@ -121,12 +121,12 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
     let held = Declared::new(&shared, "tests", &password);
     let compared = async |sql: &str| {
         let folder = Folder::new(sql, &[HazardKind::AlterColumnType]);
-        let plan = held.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT)), ..held.spec() }).await?;
+        let plan = held.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT).into()), ..held.spec() }).await?;
         let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
         Ok::<_, Box<dyn Error>>(compared.transpose()?)
     };
     let first = Folder::new(ORDERS, &[]);
-    held.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT)), ..held.spec() }).await?;
+    held.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT).into()), ..held.spec() }).await?;
     assert_eq!(compared(ORDERS).await?, None, "an applied folder changes nothing");
     let orders = |reads, work| vec![Lock { relation: "public.orders".to_owned(), reads, work }];
     let edits = [
@@ -156,7 +156,7 @@ async fn a_change_to_every_kind_of_object_cut_at_any_statement_is_finished_by_it
     let declared = Declared::new(&shared, "tests", &password);
     let changed = EVERY_KIND.replace("1201", "1307");
     let [first, second] = [EVERY_KIND, &changed].map(|sql| Folder::new(sql, &[HazardKind::AlterColumnType]));
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT).into()), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     let former = shared.dump(&declared.name, "shop").await?;
@@ -199,7 +199,7 @@ async fn a_change_that_waits_too_long_for_a_lock_keeps_what_it_finished_and_the_
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
-    let spec = |folder, timeout| DatabaseSpec { schema: Some(Folder::declaration(folder, timeout)), ..declared.spec() };
+    let spec = |folder, timeout| DatabaseSpec { schema: Some(Folder::declaration(folder, timeout).into()), ..declared.spec() };
     declared.reconcile(spec(&first, PATIENT)).await?;
     let pool = shared.connected(&declared.name);
     let mut holder = pool.begin().await?;
@@ -221,7 +221,7 @@ async fn a_change_that_would_lose_data_names_each_loss_and_touches_nothing_until
     let rich = "CREATE SCHEMA old; CREATE TABLE note (body text, extra text); CREATE TABLE draft (body text); CREATE SEQUENCE ticket; CREATE TYPE mood AS ENUM ('good');";
     let losses = [HazardKind::DropSchema, HazardKind::DropTable, HazardKind::DropColumn, HazardKind::DropSequence, HazardKind::DropType];
     let [first, refused, allowed] = [Folder::new(rich, &[]), Folder::new("CREATE TABLE note (body text);", &[]), Folder::new("CREATE TABLE note (body text);", &losses)];
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT).into()), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     sqlx::raw_sql("INSERT INTO note VALUES ('kept', 'lost'); INSERT INTO draft VALUES ('lost')").execute(&pool).await?;
@@ -240,7 +240,7 @@ async fn a_folder_postgresql_cannot_run_leaves_the_database_as_it_was_and_a_repa
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     let [broken, repaired] = ["CREATE TABLE half (id int); CREATE TABLE other (id missing_type);", "CREATE TABLE half (id int);"].map(|sql| Folder::new(sql, &[]));
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT).into()), ..declared.spec() };
     let failure = declared.reconcile(spec(&broken)).await;
     assert!(matches!(failure, Err(PostgresError::Docker(_))), "{failure:?} for a type that does not exist");
     let pool = shared.connected(&declared.name);
@@ -258,7 +258,7 @@ async fn partitions_an_extension_manages_outlive_every_change_and_their_namesake
     let own = "CREATE TABLE trips (n bigint NOT NULL) PARTITION BY RANGE (n); CREATE TABLE trips_p10 PARTITION OF trips FOR VALUES FROM (10) TO (20); CREATE TABLE q_uploads (id bigint);";
     let [first, second, without] =
         [format!("{parent}{own}"), format!("{parent}ALTER TABLE \"Trips\" ADD COLUMN zone int NOT NULL DEFAULT 3;"), String::new()].map(|sql| Folder::new(&sql, &[HazardKind::DropTable]));
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT).into()), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     sqlx::raw_sql(AssertSqlSafe(format!(

@@ -1,9 +1,12 @@
 use core::error::Error;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use async_trait::async_trait;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_runtime_api::http::Response;
@@ -17,8 +20,9 @@ use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
-use zirbana_accounts::http::Client;
+use zirbana_accounts::http::{Client, Grant, Issuer};
 use zirbana_accounts::{Location, Provider, ProviderError, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -48,6 +52,17 @@ fn serve(answers: Vec<String>) -> Result<(Client, JoinHandle<io::Result<usize>>)
 fn answer(status: &str, body: &str) -> String { format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()) }
 
 fn throttled() -> error::Error { error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, 7.into())]), Bytes::new()) }
+
+#[derive(Debug, Default)]
+struct Desk(AtomicUsize);
+
+#[async_trait]
+impl Issuer for Desk {
+    async fn issue(&self) -> Result<Grant, ProviderError> {
+        let issued = self.0.fetch_add(1, Ordering::Relaxed);
+        Grant::new(Provider::Tailscale, "Bearer", &issued.to_string(), Some(Duration::from_hours(1)))
+    }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -142,6 +157,24 @@ fn a_google_write_keeps_what_the_last_answer_said(#[case] source: error::Error, 
 fn advice_on_when_to_ask_again_reaches_the_caller() {
     let failure = google::write_error("insert the instance")(error::Error::exhausted(throttled()));
     assert_eq!(failure.retry_after(), Some(Duration::from_secs(7)));
+}
+
+#[rstest]
+#[case::while_it_lasts(&["200 OK", "200 OK", "200 OK"], Duration::from_mins(25), 1)]
+#[case::once_it_ended(&["200 OK", "200 OK", "200 OK"], Duration::from_mins(55), 3)]
+#[case::once_it_was_refused(&["200 OK", "401 Unauthorized", "200 OK", "200 OK"], Duration::ZERO, 2)]
+#[case::and_never_again_for_a_right_it_lacks(&["401 Unauthorized", "401 Unauthorized", "401 Unauthorized", "401 Unauthorized", "401 Unauthorized", "401 Unauthorized"], Duration::ZERO, 4)]
+#[tokio::test(start_paused = true)]
+async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str], #[case] between: Duration, #[case] issued: usize) -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(answers.iter().map(|status| answer(status, "{}")).collect())?;
+    let desk = Arc::new(Desk::default());
+    let signed = client.issued(Arc::clone(&desk) as Arc<dyn Issuer>);
+    for _ in 0..3 {
+        signed.submit(Method::POST, ["devices"], Some(&json!({}))).await.err().filter(|error| !error.rejected()).map_or(Ok(()), Err)?;
+        advance(between).await;
+    }
+    assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
+    Ok(())
 }
 
 #[rstest]

@@ -2,13 +2,13 @@ use core::fmt::{Debug, Display};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use hmac_sha256::Hash;
 use jiff::Timestamp;
 use rpds::{RedBlackTreeMapSync, VectorSync};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::hex::Hex;
 use serde_with::serde_as;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::claim::{Scope, within};
@@ -36,7 +36,7 @@ impl Fingerprint {
     pub fn of(value: &impl Serialize) -> Result<Self, serde_json::Error> {
         let mut contents = serde_json::to_value(value)?;
         contents.sort_all_objects();
-        serde_json::to_vec(&contents).map(|bytes| Self(Hash::hash(&bytes)))
+        serde_json::to_vec(&contents).map(|bytes| Self(Sha256::digest(&bytes).0))
     }
 }
 
@@ -127,9 +127,9 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         Ok(Self { values, releases: releases.collect::<Result<_, serde_json::Error>>()?, version: self.version })
     }
 
-    pub(crate) fn replay(changes: impl IntoIterator<Item = Change<A, V>>) -> Self {
+    pub(crate) fn replay<'log>(changes: impl IntoIterator<Item = &'log Change<A, V>>) -> Self {
         changes.into_iter().fold(Self::default(), |mut state, change| {
-            state.apply(&change);
+            state.apply(change);
             state
         })
     }
