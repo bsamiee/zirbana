@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -78,6 +79,29 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
 }
 
 #[tokio::test]
+async fn an_upgraded_stream_begins_at_the_first_record_it_still_has() -> Result<(), Box<dyn Error>> {
+    const TRIMMED: [&str; 3] = [
+        "SELECT sum(jobs.append_records(name)) FROM jobs.stream, generate_series(1, 3)",
+        "UPDATE jobs.stream_record SET sent_at = sent_at - interval '1 year' WHERE position < 15",
+        "SELECT jobs.maintain()",
+    ];
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let stored = |name, partition_size| stream(name, StreamStorage { partition_size, max_bytes: None });
+    let pool = installed(&server, "trimmed", &[stored("short", const { NonZero::new(10).unwrap() }), stored("long", const { NonZero::new(100).unwrap() })]).await?;
+    let job = NewJob::new(&1)?;
+    schema.send_batch(&pool, ["short", "long"].into_iter().flat_map(|name| core::iter::repeat_n((name, &job), 25))).await?;
+    for statement in TRIMMED.into_iter().chain(["ALTER TABLE jobs.stream DROP COLUMN first_position"]) {
+        sqlx::query(statement).execute(&pool).await?;
+    }
+    assert_eq!(schema.reconcile(&mut *pool.acquire().await?).await?, SchemaChange::Repaired);
+    sqlx::query("SELECT jobs.feed_group(name, 'mail', 1, true, NULL) FROM jobs.stream").execute(&pool).await?;
+    let begun = "SELECT g.stream, (SELECT min(j.stream_position) FROM jobs.job j WHERE j.queue = g.stream), g.dropped_records FROM jobs.consumer_group g ORDER BY 1";
+    let begun = sqlx::query_as::<_, (String, i64, i64)>(begun).fetch_all(&pool).await?;
+    assert_eq!(begun, [("long".to_owned(), 15, 0), ("short".to_owned(), 10, 0)], "where a new group begins, and what it counts as dropped");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
 async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_application_keeps_there() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "drift", &[]).await?;
@@ -103,7 +127,11 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
         assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
         assert_eq!(objects(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
     }
-    for (made, name) in [("CREATE INDEX by_hand ON jobs.job (enqueued_at)", "by_hand"), ("ALTER TABLE jobs.job ADD COLUMN paid int", "paid"), ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short")] {
+    for (made, name) in [
+        ("CREATE INDEX by_hand ON jobs.job (enqueued_at)", "by_hand"),
+        ("ALTER TABLE jobs.job ADD COLUMN paid int", "paid"),
+        ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short"),
+    ] {
         sqlx::raw_sql(made).execute(&mut *owner).await?;
         let refused = schema.reconcile(&mut owner).await;
         assert_matches!(&refused, Err(JobsError::Schema { source: deref!(PostgresError::Refused { subject, .. }), .. }) if subject.contains(name), "after {made}");
