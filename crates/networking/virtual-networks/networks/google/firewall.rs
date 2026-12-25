@@ -53,9 +53,12 @@ async fn write(project: &Project, network: &str, owner: Option<Uuid>, wanted: Op
         let dropped = own.keys().filter(|name| wanted.is_none_or(|wanted| wanted.closes) && !stated.contains_key(**name));
         together(dropped.map(async |name| present(model::Firewall::delete(Path { place: "", name }).submit(project).await))).await
     } else {
-        let written = changed.into_iter().map(async |(name, native)| match natives.iter().find(|held| held.name.as_ref() == Some(name)) {
-            Some(_) => UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some),
-            None => unless_made(native.clone().insert(Path { place: "", name }).submit(project).await),
+        let written = changed.into_iter().map(async |(name, native)| {
+            if natives.iter().any(|other| other.name.as_ref() == Some(name)) {
+                UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some)
+            } else {
+                unless_made(native.clone().insert(Path { place: "", name }).submit(project).await)
+            }
         });
         together(written).await
     }
