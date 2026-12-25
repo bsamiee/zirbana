@@ -23,6 +23,7 @@ PROJECT = f"""\
 
 CLIENT = """\
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using Zirbana;
 
 Engine engine = new() { Executable = args[0] };
@@ -40,9 +41,10 @@ try
         QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
         using CancellationTokenSource stop = new();
         TaskCompletionSource stopped = new();
+        SafeWaitHandle? kept = null;
         WorkerOptions options = new()
         {
-            Slots = (ushort)(args[1] == "work" ? 4 : 1),
+            Slots = (ushort)(args[1] == "work" ? 5 : 1),
             Timeout = TimeSpan.FromMinutes(2),
             Failed = (job, error) =>
             {
@@ -58,10 +60,12 @@ try
                 case "ignore": await stopped.Task; return Outcome.Completed;
                 case "throw": throw new InvalidDataException("no such order");
                 case "reject": return Outcome.Failed("paid twice");
+                case "keep": kept = cancelled.WaitHandle.SafeWaitHandle; return Outcome.Completed;
                 case "delay": return Outcome.Retry(TimeSpan.FromMilliseconds(1.5));
                 default: await Task.Delay(Timeout.Infinite, cancelled); return Outcome.Completed;
             }
         }, options, stop.Token);
+        if (kept is { IsClosed: false }) seen.Add("an open wait handle");
     }
 }
 catch (Exception error)
@@ -147,14 +151,14 @@ def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callab
 
 
 def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
-    """Return, throw, reject, delay and outlast a deadline side by side, then drain."""
+    """Return, throw, reject, delay and outlast a deadline side by side, then drain and leave nothing open."""
     seen, received = exchange(
         "work",
         """\
         read()
-        for token in ("throw", "reject", "delay", "wait"):
+        for token in ("throw", "reject", "delay", "wait", "keep"):
             deliver(token)
-        for _ in range(3):
+        for _ in range(4):
             read()
         emit({"cancel": {"id": "wait", "delivery": "wait", "attempt": 1, "reason": "timeout"}})
         read()
@@ -167,7 +171,7 @@ def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange
     )
 
     opening, *settled, closed = received
-    assert opening == {"source": {"url": "postgresql://direct", "pool_url": "postgresql://pool", "name": "receipts"}, "slots": 4, "worker": {"timeout": "120000000us", "retry": {"jitter": False}}}
+    assert opening == {"source": {"url": "postgresql://direct", "pool_url": "postgresql://pool", "name": "receipts"}, "slots": 5, "worker": {"timeout": "120000000us", "retry": {"jitter": False}}}
     assert closed == "closed"
     assert "shutdown" in settled
     outcomes = {line["complete"]["delivery"]: line["complete"]["outcome"] for line in settled if line != "shutdown"}
@@ -176,6 +180,7 @@ def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange
         "reject": {"failed": {"reason": "paid twice"}},
         "delay": {"retry": {"delay": "1500us", "reason": None}},
         "wait": {"retry": {"delay": None, "reason": "System.Threading.Tasks.TaskCanceledException: A task was canceled."}},
+        "keep": "completed",
         "stop": "completed",
     }
     assert len(settled) == len(outcomes) + 1
@@ -237,3 +242,33 @@ def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[
 
     assert seen == []
     assert {"complete": {"id": "deep", "delivery": "deep", "outcome": "completed"}} in received
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param('{"refused":{"delivery":"wait","code":"invalid-argument"}}', id="refusal"),
+        pytest.param('{"work":{"id":"next","attempt":1}}', id="incomplete-work"),
+        pytest.param('{"cancel":{"id":"wait"}}', id="unaddressed-cancellation"),
+        pytest.param('{"work":{"id":"ne', id="cut-off"),
+        pytest.param('"paused"', id="unknown-word"),
+        pytest.param("{}", id="empty"),
+    ],
+)
+def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[str, str], tuple[list[str], list[Any]]], line: str) -> None:
+    """Write a line of another protocol version while a handler runs, and end that handler with the worker."""
+    seen, received = exchange(
+        "work",
+        f"""\
+        read()
+        deliver("wait")
+        print({line!r}, flush=True)
+        while read():
+            pass
+        """,
+    )
+
+    assert seen[0] == "wait TaskCanceledException"
+    assert seen[1].startswith("EngineException")
+    assert line in seen[1]
+    assert received[-1] == "closed"
