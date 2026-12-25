@@ -98,7 +98,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| Ok(true))?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| true)?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }

@@ -33,7 +33,7 @@ use super::image::Runnable;
 use crate::DeploymentError;
 use crate::ownership::labelled;
 use crate::record::Record;
-use crate::state::{Claim, Snapshot};
+use crate::state::Claim;
 use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -57,28 +57,26 @@ pub(crate) struct Attempt {
     pub(crate) name: Option<String>,
     pub(crate) container: Option<String>,
     pub(crate) exit: Option<u32>,
-    pub(crate) ran: Option<String>,
 }
 
 impl Attempt {
-    pub(crate) const fn new(purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>) -> Self { Self { purpose, machine, name: None, container: None, exit: None, ran: None } }
+    pub(crate) const fn new(purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>) -> Self { Self { purpose, machine, name: None, container: None, exit: None } }
 
     pub(crate) fn latest(record: &zirbana_provisioning::record::Record<Address>) -> Option<Self> {
-        let sent = record.open().and_then(|request| request.receipt.as_ref());
-        Self::deserialize(sent.or_else(|| record.outputs()?.values.get(ATTEMPT))?).ok()
+        let held = match &record.latest {
+            Some(request) => request.receipt.as_ref(),
+            None => record.outputs()?.values.get(ATTEMPT),
+        };
+        Self::deserialize(held?).ok()
     }
 
-    pub(crate) fn last_run(record: &zirbana_provisioning::record::Record<Address>) -> Option<String> {
-        let sent = record.latest.as_ref().and_then(|request| request.receipt.as_ref());
-        let held = sent.or_else(|| record.outputs()?.values.get(ATTEMPT)).and_then(|held| Self::deserialize(held).ok())?;
-        held.ran.filter(|_| matches!(held.purpose, Purpose::Release { .. }))
+    pub(crate) fn release_run(record: &zirbana_provisioning::record::Record<Address>) -> Option<Self> {
+        Self::latest(record).filter(|attempt| attempt.container.is_some() && matches!(attempt.purpose, Purpose::Release { .. }))
     }
 
-    fn finished(outputs: Option<&Outputs>) -> Result<Option<Self>, serde_path_to_error::Error<serde_json::Error>> {
-        outputs.and_then(|outputs| outputs.values.get(ATTEMPT)).map(serde_path_to_error::deserialize).transpose()
-    }
+    pub(crate) fn has_finished(&self, contents: Fingerprint) -> bool { self.exit == Some(0) && matches!(self.purpose, Purpose::Release { contents: held, .. } if held == contents) }
 
-    fn renewed(self) -> Self { Self { ran: self.ran, ..Self::new(self.purpose, self.machine) } }
+    fn renewed(self) -> Self { Self::new(self.purpose, self.machine) }
 }
 
 pub(crate) struct Task<'run> {
@@ -88,45 +86,34 @@ pub(crate) struct Task<'run> {
     pub process: &'run Process,
     pub machine: Option<Id<{ Kind::Machine }>>,
     pub device: Option<DeviceRequest>,
+    pub last: Option<Attempt>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn is_due<'data>(
-    state: &Snapshot,
-    task: &ProcessReference,
-    trigger: &Trigger,
-    data: impl IntoIterator<Item = &'data Address>,
-    contents: Option<Fingerprint>,
-) -> Result<bool, DeploymentError> {
-    let standing = |address: &Address| state.record(address).and_then(|record| record.standing.as_ref());
-    match (trigger, contents) {
-        (Trigger::Continuous, _) | (Trigger::Release, None) => Ok(false),
-        (Trigger::Seed(key), _) => Ok(standing(&Address::from(&task.app).child(Segment::Database(key.clone()))).is_none()),
-        (Trigger::Release, Some(contents)) => {
-            let finished = Attempt::finished(state.record(&task.into()).and_then(|record| record.outputs()))?;
-            Ok(!finished.is_some_and(|finished| matches!(finished.purpose, Purpose::Release { contents: held, .. } if held == contents)) || data.into_iter().any(|held| standing(held).is_none()))
-        }
-    }
-}
-
-pub(crate) fn data<'held, P: 'held>(dependencies: &Dependencies, instances: impl IntoIterator<Item = &'held Instance<P>>, app: &Id<{ Kind::App }>) -> Vec<(&'held Instance<P>, &'held Share)> {
+pub(crate) fn data_shares<'held, P: 'held>(dependencies: &Dependencies, instances: impl IntoIterator<Item = &'held Instance<P>>, app: &Id<{ Kind::App }>) -> Vec<(&'held Instance<P>, &'held Share)> {
     let owner = Address::from(app);
     let needed = dependencies.links().iter().filter(|link| link.relation == Relation::Needs && link.from == owner && link.to.kind() != Kind::Cache).map(|link| &link.to).collect::<BTreeSet<_>>();
     let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
     shares.filter(|(_, share)| needed.contains(&share.owner)).collect()
 }
 
-pub(crate) async fn data_identity<'share>(
+pub(crate) async fn data_identity<'held, P: 'held>(
     record: &Record,
     project: &Project,
-    shares: impl IntoIterator<Item = (&'share Name, &'share Share, Option<&'share Docker>)>,
+    shares: Vec<(&'held Instance<P>, &'held Share)>,
+    server: impl Fn(&'held Instance<P>) -> Result<Option<&'held Docker>, DeploymentError>,
 ) -> Result<Fingerprint, DeploymentError> {
-    let identities = join_all(shares.into_iter().map(async |(instance, share, docker)| {
-        let held = record.stored(instance)?.instance;
-        let serving = docker.filter(|_| matches!(share.kind, ShareKind::Database { .. })).map(async |server| identity(server, &project.container_name(instance), share.object()).await);
-        let database = OptionFuture::from(serving).await.transpose()?;
-        Ok((held.shares.get(&share.native_name).map(serde_json::to_value).transpose()?, held.volume_created_at, database.map(|Identity { system, oid }| (system, oid))))
+    let identities = join_all(shares.into_iter().map(async |(instance, share)| {
+        let held = record.stored(instance.name())?.instance;
+        let made = match server(instance)?.filter(|_| matches!(share.kind, ShareKind::Database { .. })) {
+            Some(docker) => {
+                let Identity { system, oid } = identity(docker, &project.container_name(instance.name()), share.object()).await?;
+                serde_json::to_value((system, oid))
+            }
+            None => serde_json::to_value(held.shares.get(&share.native_name)),
+        };
+        Ok((made?, held.volume_created_at))
     }));
     Ok(Fingerprint::of(&identities.await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?)?)
 }
@@ -140,7 +127,7 @@ impl Task<'_> {
     ) -> Result<Outputs, DeploymentError> {
         let due = match &self.process.run {
             Trigger::Continuous => return Ok(Outputs::default()),
-            Trigger::Release => released(self.host.docker, purpose.await?, self.machine.clone(), step).await?,
+            Trigger::Release => self.released(purpose.await?, step).await?,
             Trigger::Seed(_) => match step.receipt::<Attempt>()? {
                 Some(due) => Either::Right(Attempt { machine: self.machine.clone(), ..due }),
                 None => Either::Left(step.standing().cloned().unwrap_or_default()),
@@ -149,6 +136,18 @@ impl Task<'_> {
         match due {
             Either::Left(outputs) => Ok(outputs),
             Either::Right(attempt) => self.attempt(attempt, prepare, step).await,
+        }
+    }
+
+    async fn released(&self, purpose: Purpose, step: &Step<'_, Address, DeploymentError>) -> Result<Either<Outputs, Attempt>, DeploymentError> {
+        let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some() || sent.purpose == purpose && sent.machine == self.machine);
+        match (sent, &self.last) {
+            (Some(sent), _) if sent.purpose == purpose => Ok(Either::Right(sent)),
+            (None, Some(last)) if last.exit == Some(0) && last.purpose == purpose => Ok(Either::Left(Outputs::default().with(ATTEMPT, last)?)),
+            (earlier, _) => {
+                OptionFuture::from(earlier.as_ref().map(|earlier| finish_earlier(self.host.docker, &step.change.address, earlier))).await.transpose()?;
+                Ok(Either::Right(Attempt::new(purpose, self.machine.clone())))
+            }
         }
     }
 
@@ -177,7 +176,7 @@ impl Task<'_> {
             None if attempt.container.is_some() => return Err(lost(address)),
             None => (docker.create(&spec).await?, ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }),
         };
-        (attempt.container, attempt.ran) = (Some(id.clone()), Some(unique));
+        attempt.container = Some(id.clone());
         step.submit(&attempt).await?;
         let exit = match state.status {
             Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
@@ -189,20 +188,6 @@ impl Task<'_> {
             status => return Err(refused(address, format!("has an unresolved native status {status:?}"))),
         };
         settle(docker, attempt, exit, step).await
-    }
-}
-
-async fn released(docker: &Docker, purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>, step: &Step<'_, Address, DeploymentError>) -> Result<Either<Outputs, Attempt>, DeploymentError> {
-    let sent = match step.receipt::<Attempt>()? {
-        Some(sent) if sent.purpose == purpose && (sent.container.is_some() || sent.machine == machine) => return Ok(Either::Right(sent)),
-        sent => sent,
-    };
-    OptionFuture::from(sent.as_ref().map(|earlier| finish_earlier(docker, &step.change.address, earlier))).await.transpose()?;
-    let standing = Attempt::finished(step.standing())?;
-    let ran = sent.and_then(|sent| sent.ran).or_else(|| standing.as_ref()?.ran.clone());
-    match standing.filter(|finished| finished.purpose == purpose) {
-        Some(finished) => Ok(Either::Left(Outputs::default().with(ATTEMPT, &Attempt { ran, ..finished })?)),
-        None => Ok(Either::Right(Attempt { ran, ..Attempt::new(purpose, machine) })),
     }
 }
 
