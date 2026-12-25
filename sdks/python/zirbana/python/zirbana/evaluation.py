@@ -4,7 +4,7 @@ import ast
 from collections.abc import Mapping, Sequence
 from functools import cache
 from io import open_code
-from itertools import takewhile
+from itertools import filterfalse, takewhile
 import json
 import linecache
 import os
@@ -45,6 +45,11 @@ def _stated(source: ast.expr | None, positional: Sequence[str] = (), names: Mapp
             return dict[object, tuple[int, ast.expr]]()
 
 
+def _is_text(value: object, /) -> bool:
+    """Return whether a value is text that a file can hold."""
+    return isinstance(value, str) and (value.isascii() or not any("\ud800" <= letter <= "\udfff" for letter in value))
+
+
 def _keys(app: App, request: Declaration, /) -> Sequence[str]:
     """Return the keys an app declares a request under."""
     match app:
@@ -74,15 +79,19 @@ def serialize(declaration: Declaration, /) -> tuple[object, Mapping[_Path, _Site
         items = dict(held if isinstance(held, Mapping) else enumerate(held))
         written = {key: ((site[0], line), source) for key, (line, source) in stated.items() if key in items}
         sites.update({(*path, key): place for key, (place, _) in written.items()})
+        for key in filterfalse(_is_text, held) if isinstance(held, Mapping) else ():
+            refused(f"{key!r} as a key", path, written.get(key, (site,))[0])
         body = {key: walk(item, (*path, key), *written.get(key, (site, None)), above) for key, item in items.items()}
         return body if isinstance(held, Mapping) else list(body.values())
 
     def walk(value: Any, path: _Path, site: _Site, source: ast.expr | None, above: tuple[object, ...]) -> object:
         is_reference = above and not isinstance(above[-1], Owned)
         match value:
-            case None | int() | str():
+            case None | int():
                 return value
             case float() if isfinite(value):
+                return value
+            case str() if _is_text(value):
                 return value
             case Declaration(_reference=str(reference)) if is_reference:
                 return reference
@@ -110,7 +119,7 @@ def serialize(declaration: Declaration, /) -> tuple[object, Mapping[_Path, _Site
 
     document = walk(declaration, (), ("", 0), None, ())
     if refusals:
-        raise ValueError("\n".join(refusals))
+        raise ValueError(*refusals)
     return document, sites
 
 
@@ -144,7 +153,7 @@ if __name__ == "__main__":
         document, sites = serialize(project)
         texts = {"document.json": json.dumps(document), "positions.json": json.dumps([(path, *site) for path, site in sites.items()])}
     except (TypeError, ValueError) as refused:
-        sys.exit(f"`{named}` declares a backend JSON cannot hold:\n{refused}")
+        sys.exit("\n".join(f"`{named}` declares a backend JSON cannot hold: {refusal}" for refusal in refused.args))
     for written, text in texts.items():
         with open(os.path.join(folder, written), "x", encoding="utf-8") as stream:
             stream.write(text)
