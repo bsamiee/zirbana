@@ -9,10 +9,11 @@ use rand::distr::{Alphanumeric, SampleString};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::containers::exec::{Limits, Output};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
+use zirbana_terminal::process::{CommandError, CommandOutput};
 
 use super::containers::{self, READY, Storage};
 use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
@@ -80,7 +81,7 @@ impl Session<'_> {
         ];
         let command = iter::once(&program).chain(arguments).map(|&word| word.to_owned()).collect();
         let config = ExecConfig { cmd: Some(command), env: Some(environment.into()), ..ExecConfig::default() };
-        Ok(docker.capture(id, config, input, UNLIMITED).await?.success(id, program.to_owned())?)
+        Ok(docker.capture(id, config, input, UNLIMITED).await?.success(|| program.to_owned()).map_err(DockerError::exited(id))?)
     }
 
     pub(super) async fn psql(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
@@ -99,7 +100,7 @@ pub(super) async fn query(docker: &Docker, container: &str, database: &str, sql:
     let command = ["psql", "-XqAt", "-U", ADMINISTRATOR, "-d", database, "-v", "ON_ERROR_STOP=1"].map(str::to_owned).into();
     let environment = vec![format!("PGOPTIONS={} -c session_preload_libraries=", options(&PROGRAM_SETTINGS))];
     let config = ExecConfig { cmd: Some(command), env: Some(environment), ..ExecConfig::default() };
-    Ok(docker.capture(container, config, Some(sql.as_bytes()), Limits { .. }).await?.success(container, "psql".to_owned())?)
+    Ok(docker.capture(container, config, Some(sql.as_bytes()), Limits { .. }).await?.success(|| "psql".to_owned()).map_err(DockerError::exited(container))?)
 }
 
 // --- [CONTAINERS]
@@ -135,8 +136,8 @@ pub(super) async fn with_disposable<T>(
     let id = container.id();
     let serving = async {
         let command = iter::once("docker-entrypoint.sh".to_owned()).chain(server.cmd.into_iter().flatten()).collect();
-        let Output { status, stderr, .. } = container.run(command, Limits { within: Duration::MAX, .. }).await?;
-        Err(DockerError::Exited { container: id.to_owned(), command: "postgres".to_owned(), status, stderr: String::from_utf8_lossy_owned(stderr) })
+        let CommandOutput { status, stderr, .. } = container.run(command, Limits { within: Duration::MAX, .. }).await?;
+        Err(DockerError::exited(id)(CommandError { command: "postgres".to_owned(), status, diagnostic: String::from_utf8_lossy_owned(stderr) }))
     };
     let outcome = async {
         docker.upload(id, &uploads).await?;
@@ -145,7 +146,7 @@ pub(super) async fn with_disposable<T>(
             ended = serving => ended.map_err(PostgresError::from),
             outcome = async {
                 let waiting = ["sh", "-c", ANSWERING].map(str::to_owned).into();
-                container.run(waiting, Limits { within: READY, .. }).await?.success(id, "pg_isready".to_owned())?;
+                container.run(waiting, Limits { within: READY, .. }).await?.success(|| "pg_isready".to_owned()).map_err(DockerError::exited(id))?;
                 run(Helper { docker, id }).await
             } => outcome,
         }

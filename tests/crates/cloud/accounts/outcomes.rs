@@ -160,6 +160,15 @@ fn a_google_write_keeps_what_the_last_answer_said(#[case] source: error::Error, 
     assert_eq!((failure.status().as_ref().map(StatusCode::as_u16), failure.rejected()), (status, rejected), "{failure}");
 }
 
+#[rstest]
+#[case::whose_token_was_refused(ProviderError::sdk(Provider::Google, "issue an access token")(error::CredentialsError::from_msg(false, "invalid_grant")).into(), Some(401))]
+#[case::whose_token_endpoint_was_lost(ProviderError::sdk(Provider::Google, "issue an access token")(error::CredentialsError::from_msg(true, "connection reset by peer")).into(), None)]
+#[case::whose_own_answer_was_lost("connection reset by peer".into(), None)]
+fn an_object_store_keeps_what_its_credential_was_told(#[case] source: Box<dyn Error + Send + Sync>, #[case] status: Option<u16>) {
+    let failure = object_store::Error::Generic { store: "account", source };
+    assert_eq!(zirbana_accounts::object_store::status(&failure).as_ref().map(StatusCode::as_u16), status, "{failure}");
+}
+
 #[test]
 fn a_google_write_throttled_to_the_end_says_when_to_ask_again() {
     let throttled = error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, 7.into())]), Bytes::new());

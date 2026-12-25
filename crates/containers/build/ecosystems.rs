@@ -4,6 +4,8 @@ mod node;
 mod python;
 pub(crate) mod rust;
 
+pub use self::node::PackageManager;
+
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -140,6 +142,8 @@ pub enum EcosystemError {
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
     Unlocked { folder: PathBuf, lockfiles: &'static [&'static str] },
+    #[error("`{}` holds {}, each written by another package manager. Keep the one you install with", named(folder), lockfiles.iter().format(" and "))]
+    Contested { folder: PathBuf, lockfiles: Vec<&'static str> },
     #[error("`{}` is no member of the workspace at `{}`", named(folder), named(root))]
     Unlisted { folder: PathBuf, root: PathBuf },
     #[error("`{}` is outside the repository", path.display())]
@@ -178,8 +182,8 @@ impl<'held> Workspace<'held> {
     }
 
     fn lock(&self, lockfiles: &'static [&'static str]) -> Result<(&'static str, &'held [u8]), EcosystemError> {
-        let found = lockfiles.iter().find_map(|&lockfile| Some((lockfile, text(self.held.get(&join(&self.root, lockfile))?))));
-        found.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfiles })
+        let found = lockfiles.iter().filter_map(|&lockfile| Some((lockfile, text(self.held.get(&join(&self.root, lockfile))?))));
+        uncontested(Path::new(&self.root), found)?.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfiles })
     }
 
     fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.folder), root: PathBuf::from(&self.root) } }
@@ -205,6 +209,10 @@ impl<'held> Workspace<'held> {
 // --- [PATHS]
 
 pub(crate) fn is_manifest(path: &Path) -> bool { node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path) }
+
+fn uncontested<Held>(folder: &Path, found: impl Iterator<Item = (&'static str, Held)>) -> Result<Option<(&'static str, Held)>, EcosystemError> {
+    found.at_most_one().map_err(|several| EcosystemError::Contested { folder: folder.to_owned(), lockfiles: several.map(|(lockfile, _)| lockfile).collect() })
+}
 
 fn named(path: &Path) -> impl fmt::Display { if path.as_os_str().is_empty() { Path::new(".") } else { path }.display() }
 
