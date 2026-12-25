@@ -60,7 +60,7 @@ zirbana-ssh-tests = { path = "tests/crates/hosts/ssh" }
 # --- [ERRORS]
 
 sysexits = { version = "0.13.0", default-features = false, features = ["std"] }
-thiserror = { version = "2.0.21", default-features = false }
+thiserror = { version = "2.0.24", default-features = false }
 
 # --- [COMMAND_LINE]
 
