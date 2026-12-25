@@ -19,6 +19,7 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Address;
@@ -139,7 +140,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let claim = ClaimStore::new(files, &checkout.backend, None).open(&literal!(Name, "production"), Scope::everything(), &holder("ann")).await?;
     let owner = "app:web/database:db".parse::<Address>()?;
     let protected = |draft: &mut Snapshot| {
-        let ownership = json!({ "category": "relational-database", "engine": "postgres", "declared": null, "shares": { "web_db": owner } });
+        let ownership = json!({ "category": ServiceKind::Resource(ResourceKind::Postgres), "engine": ServiceEngine::Postgres, "declared": null, "shares": { "web_db": owner } });
         draft.services = serde_path_to_error::deserialize(json!({ "instances": { "main": { "secrets": {}, "ports": {}, "shares": {}, "ownership": ownership } } }))?;
         let database = draft.records.entry(owner.clone()).or_default();
         database.intend(Action::Create, json!({ "name": "web_db" }), Value::Null);
