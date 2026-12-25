@@ -20,7 +20,7 @@ default-filter = "binary(host) & not test(/^remote::build::/)"
 test-threads   = 14
 
 [[profile.host.overrides]]
-filter       = "test(/^(app|database|image|remote::(release|interruption))::/)"
+filter       = "test(/^(app|database|image|remote::release)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.host.overrides]]

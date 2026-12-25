@@ -80,28 +80,11 @@ impl Machine {
         fs_err::write(sshd.join("authorized"), login.public_key().to_openssh()?)?;
         let [third, second, first] = UnwrapErr(SysRng).random::<[u8; 3]>();
         let address = format!("127.{first}.{second}.{}", third.max(2));
-        let settings = format!("ListenAddress {address}:{SSH}\nHostKey /etc/ssh/sshd_config.d/host\nAuthorizedKeysFile /etc/ssh/sshd_config.d/authorized\nStrictModes no\nUsePAM no\nMaxSessions 60\n");
+        let settings = format!("ListenAddress {address}:{SSH}\nHostKey /etc/ssh/sshd_config.d/host\nAuthorizedKeysFile /etc/ssh/sshd_config.d/authorized\nStrictModes no\nUsePAM no\n");
         fs_err::write(sshd.join("machine.conf"), settings)?;
         let mounts = [format!("--volume={}:/etc/ssh/sshd_config.d:ro", sshd.display()), format!("--volume={}:/srv/relay", relay.display())];
         native(&["build", "--quiet", "--tag", &container, "-"], IMAGE)?;
-        native(
-            &[
-                "run",
-                "--detach",
-                "--privileged",
-                "--cgroupns=private",
-                "--tmpfs=/run",
-                "--network=host",
-                "--env=container=docker",
-                "--volume=/var/lib/docker",
-                "--name",
-                &container,
-                &mounts[0],
-                &mounts[1],
-                &container,
-            ],
-            "",
-        )?;
+        native(&["run", "--detach", "--privileged", "--cgroupns=private", "--tmpfs=/run", "--network=host", "--env=container=docker", "--name", &container, &mounts[0], &mounts[1], &container], "")?;
         timeout(WITHIN, async {
             while TcpStream::connect((address.as_str(), SSH)).await.is_err() {
                 sleep(Duration::from_millis(20)).await;
