@@ -202,7 +202,7 @@ impl Builds<'_> {
         let source = match OptionFuture::from(platforms.map(|platforms| sources.capture(&self.project, app, platforms, engine))).await.transpose() {
             Ok(Some(source)) => source,
             Ok(None) => return sources.generated(app).await.map(|_| None),
-            Err(DeploymentError::Foreign(failure)) if matches!(failure.downcast_ref(), Some(DockerError::Stopped { .. })) => return Ok(None),
+            Err(DeploymentError::Foreign(failure)) if failure.downcast_ref().is_some_and(DockerError::is_stopped) => return Ok(None),
             Err(error) => return Err(error),
         };
         let capture = source.definition().digest();

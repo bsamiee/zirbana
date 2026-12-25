@@ -95,6 +95,9 @@ pub struct Snapshot {
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     releases: BTreeMap<Address, Vec<Committed>>,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) last_runs: BTreeMap<Address, Attempt>,
     #[serde_as(serialize_as = "Option<Exposed>")]
     release_key: Option<SecretString>,
     #[serde(skip)]
@@ -220,12 +223,8 @@ impl Snapshot {
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
-        let (services, released) = (&self.services, self.running().into_keys().chain(self.releases.values().flatten().flat_map(|committed| committed.apps.keys().cloned())).collect::<BTreeSet<_>>());
-        let has_run =
-            |address: &Address, record: &Record<Address>| matches!(address.segments(), [Segment::App(app), Segment::Process(_)] if released.contains(app)) && Attempt::last_run(record).is_some();
-        self.records.retain(|address, record| {
-            record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some() || has_run(address, record)
-        });
+        let services = &self.services;
+        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {
@@ -283,6 +282,11 @@ impl Snapshot {
         self.records.iter().filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect()
     }
 
+    pub(crate) fn runs_of(&self, app: &Name) -> BTreeMap<Address, String> {
+        let owner = Address::from(Segment::App(app.clone()));
+        self.last_runs.iter().filter(|(task, _)| owner.contains(task)).filter_map(|(task, run)| Some((task.clone(), run.container.clone()?))).collect()
+    }
+
     pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
         let committed = self.releases.iter().flat_map(|(holder, held)| held.iter().map(move |committed| (*holder == environment(), committed)));
         let committed =
@@ -334,21 +338,22 @@ impl Snapshot {
     // --- [PARTS]
 
     fn split(self) -> BTreeMap<Address, Self> {
-        let Self { records, hosts, volumes, services, declared, checkout, pending, releases, release_key, released: _, moving: _ } = self;
+        let Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ } = self;
         let volumes = volumes.into_iter().map(|(name, on)| (services.address(&name), Self { volumes: BTreeMap::from([(name, on)]), ..Self::default() })).collect::<Vec<_>>();
         let records = records.into_iter().map(|(address, held)| (address.clone(), Self { records: BTreeMap::from([(address, held)]), ..Self::default() }));
         let hosts = hosts.into_iter().map(|(name, key)| (Segment::Machine(name.clone()).into(), Self { hosts: BTreeMap::from([(name, key)]), ..Self::default() }));
         let services = services.instances.into_iter().map(|(name, held)| (held.address(&name), Self { services: record::Record { instances: BTreeMap::from([(name, held)]) }, ..Self::default() }));
         let pending = pending.into_iter().map(|(holder, held)| (holder.clone(), Self { pending: BTreeMap::from([(holder, held)]), ..Self::default() }));
         let releases = releases.into_iter().map(|(holder, held)| (holder.clone(), Self { releases: BTreeMap::from([(holder, held)]), ..Self::default() }));
+        let last_runs = last_runs.into_iter().map(|(task, run)| (task.clone(), Self { last_runs: BTreeMap::from([(task, run)]), ..Self::default() }));
         let own = [(environment(), Self { declared, checkout, release_key, ..Self::default() })];
-        records.chain(hosts).chain(volumes).chain(services).chain(pending).chain(releases).chain(own).fold(BTreeMap::new(), |mut parts, (address, part)| {
+        records.chain(hosts).chain(volumes).chain(services).chain(pending).chain(releases).chain(last_runs).chain(own).fold(BTreeMap::new(), |mut parts, (address, part)| {
             parts.entry(address).or_insert_with(Self::default).join(part);
             parts
         })
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, release_key, released, moving }: Self) {
+    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released, moving }: Self) {
         self.records.extend(records);
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
@@ -357,6 +362,7 @@ impl Snapshot {
         self.checkout = checkout.or_else(|| self.checkout.take());
         self.pending.extend(pending);
         self.releases.extend(releases);
+        self.last_runs.extend(last_runs);
         self.release_key = release_key.or_else(|| self.release_key.take());
         self.released.extend(released);
         self.moving.extend(moving);

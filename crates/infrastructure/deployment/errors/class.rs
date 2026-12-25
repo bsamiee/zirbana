@@ -193,7 +193,7 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
         SshError::Disconnected { source, .. } => ssh(source),
-        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::KnownHostsLine { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -213,14 +213,12 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
         DockerError::Cleanup { failure, .. } => docker(failure),
         DockerError::Io(source) => source.into(),
-        DockerError::Unreachable(ConnectionError::Socket { source, .. }) => source.as_ref().into(),
+        DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !error.is_stopped() => source.as_ref().into(),
         DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
-        DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_)
         | DockerError::Occupied { .. }
-        | DockerError::SharedUpload { .. }
         | DockerError::Unretainable { .. }
         | DockerError::Exited { .. }
         | DockerError::UnsupportedHost { .. } => FailureClass::Refused,

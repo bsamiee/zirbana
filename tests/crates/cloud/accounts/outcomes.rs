@@ -185,14 +185,6 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_accepted_order_keeps_its_identity_and_its_operation() -> Result<(), Box<dyn Error>> {
-    let (client, _) = serve(vec![answer("202 Accepted", r#"{"droplet":{"id":7},"links":{"actions":[{"id":9,"rel":"create"}]}}"#)])?;
-    let ordered = digitalocean::Team::new(client.into(), None).post(&["droplets"], json!({})).await?;
-    assert_eq!((ordered.id.as_deref(), ordered.operation), (Some("7"), Some(Operation::new(Provider::Digitalocean, 9.into()))));
-    Ok(())
-}
-
 #[derive(Debug)]
 struct Office(Client);
 

@@ -43,10 +43,12 @@ __all__ = [
 class BackupSchedule(TypedDict):
     """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
 
-    every: zirbana.Duration
+    every: zirbana.Interval
     """Time between scheduled backup attempts for one database."""
     keep: int
     """Number of completed recovery copies kept for each database."""
+    within: NotRequired[zirbana.Duration]
+    """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
 
 class DiskPlacementResourceGroup(TypedDict):
