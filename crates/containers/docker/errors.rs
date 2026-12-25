@@ -90,6 +90,8 @@ pub enum DockerError {
     UnsupportedHost { host: String },
     #[error(transparent)]
     Unreachable(#[from] ConnectionError),
+    #[error("Docker was asked to change nothing more")]
+    Fenced(#[source] Box<dyn core::error::Error + Send + Sync>),
     #[error("Docker operation on `{subject}` timed out")]
     TimedOut { subject: String, source: tokio::time::error::Elapsed },
     #[error("Docker reported no `{subject}`")]
