@@ -1,7 +1,6 @@
 use core::any::Any;
 use core::fmt::{self, Display};
 use core::future::ready;
-use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -9,6 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jiff::SignedDuration;
 use object_store::UpdateVersion;
 use object_store::path::Path;
@@ -91,8 +91,8 @@ struct Loaded<A, V> {
     version: UpdateVersion,
     head: Head,
     seal: Seal,
+    checkpoint: Vec<Change<A, V>>,
     state: Snapshot<A, V>,
-    is_folded: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -101,7 +101,7 @@ impl Environment {
     // --- [READS]
 
     pub async fn inspect<A: Address, V: Value>(&self) -> Result<Inspection<A, V>, StateFailure> {
-        let loaded = self.load(|_| true).await?;
+        let loaded = self.load(None, &[], |_| true).await?;
         Ok(loaded.map_or_else(
             || Inspection { state: Snapshot::default(), claims: Vec::new(), readers: None },
             |Loaded { head, state, .. }| {
@@ -131,23 +131,31 @@ impl Environment {
         Ok(Some(key.readers().clone()))
     }
 
-    async fn load<A: Address, V: Value>(&self, included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
+    async fn load<A: Address, V: Value>(
+        &self,
+        known: Option<(UpdateVersion, Head)>,
+        written: &[Change<A, V>],
+        included: impl Fn(&Claimed) -> bool,
+    ) -> Result<Option<Loaded<A, V>>, StateFailure> {
         let (mut read, mut missed) = (BTreeMap::new(), None);
-        while let Some((version, head)) = self.open().await? {
+        let mut opened = if known.is_some() { known } else { self.open().await? };
+        while let Some((version, head)) = opened {
             self.active(&head)?;
             let seal = Seal::of(head.vault.as_ref(), self.key.as_deref())?;
             let logs = head.claims.iter().filter(|held| included(held)).map(async |held| Ok::<_, StateFailure>((1..=self.entries(held.id).await?).map(|step| self.entry(held.id, step))));
-            let logs = join_all(logs).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-            let entries = logs.into_iter().flatten().collect::<Vec<_>>();
+            let entries = join_all(logs).await.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()?;
             let unread = entries.iter().filter(|key| !read.contains_key(*key)).cloned().collect::<Vec<_>>();
             let found = stream::iter(unread).map(|key| self.changes(key, &seal)).buffer_unordered(REQUESTS).try_collect::<Vec<_>>().await?;
             read.extend(found.into_iter().flatten());
-            let checkpoint = self.changes(self.checkpoint(head.checkpoint), &seal).await?.map(|(_, changes)| changes);
-            if let Some(changes) = iter::once(checkpoint).chain(entries.iter().map(|key| read.remove(key))).collect::<Option<Vec<_>>>() {
-                return Ok(Some(Loaded { version, head, seal, state: Snapshot::replay(changes.into_iter().flatten()), is_folded: entries.is_empty() }));
+            let checkpoint = self.changes(self.checkpoint(head.checkpoint), &seal).await?;
+            let logged = entries.iter().map(|key| read.remove(key)).collect::<Option<Vec<_>>>();
+            if let Some(((_, checkpoint), logged)) = checkpoint.zip(logged) {
+                let state = Snapshot::replay(checkpoint.iter().chain(logged.iter().flatten()).chain(written));
+                return Ok(Some(Loaded { version, head, seal, checkpoint, state }));
             }
             (missed.as_ref() != Some(&version)).ok_or_else(|| StateFailure::unread(&*self.store, &self.head(), "a record it names is missing"))?;
             missed = Some(version);
+            opened = self.open().await?;
         }
         Ok(None)
     }
@@ -173,14 +181,13 @@ impl Environment {
 
     pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
         let id = Uuid::new_v4();
-        self.initialize(true).await?;
         let presence = self.attend(id).await?;
         let opened = async {
-            self.admit(id, &scope, holder).await?;
-            self.load::<A, V>(|held| held.ended).await?.ok_or_else(|| self.ended())
+            let admitted = self.admit(id, &scope, holder).await?;
+            self.load(Some(admitted), &[], |held| held.id != id).await?.ok_or_else(|| self.ended())
         };
         match opened.await {
-            Ok(Loaded { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (&state, seal), presence)),
+            Ok(Loaded { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (state, seal), presence)),
             Err(refused) => {
                 drop(self.store.remove(&self.mark(id)).await);
                 Err(refused)
@@ -199,19 +206,22 @@ impl Environment {
                 self.close(held).await?;
                 ended.insert(held.id, held.holder.clone());
             }
-            if self.replace(Some(&version), &mut head).await? {
+            if self.replace(Some(&version), &mut head).await?.is_some() {
                 break;
             }
         }
         Ok(ended.into_values().collect())
     }
 
-    async fn admit(&self, id: Uuid, scope: &Scope, holder: &Holder) -> Result<(), StateFailure> {
+    async fn admit(&self, id: Uuid, scope: &Scope, holder: &Holder) -> Result<(UpdateVersion, Head), StateFailure> {
         loop {
-            let (version, mut head) = self.open().await?.ok_or_else(|| self.ended())?;
+            let Some((version, mut head)) = self.open().await? else {
+                self.initialize(true).await?;
+                continue;
+            };
             self.active(&head)?;
             if head.claims.iter().any(|held| held.id == id) {
-                return Ok(());
+                return Ok((version, head));
             }
             for held in head.claims.iter_mut().filter(|held| !held.ended) {
                 if let Some(address) = scope.contested(&held.scope).map(str::to_owned) {
@@ -221,8 +231,8 @@ impl Environment {
                 }
             }
             head.claims.push(Claimed { id, ended: false, holder: holder.clone(), scope: scope.clone() });
-            if self.replace(Some(&version), &mut head).await? {
-                return Ok(());
+            if let Some(version) = self.replace(Some(&version), &mut head).await? {
+                return Ok((version, head));
             }
         }
     }
@@ -236,23 +246,21 @@ impl Environment {
         Ok(())
     }
 
-    pub(crate) async fn fold<A: Address, V: Value>(&self, claim: Uuid, readers: Option<&Readers>) -> Result<bool, StateFailure> {
-        let is_done = |held: &Claimed| held.ended || held.id == claim;
-        while let Some(Loaded { version, head, seal, state, is_folded }) = self.load::<A, V>(is_done).await? {
-            if !head.is_held(claim) {
-                return Ok(false);
-            }
+    pub(crate) async fn fold<A: Address, V: Value>(&self, claim: Uuid, written: &[Change<A, V>], readers: Option<&Readers>) -> Result<bool, StateFailure> {
+        loop {
+            let (listed, loaded) = tokio::join!(self.listed(), self.load(None, written, |held| held.ended));
+            let Some(Loaded { version, head, seal, checkpoint: earlier, state }) = loaded?.filter(|loaded| loaded.head.is_held(claim)) else { return Ok(false) };
             let (vault, seal) = if readers.is_some() { Vault::create(readers.cloned())? } else { (head.vault.clone(), seal) };
-            let listed = self.listed().await?;
-            let checkpoint = if is_folded && readers.is_none() { head.checkpoint } else { self.save(&state, &seal).await? };
-            let claims = head.claims.iter().filter(|held| !is_done(held)).cloned().collect();
+            let (listed, changes) = (listed?, state.changes());
+            let is_folded = readers.is_none() && serde_json::to_vec(&changes)? == serde_json::to_vec(&earlier)?;
+            let checkpoint = if is_folded { head.checkpoint } else { self.save(&changes, &seal).await? };
+            let claims = head.claims.iter().filter(|held| !held.ended && held.id != claim).cloned().collect();
             let mut next = Head { claims, checkpoint, vault, ..head };
-            if self.replace(Some(&version), &mut next).await? {
+            if self.replace(Some(&version), &mut next).await?.is_some() {
                 self.sweep(listed, &next, claim).await;
                 return Ok(true);
             }
         }
-        Ok(false)
     }
 
     // --- [READERS]
@@ -288,7 +296,7 @@ impl Environment {
         let Head { lineage: earlier, departures, .. } = loop {
             let (version, mut head) = self.open().await?.filter(|(_, head)| head.is_held(claim.id)).ok_or_else(|| self.ended())?;
             head.departures.push(claim.id);
-            if self.replace(Some(&version), &mut head).await? {
+            if self.replace(Some(&version), &mut head).await?.is_some() {
                 break head;
             }
         };
@@ -302,15 +310,15 @@ impl Environment {
         loop {
             let (version, head) = to.open().await?.ok_or_else(|| to.ended())?;
             let is_free = match &head.standing {
-                Standing::Active => to.load::<A, V>(|_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
+                Standing::Active => to.load::<A, V>(None, &[], |_| true).await?.is_some_and(|held| held.head.claims.iter().all(|held| held.ended) && held.state.is_empty()),
                 Standing::Arriving { .. } => head.lineage.split_last().is_some_and(|(attempt, left)| *left == *earlier && departures.contains(attempt)),
                 Standing::Moved { .. } => earlier.starts_with(&head.lineage),
             };
             is_free.ok_or_else(|| to.active(&head).err().unwrap_or_else(|| StateFailure::conflict(to, "already holds state")))?;
-            let checkpoint = to.save(&state, &seal).await?;
+            let checkpoint = to.save(&state.changes(), &seal).await?;
             claim.require_current().await?;
             let standing = Standing::Arriving { from: self.to_string(), holder: holder.clone() };
-            if to.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), departures: Vec::new(), claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await? {
+            if to.replace(Some(&version), &mut Head { standing, lineage: lineage.clone(), departures: Vec::new(), claims: Vec::new(), checkpoint, vault: vault.clone(), ..head }).await?.is_some() {
                 break;
             }
         }
@@ -326,10 +334,10 @@ impl Environment {
         while let Some((version, mut head)) = self.open().await?.filter(|(_, head)| matches!(head.standing, Standing::Moved { .. })) {
             match to.open().await?.filter(|(_, arrived)| arrived.lineage == head.lineage) {
                 None => return self.active(&head),
-                Some((at, arriving @ Head { standing: Standing::Arriving { .. }, .. })) => _ = to.replace(Some(&at), &mut Head { standing: Standing::Active, ..arriving }).await?,
+                Some((at, arriving @ Head { standing: Standing::Arriving { .. }, .. })) => drop(to.replace(Some(&at), &mut Head { standing: Standing::Active, ..arriving }).await?),
                 Some(_) => {
                     let listed = self.listed().await?;
-                    if self.replace(Some(&version), &mut head).await? {
+                    if self.replace(Some(&version), &mut head).await?.is_some() {
                         self.discard(listed).await;
                         break;
                     }
@@ -357,22 +365,22 @@ impl Environment {
         Ok(())
     }
 
-    async fn replace(&self, at: Option<&UpdateVersion>, next: &mut Head) -> Result<bool, StateFailure> {
+    async fn replace(&self, at: Option<&UpdateVersion>, next: &mut Head) -> Result<Option<UpdateVersion>, StateFailure> {
         next.generation += 1;
-        Ok(put(&*self.store, &self.head(), at, &serde_json::to_vec(next)?.into()).await?.is_some())
+        Ok(put(&*self.store, &self.head(), at, &serde_json::to_vec(next)?.into()).await?)
     }
 
-    async fn save<A: Address, V: Value>(&self, state: &Snapshot<A, V>, seal: &Seal) -> Result<Uuid, StateFailure> {
+    async fn save<A: Address, V: Value>(&self, changes: &[Change<A, V>], seal: &Seal) -> Result<Uuid, StateFailure> {
         let id = Uuid::new_v4();
         let key = self.checkpoint(id);
-        put(&*self.store, &key, None, &seal.seal(&key, serde_json::to_vec(&state.changes())?)?).await?;
+        put(&*self.store, &key, None, &seal.seal(&key, serde_json::to_vec(changes)?)?).await?;
         Ok(id)
     }
 
     async fn listed(&self) -> Result<Vec<Path>, StateFailure> {
-        let mut listed = self.store.list(&self.checkpoints()).await?;
-        listed.extend(self.store.list(&self.claims()).await?);
-        Ok(listed)
+        let (checkpoints, claims) = (self.checkpoints(), self.claims());
+        let (listed, logged) = tokio::join!(self.store.list(&checkpoints), self.store.list(&claims));
+        Ok(listed?.into_iter().chain(logged?).collect())
     }
 
     async fn sweep(&self, listed: Vec<Path>, next: &Head, claim: Uuid) {

@@ -19,6 +19,11 @@ name = "charges"
 path = "../../../tests/crates/cloud/costs/charges.rs"
 required-features = ["aws", "azure", "digitalocean", "google", "hostinger"]
 
+[[test]]
+name = "prices"
+path = "../../../tests/crates/cloud/costs/prices.rs"
+required-features = ["aws-prices", "azure", "digitalocean"]
+
 [features]
 aws = ["dep:aws-sdk-costexplorer", "dep:futures", "zirbana-accounts/aws"]
 aws-prices = ["dep:aws-types", "dep:futures", "zirbana-accounts/aws-pricing"]
@@ -32,11 +37,11 @@ async-trait.workspace = true
 aws-sdk-costexplorer = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["async-await", "std"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 google-cloud-bigquery-v2 = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_std"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }
@@ -46,6 +51,7 @@ serde_path_to_error = { workspace = true, optional = true }
 zirbana-accounts.workspace = true
 
 [dev-dependencies]
+rstest.workspace = true
 serde_json.workspace = true
 zirbana-accounts-tests.workspace = true
 

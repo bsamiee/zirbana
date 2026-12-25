@@ -83,10 +83,11 @@ impl Settings {
 
     fn owns_retention(&self) -> bool {
         let is_governed = self.retention().and_then(DefaultRetention::mode) == Some(&ObjectLockRetentionMode::Governance);
-        is_governed && self.retained.default_days.is_some() && self.retained.default_days.map(u32::cast_signed) == self.retention().and_then(DefaultRetention::days)
+        let rule = self.retention().and_then(DefaultRetention::days).map(i32::cast_unsigned);
+        is_governed && rule.is_some() && (self.retained.days..=self.retained.default_days).contains(&rule)
     }
 
-    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days == Some(days) }
+    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days >= Some(days) }
 
     fn statements(&self, is_owned: bool) -> Vec<&Value> {
         let listed = self.policy.iter().filter_map(|policy| policy.get("Statement")).flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
@@ -137,8 +138,9 @@ impl Settings {
                 assert!(provider != Provider::Backblaze || days <= LONGEST_ON_BACKBLAZE, "the store holds no version for {days} days");
                 let is_ours = self.retention().is_none() || self.owns_retention();
                 let mode = self.retention().and_then(DefaultRetention::mode).cloned().unwrap_or(ObjectLockRetentionMode::Governance);
+                let held_days = self.retained.days.min(self.held_days().map(i32::cast_unsigned)).min(Some(days));
                 self.lock = Some(locked(Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
-                self.retained = Retained { default_days: is_ours.then_some(days), ..Retained::default() };
+                self.retained = Retained { default_days: is_ours.then_some(days), days: held_days, uploads_until: None };
             }
             BucketChange::RetainVersions { days } => {
                 assert!(self.held_days() >= Some(days.cast_signed()), "older versions follow an active rule");
@@ -225,9 +227,10 @@ fn lifecycles() -> impl Strategy<Value = Option<GetBucketLifecycleConfigurationO
 }
 
 fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Retained)> {
-    let retention = (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![Just((Some(30), None)), Just((None, Some(1)))])
-        .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
-    let retained = (option::of(Just(30)), option::of(Just(30))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
+    let retention =
+        (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![2 => select(vec![1, 30]).prop_map(|days| (Some(days), None)), 1 => Just((None, Some(1)))])
+            .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
+    let retained = (option::of(select(vec![1, 30])), option::of(select(vec![1, 30]))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
     prop_oneof![
         select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
         (option::of(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
@@ -347,7 +350,7 @@ fn objects_and_their_replaced_versions_expire_as_stated(#[strategy = finishable(
 }
 
 #[property_test]
-fn a_locked_bucket_keeps_every_version_as_long_as_stated(#[strategy = finishable(Just(false))] change: Change) {
+fn a_locked_bucket_holds_every_version_for_at_least_the_days_asked(#[strategy = finishable(Just(false))] change: Change) {
     let (_, after, spec) = change.buckets()?;
     let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
     prop_assert!(!spec.append_only || after.is_kept_for(wanted), "{:?} is not kept for {} days", after, wanted);

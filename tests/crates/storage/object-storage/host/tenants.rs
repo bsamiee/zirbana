@@ -47,7 +47,7 @@ fn tenancy(name: &str) -> Tenancy<'_> { Tenancy { user: name.split_once('.').map
 fn unique() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
 
 async fn planned<'key>(server: &Server, name: &str, desired: Option<Grant<'key>>) -> Result<Vec<TenantChange<'key>>, Failure> {
-    let observed = server.observe([tenancy(name)], NonZero::<usize>::MIN).await.remove(&tenancy(name)).ok_or("the tenant was not observed")??;
+    let observed = server.observe([tenancy(name)], NonZero::<usize>::MIN).await?.remove(&tenancy(name)).ok_or("the tenant was not observed")??;
     observed.plan(tenancy(name), desired).map_err(|refused| format!("{refused:?}").into())
 }
 

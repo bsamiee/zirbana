@@ -4,10 +4,13 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
-from zirbana._values import Declaration, ListOf, build
+from zirbana._values import Declaration, build
 import zirbana
 
+lazy from zirbana._lists import ListOf
+
 __all__ = ["Droplet", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
+
 
 
 class Droplet(Declaration):

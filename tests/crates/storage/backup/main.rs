@@ -1,8 +1,12 @@
+#![feature(default_field_values)]
+
 use core::cmp::Reverse;
+use core::error::Error;
 use core::num::NonZero;
 use core::{assert_matches, fmt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -19,17 +23,20 @@ use proptest::property_test;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::Provider;
-use zirbana_backup::{Capture, Objects, Repository, RepositoryError, Store, Subject};
+use zirbana_backup::{Archive, Capture, Objects, Repository, RepositoryError, Store, Subject};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file, subject};
 use zirbana_faults::{Broken, Fault, Line, ran, sweep};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+type Failure = Box<dyn Error + Send + Sync>;
+
 #[derive(Debug, Clone)]
 struct Cut {
     held: Arc<InMemory>,
     line: Arc<Line>,
-    may_read: bool,
+    may_read: bool = true,
+    saved: BTreeMap<Path, SystemTime> = BTreeMap::new(),
 }
 
 impl fmt::Display for Cut {
@@ -62,7 +69,10 @@ impl ObjectStore for Cut {
             .boxed()
     }
 
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> { self.held.list(prefix) }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let saved = self.saved.clone();
+        self.held.list(prefix).map_ok(move |meta| ObjectMeta { last_modified: saved.get(&meta.location).map_or(meta.last_modified, |at| (*at).into()), ..meta }).boxed()
+    }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> { self.held.list_with_delimiter(prefix).await }
 
@@ -91,6 +101,19 @@ fn over(store: Arc<dyn ObjectStore>) -> Arc<dyn Store> { Arc::new(Objects { stor
 
 fn repository(store: Arc<dyn ObjectStore>) -> Repository { Repository::new(over(store), "production/".to_owned(), FORMAT) }
 
+async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<i64>, Option<i64>, bool), Failure> {
+    let (held, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let (writer, mut saved) = (repository(held.clone()), BTreeMap::new());
+    for (id, (captured, lag)) in (0..).map(Uuid::from_u128).zip(archives) {
+        writer.save(Capture { captured: Timestamp::from_second(*captured)?, ..capture(&orders, id, source.path()) }).await?;
+        saved.insert(writer.key(&orders, id).into(), Timestamp::from_second(captured + lag)?.try_into()?);
+    }
+    let reader = repository(Arc::new(Cut { held, line: Arc::new(Line::intact()), saved, .. }));
+    let (latest, listed) = (reader.latest(&orders).await?, reader.list(Some(&orders), NonZero::<usize>::MIN).await?);
+    let second = |archive: &Archive| archive.captured.as_second();
+    Ok((latest.as_ref().map(second), listed.first().map(second), latest.as_ref() == listed.first()))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -98,7 +121,7 @@ fn repository(store: Arc<dyn ObjectStore>) -> Repository { Repository::new(over(
 async fn a_backup_cut_at_any_step_keeps_what_it_reports(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Broken<RepositoryError>> {
     sweep(fault, 1, async |line| {
         let held = Arc::new(InMemory::new());
-        let cut = over(Arc::new(Cut { held: Arc::clone(&held), line: Arc::clone(line), may_read: true }));
+        let cut = over(Arc::new(Cut { held: Arc::clone(&held), line: Arc::clone(line), .. }));
         a_cut_backup_keeps_what_it_reports(line, "production/", over(held), cut).await
     })
     .await
@@ -132,6 +155,19 @@ fn retention_leaves_the_newest_captures_and_everything_it_cannot_read(
     let kept = newest.iter().take(keep).map(|(_, id)| *id).collect::<Vec<_>>();
     let counts = (newest.len() - kept.len(), kept.len() + unreadable);
     prop_assert_eq!(outcome, (kept, counts.0, counts.1));
+}
+
+#[property_test]
+fn the_latest_archive_is_the_first_of_the_list_when_each_was_saved_after_its_capture(#[strategy = vec((0..6_i64, 0..4_i64), 0..8)] archives: Vec<(i64, i64)>) {
+    let (latest, first, is_same) = ran(latest_and_listed(&archives))?;
+    prop_assert!(is_same, "{:?} is not {:?}", latest, first);
+}
+
+#[property_test]
+fn the_latest_archive_is_no_older_than_the_one_saved_last_when_a_clock_ran_ahead(#[strategy = vec((0..6_i64, -3..4_i64), 1..8)] archives: Vec<(i64, i64)>) {
+    let (latest, ..) = ran(latest_and_listed(&archives))?;
+    let last = archives.iter().max_by_key(|(captured, lag)| (captured + lag, Reverse(*captured)));
+    prop_assert!(latest >= last.map(|(captured, _)| *captured), "{:?} is older than {:?}", latest, last);
 }
 
 #[property_test]
@@ -175,7 +211,7 @@ fn a_description_is_stored_in_printable_ascii_and_read_back_as_its_own_type_alon
 #[tokio::test]
 async fn a_login_that_may_only_create_archives_makes_backups() -> Result<(), RepositoryError> {
     let (orders, source) = (subject("orders"), file(b"archive")?);
-    let writer = repository(Arc::new(Cut { held: Arc::default(), line: Arc::new(Line::intact()), may_read: false }));
+    let writer = repository(Arc::new(Cut { held: Arc::default(), line: Arc::new(Line::intact()), may_read: false, .. }));
     let save = async || writer.save(capture(&orders, Uuid::nil(), source.path())).await;
     assert_eq!(save().await?.bytes, 7, "the archive comes from what was sent");
     assert_matches!(save().await, Err(RepositoryError::Storage(_)), "nobody can say whose archive holds the key");

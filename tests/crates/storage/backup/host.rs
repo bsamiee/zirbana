@@ -1,4 +1,3 @@
-use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::sync::Arc;
@@ -61,7 +60,7 @@ async fn a_backup_cut_at_any_request_keeps_what_it_reports_and_no_upload_but_a_l
         let parts = s3.list_parts().bucket(BUCKET).key(&live).set_upload_id(upload.clone()).send().await?;
         received = parts.parts().iter().filter_map(Part::last_modified).map(DateTime::secs).max();
     }
-    repository.discard_unfinished(&orders, |_, last| Some(last.as_second()) <= begun).await?;
+    repository.discard_unfinished(&orders, |_, last| Some(last.as_second()) <= begun, NonZero::<usize>::MIN).await?;
     let left = listed().await?;
     assert_eq!(left.uploads().iter().filter_map(MultipartUpload::key).collect::<Vec<_>>(), [live.as_str()], "interrupted uploads go, and one that still receives parts stays");
     Ok(())
@@ -105,7 +104,10 @@ async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<
     assert_eq!(removed.len(), 3, "both archives without a lock go, and the third once its lock has ended");
     let kept = repository.list(Some(&orders), one).await?;
     assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [newest.id, id], "the locked archive outlives its turn");
-    let refused = repository.remove(&kept, one).await;
-    assert_matches!(refused, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "a lock is named as what keeps an archive");
+    let left = match repository.remove(&kept, one).await {
+        Err(RepositoryError::Unremoved { left, .. }) => left.into_iter().map(|(_, archive, refused)| (archive, matches!(refused.refusal(), Some(Refusal::State(_))))).collect(),
+        outcome => vec![(newest.id, outcome.is_ok())],
+    };
+    assert_eq!(left, [(id, true)], "a lock is named as what keeps an archive");
     Ok(())
 }

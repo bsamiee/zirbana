@@ -58,8 +58,8 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
 
     let within = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "198.51.100.0/24")?]);
     let narrowed = topology(&networks, owner, &within)?;
-    let observed = narrowed.reconcile(Some(&wanted), request, SETTLES).await?;
-    assert_eq!(admitted(&observed)?, (&within, &BTreeSet::new()), "a narrower rule opens before the one that contained it closes");
+    let settled = narrowed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(admitted(&settled)?, (&within, &BTreeSet::new()), "a narrower rule opens before the one that contained it closes");
     wanted.reconcile(Some(&narrowed), request, SETTLES).await?;
 
     let by_hand = rule(5432, "198.51.100.0/24")?;
@@ -72,8 +72,8 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let changed = topology(&networks, owner, &moved)?;
     let planned = changed.changes(NETWORK, &changed.observe(changed.keys()).await?)?;
     assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
-    let settled = changed.reconcile(Some(&wanted), request, SETTLES).await?;
-    assert_eq!(admitted(&settled)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
+    let replaced = changed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(admitted(&replaced)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 
     let nothing = Topology::new([], BTreeMap::new())?;
     nothing.reconcile(Some(&changed), request, SETTLES).await?;
