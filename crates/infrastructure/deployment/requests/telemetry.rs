@@ -219,7 +219,6 @@ pub struct Probe {
 #[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(clippy::struct_field_names, reason = "The argument is called what it names")]
 pub struct Evaluation {
     #[command(flatten)]
     #[serde(flatten)]
