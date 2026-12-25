@@ -20,7 +20,7 @@ use zirbana_provisioning::graph::Action;
 use zirbana_state::StateKey;
 
 use super::mcp::Client;
-use super::{Project, answering};
+use super::{Answer, Project, answering};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -138,7 +138,7 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
     database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
-    database.complete(Outputs::default());
+    database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
     Ok(())
 }
 
@@ -196,5 +196,19 @@ fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
     assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name.replace(' ', "-")).into());
+    Ok(())
+}
+
+#[rstest]
+#[case::store_address(
+    json!({ "state": { "s3Compatible": { "bucket": "journal", "endpoint": "http://trial:confidential-word@state.invalid", "region": "here" } } }),
+    &["state", "inspect", "production"],
+    "journal"
+)]
+fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
+    let project = Project::declaring(&format!("...{declared}"))?;
+    let answer = Answer::of(project.engine(arguments).args(PROBED.iter().filter(|_| arguments.first() == Some(&"telemetry"))).env("ZIRBANA_MAINTENANCE", "confidential-word"))?;
+    let printed = [answer.stdout.as_str(), &answer.stderr].concat();
+    assert_eq!((printed.contains(place), marked(printed.as_bytes())), (true, BTreeSet::new()), "{printed}");
     Ok(())
 }
