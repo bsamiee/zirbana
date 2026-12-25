@@ -2,23 +2,25 @@ use core::num::NonZero;
 use std::borrow::Cow;
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use zirbana::environment::Environment;
-use zirbana::machine::{AddressFamily, Asset, Capacity, DiskPlacement, DiskSlot, DiskSnapshot, Machine, ProviderScope, SnapshotSource};
-use zirbana::names::VariableName;
+use zirbana::machine::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, Machine, SnapshotSource};
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Lookup, Observation, Recorded, is_same};
+use zirbana_accounts::{Lookup, Observation, Recorded, Supplier, is_same};
 use zirbana_compute::addresses::{self, Address};
 use zirbana_compute::disks::{self, Disk, Placement, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::machines::{self, PowerState};
 use zirbana_provisioning::execution::{Outputs, Step};
+use zirbana_provisioning::supplier::Native;
 
-use crate::accounts::compute::{ComputeAccount, placement};
+use crate::accounts::providers::Account;
 use crate::accounts::{Accounts, AssetDetails};
+use crate::changes::{joined, stated};
+use crate::inventory::each;
 use crate::machines::servers::located;
+use crate::suppliers::obtain;
 use crate::{DeploymentError, state};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -57,7 +59,7 @@ pub(crate) struct AssetWork<'definition> {
     asset: Asset<'definition>,
     scope: &'definition Machine,
     accounts: Accounts,
-    provider: ComputeAccount,
+    provider: Account,
     source: Option<Recorded>,
     holder: Option<Recorded>,
     held: Option<Recorded>,
@@ -84,19 +86,9 @@ impl<'definition> AssetWork<'definition> {
             Asset::Address(reserved) => reserved.resource_group.clone().map(DiskPlacement::ResourceGroup),
             Asset::Image(_) | Asset::Snapshot(_) => None,
         };
-        let placement = placement.or_else(|| self::placement(&scope.capacity, scope.origin.id()));
         let accounts = accounts.scope(location.credential_scope().or_else(|| scope.capacity.credential_scope()));
-        let source = match asset.dependency() {
-            Some(origin) => {
-                let stated = declared(&origin)?;
-                let (placed, machine) = host(stated)?;
-                let selected = scope.capacity.provider_scope().map(|scope| ProviderScope { credential: accounts.prefix(), ..scope });
-                accepts(selected, &machine.capacity, stated, placed.credential_scope()).ok_or_else(|| refuse("the source and destination have incompatible provider locations"))?;
-                state.held(&origin)?
-            }
-            None => None,
-        };
-        let provider = accounts.placed(&scope.capacity, placement).await?;
+        let source = asset.dependency().map(|origin| state.held(&origin)).transpose()?.flatten();
+        let provider = accounts.placed(&scope.capacity, scope.origin.id(), placement).await?;
         let holder = match asset {
             Asset::Image(_) => Some(&scope.id),
             _ => asset.attachment(),
@@ -165,56 +157,67 @@ impl<'definition> AssetWork<'definition> {
 
     pub(crate) async fn acquire(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let source = || self.source.as_ref().ok_or_else(|| self.refuse("its source is not ready"));
-        let absent = || self.refuse("was not found at its declared native identity");
-        if let origin @ Origin::Existing(id) = self.asset.origin() {
-            let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from)));
-            let found = self.usable(found.ok_or_else(absent)?)?;
-            return Ok(state::object(&Recorded { identity: found.identity, owner: None }, origin)?.with("observed", &found.observed)?);
-        }
-        let found = match (&self.held, self.asset.origin().id(), self.asset) {
-            (Some(held), ..) => supplied!(self, supplier => supplier.require(held).await?.map(AssetDetails::from)),
-            (None, Some(id), _) => supplied!(self, supplier => {
-                let found = supplier.read(Lookup::Id(id)).await?.ok_or_else(absent)?;
-                step.adopt(supplier, &found.identity).await?.map(AssetDetails::from)
-            }),
-            (None, None, Asset::Disk(disk)) => {
-                let bytes = disk.size.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
-                let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?;
-                step.create(self.provider.storage::<Disk>()?, disks::Request { bytes, kind: None, snapshot: snapshot.map(|held| &held.identity) }).await?.map(AssetDetails::from)
-            }
-            (None, None, Asset::Snapshot(_)) => {
-                let disk = self.provider.storage::<Disk>()?.require(source()?).await?;
-                step.create(self.provider.storage::<Snapshot>()?, &disk).await?.map(AssetDetails::from)
-            }
-            (None, None, Asset::Address(address)) => {
-                let family = match address.family {
-                    AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
-                    AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
+        let (held, found) = match self.asset {
+            Asset::Disk(disk) => {
+                let disks = self.provider.storage::<Disk>()?;
+                let create = async |ordering: &mut Step<'_, _, _>| {
+                    let bytes = disk.size.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
+                    let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?.map(|held| &held.identity);
+                    Ok(ordering.create(disks, disks::Request { bytes, kind: None, snapshot }).await?)
                 };
-                let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
-                step.create(self.provider.addresses()?, addresses::Request { family, machine: machine.as_ref() }).await?.map(AssetDetails::from)
+                self.obtained(disks, step, create).await?
             }
-            (None, None, Asset::Image(_)) => {
-                let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
-                let machine = self.stopped(self.scope, holder, "capture requires the recorded source machine to be stopped").await?;
-                step.create(self.provider.storage::<Image>()?, &machine).await?.map(AssetDetails::from)
+            Asset::Snapshot(_) => {
+                let snapshots = self.provider.storage::<Snapshot>()?;
+                let create = async |ordering: &mut Step<'_, _, _>| Ok(ordering.create(snapshots, &self.provider.storage::<Disk>()?.require(source()?).await?).await?);
+                self.obtained(snapshots, step, create).await?
+            }
+            Asset::Address(address) => {
+                let addresses = self.provider.addresses()?;
+                let create = async |ordering: &mut Step<'_, _, _>| {
+                    let family = if address.family == AddressFamily::Ipv4 { addresses::AddressFamily::Ipv4 } else { addresses::AddressFamily::Ipv6 };
+                    let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
+                    Ok(ordering.create(addresses, addresses::Request { family, machine: machine.as_ref() }).await?)
+                };
+                self.obtained(addresses, step, create).await?
+            }
+            Asset::Image(_) => {
+                let images = self.provider.storage::<Image>()?;
+                let create = async |ordering: &mut Step<'_, _, _>| {
+                    let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the image source does not have a recorded machine allocation"))?;
+                    let machine = self.stopped(self.scope, holder, "capture requires the recorded source machine to be stopped").await?;
+                    Ok(ordering.create(images, &machine).await?)
+                };
+                self.obtained(images, step, create).await?
             }
         };
-        let owner = self.held.as_ref().map_or(Some(step.request.id), |held| held.owner);
-        let held = Recorded { identity: found.identity.clone(), owner };
-        let is_ordered = self.held.is_none() && self.asset.origin().id().is_none();
-        let found = match self.size().filter(|_| !is_ordered) {
-            Some(_) if matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
-            Some(bytes) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
-            None => found,
+        let origin = self.asset.origin();
+        let is_ordered = self.held.is_none() && origin.id().is_none();
+        let found = match (origin, self.size().filter(|_| !is_ordered)) {
+            (Origin::Existing(_), _) => self.usable(found)?,
+            (_, Some(_)) if matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
+            (_, Some(bytes)) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
+            (_, None) => found,
         };
-        Ok(state::object(&held, self.asset.origin())?.with("observed", &found.observed)?)
+        Ok(state::object(&held, origin)?.with("observed", &found.observed)?)
+    }
+
+    async fn obtained<T: Native>(
+        &self,
+        supplier: &dyn Supplier<T>,
+        step: &mut Step<'_, reference::Address, DeploymentError>,
+        create: impl AsyncFnOnce(&mut Step<'_, reference::Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
+    ) -> Result<(Recorded, Observation<AssetDetails>), DeploymentError>
+    where
+        AssetDetails: From<T>,
+    {
+        let (held, found) = obtain(supplier, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
+        Ok((held, found.map(AssetDetails::from)))
     }
 
     pub(crate) async fn attach(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (held, location) = (self.object()?, self.target_machine());
-        let selected = self.scope.capacity.provider_scope().map(|scope| ProviderScope { credential: self.accounts.prefix(), ..scope });
-        accepts(selected, &location.capacity, self.asset, None).ok_or_else(|| self.refuse("the asset and its attachment target have incompatible provider locations"))?;
+        (self.accounts.prefix() == location.capacity.credential_scope()).ok_or_else(|| self.refuse("the asset and its attachment target belong to different accounts"))?;
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);
@@ -280,7 +283,7 @@ impl<'definition> AssetWork<'definition> {
     fn target_machine(&self) -> &'definition Machine { self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).unwrap_or(self.scope) }
 
     async fn machine(&self, machine: &Machine, holder: &Recorded) -> Result<Observation<machines::Machine>, DeploymentError> {
-        let observed = located(&self.accounts, &machine.capacity, (&holder.identity.id, Some(holder))).await?;
+        let observed = located(&self.accounts, &machine.capacity, &holder.identity.id, Some(holder)).await?;
         let marked = self.provider.machines();
         holder.owner.is_none_or(|owner| marked.owns(&observed, Some(owner))).then_some(observed).ok_or_else(|| self.refuse("the machine belongs to another owner than its record states"))
     }
@@ -297,14 +300,14 @@ const ATTACHMENT: &str = "attachment";
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());
+    let omitted = ["id", "aliases", "protect"];
     let declared = match asset {
-        Asset::Disk(disk) => serde_json::to_value(disk),
-        Asset::Snapshot(snapshot) => serde_json::to_value(snapshot),
-        Asset::Address(address) => serde_json::to_value(address),
-        Asset::Image(image) => serde_json::to_value(image),
+        Asset::Disk(disk) => stated(disk, &omitted),
+        Asset::Snapshot(snapshot) => stated(snapshot, &omitted),
+        Asset::Address(address) => stated(address, &omitted),
+        Asset::Image(image) => stated(image, &omitted),
     }?;
-    let fields = declared.as_object().into_iter().flatten().filter(|(field, _)| !["id", "aliases", "protect"].contains(&field.as_str()));
-    Ok(fields.map(|(field, value)| (field.clone(), value.clone())).chain([("location".to_owned(), serde_json::to_value(location)?)]).collect())
+    Ok(joined(declared, json!({ "location": serde_json::to_value(location)? })))
 }
 
 pub(crate) async fn observe(
@@ -313,7 +316,7 @@ pub(crate) async fn observe(
     state: &state::Snapshot,
     bound: NonZero<usize>,
 ) -> Vec<(reference::Address, Result<(Option<Observation<AssetDetails>>, Vec<reference::Address>), DeploymentError>)> {
-    let observed = stream::iter(environment.assets()).map(async |asset| {
+    each(environment.assets(), bound, async |asset| {
         let address = asset.address();
         let read = async {
             let work = AssetWork::open(&address, environment, accounts, state).await?;
@@ -323,12 +326,8 @@ pub(crate) async fn observe(
             Ok((found, stands.into_iter().chain(placed).collect()))
         };
         (address.clone(), read.await)
-    });
-    observed.buffered(bound.get()).collect().await
-}
-
-fn accepts(source: Option<ProviderScope<'_>>, capacity: &Capacity, asset: Asset<'_>, credential: Option<&VariableName>) -> bool {
-    source.zip(capacity.provider_scope()).is_some_and(|(source, target)| source.credential == credential.or(target.credential) && asset.compatible_with(source.location, target.location))
+    })
+    .await
 }
 
 fn interface(asset: Asset<'_>) -> Option<Cow<'_, str>> {

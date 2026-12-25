@@ -1,20 +1,23 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::TerminationReason;
 use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
+use zirbana::app::App;
 use zirbana::daemon::Scope;
 pub use zirbana::environment::AddressedRoute;
 use zirbana::environment::{Environment, Scheduling};
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
 use zirbana::hosting::{Place, Replicas, Workload};
+use zirbana::names::Name;
 use zirbana::network::check_operators;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Target;
 
+use crate::connection::{Binding, Bindings};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::{PrivatePath, Routes};
@@ -49,6 +52,19 @@ impl Placement {
 
     pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
         self.processes.iter().filter_map(move |run| Some((run, *run.on.get(machine)?)))
+    }
+
+    #[must_use]
+    pub fn connections<'placement>(&'placement self, apps: &'placement [App]) -> BTreeMap<[&'placement Id<{ Kind::Machine }>; 2], BTreeSet<&'placement Name>> {
+        let bindings = Bindings::new(&self.resources.instances);
+        let connected = apps.iter().flat_map(|app| {
+            let sources = self.processes.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.keys()).collect_vec();
+            let served = bindings
+                .resolve(app)
+                .filter_map(|(_, _, binding)| if let Ok(Binding::Service(service)) = binding { Some((service.instance.placed.machine()?, service.instance.name())) } else { None });
+            sources.into_iter().cartesian_product(served.collect_vec())
+        });
+        grouped(connected.filter(|(source, (target, _))| source != target).map(|(source, (target, instance))| ([source, target], [instance])))
     }
 }
 

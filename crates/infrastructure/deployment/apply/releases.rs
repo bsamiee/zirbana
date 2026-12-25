@@ -32,12 +32,12 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::{Launch, Launcher};
 use crate::application::task::{Attempt, Purpose};
 use crate::application::{Runtime, finish, seeds, task, withdraw};
+use crate::changes::within;
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
 use crate::network::connectivity::Connectivity;
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
-use crate::suppliers::expected;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -251,7 +251,7 @@ impl<'run> Deploying<'run> {
     pub(super) async fn connect_tunnel(&self, address: &Address) -> Result<(), DeploymentError> {
         let tunnel = address.parent().unwrap_or_else(|| address.clone());
         let held = self.claim.state().held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
-        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, expected(Kind::Tunnel).unwrap_or_default()).await
+        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within(&tunnel)).await
     }
 
     pub(super) async fn publish_app(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -287,8 +287,8 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
-        let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
-        ingress.announce(host, connected, &self.operator.accounts, (step, &self.claim.state()), expected(Kind::Route).unwrap_or_default()).await
+        let (connected, limit) = (self.host(ingress.gateway.owner.name())?.ready()?.connection.host(), within(&step.change.address));
+        ingress.announce(host, connected, &self.operator.accounts, (step, &self.claim.state()), limit).await
     }
 
     // --- [COMMITS]

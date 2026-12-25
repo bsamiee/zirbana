@@ -13,11 +13,13 @@ use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
 
 use crate::DeploymentError;
-use crate::accounts::compute::{ComputeAccount, is_ordered, launch, provider, retention, size};
+use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
+use crate::accounts::providers::Account;
 use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, login_key};
 use crate::state::{Claim, Snapshot, object};
+use crate::suppliers::{obtain, unsupported_by};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,9 +34,7 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    pub(crate) fn connected(self, target: &Name) -> Result<zirbana_ssh::Client, DeploymentError> {
-        self.connection?.ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: "the server is awaiting provisioning".to_owned() })
-    }
+    pub(crate) fn connected(self, target: &Name) -> Result<zirbana_ssh::Client, DeploymentError> { self.connection?.ok_or_else(|| unsupported_by(target, "the server is awaiting provisioning")) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +55,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
         (Capacity::Ssh(_), _, None) => Ok(Access { instance: None, connection: connections.open(machine, state).await.map(Some), provision: None }),
         (Capacity::Ssh(_), _, Some(_)) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
         (_, origin @ (Origin::Existing(id) | Origin::Adopt(id)), held) => {
-            let instance = located(accounts, &machine.capacity, (id, held.as_ref())).await?;
+            let instance = located(accounts, &machine.capacity, id, held.as_ref()).await?;
             let (is_managed, is_sized) = (matches!(origin, Origin::Adopt(_)), fits(&machine.capacity, &instance));
             (is_managed || is_sized).ok_or_else(|| unsupported(machine, format!("declared {}, found {}", machine.capacity, instance.observed)))?;
             let provision = match (is_sized, held) {
@@ -81,7 +81,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
     }
 }
 
-pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, (id, held): (&str, Option<&Recorded>)) -> Result<Observation<machines::Machine>, DeploymentError> {
+pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, id: &str, held: Option<&Recorded>) -> Result<Observation<machines::Machine>, DeploymentError> {
     let account = accounts.compute(capacity, None).await?;
     let machines = account.machines();
     let found = machines.read(Lookup::Id(id)).await?.filter(|found| held.is_none_or(|held| found.is(machines.provider(), &held.identity)));
@@ -96,7 +96,7 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
     state.acquired(&address, &machine.origin)
 }
 
-async fn compute(accounts: &Accounts, machine: &Machine) -> Result<ComputeAccount, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
+async fn compute(accounts: &Accounts, machine: &Machine) -> Result<Account, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
 
 fn launches(machine: &Machine) -> Result<(), DeploymentError> {
     machine.capacity.launches().ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))
@@ -106,7 +106,7 @@ fn fits(capacity: &Capacity, instance: &Observation<machines::Machine>) -> bool 
 
 fn is_running(instance: &Observation<machines::Machine>) -> bool { instance.observed.power == PowerState::Running }
 
-pub(crate) fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: machine.id.name().clone(), reason: reason.into() } }
+pub(crate) fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { unsupported_by(machine.id.name(), reason) }
 
 pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::Error> { serde_json::to_value(capacity.provider_scope()) }
 
@@ -128,46 +128,29 @@ pub(crate) async fn converge(
     if matches!(machine.capacity, Capacity::Ssh(_)) {
         return if held.is_some() { Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")) } else { Ok(Outputs::default()) };
     }
-    let account = compute(connections.accounts, machine).await?;
+    let (account, address, is_new) = (compute(connections.accounts, machine).await?, step.change.address.clone(), held.is_none());
     let machines = account.machines();
-    let held = match (&machine.origin, held) {
-        (Origin::Existing(id), _) => Recorded { identity: located(connections.accounts, &machine.capacity, (id, None)).await?.identity, owner: None },
-        (Origin::Adopt(id), held) => {
-            let adopted = usize::from(held.is_none());
-            let held = match held {
-                Some(held) => held,
-                None => {
-                    let found = located(connections.accounts, &machine.capacity, (id, None)).await?;
-                    Recorded { identity: step.adopt(machines, &found.identity).await?.identity, owner: Some(step.request.id) }
-                }
-            };
-            let found = machines.require(&held).await?;
-            let size = size(&machine.capacity).filter(|_| !fits(&machine.capacity, &found) || step.reached() > adopted);
-            if let Some(size) = &size {
-                (!is_ordered(&machine.capacity)).ok_or_else(|| unsupported(machine, "this provider needs a separate resize or billing request"))?;
-                step.change(machines, &held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
-                step.change(machines, &held, Change::Resize(size), None).await?;
-            }
-            if size.is_some() || !is_running(&found) {
-                step.change(machines, &held, Change::Power(Power::On), None).await?;
-            }
-            held
-        }
-        (Origin::Create, Some(held)) => {
-            machines.require(&held).await?;
-            held
-        }
-        (Origin::Create, None) => {
-            launches(machine)?;
-            let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
-            let label = format!("{}.{}", machine.id.name(), connections.project);
-            let (size, launch) = size(&machine.capacity)
-                .zip(machine.server_connection().and_then(|login| launch(&machine.capacity, &login)))
-                .ok_or_else(|| unsupported(machine, "there is no server creation request"))?;
-            let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
-            Recorded { identity: step.create(machines, request).await?.identity, owner: Some(step.request.id) }
-        }
+    let create = async |ordering: &mut Step<'_, _, _>| {
+        launches(machine)?;
+        let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
+        let label = format!("{}.{}", machine.id.name(), connections.project);
+        let launch = size(&machine.capacity).zip(machine.server_connection().and_then(|login| launch(&machine.capacity, &login)));
+        let (size, launch) = launch.ok_or_else(|| unsupported(machine, "there is no server creation request"))?;
+        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
+        Ok(ordering.create(machines, request).await?)
     };
+    let (held, found) = obtain(machines, &address, &machine.origin, held, step, create).await?;
+    if matches!(machine.origin, Origin::Adopt(_)) {
+        let size = size(&machine.capacity).filter(|_| !fits(&machine.capacity, &found) || step.reached() > usize::from(is_new));
+        if let Some(size) = &size {
+            (!is_ordered(&machine.capacity)).ok_or_else(|| unsupported(machine, "this provider needs a separate resize or billing request"))?;
+            step.change(machines, &held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
+            step.change(machines, &held, Change::Resize(size), None).await?;
+        }
+        if size.is_some() || !is_running(&found) {
+            step.change(machines, &held, Change::Power(Power::On), None).await?;
+        }
+    }
     Ok(object(&held, &machine.origin)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
 }
 
@@ -212,7 +195,7 @@ pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine
     let held = allocated(machine, state)?.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?;
     let Identity { id, .. } = &held.identity;
     let addressed = answered(async || {
-        let current = located(connections.accounts, &machine.capacity, (id, Some(&held))).await?;
+        let current = located(connections.accounts, &machine.capacity, id, Some(&held)).await?;
         address(&policy, &current.observed).map(|_| current).ok_or(BootError::Early)
     })
     .await?;
