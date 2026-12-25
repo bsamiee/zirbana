@@ -42,7 +42,7 @@ impl Opened {
     }
 
     fn objects<S: ObjectStore>(provider: Provider, build: impl Fn(ClientOptions, RetryConfig) -> object_store::Result<S>) -> Result<Self, StateFailure> {
-        let transfers = ClientOptions::new().with_timeout_disabled().with_read_timeout(Duration::from_mins(2));
+        let transfers = ClientOptions::new().with_timeout_disabled();
         let resumed = RetryConfig { retry_timeout: Duration::MAX, backoff: BackoffConfig { init_backoff: Duration::from_secs(1), ..BackoffConfig::default() }, ..RetryConfig::default() };
         let (state, archives) = (build(ClientOptions::new(), RetryConfig::default())?, build(transfers, resumed)?);
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(Objects { store: Arc::new(archives), provider })) })
