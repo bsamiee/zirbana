@@ -94,7 +94,7 @@ impl Record {
 
 #[derive(Debug)]
 pub(crate) struct Transaction {
-    pub(super) id: String,
+    pub(crate) id: String,
     pub(crate) records: Vec<Record>,
 }
 
@@ -126,6 +126,8 @@ impl Transaction {
     pub(super) fn keeps_predecessors(&self) -> bool { self.id.ends_with("true") }
 
     pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
+
+    pub(super) fn installed(&self, id: &str) -> bool { self.candidates().any(|record| record.id == id) }
 
     pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 

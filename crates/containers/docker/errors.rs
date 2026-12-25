@@ -90,6 +90,8 @@ pub enum DockerError {
     UnsupportedHost { host: String },
     #[error(transparent)]
     Unreachable(#[from] ConnectionError),
+    #[error("Docker was asked to change nothing more")]
+    Fenced(#[source] Box<dyn core::error::Error + Send + Sync>),
     #[error("no Docker daemon answers `{}`", socket.display())]
     Stopped { socket: PathBuf, source: Arc<io::Error> },
     #[error("Docker operation on `{subject}` timed out")]

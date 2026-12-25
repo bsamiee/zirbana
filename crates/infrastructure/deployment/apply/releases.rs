@@ -252,8 +252,8 @@ impl<'run> Deploying<'run> {
                 next.images = held.images();
             }
         });
-        advancing.await?;
         held.launched.lock().await.extend(started.into_iter().map(|launch| (on.name().clone(), launch)));
+        advancing.await?;
         DeploymentError::all(failed)
     }
 
@@ -372,23 +372,18 @@ impl<'run> Deploying<'run> {
     }
 
     pub(super) async fn settle_app(&self, held: &AppRelease<'run>, needs: BTreeSet<Address>, within: Option<Duration>) -> Result<Outputs, DeploymentError> {
-        if let Err(superseded @ StateFailure::Ended { .. }) = self.claim.require_current().await {
-            return Err(superseded.into());
-        }
         let Some(app) = held.app else { return self.finish_app(&BTreeSet::from([held.name.clone()]), &[], within).await.map(|()| Outputs::default()) };
         if !needs.is_empty() {
             return self.restore_app(held, app, needs, within).await;
         }
         let launched = held.launched.lock().await;
-        self.claim.require_current().await?;
         self.finish_app(&app.names().cloned().collect(), &launched, within).await?;
         held.complete(self.claim, launched.iter().filter_map(|(machine, launch)| replica(machine, launch)).collect()).await
     }
 
     async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], within: Option<Duration>) -> Result<(), DeploymentError> {
         let finishing = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
-            let here = launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect::<Vec<_>>();
-            self.apps_on(runtime, &runtime.docker(within)).finish(names, &here).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+            self.apps_on(runtime, &runtime.docker(within)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone())))
         });
         DeploymentError::all(join_all(finishing).await.into_iter().filter_map(Result::err))
     }
@@ -402,9 +397,10 @@ impl<'run> Deploying<'run> {
         }
         let is_serving = self.running_apps().contains_key(app.id.name());
         let wanted = self.wanted().filter(|(process, ..)| process.app == app.id).collect::<Vec<_>>();
+        let launched = held.launched.lock().await;
         let restoring = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
-            let names = wanted.iter().filter(|(_, machine, _)| machine.name() == on).map(|(.., name)| name.clone()).collect::<Vec<_>>();
-            self.apps_on(runtime, &runtime.docker(within)).withdraw(&names, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+            let units = wanted.iter().filter(|(_, machine, _)| machine.name() == on).map(|(.., unit)| unit.as_str()).collect::<BTreeSet<_>>();
+            self.apps_on(runtime, &runtime.docker(within)).withdraw(&here(&launched, on), &units, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
         });
         DeploymentError::all(join_all(restoring).await.into_iter().filter_map(Result::err))?;
         let processes = wanted.into_iter().map(|(process, ..)| Address::from(process)).collect::<BTreeSet<_>>();
@@ -419,6 +415,8 @@ impl<'run> Deploying<'run> {
         Err(DeploymentError::Unreleased { app: held.name.clone(), needs })
     }
 }
+
+fn here<'run>(launched: &'run [(Name, Launch)], on: &Name) -> Vec<&'run Launch> { launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect() }
 
 fn replica(machine: &Name, Launch { reference, replica, id, name, .. }: &Launch) -> Option<(String, Replica)> {
     Some((name.clone(), Replica { machine: machine.clone(), process: reference.clone(), number: *replica, id: id.clone()? }))

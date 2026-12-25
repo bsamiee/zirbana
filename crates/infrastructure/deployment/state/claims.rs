@@ -5,6 +5,7 @@ use std::env;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
@@ -13,7 +14,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana_docker::Project;
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Draft, Fingerprint, Revision};
@@ -199,6 +200,13 @@ impl Claim {
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
+
+    pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
+
+    pub(crate) fn fenced(&self, docker: Docker) -> Result<Docker, DockerError> {
+        let fence = self.held.fence();
+        docker.fenced(move || fence().map_err(Into::into))
+    }
 
     pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {
         self.require_current().await?;

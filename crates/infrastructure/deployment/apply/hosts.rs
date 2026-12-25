@@ -163,6 +163,7 @@ impl<'run> Deploying<'run> {
                 (connection, (docker, daemon, observed), Some(facts))
             }
         };
+        let docker = self.claim.fenced(docker)?;
         for (address, publication) in self.unfinished()?.into_iter().filter(|(_, publication)| publication.gateway == *id) {
             match Gateway::new(&docker, project, id).restore(&publication).await {
                 Ok(()) => self.claim.record(&address, |held| held.reject(format!("release {} replaced it", self.release.revision))).await?,
@@ -348,9 +349,10 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let docker = &host.ready()?.docker;
         let finishing = async {
-            let replacing = docker.observe_project(project, self.bound).await?.replacing(project);
-            let replaced = host.target.containers.iter().map(|container| project.container_name(container.id.name())).filter(|unit| replacing.contains(unit));
-            let settled = join_all(replaced.map(async |unit| docker.settle(project, &unit, Handover::Complete).await)).await;
+            let observed = docker.observe_project(project, self.bound).await?;
+            let (replacing, declared) = (observed.replacing(project), host.target.containers.iter().map(|container| project.container_name(container.id.name())).collect::<BTreeSet<_>>());
+            let replaced = observed.containers.iter().filter(|held| name_of(held).is_some_and(|unit| replacing.contains(unit) && declared.contains(unit)));
+            let settled = join_all(replaced.filter_map(|held| held.id.as_deref()).map(async |id| docker.settle(project, id, Handover::Complete).await)).await;
             DeploymentError::all(settled.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;

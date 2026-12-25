@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use futures::TryFutureExt;
-use http::Uri;
+use futures::future::OptionFuture;
+use http::{Method, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -20,7 +21,7 @@ use zirbana_ssh::{SshError, forwarding::Target};
 #[cfg(feature = "ssh")]
 use crate::client::hosts::SYSTEM_SOCKET;
 use crate::client::{AUTHORITY, Host, within};
-use crate::errors::ConnectionError;
+use crate::errors::{ConnectionError, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -100,14 +101,20 @@ impl Dialer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
+pub(super) fn connect<F>(dialer: Dialer, fence: impl Fn() -> F + Send + Sync + 'static) -> Result<bollard::Docker, Error>
+where F: Future<Output = Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + 'static {
     let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).build(service_fn(move |_: Uri| {
         let dialer = dialer.clone();
         Box::pin(async move { dialer.dial().await.map(TokioIo::new) })
     }));
     let send = move |request: BollardRequest| {
         let limited = request.extensions().get::<Duration>().map(|&limit| (limit, request.uri().path().to_owned()));
-        let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
+        let passing = (!matches!(*request.method(), Method::GET | Method::HEAD)).then(&fence);
+        let sending = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
+        let sent = async move {
+            OptionFuture::from(passing).await.transpose().map_err(|refused| io::Error::other(DockerError::Fenced(refused)))?;
+            sending.await
+        };
         async move {
             match limited {
                 Some((limit, path)) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),

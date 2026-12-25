@@ -1,6 +1,8 @@
 pub mod hosts;
 mod transport;
 
+use core::error::Error;
+use core::future::ready;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::io;
@@ -50,7 +52,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
         effects.close();
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, effects })
+        Ok(Self { api: transport::connect(dialer.clone(), || ready(Ok(())))?, dialer, effects })
     }
 
     #[must_use]
@@ -60,6 +62,11 @@ impl Docker {
     pub const fn host(&self) -> &Host { &self.dialer.host }
 
     pub(crate) fn allows_idle(&self) -> bool { self.dialer.allows_idle() }
+
+    pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Result<Self, DockerError>
+    where F: Future<Output = Result<(), Box<dyn Error + Send + Sync>>> + Send + 'static {
+        Ok(Self { api: transport::connect(self.dialer.clone(), fence)?, ..self })
+    }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {

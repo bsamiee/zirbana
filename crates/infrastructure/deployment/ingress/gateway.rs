@@ -124,18 +124,17 @@ impl<'deployment> Gateway<'deployment> {
         certificates: Option<&Acme>,
         account: Option<&[u8]>,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
+        let proxy = Box::pin(self.container(observed, addresses, certificates)).await?;
         let answered = async {
-            let proxy = self.container(observed, addresses, certificates).await?;
             if let Some(account) = account.filter(|_| certificates.is_some()) {
                 self.adopt(&proxy, account).await?;
             }
-            let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
-            Ok((proxy, loaded))
+            serving(self.docker, &proxy).answering(LOADS_WITHIN).await
         };
         match Box::pin(answered).await {
-            Ok(listening) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&listening.0)) => Ok(listening),
-            Ok(listening) => Ok(self.docker.settle(self.project, &self.name, Handover::Complete).await.map(|()| listening)?),
-            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &self.name, Handover::RollBack)).await.map_err(DeploymentError::from)),
+            Ok(loaded) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
+            Ok(loaded) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
+            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &proxy, Handover::RollBack)).await.map_err(DeploymentError::from)),
         }
     }
 

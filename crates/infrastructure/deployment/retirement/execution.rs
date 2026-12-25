@@ -124,7 +124,6 @@ impl Removing<'_> {
 
     async fn discard(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let runtime = self.runtime(&step.change.address)?;
-        self.suppliers.claim.require_current().await?;
         let ids = self.members(&step.change.address).map(|member| member.id).collect::<BTreeSet<_>>();
         let (independent, dependent): (Vec<_>, Vec<_>) = self.members(&step.change.address).partition(|member| member.before.iter().all(|user| !ids.contains(user.as_str())));
         let mut failures = Vec::new();

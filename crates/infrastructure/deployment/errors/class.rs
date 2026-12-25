@@ -280,7 +280,7 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
         DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
-        DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
+        DockerError::Fenced(_) | DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_)
         | DockerError::Deadline(_)
         | DockerError::Exited { .. }

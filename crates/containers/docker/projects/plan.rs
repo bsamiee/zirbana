@@ -63,7 +63,7 @@ pub enum Change {
     CreateVolume(Box<VolumeCreateRequest>),
     Install(NEVec<Member>),
     Keep { id: String, spec: Box<ContainerSpec>, update: Option<Box<ContainerUpdateBody>>, run: Option<Run> },
-    Settle { name: String, handover: Handover },
+    Settle { name: String, transaction: String, handover: Handover },
     Remove { resource: Resource, id: String },
 }
 
@@ -187,7 +187,7 @@ struct Settlement<'index> {
 impl Settlement<'_> {
     fn resource(&self) -> Resource { Resource::Replacement(self.transaction.name().to_owned()) }
 
-    fn step(&self) -> Step { Step { change: Change::Settle { name: self.transaction.name().to_owned(), handover: self.handover }, .. } }
+    fn step(&self) -> Step { Step { change: Change::Settle { name: self.transaction.name().to_owned(), transaction: self.transaction.id.clone(), handover: self.handover }, .. } }
 }
 
 struct Standing<'plan> {
@@ -600,8 +600,10 @@ impl Docker {
             Change::Install(members) => match members.as_ref().as_slice() {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
                     let id = self.create(spec).await?;
-                    self.start(spec, &id).await?;
-                    Ok(vec![id])
+                    match self.start(spec, &id).await {
+                        Err(failure) => Ok(DockerError::cleaned(Err(failure), self.stop_and_remove(&id).await)?),
+                        Ok(()) => Ok(vec![id]),
+                    }
                 }
                 _ => self.replace(members).await,
             },
@@ -619,8 +621,8 @@ impl Docker {
                 }
                 Ok(vec![id])
             }
-            Change::Settle { name, handover } => {
-                self.settle(project, &name, handover).await?;
+            Change::Settle { name, transaction, handover } => {
+                self.settle_each(project, |held| held.id == transaction, handover).await?;
                 Ok(vec![name])
             }
             Change::Remove { resource, id } => {

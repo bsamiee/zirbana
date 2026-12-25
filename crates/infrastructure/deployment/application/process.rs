@@ -12,7 +12,6 @@ use zirbana::app::App;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{is_running, names, ports};
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
-use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, DockerError};
 
 use super::container::{ProcessContainer, Workload};
@@ -89,23 +88,15 @@ impl AppHost<'_> {
         let name = spec.name.as_str();
         let plan = Plan::new(project, slice::from_ref(&*spec), &[], observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
-        let settled = async {
-            let applied = docker.apply_plan(project, plan, bound).await?;
-            let id = applied.get(&Resource::Container(name.to_owned())).cloned().ok_or_else(|| missing(name))?;
-            let endpoint = OptionFuture::from(port.map(|target| self.endpoint(name, &id, target, installs))).await.transpose()?;
-            Ok((Outcome::Ready { endpoint }, id))
-        };
-        match Box::pin(settled).await {
-            Ok((outcome, id)) => {
-                let predecessors = OptionFuture::from((installs || !observed.replacing(project).is_empty()).then(|| docker.predecessors(project, name))).await;
-                let predecessor = predecessors.transpose()?.and_then(|held| held.into_iter().next());
-                Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, outcome })
-            }
-            Err(failure) => {
-                let undone = OptionFuture::from(installs.then(|| Box::pin(self.undo(name)))).await.transpose();
-                DeploymentError::cleaned(Err(failure), undone.map(drop))
-            }
-        }
+        let applied = Box::pin(docker.apply_plan(project, plan, bound)).await?;
+        let id = applied.get(&Resource::Container(name.to_owned())).cloned().ok_or_else(|| missing(name))?;
+        let endpoint = match OptionFuture::from(port.map(|target| self.endpoint(name, &id, target, installs))).await.transpose() {
+            Err(failure) if installs => DeploymentError::cleaned(Err(failure), docker.withdraw(project, &id).await.map_err(DeploymentError::from)),
+            found => found,
+        }?;
+        let predecessors = OptionFuture::from((installs || !observed.replacing(project).is_empty()).then(|| docker.predecessors(project, &id))).await;
+        let predecessor = predecessors.transpose()?.and_then(|held| held.into_iter().next());
+        Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, outcome: Outcome::Ready { endpoint } })
     }
 
     async fn endpoint(self, name: &str, id: &str, target: NonZero<u16>, installed: bool) -> Result<SocketAddr, DeploymentError> {
@@ -128,15 +119,6 @@ impl AppHost<'_> {
                 && has_same_owner(held.labels.as_ref(), Some(&owner))
         };
         self.observed.listed.iter().filter(is_holder).find_map(|held| held.id.clone())
-    }
-
-    async fn undo(self, name: &str) -> Result<(), DeploymentError> {
-        let Self { docker, project, observed, .. } = self;
-        if !docker.predecessors(project, name).await?.is_empty() {
-            return Ok(docker.settle(project, name, Handover::RollBack).await?);
-        }
-        let created = docker.container(name).await?.filter(|held| !observed.containers.iter().any(|known| known.id == held.id));
-        Ok(OptionFuture::from(created.map(|_| docker.stop_and_remove(name))).await.transpose().map(drop)?)
     }
 }
 

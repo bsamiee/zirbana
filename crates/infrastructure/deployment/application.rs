@@ -3,14 +3,14 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerSummary, DeviceRequest};
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use futures::{StreamExt, stream};
 use zirbana::names::Name;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
-use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
+use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_state::records::Revision;
 
 use self::process::Launch;
@@ -58,22 +58,21 @@ pub(crate) fn application(held: &ContainerSummary) -> Option<Name> {
 impl AppHost<'_> {
     pub(crate) async fn finish(self, names: &BTreeSet<Name>, launched: &[&Launch]) -> Result<(), DeploymentError> {
         let Self { docker, project, observed, bound, .. } = self;
-        let handovers = stream::iter(launched.iter().filter(|launch| launch.predecessor.is_some())).map(async |launch| docker.settle(project, &launch.name, Handover::Archive).await);
+        let replacing = launched.iter().filter(|launch| launch.predecessor.is_some()).filter_map(|launch| launch.id.as_deref());
+        let handovers = stream::iter(replacing).map(async |id| docker.settle(project, id, Handover::Archive).await);
         let failures = handovers.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await;
         DeploymentError::all(failures.into_iter().map(DeploymentError::from))?;
         self.retire(launched, observed.listed.iter().filter(|held| application(held).is_some_and(|app| names.contains(&app))), true).await
     }
 
-    pub(crate) async fn withdraw(self, names: &[String], is_serving: bool) -> Result<(), DeploymentError> {
+    pub(crate) async fn withdraw(self, launched: &[&Launch], units: &BTreeSet<&str>, is_serving: bool) -> Result<(), DeploymentError> {
         let Self { docker, project, observed, .. } = self;
-        let withdrawn = join_all(names.iter().map(async |name| {
-            if !docker.predecessors(project, name).await?.is_empty() {
-                return docker.settle(project, name, Handover::RollBack).await.map_err(DeploymentError::from);
-            }
-            let started = docker.container(name).await?.and_then(|held| held.id).filter(|id| is_serving && !observed.listed.iter().any(|held| held.id.as_ref() == Some(id)));
-            Ok(OptionFuture::from(started.map(async |id| docker.stop_and_remove(&id).await)).await.transpose().map(drop)?)
+        let found = observed.listed.iter().filter(|held| names(held).any(|name| units.contains(name))).filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
+        let made = launched.iter().filter_map(|launch| launch.id.as_deref()).filter(|id| !found.contains(id)).map(|id| (id, is_serving));
+        let withdrawn = join_all(made.chain(found.iter().map(|&id| (id, false))).map(async |(id, leaves)| {
+            if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }
         }));
-        DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err))
+        DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err).map(DeploymentError::from))
     }
 
     pub(crate) async fn retire<'held>(self, launched: &[&Launch], containers: impl IntoIterator<Item = &'held ContainerSummary>, retains: bool) -> Result<(), DeploymentError> {
@@ -93,8 +92,7 @@ impl AppHost<'_> {
             if !retains {
                 return Ok(docker.stop_and_remove(id).await?);
             }
-            let name = labelled(held.labels.as_ref(), Label::Name).ok_or_else(|| DockerError::Missing { subject: id.clone() })?;
-            docker.settle(project, name, Handover::Archive).await?;
+            docker.settle(project, id, Handover::Archive).await?;
             match docker.retain(project, id).await {
                 Ok(()) | Err(DockerError::Missing { .. }) => Ok::<_, DeploymentError>(()),
                 Err(error) => Err(error.into()),

@@ -14,7 +14,7 @@ use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
-use zirbana_docker::{Docker, Label, Project};
+use zirbana_docker::{Docker, DockerError, Label, Project};
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{ChangeError, Execution, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
@@ -228,6 +228,7 @@ async fn settle(
     engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
 ) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let state = claim.state();
+    let dockers = engines.iter().map(|(machine, engine)| Ok((machine.clone(), claim.fenced(engine.docker.clone())?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
     let declared = state.declared.as_deref().unwrap_or(named);
     let adopting = named.machines.iter().filter(|machine| declared.machines.iter().all(|held| held.id != machine.id));
     let recorded = Environment { machines: declared.machines.iter().chain(adopting).cloned().collect(), ..declared.clone() };
@@ -244,11 +245,11 @@ async fn settle(
         connections: &operator.connections(&recorded),
         claim,
         ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
-        dockers: &engines.iter().map(|(machine, engine)| (machine.clone(), engine.docker.clone())).collect(),
+        dockers: &dockers,
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
-        [Segment::Machine(name), Segment::Runtime] if let Some(engine) = engines.get(name) => {
-            engine.docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
+        [Segment::Machine(name), Segment::Runtime] if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) => {
+            docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
             Ok(Outputs::default())
         }
         _ => Box::pin(suppliers.perform(step, None)).await,

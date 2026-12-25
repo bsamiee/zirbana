@@ -84,9 +84,6 @@ pub(crate) async fn start(
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(refused, None).await?;
     let (drawn, prepare, groups) = (&drawn, &prepare, planned.separated());
-    if groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
-        claim.require_current().await?;
-    }
     let started = join_all(groups.into_iter().map(async |(owners, mut operations)| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
         let (changed, progress) = loop {
