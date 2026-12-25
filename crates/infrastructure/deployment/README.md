@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [10]   | `continuity::verify`, `continuity::recover`  | Restores a copy into a temporary server, to test it              |
 |  [11]   | `inspection::repair`                         | Completes or undoes what a killed run left                       |
 
-The request `requests::backups::BackupRestore` returns a hosted database to a backup or a time on a new server. No call puts an archive back into service, which you do [with the package of its engine](../../../docs/design/backup-and-movement.md#05-recovery).
+`requests::backups::BackupRestore` returns a hosted database to a backup or a time on a new server. No call puts an archive back into service, which you do [with the package of its engine](../../../docs/design/backup-and-movement.md#05-recovery).
 
 `Ok` of an `apply` does not mean that everything was done. It returns `Err` only when it was refused before its first change. Otherwise read the `outcome` of `Applied`:
 - `released` and `removed` name the apps that changed or are gone

@@ -77,11 +77,16 @@ Definitions name the suppliers of this table alone. Rust code orders machines, d
 
 Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. A clone at Cloud SQL copies every label of its source, so the mark that counts there is `owning-request-<hash of the server's name>`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody. When its state is lost, the marks stay, and [`mark`](definition.md#032-lost_state) takes the objects back.
 
-The record of an object also names the account it was made in. When a credential opens another account, the object is not there, and `destroy` answers with a failure and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
+Records also name the account an object was made in. When a credential opens another account, `destroy` does not find the object, fails and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
 
 Leave the mark in place, and the host name at Hostinger too. The engine changes and removes only an object that still has the recorded ID and mark, as anything else can belong to somebody else.
 
-Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. Make sure that no other project uses such an object before you name it with `destroy --delete`.
+These objects take no mark, and their recorded ID alone identifies them:
+- Servers at Hostinger, apart from their host name, and zones at Cloudflare
+- Networks at Google Cloud
+- Networks, zones and reserved addresses at DigitalOcean
+
+Nothing stops another project from adopting the same object there. Make sure that no other project uses it before you name it with `destroy --delete`.
 
 ## [04]-[LOST_REPLIES]
 
@@ -114,6 +119,4 @@ Suppliers can also accept an order and fail it later, and the object it left can
 
 ## [05]-[COSTS]
 
-`zirbana cost production` prints the price of each declared size. With `--billed-from` and `--billed-until`, it also reads what the accounts were charged. That statement covers the whole account, subscription or project, other systems included.
-
-Google Cloud lists charges in a BigQuery export alone, which you name as [`billingExports`](observability.md#05-cost). Hostinger lists none, and AWS bills $0.01 for each page of the report. The [costs package](../../crates/cloud/costs/README.md) says how far each supplier breaks its charges down.
+`zirbana cost` reads prices and charges with the same credentials. [Cost](observability.md#05-cost) states what each supplier returns, and the [costs package](../../crates/cloud/costs/README.md) how far it breaks its charges down.

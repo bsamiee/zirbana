@@ -126,7 +126,7 @@ create inventory, as it does not exist
 total cost: unknown
 ```
 
-A next run continues where the first one ended:
+Later runs continue where the first one ended:
 
 | [INDEX] | [CUT_OFF]                    | [NEXT_RUN]                                                       |
 | :-----: | :--------------------------- | :--------------------------------------------------------------- |
@@ -148,11 +148,12 @@ Your program reads the record of each address and states one `Change`:
 
 State `basis` in each case. `Create` for something that stands orders a second one, which the library cannot notice.
 
-Connect changes through `outputs` and `inputs`, as the disk and the inventory above. When one fails, those that need it are withheld, all others go on, and nothing is undone. `Execution` returns all three groups.
+Connect changes through `outputs` and `inputs`, as the disk and the inventory above. When one fails, those that need it are withheld, all others go on, and nothing is undone. `Execution` returns each group.
 
-The closure of `execute` does the work, and runs from its beginning after an interruption:
-- `create`, `adopt`, `release`, `change` and `remove` of `Step` work with any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md). Calls that are done return at once, so make the same calls in the same order each time
-- Other work has to bear a repetition. Where it cannot, call `step.submit(&receipt)` before the effect. The next run gets that value from `step.receipt()` and can look at what was done
+Your closure for `execute` does the work, and runs from its beginning after an interruption:
+- `Step` has `create`, `adopt`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
+- Make the same calls in the same order each time, as those that are done return at once
+- Before another effect that cannot bear a repetition, call `step.submit(&receipt)`. The next run reads it with `step.receipt()`
 - Put the owner into the outputs of an object, as the example does. Later changes prove with it that the object is yours
 
 After a removal, the record stays so that a repeated plan does not remove again. Delete each record with `Record::is_vacant` once the plan is complete.
@@ -160,8 +161,9 @@ After a removal, the record stays so that a repeated plan does not remove again.
 ## [03]-[LIMITS_AND_STOP]
 
 - `Run::limit` is the number of changes at work in one `scope`, such as an account
-- `Change::within` limits one change. Without it, a change waits for its supplier without end. Run long work of your own through `Step::bounded`, or neither limit nor stop reaches it
-- Cancel `Run::stop` to end a run. Orders under way still get their reply recorded. If you drop the future of `execute`, the next run has to look for them
+- `Change::within` limits one change, which otherwise waits for its supplier without end
+- Cancel `Run::stop` to end a run and record the replies of orders under way. After a dropped future of `execute`, the next run has to look for them
+- Run long work of your own through `Step::bounded`, or neither limit nor stop reaches it
 
 ## [04]-[REVIEWED_PLANS]
 

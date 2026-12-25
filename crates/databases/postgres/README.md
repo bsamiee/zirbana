@@ -57,7 +57,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 ```
 
 - `image` names an image by digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`
-- `logins` are passwords you draw and store, for `orders`, `orders_read` and `orders_owner`. The app signs in as `orders`, through the pooler on port 6432
+- `logins` are passwords you draw and store for each login. The app signs in as `orders`, through the pooler on port 6432
 - `replicas` counts the running copies of your app, by which connections are divided
 - `memory` sizes the caches of PostgreSQL. It does not limit the container
 
@@ -132,7 +132,7 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 Tests of a restart take `Durable`. `Fixture::stop` ends the server as an orderly shutdown does, `Fixture::crash` kills it, and `Fixture::start` brings it back with what was committed. Read `Fixture::ports` again after `start`, as Docker assigns others. `crash` ends a process and not the machine, so it proves nothing about a lost power supply.
 
-A killed process leaves its database, or its server and volume, behind. Set an `Owner` on the `Project` and hold `Docker::reaper` for its scope, and Docker removes them when the process is gone.
+Killed processes leave their database, or their server and volume, behind. Set an `Owner` on the `Project` and hold `Docker::reaper` for its scope, and Docker removes them when the process is gone.
 
 ### [05.1]-[STATEMENT_DESCRIPTION]
 
@@ -140,7 +140,7 @@ A killed process leaves its database, or its server and volume, behind. Set an `
 
 ## [06]-[LOSSES_AND_LIMITS]
 
-- Without its volume, a server starts empty. Store the number from `docker::identity` and state it as `Server::system`, and `run` refuses any other cluster
+- Without its volume, a server starts empty. To refuse that in `run`, store the number from `docker::identity` and state it as `Server::system`
 - PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first, then pass the new one
 - Archives hold one moment each. Nothing restores to a time between them, and nothing replicates or fails over
 - Extensions such as `pg_cron` load at the start of the server. Pass `parameters` of `Installation::requested` as `Configuration::settings`

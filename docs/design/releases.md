@@ -65,13 +65,16 @@ With state in local files, a claim ends with its process. In a shared store, a r
 
 [`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
-State holds the generated passwords of databases, the owner of each object and the releases a [rollback](#05-rollback) can return to. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and takes objects at suppliers back only [by their marks](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
+State holds the generated passwords of databases, the owner of each object and the releases a [rollback](#05-rollback) can return to. Machines cannot replace it, and little can be taken back [after its loss](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the [store](definition.md#05-stores) that holds it.
 
 ## [05]-[ROLLBACK]
 
 `rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. An interrupted rollback goes first: it plans the same return again for the apps of that rollback, also when a later `apply` of another app was cut off. The other apps stay as they run, and the next `rollback` takes up their unfinished release. Rollbacks make a release of their own, so a second one goes forward again.
 
-While the firewall of a network shuts the declared `operators` out, `apply`, `rollback --apply` and a saved plan open SSH first. Each stops before that if the record of that firewall changed since its plan. `rollback --apply` also stops if anything else in the state did, and a saved plan if a record it depends on did. A computer that is shut out cannot save a plan. One saved elsewhere runs there: the opening is its own first step, also when the run was killed right behind it. A release of another app in between stops no saved plan of chosen apps.
+While the firewall of a network shuts the declared `operators` out, `apply`, `rollback --apply` and a saved plan open SSH as their first step:
+- Each stops before that if the record of that firewall changed since its plan
+- `rollback --apply` also stops if anything else in the state changed, and a saved plan if a record it depends on did
+- Computers that are shut out cannot save a plan, and can apply one that was saved elsewhere
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |

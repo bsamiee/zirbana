@@ -248,5 +248,5 @@ What differs by account is in `Scope`:
 - No order to a real account has tested this package. What `replay` promises comes from the documentation of the providers
 - Stored operations of your own company can be read back. A `Provider` in other JSON is read only when this package names it
 - Run work that looks once in `look_once`. A host that never answered then fails each later request at once
-- Build a client of the AWS SDK on `aws_sdk::http_client`, and one of `object_store` on `object_store::RedactingConnector`. Both keep your session token out of errors and logs
+- To keep session tokens out of errors, build AWS clients on `aws_sdk::http_client`, and `object_store` clients on `object_store::RedactingConnector`
 - For a request that no kind covers, `http::Client` sends JSON to any endpoint of these providers

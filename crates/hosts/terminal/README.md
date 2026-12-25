@@ -73,7 +73,7 @@ async fn revision() -> io::Result<Vec<u8>> {
 
 `Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own.
 
-While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails, panics or is dropped. After `SIGKILL` it stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End two of its guards in reverse order.
+While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails, panics or is dropped. After `SIGKILL` it stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. End its guards in reverse order.
 
 ## [05]-[STREAMS]
 

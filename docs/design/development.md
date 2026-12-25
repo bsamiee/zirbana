@@ -17,7 +17,7 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Agents use the `up` tool of `zirbana mcp`. Its session lasts until `down`, the next `up` there or the end of that server
 - `up` shows no logs, which `zirbana logs app:api --follow` does. The collector in `telemetry` of the backend gets the signals of processes and tasks
 
-A second `up` in another terminal shares the containers, which follow the definition that was read last. The session ends with the last `up` or `exec` of the checkout.
+Another `up` in a second terminal shares the containers, which follow the definition that was read last. The session ends with the last `up` or `exec` of the checkout.
 
 ### [01.1]-[EDITS]
 
@@ -33,7 +33,7 @@ failed app:api/artifacts: …
 - Each burst of writes counts once, such as a change of branch. It ends when readings 0.2 seconds apart find the same content
 - Ignored files are not followed, except in schema folders. Ignore a file that a program writes all the time, as `up` waits for it to rest
 - Settings come from the shell that started `up`. For a new value, start it again there
-- A schema change that loses data needs [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment. No edit deletes data without it
+- Schema changes that lose data need [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment. No edit deletes data without it
 - When the system refuses to watch more folders, `up` warns and goes on. On Linux, raise `fs.inotify.max_user_watches` and start it again
 
 ## [02]-[WHAT_STAYS]
@@ -75,14 +75,14 @@ Checkouts are told apart by the path of their folder. Clones and Git worktrees s
 
 Each record names the Docker engine that holds the data, and commands that need Docker refuse another one. If the engine is the same and its volumes are gone, `up` says so and starts empty servers.
 
-An engine that was reset or replaced has a new ID. The refusal then prints the command that gives up the old engine and binds the checkout to the one in use, also for a deleted folder, which `prune` can forget afterwards:
+After a reset or replacement, Docker has a new ID. The refusal then prints the command that gives up the old engine and binds the checkout to the one in use. It works for a deleted folder too, which `prune` can forget afterwards:
 
 ```sh
 zirbana rebind 5f3c1a52-8d0e-4b7a-9c55-2f6f0c1f7f0a --folder /home/ada/shop
 ```
 
 - While the old engine answers with containers or volumes of the checkout, `rebind` refuses and names its socket and these objects
-- A stopped engine looks like a removed one. Start it if you want its data, as the `up` after `rebind` draws new passwords, which old volumes refuse
+- Stopped engines look like removed ones. Start yours if you want its data, as the `up` after `rebind` draws new passwords, which old volumes refuse
 - When the old socket exists and cannot be asked, such as after a timeout or without permission, `rebind` changes nothing
 
 ## [04]-[COMMANDS]
