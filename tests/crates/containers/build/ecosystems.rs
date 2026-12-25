@@ -9,7 +9,7 @@ use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, WorkingTree};
+use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, VariableName, WorkingTree};
 
 use crate::shell;
 
@@ -86,14 +86,24 @@ enum Read {
 }
 
 async fn read(ecosystem: Ecosystem, files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, Read> {
-    Application { project: String::new(), ecosystem, .. }.inputs(files, async |evaluation: Evaluation<'_>| Err(Read::Asked(evaluation.image.to_owned()))).await
+    Application { project: String::new(), ecosystem, .. }.inputs(files, async |evaluation: Evaluation<'_>| Err(Read::Asked(evaluation.image.reference.clone()))).await
 }
 
 async fn node(folder: &str, lock: (&str, &str), changed: &[(&str, &str)]) -> Result<BuildInputs, Read> {
-    let members = ["apps/portfolio", "packages/tokens", "packages/ui", "packages/unrelated", "vendor/foo"].map(|member| format!("{member}/package.json"));
-    let held = [lock, ("package.json", r#"{ "packageManager": "pnpm@12.23.0" }"#), (".npmrc", ""), ("tsconfig.base.json", "")];
-    let stated = members.iter().map(|path| (path.as_str(), "{}")).chain(held).chain(changed.iter().copied());
-    let files = stated.map(|(path, text)| (format!("web/{path}"), text.as_bytes().to_vec())).collect();
+    let held = [
+        lock,
+        ("package.json", r#"{ "packageManager": "pnpm@12.23.0" }"#),
+        ("apps/portfolio/package.json", r#"{ "name": "portfolio" }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens" }"#),
+        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "devDependencies": { "@studio/tokens": "1.0.0" } }"#),
+        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "dependencies": { "@studio/ui": "1.0.0" } }"#),
+        ("vendor/foo/package.json", r#"{ "name": "foo" }"#),
+        ("patches/left-pad.patch", ""),
+        ("pnpm-workspace.yaml", ""),
+        ("tsconfig.base.json", ""),
+        (".npmrc", ""),
+    ];
+    let files = held.iter().chain(changed).map(|(path, text)| (format!("web/{path}"), text.as_bytes().to_vec())).collect();
     read(Ecosystem::Node { folder: folder.into() }, &files).await
 }
 
@@ -109,61 +119,61 @@ async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
 #[case::pnpm_9(
     "pnpm@12.23.0",
     V9,
-    "patchedDependencies: {left-pad@1.3.0: patches/left-pad.patch}",
-    &["pnpm-workspace.yaml", "vendor/foo/package.json"],
-    &["packages/unrelated/package.json", "vendor/foo"],
+    r#""dependencies": { "@studio/ui": "workspace:*", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
+    &["vendor/foo"],
+    &[],
     &[]
 )]
-#[case::pnpm_13_with_an_injected_member(
+#[case::pnpm_13_with_an_injected_member_and_another_name(
     "pnpm@12.23.0",
     V13,
-    "patchedDependencies: {rules: {left-pad@1.3.0: {path: patches/left-pad.patch}}}",
-    &["packages/unrelated/package.json", "pnpm-workspace.yaml", "vendor/foo/package.json"],
-    &["packages/unrelated", "vendor/foo"],
-    &[]
+    r#""dependencies": { "@studio/unrelated": "workspace:*", "bar": "file:../../vendor/bar-1.0.0.tgz" }, "optionalDependencies": { "design": "workspace:@studio/ui@*" }"#,
+    &[],
+    &[],
+    &["packages/unrelated"]
 )]
 #[case::npm(
     "npm@12.2.3",
     ("package-lock.json", include_str!("fixtures/node/package-lock.json")),
-    "",
+    r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
     &[],
-    &["packages/unrelated/package.json", "vendor/foo/package.json"],
+    &["vendor/foo/package.json"],
     &["vendor/foo"]
 )]
 #[case::yarn(
     "yarn@4.19.0",
     ("yarn.lock", include_str!("fixtures/node/yarn.lock")),
-    "",
+    r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "portal:../../vendor/foo", "left-pad": "patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch" }"#,
+    &["vendor/foo"],
     &[],
-    &["packages/unrelated/package.json", "vendor/foo/package.json"],
     &["vendor/foo"]
 )]
 #[case::bun(
     "bun@1.5.0",
     ("bun.lock", include_str!("fixtures/node/bun.lock")),
-    "",
-    &["vendor/foo/package.json"],
-    &["packages/unrelated/package.json", "vendor/foo"],
+    r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
+    &["vendor/foo"],
+    &[],
     &[]
 )]
 #[tokio::test]
 async fn a_node_app_is_built_from_the_files_its_install_reads_and_the_source_it_reaches(
     #[case] manager: &str,
     #[case] lock: (&str, &str),
-    #[case] settings: &str,
+    #[case] dependencies: &str,
     #[case] files: &[&str],
     #[case] manifests: &[&str],
     #[case] sources: &[&str],
 ) -> Result<(), Read> {
-    let root = format!(r#"{{ "packageManager": "{manager}" }}"#);
-    let read = node("./web/apps/portfolio", lock, &[("package.json", &root), ("pnpm-workspace.yaml", settings)]).await?;
+    let (root, app) = (format!(r#"{{ "packageManager": "{manager}" }}"#), format!(r#"{{ "name": "portfolio", {dependencies} }}"#));
+    let read = node("./web/apps/portfolio", lock, &[("package.json", &root), ("apps/portfolio/package.json", &app)]).await?;
     let web = |shared: &[&str], own: &[&str]| shared.iter().chain(own).map(|path| format!("web/{path}")).collect::<BTreeSet<_>>();
     let want = [
-        web(&[".npmrc", "package.json", lock.0, "patches/left-pad.patch", "vendor/bar-1.0.0.tgz"], files),
-        web(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "tsconfig.base.json"], manifests),
+        web(&[".npmrc", "package.json", "patches/left-pad.patch", "pnpm-workspace.yaml", "tsconfig.base.json", "vendor/bar-1.0.0.tgz", lock.0], files),
+        web(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"], manifests),
         web(&["apps/portfolio", "packages/tokens", "packages/ui"], sources),
     ];
-    assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), ("web", want), "root, files before the install, manifests with copied packages, and linked sources");
+    assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), ("web", want), "root, files before the install, manifests of the members, and linked sources");
     Ok(())
 }
 
@@ -301,4 +311,13 @@ async fn dotnet_sdk_is_the_pinned_band_global_json_rolls_forward_to(#[case] sdk:
     };
     assert_eq!(found, band, "the catalog pins the bands 10.0.4xx and 11.0.1xx");
     Ok(())
+}
+
+#[rstest]
+#[case::words("MY VAR")]
+#[case::nothing("")]
+#[case::digit_first("1A")]
+#[case::another_instruction("A\nRUN")]
+fn a_build_argument_or_secret_no_shell_reads_is_refused(#[case] name: &str) {
+    assert_matches!(name.parse::<VariableName>(), Err(EcosystemError::Variable { name: refused }) if refused == name);
 }

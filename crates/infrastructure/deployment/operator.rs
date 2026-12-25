@@ -73,7 +73,7 @@ impl<'project> Operator<'project> {
     pub(crate) async fn known_state(&self) -> Result<Snapshot, DeploymentError> {
         match (self.environment, self.state().await) {
             (None, Err(error)) => {
-                tracing::warn!(error = %Report::new(error), "could not read the records of this computer, so its services answer without them");
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so they answer without their credentials");
                 Ok(Snapshot::default())
             }
             (_, state) => state,
