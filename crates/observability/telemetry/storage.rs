@@ -27,7 +27,8 @@ pub(crate) use self::records::{Record, RecordRow};
 use self::records::{index, placed};
 pub use self::series::{Sample, StoredSeries};
 use crate::metrics::families;
-use crate::signals::{Batch, Protocol, ServiceIdentity, Signal, read};
+use crate::protocol::Protocol;
+use crate::signals::{Batch, ServiceIdentity, Signal, read};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

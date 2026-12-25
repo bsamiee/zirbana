@@ -69,7 +69,7 @@ zirbana-machine = { workspace = true, default-features = false }
 zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-service-manager.workspace = true
 zirbana-ssh = { workspace = true, optional = true }
-zirbana-telemetry = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 zirbana-terminal.workspace = true
 
 [dev-dependencies]

@@ -13,7 +13,7 @@ use zirbana::names::Endpoint;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::LOCAL;
-use zirbana::telemetry::{OtlpProtocol, Telemetry};
+use zirbana::telemetry::Telemetry;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::resource_attributes;
 use zirbana_telemetry::storage::{Export, ExportFailure};
@@ -93,14 +93,7 @@ async fn deliver(store: &TelemetryStore, stated: Option<&Telemetry>, destination
 }
 
 fn destinations(stated: Option<&Telemetry>) -> Destinations {
-    let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
-        endpoint: url.as_ref().clone(),
-        protocol: transport.map(|value| match value {
-            OtlpProtocol::Grpc => Protocol::Grpc,
-            OtlpProtocol::HttpProtobuf => Protocol::HttpProtobuf,
-            OtlpProtocol::HttpJson => Protocol::HttpJson,
-        }),
-    };
+    let destination = |url: &Endpoint, protocol: Option<Protocol>| Destination { endpoint: url.as_ref().clone(), protocol };
     let bytes = |limit: Option<Size>, default| limit.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
     let defaults = Destinations::default();
     stated.map_or_default(|Telemetry { endpoint, protocol, metrics, logs, traces, request, response }| {

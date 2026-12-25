@@ -54,7 +54,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 }
 ```
 
-No feature is on by default.
+`signals` alone is on by default. It holds the batches and their conversions, and every other feature includes it. Without it, the package is `Protocol`, the names of the OTLP protocols, and `schema` describes them as JSON Schema.
 
 | [INDEX] | [FEATURE]    | [ADDS]                                                                 |
 | :-----: | :----------- | :--------------------------------------------------------------------- |
