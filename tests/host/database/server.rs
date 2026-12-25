@@ -11,7 +11,7 @@ use tokio::time::{sleep, timeout};
 
 pub(super) const TRAP: &str = "
 CREATE SCHEMA observed;
-CREATE SEQUENCE observed.statements;
+CREATE UNLOGGED SEQUENCE observed.statements;
 CREATE TABLE observed.trap (at bigint);
 CREATE FUNCTION observed.spring() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
 BEGIN

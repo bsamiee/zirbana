@@ -1,146 +1,182 @@
 use core::error::Error;
 use core::time::Duration;
+use std::collections::BTreeSet;
 
-use rstest::rstest;
+use futures::future::try_join_all;
 use sqlx::{AssertSqlSafe, PgPool};
-use zirbana_jobs::postgres::schema::{Definition, Schema};
-use zirbana_jobs::{JobsError, NewJob, Outcome, Postgres, WorkerConfig};
+use tokio::process::Command;
+use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, Schema, StreamStorage};
+use zirbana_jobs::{InitialPosition, JobsError, NewJob, Outcome, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, is_current, reconcile, reconcile_owned};
+use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, install, is_current, reconcile};
 
 use super::queue::{installed, local};
-use super::server::{TRAP, trapped};
-use crate::support::shared;
+use crate::support::shared::{self, Shared};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const OLDEST_SUPPORTED: &str = "ea609c4e";
+const SEND: &str = "SELECT jobs.send('orders', to_json($1::text), $1)";
+
+const CUTS: &str = "
+CREATE FUNCTION cut() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_namespace WHERE nspname ~ '^jobs_[0-9]+$') THEN RETURN; END IF;
+    PERFORM set_config('cuts.remaining', (current_setting('cuts.remaining')::int - 1)::text, false);
+    IF current_setting('cuts.remaining') = '0' THEN RAISE EXCEPTION 'cut at %', tg_tag; END IF;
+END $$;
+CREATE EVENT TRIGGER cut_before ON ddl_command_start EXECUTE FUNCTION cut();
+CREATE EVENT TRIGGER cut_after ON ddl_command_end EXECUTE FUNCTION cut();
+";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const ORDERS: &str = "orders";
-
-const FORMER: &str = "
-drop function jobs.enqueue_scheduled;
-create function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language sql as 'select due';
-alter function jobs.send stable;
-";
-
-fn former() -> Definition {
-    let current = Schema::default().definition();
-    let indexes = current.indexes.lines().filter(|line| !line.contains(" job_finished ")).collect::<Vec<_>>().join("\n");
-    Definition {
-        indexes,
-        routines: format!("{}{FORMER}", current.routines.replace("alter function jobs.send stable;", "")),
-        objects: current.objects.replace("dropped_records bigint not null default 0,", ""),
-        ..current
-    }
+async fn published(files: &[&str]) -> Result<String, Box<dyn Error>> {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/messaging/jobs/postgres/schema");
+    let answer = Command::new("git").args(["-C", folder, "grep", "-h", "--no-line-number", "", OLDEST_SUPPORTED, "--"]).args(files).output().await?;
+    answer.status.exit_ok().map_err(|status| format!("{status}: {}", String::from_utf8_lossy(&answer.stderr)))?;
+    Ok(String::from_utf8(answer.stdout)?)
 }
 
-async fn number(pool: &PgPool, statement: String) -> Result<i64, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_one(pool).await }
+async fn described(server: &Shared, pool: &PgPool) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let dump = server.dump(pool.connect_options().get_database().unwrap_or_default(), "jobs").await?;
+    Ok(dump.lines().filter(|line| !line.starts_with("COMMENT ON SCHEMA")).map(|line| line.trim_end_matches(',').to_owned()).collect())
+}
+
+async fn number(pool: &PgPool, statement: &str) -> Result<i64, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_one(pool).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_its_retry_keeps_all_work() -> Result<(), Box<dyn Error>> {
-    let (server, schema, former) = (shared::postgres().await?, Schema::default(), former());
-    let pool = server.pool("upgrade").await?;
+async fn an_upgrade_cut_at_any_statement_leaves_the_published_schema_serving_and_its_retry_equals_a_new_installation() -> Result<(), Box<dyn Error>> {
+    let (server, current) = (shared::postgres().await?, Schema::default().definition());
+    let routines = published(&[".", ":!objects.sql", ":!indexes.sql"]).await?;
+    let former = Definition {
+        objects: published(&["objects.sql"]).await?,
+        indexes: published(&["indexes.sql"]).await?,
+        routines: format!("{routines}CREATE FUNCTION jobs.refund(int) RETURNS int LANGUAGE sql AS 'SELECT 0';"),
+        ..current.clone()
+    };
+    let next = Definition {
+        indexes: format!("{}ALTER TABLE jobs.job ADD COLUMN moved_at timestamptz; CREATE INDEX job_moved ON jobs.job (moved_at);", current.indexes),
+        routines: format!("{}CREATE FUNCTION jobs.refund(int, int) RETURNS int LANGUAGE sql AS 'SELECT 0';", current.routines),
+        ..current
+    };
+    let (pool, fresh) = (server.pool("upgrade").await?, server.pool("fresh").await?);
     let mut owner = pool.acquire().await?;
-    assert_eq!(reconcile(&mut owner, &former.schema_objects()).await?, SchemaChange::Created);
-    schema.define(&pool, &local(ORDERS)).await?;
-    let worker = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig::default());
-    schema.send(&pool, ORDERS, &NewJob::new(&"held")?).await?;
-    let held = work(&worker).await?;
-    sqlx::raw_sql(TRAP).execute(&pool).await?;
-    for at in 1.. {
-        trapped(&pool, at).await?;
-        match schema.reconcile(&mut owner).await {
-            Ok(change) => {
-                assert!(at > 1 && change == SchemaChange::Repaired, "{change:?} at statement {at}");
-                break;
-            }
-            Err(JobsError::Schema { source, .. }) if source.code() == Some("P0001") => {}
-            Err(other) => return Err(other.into()),
-        }
-        assert_eq!(is_current(&mut owner, &former.schema_objects()).await?, Some(true), "the former schema after a cut at statement {at}");
-        schema.send(&pool, ORDERS, &NewJob::new(&"beside")?.with_key("beside".to_owned())).await?;
-    }
-    assert_eq!((schema.reconcile(&mut owner).await?, schema.install(&mut owner).await?), (SchemaChange::Unchanged, false), "repeating the upgrade, then starting up");
-    worker.complete(held.lease.completion(Outcome::Completed)).await?;
-    assert_eq!(work(&worker).await?.decode::<&str>()?, "beside", "the one job sent throughout the upgrade");
-    drop(owner);
-    Ok(server.dropped(&pool).await?)
-}
+    assert_eq!(reconcile(&mut owner, &former.schema_objects()).await?, SchemaChange::Created, "the schema of {OLDEST_SUPPORTED}");
+    sqlx::query("SELECT jobs.define_queue('orders', false, '7 days', '{}')").execute(&pool).await?;
+    sqlx::query(SEND).bind("held").execute(&pool).await?;
+    let (id, delivery) = sqlx::query_as::<_, (String, String)>("SELECT id::text, delivery::text FROM jobs.lease('orders', 5, 1, '10 min', NULL)").fetch_one(&pool).await?;
 
-#[tokio::test]
-async fn startup_repairs_nothing_that_drifted_and_reconciling_does() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (shared::postgres().await?, Schema::default());
-    let pool = installed(&server, "drift", &[local(ORDERS)]).await?;
-    let mut owner = pool.acquire().await?;
-    sqlx::raw_sql("DROP INDEX jobs.job_ready; DROP TABLE jobs.worker_version; ALTER TABLE jobs.job ALTER COLUMN attempt SET DEFAULT 9; ALTER FUNCTION jobs.send IMMUTABLE")
-        .execute(&mut *owner)
-        .await?;
-    let refused = schema.install(&mut owner).await;
-    assert!(matches!(&refused, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::SchemaChanged { schema: name } if name == "jobs")), "{refused:?} at startup");
-    assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged]);
-    drop(owner);
-    Ok(server.dropped(&pool).await?)
-}
-
-#[rstest]
-#[case::beside_the_installation("CREATE FUNCTION jobs.total(int) RETURNS bigint LANGUAGE sql AS 'SELECT 1999::bigint'", "jobs.total(0)")]
-#[case::under_a_name_the_release_adds("CREATE FUNCTION jobs.refund(int) RETURNS bigint LANGUAGE sql AS 'SELECT 1999::bigint'", "jobs.refund(0)")]
-#[case::as_an_overload("CREATE FUNCTION jobs.send(int) RETURNS bigint LANGUAGE sql AS 'SELECT 1999::bigint'", "jobs.send(0)")]
-#[tokio::test]
-async fn a_release_is_refused_before_it_touches_a_function_of_the_application(#[case] function: &str, #[case] call: &str) -> Result<(), Box<dyn Error>> {
-    let server = shared::postgres().await?;
-    let pool = installed(&server, "functions", &[]).await?;
-    sqlx::raw_sql(AssertSqlSafe(function)).execute(&pool).await?;
-    let current = Schema::default().definition();
-    let release = Definition { routines: format!("{}create or replace function jobs.refund(int) returns bigint language sql as 'select 0::bigint';", current.routines), ..current };
-    let refused = reconcile(&mut *pool.acquire().await?, &release.schema_objects()).await;
-    assert!(matches!(refused, Err(PostgresError::Refused { .. })), "{refused:?} with {function}");
-    assert_eq!(number(&pool, format!("SELECT {call}")).await?, 1_999, "the application's answer afterwards");
-    Ok(server.dropped(&pool).await?)
-}
-
-#[rstest]
-#[case::without_a_record("NULL::text", "")]
-#[case::with_the_record_of_another_schema("obj_description('jobs'::regnamespace, 'pg_namespace')", "")]
-#[case::with_an_identity_of_another_type("obj_description('jobs'::regnamespace, 'pg_namespace')", "CREATE TABLE billing.installation (origin text);")]
-#[tokio::test]
-async fn a_schema_of_the_application_is_never_taken_for_an_installation(#[case] record: &str, #[case] installation: &str) -> Result<(), Box<dyn Error>> {
-    let server = shared::postgres().await?;
-    let pool = installed(&server, "foreign", &[]).await?;
-    sqlx::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA billing; CREATE TABLE billing.invoice (cents int); INSERT INTO billing.invoice VALUES (1999); {installation}"))).execute(&pool).await?;
-    let comment = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!("SELECT format('COMMENT ON SCHEMA billing IS %L', {record})"))).fetch_one(&pool).await?;
-    sqlx::raw_sql(AssertSqlSafe(comment)).execute(&pool).await?;
-    let (mut owner, billing) = (pool.acquire().await?, Schema::new("billing").ok_or("a schema name")?);
-    let answers = [
-        billing.install(&mut owner).await.map(drop),
-        billing.reconcile(&mut owner).await.map(drop),
-        reconcile_owned(&mut owner, "postgres", &billing.definition().schema_objects()).await.map(drop).map_err(|source| JobsError::Schema { schema: "billing".to_owned(), source: source.into() }),
-    ];
-    for answer in answers {
-        assert!(matches!(&answer, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::UnmanagedSchema { .. })), "{answer:?}");
-    }
-    drop(owner);
-    let tables = if installation.is_empty() { 1 } else { 2 };
-    assert_eq!(number(&pool, "SELECT sum(cents) + (SELECT count(*) FROM pg_class WHERE relnamespace = 'billing'::regnamespace) FROM billing.invoice".to_owned()).await?, 1_999 + tables);
-    Ok(server.dropped(&pool).await?)
-}
-
-#[tokio::test]
-async fn a_reconciliation_behind_an_open_send_gives_up_at_its_lock_timeout_and_succeeds_after_it() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (shared::postgres().await?, Schema::default());
-    let pool = installed(&server, "locks", &[local(ORDERS)]).await?;
-    let current = schema.definition();
-    let indexes = format!("{}create index job_enqueued on jobs.job (enqueued_at);", current.indexes);
-    let release = SchemaObjects { indexes: &indexes, lock_timeout: Duration::from_nanos(1), ..current.schema_objects() };
-    let (mut owner, mut open) = (pool.acquire().await?, pool.begin().await?);
-    let sent = schema.send(&mut *open, ORDERS, &NewJob::new(&1)?).await?;
-    let refused = reconcile(&mut owner, &release).await;
+    let mut open = pool.begin().await?;
+    sqlx::query(SEND).bind("open").execute(&mut *open).await?;
+    let refused = reconcile(&mut owner, &SchemaObjects { lock_timeout: Duration::from_nanos(1), ..next.schema_objects() }).await;
     assert_eq!(refused.as_ref().err().and_then(PostgresError::code), Some("55P03"), "{refused:?} behind an open send");
     open.commit().await?;
-    assert_eq!(reconcile(&mut owner, &release).await?, SchemaChange::Repaired);
-    assert!(schema.status(&pool, ORDERS, &sent).await?.is_some(), "the send that held the lock is gone");
+
+    sqlx::raw_sql(CUTS).execute(&pool).await?;
+    for at in 1.. {
+        sqlx::raw_sql(AssertSqlSafe(format!("SET cuts.remaining = {at}"))).execute(&mut *owner).await?;
+        match reconcile(&mut owner, &next.schema_objects()).await {
+            Ok(change) => {
+                assert!(at > 10 && change == SchemaChange::Repaired, "{change:?} at statement {at}");
+                break;
+            }
+            Err(cut) if cut.code() == Some("P0001") => {}
+            Err(other) => return Err(other.into()),
+        }
+        assert_eq!(is_current(&mut owner, &former.schema_objects()).await?, Some(true), "the published schema after a cut at statement {at}");
+        sqlx::query(SEND).bind("beside").execute(&pool).await?;
+    }
+    assert_eq!((reconcile(&mut owner, &next.schema_objects()).await?, install(&mut owner, &next.schema_objects()).await?), (SchemaChange::Unchanged, false), "repeating it, then starting up");
+    assert!(install(&mut *fresh.acquire().await?, &next.schema_objects()).await?, "a new installation");
+    let (upgraded, wanted) = (described(&server, &pool).await?, described(&server, &fresh).await?);
+    assert_eq!(upgraded.symmetric_difference(&wanted).collect::<Vec<_>>(), [""; 0], "what pg_dump reads of the upgraded schema or of a new one alone");
+
+    let completed = sqlx::query_scalar::<_, bool>("SELECT jobs.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).fetch_one(&pool).await?;
+    assert!(completed, "the delivery from before the upgrade");
+    let worker = Postgres::new(pool.clone(), Schema::default()).queue("orders".to_owned(), WorkerConfig::default());
+    for expected in ["open", "beside"] {
+        assert_eq!(work(&worker).await?.decode::<&str>()?, expected, "what was sent throughout the upgrade");
+    }
+    drop(owner);
+    server.dropped(&fresh).await?;
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn replicas_that_start_together_install_one_schema_that_works_under_its_own_name() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::new("Billing").ok_or("a schema name")?);
+    let pool = server.pool("replicas").await?;
+    let created = try_join_all([(); 3].map(async |()| schema.install(&mut *pool.acquire().await?).await)).await?;
+    assert_eq!(created.iter().filter(|is_created| **is_created).count(), 1, "{created:?} of three replicas");
+    schema.define(&pool, &QueueDefinition { stream: Some(StreamStorage::default()), ..local("orders") }).await?;
+    schema.send(&pool, "orders", &NewJob::new(&"kept")?).await?;
+    let reader = Postgres::new(pool.clone(), schema).stream("orders".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
+    reader.complete(work(&reader).await?.lease.completion(Outcome::Completed)).await?;
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_application_keeps_there() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "drift", &[]).await?;
+    let mut owner = pool.acquire().await?;
+    sqlx::raw_sql("CREATE TABLE jobs.note (body text); CREATE AGGREGATE jobs.revenue(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0')").execute(&mut *owner).await?;
+    let declared = described(&server, &pool).await?;
+    for drift in [
+        "DROP INDEX jobs.job_ready",
+        "DROP TABLE jobs.worker_version",
+        "ALTER TABLE jobs.job ALTER COLUMN attempt SET DEFAULT 9",
+        "ALTER TABLE jobs.job DROP CONSTRAINT job_attempt_check",
+        "ALTER FUNCTION jobs.send SECURITY INVOKER",
+        "GRANT EXECUTE ON FUNCTION jobs.maintain TO PUBLIC",
+    ] {
+        sqlx::raw_sql(drift).execute(&mut *owner).await?;
+        let refused = schema.install(&mut owner).await;
+        assert!(matches!(&refused, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::SchemaChanged { .. })), "{refused:?} at a start after {drift}");
+        assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
+        assert_eq!(described(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
+    }
+    drop(owner);
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_release_is_refused_before_it_touches_a_function_of_the_application() -> Result<(), Box<dyn Error>> {
+    let (server, current) = (shared::postgres().await?, Schema::default().definition());
+    let pool = installed(&server, "functions", &[]).await?;
+    let release = Definition { routines: format!("{}CREATE OR REPLACE FUNCTION jobs.refund(int) RETURNS bigint LANGUAGE sql AS 'SELECT 0::bigint';", current.routines), ..current };
+    for (function, place) in [("total", "beside the installation"), ("refund", "under a name the release adds"), ("send", "as an overload")] {
+        sqlx::raw_sql(AssertSqlSafe(format!("CREATE FUNCTION jobs.{function}(int) RETURNS bigint LANGUAGE sql AS 'SELECT 1999::bigint'"))).execute(&pool).await?;
+        let refused = reconcile(&mut *pool.acquire().await?, &release.schema_objects()).await;
+        assert!(matches!(&refused, Err(PostgresError::Refused { subject, .. }) if subject.contains(function)), "{refused:?} with a function {place}");
+        assert_eq!(number(&pool, &format!("SELECT jobs.{function}(0)")).await?, 1_999, "the answer of the function {place}");
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP FUNCTION jobs.{function}(int)"))).execute(&pool).await?;
+    }
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_schema_of_the_application_is_never_taken_for_an_installation() -> Result<(), Box<dyn Error>> {
+    let (server, billing) = (shared::postgres().await?, Schema::new("billing").ok_or("a schema name")?);
+    let pool = installed(&server, "foreign", &[]).await?;
+    let mut owner = pool.acquire().await?;
+    let copied = "obj_description('jobs'::regnamespace, 'pg_namespace')";
+    let renamed = format!("jsonb_set({copied}::jsonb, '{{schema}}', '\"billing\"')::text");
+    for (record, identity) in [("NULL::text", "uuid"), (copied, "uuid"), (&renamed, "text")] {
+        let taken = format!("CREATE SCHEMA billing; CREATE TABLE billing.installation (origin {identity}, cents bigint DEFAULT 1999); INSERT INTO billing.installation DEFAULT VALUES");
+        sqlx::raw_sql(AssertSqlSafe(taken)).execute(&mut *owner).await?;
+        let comment = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!("SELECT format('COMMENT ON SCHEMA billing IS %L', {record})"))).fetch_one(&mut *owner).await?;
+        sqlx::raw_sql(AssertSqlSafe(comment)).execute(&mut *owner).await?;
+        for answer in [billing.install(&mut owner).await.map(drop), billing.reconcile(&mut owner).await.map(drop)] {
+            assert!(matches!(&answer, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::UnmanagedSchema { .. })), "{answer:?} for {record} and an identity of type {identity}");
+        }
+        assert_eq!(number(&pool, "SELECT cents FROM billing.installation").await?, 1_999, "the row of the application");
+        sqlx::raw_sql("DROP SCHEMA billing CASCADE").execute(&mut *owner).await?;
+    }
     drop(owner);
     Ok(server.dropped(&pool).await?)
 }

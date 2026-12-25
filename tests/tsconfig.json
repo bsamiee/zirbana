@@ -9,5 +9,6 @@
     "module": "nodenext",
     "types": ["node"]
   },
-  "include": ["host/fixtures", "sdks/typescript"]
+  "include": ["host/fixtures", "sdks/typescript"],
+  "exclude": ["host/fixtures/queries"]
 }
