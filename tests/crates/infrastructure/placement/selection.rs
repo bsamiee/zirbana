@@ -268,7 +268,7 @@ fn a_route_is_refused_to_a_running_process_that_the_ingress_cannot_reach(#[case]
         let shop = r#"{"id":"app:shop","source":{"node":{"path":"shop"}},"processes":{"web":{"port":3000}}}"#.to_owned();
         decode(&backend("", &["box", "web"], &[shop], &format!("{place}{entry}")))
     };
-    let entry = r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"app:shop/process:web"}]"#;
+    let entry = r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"app:shop/process:web"}]"#;
     let (closed, open) = (stated("")?, stated(entry)?);
     let machines = observed(closed.environments.first().ok_or(Failure::Missing("environment"))?);
     let before = deployed(&choosing(&closed, "app:shop", machines.clone())??, machines);
