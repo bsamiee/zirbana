@@ -58,7 +58,7 @@ impl Delivery<'_> {
 async fn commit(transaction: Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> {
     timeout(REQUEST_LIMIT, transaction.commit()).await.map_err(timed_out).and_then(identity).map_err(|source| {
         let is_unknown = match source.as_database_error().and_then(DatabaseError::code).as_deref().map(str::as_bytes) {
-            Some(code) => matches!(code, b"40003" | [b'0', b'8', ..] | [b'5', b'7' | b'8', ..]),
+            Some(code) => matches!(code, b"40003" | [b'0' | b'5', b'8', ..] | [b'5', b'7', b'P', ..]),
             None => is_unanswered(&source),
         };
         if is_unknown { JobsError::CommitUnknown { source: source.into() } } else { source.into() }
