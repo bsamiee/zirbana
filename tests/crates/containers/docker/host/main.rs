@@ -20,6 +20,7 @@ use zirbana_docker_tests::{Object, own};
 use zirbana_faults::{Fault, Line, sweep, wire};
 
 mod conflicts;
+mod expiry;
 mod files;
 mod helpers;
 mod replacement;
