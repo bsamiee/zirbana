@@ -112,7 +112,7 @@ impl Execution {
             Ok(output) => (output, None),
             Err(error) => (zirbana_terminal::process::Output::new(None, None), Some(error)),
         };
-        let error = |source: io::Error| source.to_string();
+        let told = |source: io::Error| source.to_string();
         let (exit_code, signal) = match output.status {
             Some(ExitStatus::Exited(code)) => (Some(code), None),
             Some(ExitStatus::Signalled(signal)) => (None, Some(signal)),
@@ -121,10 +121,10 @@ impl Execution {
         let execution = Self {
             exit_code,
             signal,
-            stdout: Output::text(stdout, output.stdout_error.map(error)),
-            stderr: Output::text(stderr, output.stderr_error.map(error)),
-            input_error: output.input_error.map(error),
-            wait_error: output.wait_error.map(error),
+            stdout: Output::text(stdout, output.stdout_error.map(told)),
+            stderr: Output::text(stderr, output.stderr_error.map(told)),
+            input_error: output.input_error.map(told),
+            wait_error: output.wait_error.map(told),
             interruption: output.interruption.map(Into::into),
         };
         let is_written = [&execution.stdout, &execution.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
