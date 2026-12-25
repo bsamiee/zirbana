@@ -46,10 +46,11 @@ pub enum Credential<'kept> {
 }
 
 impl Connection<'_> {
-    fn values(self, endpoint: &HostedEndpoint, supplier: Option<&HostedService>) -> Result<BTreeMap<Property, SecretString>, ParseError> {
-        let (secured, encrypted) = match endpoint.tls {
-            Tls::Disabled => ("", "false"),
-            Tls::Require | Tls::VerifyFull => ("s", "true"),
+    fn values(self, instance: &Name, endpoint: &HostedEndpoint, supplier: Option<&HostedService>) -> Result<BTreeMap<Property, SecretString>, ParseError> {
+        let (secured, encrypted, verified) = match endpoint.tls {
+            Tls::Disabled => ("", "false", "sslmode=disable".to_owned()),
+            Tls::Require => ("s", "true", "sslmode=require".to_owned()),
+            Tls::Verified { .. } => ("s", "true", format!("sslmode=verify-full&sslrootcert={}", authority(instance))),
         };
         let primary = (&endpoint.host, endpoint.port);
         let text = |property, value: &str| (property, Some(SecretString::from(value)));
@@ -57,7 +58,7 @@ impl Connection<'_> {
         let tls = text(Property::Tls, encrypted);
         let database_url = |property, at: (&Host<String>, NonZero<u16>), login: (&str, &SecretString), database: &str| {
             let mut url = login_url("postgresql", at, login, Some(database))?;
-            url.set_query(Some(&format!("sslmode={}", endpoint.tls)));
+            url.set_query(Some(&verified));
             Ok::<_, ParseError>(text(property, url.as_str()))
         };
         let database_urls = |login @ (user, _): (&str, &SecretString), database: &str| {
@@ -124,16 +125,31 @@ impl<P: ServicePlacement> Bindings<'_, P> {
                     let served = kept.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
                     let connection = bound.connection(app, need.request, &served.credentials)?;
                     let endpoint = endpoints::endpoint(need.kind, name, placed.engine(), served.endpoint, access)?;
-                    (service(name), connection.values(&endpoint, placed.provider()))
+                    (service(name), connection.values(name, &endpoint, placed.provider()))
                 }
             };
             selected((&subject, need.kind), values, need.fields.into_iter().map(|field| (field.property, field.variable)))
         });
         connections.collect::<Validated<Vec<_>, _>>().map(|values| values.into_iter().flatten().collect()).ok()
     }
+
+    #[must_use]
+    pub fn authorities(&self, app: &App, kept: &BTreeMap<Name, Serving<'_>>) -> BTreeMap<String, String> {
+        let servers = self.resolve(app).filter_map(|(_, _, binding)| match binding {
+            Ok(Binding::Service(bound)) => Some(bound.instance.name()),
+            Ok(Binding::Process(_)) | Err(_) => None,
+        });
+        let verified = servers.filter_map(|name| match kept.get(name)?.endpoint {
+            ServiceEndpoint::Hosted(HostedEndpoint { tls: Tls::Verified { authority: trusted }, .. }) => Some((authority(name), trusted.clone())),
+            ServiceEndpoint::Hosted(_) | ServiceEndpoint::Machine(_) => None,
+        });
+        verified.collect()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn authority(instance: &Name) -> String { format!("/etc/ssl/{instance}.pem") }
 
 pub fn outputs(
     connection: Connection<'_>,
@@ -143,7 +159,7 @@ pub fn outputs(
     loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>,
 ) -> Result<Vec<(Property, SecretString)>, PlanError> {
     let endpoint = endpoints::endpoint(category, instance, Some(engine), ServiceEndpoint::Machine(loopback), Access::Loopback)?;
-    selected((&service(instance), category), connection.values(&endpoint, None), properties(category).iter().map(|&property| (property, property)))
+    selected((&service(instance), category), connection.values(instance, &endpoint, None), properties(category).iter().map(|&property| (property, property)))
 }
 
 fn process_values(document: &Document, reference: &ProcessReference, access: Access<'_>, processes: &BTreeMap<ProcessReference, Host<String>>) -> Result<BTreeMap<Property, SecretString>, PlanError> {

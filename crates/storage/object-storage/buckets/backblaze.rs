@@ -1,7 +1,7 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
@@ -350,7 +350,7 @@ impl Buckets {
         }
     }
 
-    fn token(&self) -> MutexGuard<'_, HeaderValue> { self.token.lock().unwrap_or_else(PoisonError::into_inner) }
+    fn token(&self) -> MutexGuard<'_, HeaderValue> { self.token.lock() }
 }
 
 #[async_trait]

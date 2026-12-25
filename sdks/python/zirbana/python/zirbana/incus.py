@@ -5,9 +5,12 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from typing import TypedDict
-from zirbana._values import Declaration, ListOf, build
+from zirbana._values import Declaration, build
+
+lazy from zirbana._lists import ListOf
 
 __all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Machine", "machine"]
+
 
 
 type Endpoint = EndpointUnix | EndpointHttps

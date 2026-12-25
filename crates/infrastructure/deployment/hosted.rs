@@ -2,7 +2,7 @@ use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
 use futures::future::OptionFuture;
@@ -209,7 +209,7 @@ pub(crate) async fn share(
     let failed = refused.into_iter().filter(|(database, _)| is_selected(database));
     let failed = failed.map(|(database, failure)| (database.clone(), postgres::refused(failure, name, postgres::owner(&requests, &database))));
     let failed = Mutex::new(failed.collect::<BTreeMap<_, _>>());
-    let fail = |database: &str, failure| drop(failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure));
+    let fail = |database: &str, failure| drop(failed.lock().insert(database.to_owned(), failure));
     let settled = async |database: &str, result: Result<(), DeploymentError>| result.err().into_iter().for_each(|failure| fail(database, failure));
     let left = server.apply(&planned.of(&spec, is_selected), &BTreeSet::new(), &|role| record.share_secret(role, Generated::Password), async |_, _| Ok(()), settled).await;
     DeploymentError::all(left)?;
@@ -232,15 +232,16 @@ pub(crate) async fn share(
     let mut named = BTreeMap::new();
     for &DatabaseSpec { name: database, roles, .. } in databases.iter().filter(|wanted| is_selected(wanted.name)) {
         let user = roles.writer.as_str();
-        let is_failed = failed.lock().unwrap_or_else(PoisonError::into_inner).contains_key(database);
+        let is_failed = failed.lock().contains_key(database);
         match OptionFuture::from((!is_failed).then(|| pooled(database, user))).await.transpose() {
             Ok(pool) => named.extend(pool.map(|pool| (database.to_owned(), BTreeMap::from([(user.to_owned(), pool)])))),
             Err(failure) => fail(database, failure),
         }
     }
-    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter();
+    let failed = failed.into_inner().into_iter();
     let failed = failed.map(|(database, failure)| (postgres::owner(&requests, &database).cloned().unwrap_or_else(|| instance.address()), failure)).collect();
-    Ok((HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls: Tls::Require }, failed))
+    let tls = access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority });
+    Ok((HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls }, failed))
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
