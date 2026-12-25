@@ -258,7 +258,7 @@ async fn endpoints(document: &Document, environment: &Environment, sampling: &Sa
     if environment.prometheus.is_empty() {
         return Vec::new();
     }
-    let client = reqwest::Client::builder().build().map_err(|source| Arc::new(ScrapeError::from(source)));
+    let client = reqwest::Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).build().map_err(|source| Arc::new(ScrapeError::from(source)));
     let scraping = stream::iter(&environment.prometheus).map(async |target| {
         let scraped = async {
             let attributes = Attributes::from(ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), target.service.as_ref()).attributes()).0;

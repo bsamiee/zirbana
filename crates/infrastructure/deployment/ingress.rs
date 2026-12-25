@@ -267,30 +267,28 @@ impl<'deployment> Ingress<'deployment> {
         accounts: &Accounts,
         step: &mut Step<'_, Address, DeploymentError>,
         state: &Snapshot,
-        within: Duration,
     ) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
         let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(Outputs::default()) };
         let bound = accounts.zone_client(zone).await?;
-        let names = dns::Names { host, zone: &bound, gateway: owner, owner: ownership::owner(project), within };
+        let names = dns::Names { environment: self.environment, accounts, host, declared: zone, zone: &bound, gateway: owner, owner: ownership::owner(project) };
         if edge.is_some() {
             let entrance = self.tunnels.lock().await.get(host).cloned().ok_or_else(|| refused(owner.name(), format!("the tunnel of {host} is not connected")))?;
             entrance.cache(host, names.owner).await?;
-            return names.publish(vec![entrance.record(host)?], step, state).await;
+            return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let published = names.publish(names.addresses(&self.addresses(connected)?, ttl, state)?, step, state).await?;
-        if self.certificates().is_none() {
-            return Ok(published);
-        }
-        match serving(self.gateway.docker, &self.opened()?.0).certify(RESOLVER, &BTreeSet::from([host.to_string()]), within).await {
-            Ok(_) => Ok(published),
-            Err(error) => {
+        let (published, replaced) = names.publish(names.addresses(&self.addresses(connected)?, ttl, state)?, step, state).await?;
+        if self.certificates().is_some() {
+            let certified = serving(self.gateway.docker, &self.opened()?.0).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()?).await;
+            if let Err(error) = certified {
                 let earlier = dns::standing(state, &step.change.address)?.filter(|records| !records.is_empty());
                 let returned = OptionFuture::from(earlier.map(|records| names.publish(records, step, state))).await.transpose();
-                DeploymentError::cleaned(Err(error), returned.map(drop))
+                return DeploymentError::cleaned(Err(error), returned.map(drop));
             }
         }
+        names.leave_edge(&replaced, state).await?;
+        Ok(published.outputs()?)
     }
 }
 

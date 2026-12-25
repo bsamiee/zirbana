@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::{fmt, iter};
 
@@ -172,7 +173,7 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
         place,
         zone: has(Part::Ingress).then_some(DnsZone::Cloudflare(zone)),
         routes: if has(Part::Ingress) { routes.collect::<Result<_, InvalidValue>>()? } else { Vec::new() },
-        ingress: ids.into_iter().next().filter(|_| has(Part::Ingress)).map(|machine| Ingress { machine, .. }),
+        ingress: ids.into_iter().next().filter(|_| has(Part::Ingress)).map(|machine| Ingress { machine, addresses: vec![Ipv4Addr::new(203, 0, 113, 7).into()], .. }),
         containers: has(Part::Programs).then_some(search).into_iter().collect(),
         daemons: has(Part::Programs).then_some(agent).into_iter().collect(),
         ..

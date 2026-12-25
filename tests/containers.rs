@@ -225,7 +225,7 @@ fn only_the_same_expiry_policy_and_project_carry_a_prior_deadline_across_replace
     let held = relabelled(holding(&earlier)?, "zirbana.deadline", "2026-11-25T08:00:00Z");
     let wrong_owner = relabelled(held.clone(), "zirbana.project", "another.local");
     let replacement = r#","lifetime":{"expiring":{"time":"2d"}},"command":["sleep","300"]"#;
-    let changed_policy = r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#;
+    let changed_policy = r#","lifetime":{"expiring":{"time":"2d","renew":true}}"#;
     let attempts = [(replacement, held.clone(), "2026-11-25T08:00:00Z"), (changed_policy, held, "2026-11-26T10:00:00Z"), (replacement, wrong_owner, "2026-11-26T10:00:00Z")];
     let (measured, expected): (Vec<_>, Vec<_>) = attempts
         .into_iter()

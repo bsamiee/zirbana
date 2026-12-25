@@ -2,33 +2,32 @@ use core::error::Error;
 use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::sync::Arc;
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
-use http::Uri;
-use http::uri::PathAndQuery;
-use http_body_util::BodyExt;
+use futures::stream;
+use http_body_util::{BodyExt, Collected, Full};
 use jiff::Timestamp;
+use jiff::fmt::rfc2822::DateTimeParser;
 use percent_encoding::percent_decode_str;
 use prost::Message;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
+use prost::bytes::Bytes;
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, TE, USER_AGENT};
 use reqwest::redirect::Policy;
-use reqwest::{Body, Certificate, Client, ClientBuilder, Identity, StatusCode, Url};
+use reqwest::{Certificate, Client, ClientBuilder, Identity, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use tokio::time::{Instant, timeout};
-use tonic::client::Grpc;
-use tonic::codec::CompressionEncoding;
-use tonic::{Code, Request};
-use tonic_prost::ProstCodec;
+use tonic::codec::{CompressionEncoding, EncodeBody, Streaming};
+use tonic::{Code, Status};
 use tonic_types::StatusExt;
-use tower::service_fn;
 
-use crate::http::read_body;
+use crate::http::{EncodedMessage, is_local, read_body};
 use crate::signals::{Batch, Protocol, Signal, decode_json, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -90,10 +89,29 @@ struct Route {
     timeout: Duration,
     request_bytes: usize,
     response_bytes: usize,
-    compression: Option<CompressionEncoding>,
+    is_compressed: bool,
 }
 
-struct Environment(HashMap<String, OsString>);
+struct Environment<'stated> {
+    signal: Signal,
+    variables: &'stated HashMap<String, OsString>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Setting<'stated> {
+    name: String,
+    value: &'stated OsStr,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Connection<'stated> {
+    is_grpc: bool,
+    is_secure: bool,
+    is_local: bool,
+    authority: Option<Setting<'stated>>,
+    certificate: Option<Setting<'stated>>,
+    key: Option<Setting<'stated>>,
+}
 
 #[derive(PartialEq, Message, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -129,7 +147,7 @@ pub enum DeliveryError {
     #[error("OTLP response exceeded {limit} bytes")]
     ResponseSize { limit: usize },
     #[error("OTLP receiver returned gRPC status")]
-    Grpc(#[from] tonic::Status),
+    Grpc(#[from] Status),
     #[error("OTLP export exceeded its deadline")]
     Deadline(#[from] tokio::time::error::Elapsed),
     #[error("OTLP receiver answered outside the protocol")]
@@ -140,14 +158,14 @@ impl DeliveryError {
     #[must_use]
     pub fn refuses_batch(&self) -> bool {
         match self {
-            Self::Status { status, .. } => matches!(*status, StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY),
+            Self::Status { status, .. } => matches!(*status, StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::INTERNAL_SERVER_ERROR),
             Self::Grpc(status) => match status.code() {
-                Code::InvalidArgument => true,
-                Code::ResourceExhausted => status.get_details_retry_info().is_none(),
-                _ => is_oversized(status),
+                Code::InvalidArgument | Code::AlreadyExists | Code::FailedPrecondition | Code::Internal | Code::Unknown => true,
+                Code::ResourceExhausted | Code::OutOfRange => self.retry_after().is_none(),
+                _ => false,
             },
-            Self::RequestSize { .. } | Self::Encode(_) => true,
-            Self::Setting { .. } | Self::Transport(_) | Self::ResponseSize { .. } | Self::Deadline(_) | Self::Response(_) => false,
+            Self::RequestSize { .. } | Self::ResponseSize { .. } | Self::Encode(_) => true,
+            Self::Setting { .. } | Self::Transport(_) | Self::Deadline(_) | Self::Response(_) => false,
         }
     }
 
@@ -162,12 +180,12 @@ impl DeliveryError {
                 let delay = status.get_details_retry_info().map(|details| details.retry_delay.unwrap_or_default());
                 match status.code() {
                     Code::ResourceExhausted => delay,
-                    Code::OutOfRange if is_oversized(status) => None,
+                    Code::OutOfRange if status.message().starts_with("Error, decoded message length too large:") => None,
                     Code::Cancelled | Code::DeadlineExceeded | Code::Aborted | Code::OutOfRange | Code::Unavailable | Code::DataLoss => Some(delay.unwrap_or_default()),
                     _ => None,
                 }
             }
-            Self::Transport(source) if source.is_connect() || source.is_request() => Some(Duration::ZERO),
+            Self::Transport(source) => (!source.is_builder()).then_some(Duration::ZERO),
             _ => None,
         }
     }
@@ -178,104 +196,154 @@ impl DeliveryError {
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let named = |(name, value): (OsString, OsString)| Some((name.into_string().ok()?, value)).filter(|(name, value)| name.starts_with("OTEL_EXPORTER_OTLP_") && !value.is_empty());
-        let environment = Environment(variables.into_iter().filter_map(named).collect());
-        let route = |signal| Route::resolve(signal, destinations, &environment);
+        let variables = variables.into_iter().filter_map(named).collect::<HashMap<_, _>>();
+        let mut clients = HashMap::new();
+        let mut route = |signal| Route::resolve(destinations, &Environment { signal, variables: &variables }, &mut clients);
         Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
     }
 
     pub async fn send(&self, batch: &Batch) -> Result<Delivery, DeliveryError> {
-        let sent = batch.record_count();
-        if sent == 0 {
+        if batch.is_empty() {
             return Ok(Delivery::Accepted { warning: None });
         }
+        let route = self.route(batch.signal());
+        route.export(batch.encode(route.protocol).map_err(io::Error::from)?.into()).await
+    }
+
+    pub async fn forward(&self, signal: Signal, protobuf: Bytes) -> Result<Delivery, DeliveryError> {
+        let route = self.route(signal);
+        match route.protocol {
+            Protocol::Grpc | Protocol::HttpProtobuf => route.export(protobuf).await,
+            Protocol::HttpJson => self.send(&Batch::decode(signal, Protocol::HttpProtobuf, &protobuf).map_err(io::Error::other)?).await,
+        }
+    }
+
+    fn route(&self, signal: Signal) -> &Route {
         let [metrics, logs, traces] = &*self.0;
-        let route = match batch {
-            Batch::Metrics(_) => metrics,
-            Batch::Logs(_) => logs,
-            Batch::Traces(_) => traces,
-        };
-        let started = Instant::now();
-        let attempts = (|| route.attempt(batch)).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| {
-            let delay = planned?.max(failure.retry_after()?);
-            (started.elapsed().saturating_add(delay) < route.timeout).then_some(delay)
-        });
-        let Receipt { rejected, error_message: reason } = timeout(route.timeout, attempts).await??;
-        match u64::try_from(rejected) {
-            Ok(0) => Ok(Delivery::Accepted { warning: Some(reason).filter(|warning| !warning.is_empty()) }),
-            Ok(records) if records <= sent as u64 => Ok(Delivery::Rejected { records, reason }),
-            Ok(_) | Err(_) => Err(DeliveryError::Response(format!("{rejected} rejected records for a batch of {sent}").into())),
+        match signal {
+            Signal::Metrics => metrics,
+            Signal::Logs => logs,
+            Signal::Traces => traces,
         }
     }
 }
 
 // --- [SETTINGS]
 
-impl Environment {
-    fn read<T>(&self, signal: Signal, key: &str, parse: impl FnOnce(&str) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<Option<T>, DeliveryError> {
-        let names = [scoped(signal, key), format!("OTEL_EXPORTER_OTLP_{key}")];
-        let stated = names.into_iter().find_map(|name| self.0.get(&name).map(|value| (name, value)));
-        stated.map(|(name, value)| value.to_str().ok_or_else(|| unsupported(&value.display().to_string())).and_then(parse).map_err(|source| DeliveryError::Setting { name, source })).transpose()
+impl Setting<'_> {
+    fn read<T>(&self, parse: impl FnOnce(&str) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<T, DeliveryError> {
+        self.value.to_str().ok_or_else(|| unsupported(&self.value.display().to_string())).and_then(parse).map_err(|source| self.refused(source))
+    }
+
+    fn refused(&self, source: impl Into<Box<dyn Error + Send + Sync>>) -> DeliveryError { DeliveryError::Setting { name: self.name.clone(), source: source.into() } }
+}
+
+impl<'stated> Environment<'stated> {
+    fn stated(&self, key: &str) -> Option<Setting<'stated>> {
+        let names = [scoped(self.signal, key), format!("OTEL_EXPORTER_OTLP_{key}")];
+        names.into_iter().find_map(|name| self.variables.get(&name).map(|value| Setting { name, value: value.as_os_str() }))
+    }
+
+    fn read<T>(&self, key: &str, parse: impl FnOnce(&str) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<Option<T>, DeliveryError> {
+        self.stated(key).map(|setting| setting.read(parse)).transpose()
+    }
+
+    fn collector(&self) -> Result<(Protocol, Url, bool), DeliveryError> {
+        let protocol = self.read("PROTOCOL", |text| text.parse::<Protocol>().map_err(|_| unsupported(text)))?.unwrap_or_default();
+        let is_insecure = self.read("INSECURE", |text| Ok(text.eq_ignore_ascii_case("true")))?.unwrap_or_default();
+        let (standard, scheme) = match protocol {
+            Protocol::Grpc => ("http://localhost:4317", if is_insecure { "http://" } else { "https://" }),
+            Protocol::HttpProtobuf | Protocol::HttpJson => ("http://localhost:4318", ""),
+        };
+        let stated = self.stated("ENDPOINT").unwrap_or_else(|| Setting { name: String::new(), value: OsStr::new(standard) });
+        let endpoint = stated.read(|text| {
+            let scheme = if text.contains("://") { "" } else { scheme };
+            Ok(format!("{scheme}{text}").parse::<Url>()?)
+        })?;
+        Ok((protocol, endpoint, stated.name == scoped(self.signal, "ENDPOINT")))
+    }
+
+    fn target(&self, destinations: &Destinations) -> Result<(Protocol, Url), DeliveryError> {
+        let (own, base) = (destinations.signals.get(&self.signal), destinations.base.as_ref());
+        let (protocol, mut endpoint, is_own) = match own.or(base) {
+            Some(target) => (target.protocol.or_else(|| base?.protocol).unwrap_or_default(), target.endpoint.clone(), own.is_some()),
+            None => self.collector()?,
+        };
+        matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| DeliveryError::Setting { name: scoped(self.signal, "ENDPOINT"), source: unsupported(endpoint.as_str()) })?;
+        let path = match protocol {
+            Protocol::Grpc => Some(self.signal.grpc_path().to_owned()),
+            Protocol::HttpProtobuf | Protocol::HttpJson => (!is_own).then(|| format!("/v1/{}", self.signal)),
+        };
+        if let Some(path) = path.map(|path| format!("{}{path}", endpoint.path().trim_end_matches('/'))) {
+            endpoint.set_path(&path);
+        }
+        Ok((protocol, endpoint))
+    }
+}
+
+impl Connection<'_> {
+    fn client(&self) -> Result<Client, DeliveryError> {
+        let file = |setting: &Setting<'_>| setting.read(|path| Ok(fs_err::read(path)?));
+        let authority = self.authority.as_ref().map(|stated| Certificate::from_pem_bundle(&file(stated)?).map_err(|source| stated.refused(source))).transpose()?.unwrap_or_default();
+        let identity = match (&self.certificate, &self.key) {
+            (None, None) => None,
+            (Some(certificate), Some(key)) => Some(Identity::from_pem(&[file(certificate)?, file(key)?].join(&b'\n')).map_err(|source| certificate.refused(source))?),
+            (Some(alone), None) | (None, Some(alone)) => return Err(alone.refused("a client certificate and its key are stated together")),
+        };
+        let client = identity.into_iter().fold(Client::builder().redirect(Policy::none()), ClientBuilder::identity);
+        let client = if self.is_grpc { client.http2_prior_knowledge() } else { client };
+        let client = match (self.is_local, self.is_secure) {
+            (true, false) => client.no_proxy().tls_certs_only([]),
+            (true, true) => client.no_proxy().tls_certs_merge(authority),
+            (false, _) => client.tls_certs_merge(authority),
+        };
+        Ok(client.build()?)
     }
 }
 
 impl Route {
-    fn resolve(signal: Signal, destinations: &Destinations, environment: &Environment) -> Result<Self, DeliveryError> {
-        let stated = destinations.signals.get(&signal).map(|target| (target, true)).or_else(|| destinations.base.as_ref().map(|target| (target, false)));
-        let (protocol, address, is_scoped) = match stated {
-            Some((target, is_scoped)) => (target.protocol.or_else(|| destinations.base.as_ref()?.protocol), Some(target.endpoint.to_string()), is_scoped),
-            None => (
-                environment.read(signal, "PROTOCOL", |text| text.parse().map_err(|_| unsupported(text)))?,
-                environment.read(signal, "ENDPOINT", |text| Ok(text.to_owned()))?,
-                environment.0.contains_key(&scoped(signal, "ENDPOINT")),
-            ),
-        };
-        let protocol = protocol.unwrap_or_default();
-        let invalid = |key| move |source| DeliveryError::Setting { name: scoped(signal, key), source };
-        let (standard, path) = match protocol {
-            Protocol::Grpc => ("http://localhost:4317", signal.grpc_path().to_owned()),
-            Protocol::HttpProtobuf | Protocol::HttpJson => ("http://localhost:4318", if is_scoped { String::new() } else { format!("/v1/{signal}") }),
-        };
-        let address = address.unwrap_or_else(|| standard.to_owned());
-        let address = match protocol {
-            Protocol::Grpc if address.parse::<Uri>().is_ok_and(|uri| uri.scheme().is_none()) => {
-                let is_insecure = environment.read(signal, "INSECURE", |text| Ok(text.to_ascii_lowercase().parse::<bool>()?))?.unwrap_or_default();
-                format!("{}://{address}", if is_insecure { "http" } else { "https" })
-            }
-            _ => address,
-        };
-        let endpoint = address.parse::<Url>().map_err(|source| invalid("ENDPOINT")(source.into()))?;
-        let mut endpoint = Some(endpoint).filter(|url| matches!(url.scheme(), "http" | "https")).ok_or_else(|| invalid("ENDPOINT")(unsupported(&address)))?;
-        (!path.is_empty()).then(|| endpoint.set_path(&format!("{}{path}", endpoint.path().trim_end_matches('/'))));
-        let compression = environment.read(signal, "COMPRESSION", |text| match text.to_ascii_lowercase().as_str() {
-            "none" => Ok(None),
-            "gzip" => Ok(Some(CompressionEncoding::Gzip)),
+    fn resolve<'stated>(destinations: &Destinations, environment: &Environment<'stated>, clients: &mut HashMap<Connection<'stated>, Client>) -> Result<Self, DeliveryError> {
+        let (protocol, endpoint) = environment.target(destinations)?;
+        let is_compressed = environment.read("COMPRESSION", |text| match text.to_ascii_lowercase().as_str() {
+            "none" => Ok(false),
+            "gzip" => Ok(true),
             other => Err(unsupported(other)),
         })?;
-        let timeout = environment.read(signal, "TIMEOUT", |text| Ok(Duration::from_millis(text.parse()?)))?.unwrap_or(destinations.timeout);
-        let agent = HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION")));
-        let mut headers = HeaderMap::from_iter([(USER_AGENT, agent)]);
+        let is_compressed = is_compressed.unwrap_or_default();
+        let timeout = environment.read("TIMEOUT", |text| Ok(Duration::from_millis(text.parse()?)))?.unwrap_or(destinations.timeout);
+        let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION"))))]);
         headers.extend(destinations.headers.clone());
-        headers.extend(environment.read(signal, "HEADERS", header_list)?.unwrap_or_default());
+        headers.extend(environment.read("HEADERS", header_list)?.unwrap_or_default());
         headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
-        let file = |key| environment.read(signal, key, |name| Ok(fs_err::read(name)?));
-        let identity = match (file("CLIENT_CERTIFICATE")?, file("CLIENT_KEY")?) {
-            (Some(certificate), Some(key)) => Some(Identity::from_pem(&[certificate, key].join(&b'\n'))?),
-            (None, None) => None,
-            (Some(_), None) => return Err(invalid("CLIENT_KEY")("required with CLIENT_CERTIFICATE".into())),
-            (None, Some(_)) => return Err(invalid("CLIENT_CERTIFICATE")("required with CLIENT_KEY".into())),
+        let is_grpc = protocol == Protocol::Grpc;
+        let encoding = if is_grpc { HeaderName::from_static("grpc-encoding") } else { CONTENT_ENCODING };
+        let gzip = HeaderValue::from_static("gzip");
+        headers.extend(is_compressed.then(|| (encoding, gzip.clone())));
+        headers.extend(is_grpc.then(|| [(TE, HeaderValue::from_static("trailers")), (HeaderName::from_static("grpc-accept-encoding"), gzip)]).into_iter().flatten());
+        let connection = Connection {
+            is_grpc,
+            is_secure: endpoint.scheme() == "https",
+            is_local: is_local(&endpoint),
+            authority: environment.stated("CERTIFICATE"),
+            certificate: environment.stated("CLIENT_CERTIFICATE"),
+            key: environment.stated("CLIENT_KEY"),
         };
-        let roots = file("CERTIFICATE")?.as_deref().map(Certificate::from_pem_bundle).transpose()?.unwrap_or_default();
-        let client = identity.into_iter().fold(Client::builder().redirect(Policy::none()).tls_certs_merge(roots), ClientBuilder::identity);
-        let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
+        let client = match clients.entry(connection) {
+            Entry::Occupied(built) => built.get().clone(),
+            Entry::Vacant(missing) => {
+                let client = missing.key().client()?;
+                missing.insert(client).clone()
+            }
+        };
         Ok(Self {
-            client: client.build()?,
+            client,
             endpoint,
             protocol,
             headers,
             timeout: if timeout.is_zero() { Duration::MAX } else { timeout },
             request_bytes: destinations.request_bytes.get(),
             response_bytes: destinations.response_bytes.get(),
-            compression: compression.flatten(),
+            is_compressed,
         })
     }
 }
@@ -297,69 +365,86 @@ fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
 // --- [REQUESTS]
 
 impl Route {
-    async fn attempt(&self, batch: &Batch) -> Result<Receipt, DeliveryError> {
-        let reply = match (self.protocol, batch) {
-            (Protocol::Grpc, Batch::Metrics(request)) => self.call(batch.signal(), request.clone()).await,
-            (Protocol::Grpc, Batch::Logs(request)) => self.call(batch.signal(), request.clone()).await,
-            (Protocol::Grpc, Batch::Traces(request)) => self.call(batch.signal(), request.clone()).await,
-            (Protocol::HttpProtobuf | Protocol::HttpJson, _) => self.post(batch).await,
+    async fn export(&self, plain: Bytes) -> Result<Delivery, DeliveryError> {
+        let body = self.body(plain).await?;
+        let started = Instant::now();
+        let attempts = (|| self.attempt(body.clone())).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| {
+            let delay = planned?.max(failure.retry_after()?);
+            (started.elapsed().saturating_add(delay) < self.timeout).then_some(delay)
+        });
+        let Receipt { rejected, error_message } = timeout(self.timeout, attempts).await??;
+        let reason = excerpt(&error_message);
+        Ok(match u64::try_from(rejected) {
+            Ok(records @ 1..) => Delivery::Rejected { records, reason: reason.unwrap_or_default() },
+            Ok(0) | Err(_) => Delivery::Accepted { warning: reason },
+        })
+    }
+
+    async fn body(&self, plain: Bytes) -> Result<Bytes, DeliveryError> {
+        (plain.len() <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes })?;
+        match self.protocol {
+            Protocol::Grpc => {
+                let message = stream::iter([Ok::<_, Status>(plain)]);
+                let framed = EncodeBody::new_client(EncodedMessage, message, self.is_compressed.then_some(CompressionEncoding::Gzip), None);
+                Ok(framed.collect().await.map_err(io::Error::other)?.to_bytes())
+            }
+            Protocol::HttpProtobuf | Protocol::HttpJson if self.is_compressed => Ok(read(GzEncoder::new(&*plain, flate2::Compression::default()))?.into()),
+            Protocol::HttpProtobuf | Protocol::HttpJson => Ok(plain),
+        }
+    }
+
+    async fn attempt(&self, body: Bytes) -> Result<Receipt, DeliveryError> {
+        let answer = self.client.post(self.endpoint.clone()).headers(self.headers.clone()).body(body).send().await.map_err(reqwest::Error::without_url)?;
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        match (status.is_success(), read_body(answer, self.response_bytes).await) {
+            (true, Ok(Some(reply))) => self.receipt(&headers, reply).await,
+            (true, Ok(None)) => Err(DeliveryError::ResponseSize { limit: self.response_bytes }),
+            (true, Err(error)) => Err(error.into()),
+            (false, reply) =>
+                Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(retry_delay), message: reply.ok().flatten().and_then(|reply| refusal(&reply.to_bytes())) }),
+        }
+    }
+
+    async fn receipt(&self, headers: &HeaderMap, collected: Collected<Bytes>) -> Result<Receipt, DeliveryError> {
+        let ended = collected.trailers().into_iter().chain([headers]).find_map(Status::from_header_map);
+        let (media, body) = (headers.get(CONTENT_TYPE), collected.to_bytes());
+        let encoding = media.and_then(|media| Protocol::from_content_type(media.to_str().ok()?));
+        let reply = match (self.protocol, ended, encoding) {
+            (Protocol::Grpc, None, _) => Err(outside("the reply holds no gRPC status")),
+            (Protocol::Grpc, Some(status), _) if status.code() != Code::Ok => Err(status.into()),
+            _ if body.is_empty() => Ok(Reply::default()),
+            (Protocol::Grpc, Some(_), _) => self.unframed(body).await.and_then(|message| Reply::decode(message).map_err(outside)),
+            (_, _, Some(Protocol::HttpProtobuf)) => Reply::decode(body).map_err(outside),
+            (_, _, Some(Protocol::HttpJson)) => decode_json(&body).map_err(outside),
+            (_, _, Some(Protocol::Grpc) | None) => Err(outside(format!("a reply of type {media:?} to {}", self.protocol.content_type()))),
         };
         Ok(reply?.partial_success.unwrap_or_default())
     }
 
-    fn sendable(&self, bytes: usize) -> Result<(), DeliveryError> { (bytes <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes }) }
-
-    async fn call<Export: Message + 'static>(&self, signal: Signal, export: Export) -> Result<Reply, DeliveryError> {
-        self.sendable(export.encoded_len())?;
-        let transport = service_fn(async |request: http::Request<tonic::body::Body>| {
-            let (parts, body) = request.into_parts();
-            let sent = self.client.post(self.endpoint.clone()).headers(self.headers.clone()).headers(parts.headers).body(body.collect().await?.to_bytes()).send().await;
-            sent.map(http::Response::<Body>::from).map_err(|error| {
-                let mut unavailable = tonic::Status::unavailable("no answer from the receiver");
-                unavailable.set_source(Arc::new(error.without_url()));
-                unavailable
-            })
-        });
-        let client = Grpc::new(transport).max_encoding_message_size(self.request_bytes).max_decoding_message_size(self.response_bytes).accept_compressed(CompressionEncoding::Gzip);
-        let mut client = self.compression.into_iter().fold(client, Grpc::send_compressed);
-        Ok(client.unary(Request::new(export), PathAndQuery::from_static(signal.grpc_path()), ProstCodec::default()).await?.into_inner())
-    }
-
-    async fn post(&self, batch: &Batch) -> Result<Reply, DeliveryError> {
-        let plain = batch.encode(self.protocol).map_err(io::Error::from)?;
-        self.sendable(plain.len())?;
-        let request = self.client.post(self.endpoint.clone()).headers(self.headers.clone());
-        let request = match self.compression {
-            Some(_) => request.header(CONTENT_ENCODING, "gzip").body(read(GzEncoder::new(plain.as_slice(), flate2::Compression::default()))?),
-            None => request.body(plain),
-        };
-        let answer = request.send().await.map_err(reqwest::Error::without_url)?;
-        let (status, headers) = (answer.status(), answer.headers().clone());
-        let reply = read_body(answer, self.response_bytes).await.map_err(DeliveryError::from).and_then(|reply| reply.ok_or(DeliveryError::ResponseSize { limit: self.response_bytes }));
-        if !status.is_success() {
-            return Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(retry_delay), message: reply.ok().and_then(|reply| error_message(&reply)) });
-        }
-        let (media, body) = (headers.get(CONTENT_TYPE), reply?);
-        let decoded = match media.and_then(|media| Protocol::from_content_type(media.to_str().ok()?)) {
-            _ if body.is_empty() => Ok(Reply::default()),
-            Some(Protocol::HttpProtobuf) => Reply::decode(body).map_err(Into::into),
-            Some(Protocol::HttpJson) => decode_json(&body).map_err(Into::into),
-            Some(Protocol::Grpc) | None => Err(format!("content type {media:?} in place of {}", self.protocol.content_type()).into()),
-        };
-        decoded.map_err(DeliveryError::Response)
+    async fn unframed(&self, body: Bytes) -> Result<Bytes, DeliveryError> {
+        let mut messages = Streaming::new_response(EncodedMessage, Full::new(body), StatusCode::OK, Some(CompressionEncoding::Gzip), Some(self.response_bytes));
+        messages.message().await.map(Option::unwrap_or_default).map_err(|status| match status.code() {
+            Code::OutOfRange | Code::ResourceExhausted => DeliveryError::ResponseSize { limit: self.response_bytes },
+            _ => outside(status),
+        })
     }
 }
 
-fn is_oversized(status: &tonic::Status) -> bool { status.details().is_empty() && Error::source(status).is_none() && status.message().starts_with("Error, decoded message length too large:") }
+fn outside(source: impl Into<Box<dyn Error + Send + Sync>>) -> DeliveryError { DeliveryError::Response(source.into()) }
 
 fn retry_delay(value: &HeaderValue) -> Option<Duration> {
     let text = value.to_str().ok()?.trim();
-    text.parse().ok().map(Duration::from_secs).or_else(|| Duration::try_from(Timestamp::try_from(httpdate::parse_http_date(text).ok()?).ok()?.duration_since(Timestamp::now())).ok())
+    text.parse().ok().map(Duration::from_secs).or_else(|| DateTimeParser::new().parse_timestamp(text).ok()?.duration_since(Timestamp::now()).try_into().ok())
 }
 
-fn error_message(body: &[u8]) -> Option<String> {
-    let json = || decode_json::<serde_json::Value>(body).ok()?.get("message")?.as_str().map(str::to_owned);
-    let protobuf = || tonic_types::Status::decode(body).ok().map(|status| status.message);
-    let text = || str::from_utf8(body).ok().map(|text| text.trim().to_owned());
-    [json(), protobuf(), text()].into_iter().flatten().find(|message| !message.is_empty())
+fn refusal(body: &[u8]) -> Option<String> {
+    let json = || excerpt(decode_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
+    let protobuf = || excerpt(&tonic_types::Status::decode(body).ok()?.message);
+    json().or_else(protobuf).or_else(|| excerpt(str::from_utf8(body).ok()?))
+}
+
+fn excerpt(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (kept, _) = text.split_at(text.floor_char_boundary(4096));
+    (!kept.is_empty()).then(|| kept.to_owned())
 }

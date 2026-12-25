@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
-use heck::{AsLowerCamelCase, AsUpperCamelCase};
+use heck::AsUpperCamelCase;
 use itertools::{Either, Itertools};
+use serde::Serialize;
+use serde_json::{Value, json};
+use serde_with::skip_serializing_none;
 
-use crate::builders::{Bindings, Builder, Language, Parameter, ParameterKind, Site, formatted, homed, identifier, lines};
+use crate::builders::{Builder, Conversion, Language, Parameter, ParameterKind, Site, formatted, function_name, homed, identifier};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -23,6 +26,27 @@ pub(crate) const LANGUAGE: Language = Language {
 };
 
 const RUNTIME: &str = "#/values";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[skip_serializing_none]
+#[derive(Serialize)]
+struct Call<'description> {
+    builder: String,
+    kind: &'description str,
+    tag: Option<&'description str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<&'description str>,
+    leading: Option<&'description str>,
+    identity: Option<(&'description str, &'description str)>,
+    shared: Option<(&'description str, &'description str)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    constants: BTreeMap<&'description str, &'description str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    declarations: BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    converted: BTreeMap<&'description str, Conversion<'description>>,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -75,12 +99,10 @@ fn title(key: &str) -> String { AsUpperCamelCase(key).to_string() }
 
 // --- [SHAPES]
 
-fn builder(shape: &str) -> String { AsLowerCamelCase(homed(shape).1).to_string() }
-
-fn declared(site: Site<'_, '_>, shape: &str) -> Option<String> { site.builders().flat_map(Builder::declarations).any(|(_, listed, _)| listed == shape).then(|| builder(shape)) }
+fn declared(site: Site<'_, '_>, shape: &str) -> Option<String> { site.builders().flat_map(Builder::declarations).any(|(_, listed, _)| listed == shape).then(|| function_name(shape)) }
 
 fn kept<'description>(site: Site<'_, 'description>, name: &'description str) -> BTreeMap<&'description str, SchemaNode<'description>> {
-    let typed = site.read.shape(name).map(|node| site.read.typed(node, name, name).shape);
+    let typed = site.read.expanded(name).map(|node| node.shape);
     let fields = typed.and_then(|shape| if let SchemaType::Record(fields) = shape { Some(fields) } else { None }).into_iter().flatten();
     let maps = fields.filter_map(|(key, field)| if let SchemaType::Map(row) = field.node.shape { Some((key, *row)) } else { None }).collect::<BTreeMap<_, _>>();
     if maps.values().any(|row| matches!(row.shape, SchemaType::Handle(_))) { maps } else { BTreeMap::new() }
@@ -95,7 +117,7 @@ fn keyed(key: &str, kept: &SchemaNode<'_>, row: &js::Tokens) -> js::Tokens {
 }
 
 fn shape<'description>(site: Site<'_, 'description>, local: &str, name: &'description str, node: &SchemaNode<'description>, builder: Option<&str>) -> js::Tokens {
-    let (described, body, kept) = (&comment(lines(node.doc)), annotated(site, &site.read.typed(node, name, name)), &kept(site, name));
+    let (described, body, kept) = (&comment(lines(node.doc)), site.read.expanded(name).map(|typed| annotated(site, &typed)), &kept(site, name));
     quote! {
         $described
         $(match builder {
@@ -113,7 +135,9 @@ fn shape<'description>(site: Site<'_, 'description>, local: &str, name: &'descri
     }
 }
 
-// --- [TYPES]
+// --- [ANNOTATIONS]
+
+fn lines(doc: Option<&str>) -> Vec<Cow<'_, str>> { doc.into_iter().flat_map(str::lines).map(Cow::Borrowed).collect() }
 
 fn comment<Line>(lines: impl IntoIterator<Item = Line>) -> js::Tokens
 where Line: AsRef<str> {
@@ -203,6 +227,25 @@ fn documented(built: &Builder<'_>, arguments: &[&Parameter<'_>], is_composed: bo
     comment(lines(built.doc).into_iter().chain(gap).chain(described.iter().flat_map(|text| text.lines()).map(Cow::Borrowed)))
 }
 
+#[expect(clippy::expect_used, reason = "A call holds text alone, which JSON writes")]
+fn call(site: Site<'_, '_>, built: &Builder<'_>) -> String {
+    let leading = built.leading().map(|parameter| parameter.key);
+    let constants = built.parameters.iter().filter(|parameter| matches!(parameter.kind, ParameterKind::Version));
+    let call = Call {
+        builder: built.module.into_iter().chain([built.name.as_str()]).join("."),
+        kind: built.kind(),
+        tag: built.tag,
+        arguments: built.arguments().map(|parameter| parameter.key).filter(|key| leading != Some(*key)).collect(),
+        leading,
+        identity: built.naming(),
+        shared: built.shared(),
+        constants: constants.map(|parameter| (parameter.key, site.version)).collect(),
+        declarations: built.declarations().map(|(field, shape, single)| (function_name(shape), if single { json!(field) } else { json!([field]) })).collect(),
+        converted: built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node)?))).collect(),
+    };
+    serde_json::to_string(&call).expect("a call JSON writes")
+}
+
 fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> js::Tokens {
     let (read, name, exported) = (site.read, &built.name, if site.module.is_none() { "export " } else { "" });
     let own = built.owner.map_or_default(|owner| kept(site, owner));
@@ -218,7 +261,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         }
     });
     let generics = own.iter().map(|(key, row)| quote!($(bound(site, key, row)) = never)).chain(given.iter().map(|(_, shape, _)| quote!(Given extends $(named(site, shape))))).collect::<Vec<_>>();
-    let composed = built.declarations().map(|(_, shape, _)| builder(shape)).sorted().collect::<Vec<_>>();
+    let composed = built.declarations().map(|(_, shape, _)| function_name(shape)).sorted().collect::<Vec<_>>();
     let (is_composed, alias) = (!composed.is_empty(), &format!("{}Options", title(name)));
     let rest = if is_composed {
         Some(quote!(...declarations: (Declared<$(words(&composed))>$(if stated.is_some() { $[' ']| $alias }))[]))
@@ -250,7 +293,7 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
         $(if let Some(stated) = stated.filter(|_| is_composed) => export type $alias = $stated & Undeclared;$['\n'])
         $(for signature in signatures => $signature$['\r'])
         $(exported)function $name(...stated: unknown[]): unknown {
-            return build($(Bindings::call(site, built)), stated);
+            return build($(call(site, built)), stated);
         }
     }
 }

@@ -1,4 +1,5 @@
 use core::fmt;
+use std::error::Report;
 
 use itertools::Itertools;
 use shlex::Quoter;
@@ -22,7 +23,8 @@ impl fmt::Display for Plan {
                 affected.try_for_each(|(address, reasons)| writeln!(f, "affected {address}: {}", reasons.iter().format(", ")))?;
             }
         }
-        if let Scope::Local { exec, observed } = &self.scope {
+        if let Scope::Local { exec, observed, failures } = &self.scope {
+            failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
             writeln!(f, "Up selects [{}]", self.applications.keys().format(", "))?;
             exec.iter().try_for_each(|(app, instances)| writeln!(f, "Exec {app} starts instances [{}] for loopback access", instances.iter().format(", ")))?;
             match observed {
@@ -51,10 +53,9 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { choices, routes, images, inventory, basis, schemas, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
+        if let Scope::Named { choices, routes, images, inventory, basis, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
             choices.iter().try_for_each(|(workload, choice)| write!(f, "{workload} {choice}"))?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
-            schemas.iter().try_for_each(|schema| writeln!(f, "Schema {} on {} at {}", schema.owner, schema.instance, schema.digest))?;
             ingress.iter().try_for_each(|ingress| writeln!(f, "Ingress on {ingress}"))?;
             private_paths.iter().try_for_each(|(from, to, path)| writeln!(f, "Private route from {from} to {to}, {path}"))?;
             backup.iter().try_for_each(|backups| writeln!(f, "PostgreSQL archive bucket {}", backups.store.name()))?;

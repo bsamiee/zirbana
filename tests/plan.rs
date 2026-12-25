@@ -238,7 +238,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         (engine_here.clone(), install.iter().flat_map(installed).collect()),
         (runtime.clone(), prepared),
         (containers_here.clone(), containers.steps.iter().filter_map(|step| Effect::of(&step.change)).collect()),
-        (daemons_here.clone(), supervised("daemon", &daemons).map(|(_, effect)| effect).collect()),
+        (daemons_here.clone(), supervised("daemon", &daemons).collect()),
     ]);
     let updated = |address: &Address, needs: Option<&Address>| {
         let check = zirbana_provisioning::graph::Change {
@@ -418,7 +418,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             ],
             "instances":[{{"service":"postgres","id":"instance:main"}}],
             "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}},{{"id":"container:index","image":"ghcr.io/bsamiee/index:2"}}],
-            "routes":[{{"target":"container:search","subdomain":"search"}},{{"target":"app:portfolio/process:web","subdomain":"api","path":"/v1"}}],
+            "ingress":{{"machine":"machine:web"}},"routes":[{{"target":"container:search","subdomain":"search"}},{{"target":"app:portfolio/process:web","subdomain":"api","path":"/v1"}}],
             "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
             "place":[{{"workload":"app:portfolio/process:web","on":["machine:web","machine:box"],"replicas":3}},
                      {{"workload":"app:portfolio/process:work","on":"machine:box"}},
@@ -491,9 +491,9 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
             (
                 "/routes",
                 json!([
-                    {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search",
+                    {"address":{"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search",
                      "visibility":"public"},
-                    {"address":{"zone":"zone:example.com","subdomain":"prod-api","fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
+                    {"address":{"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
                      "visibility":"public"},
                 ]),
             ),

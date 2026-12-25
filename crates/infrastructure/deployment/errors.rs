@@ -277,13 +277,6 @@ impl DeploymentError {
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
-    pub(crate) fn owned(failures: impl IntoIterator<Item = (Option<Address>, Self)>) -> Result<(), Self> {
-        Self::all(failures.into_iter().map(|(owner, error)| match owner {
-            Some(owner) => error.at(owner),
-            None => error,
-        }))
-    }
-
     pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
         Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))
     }

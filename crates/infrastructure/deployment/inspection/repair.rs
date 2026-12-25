@@ -14,7 +14,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_compute::machines::PowerState;
 use zirbana_docker::{Docker, Project};
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{ChangeError, Execution, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
@@ -191,8 +191,11 @@ fn holders(state: &Snapshot, project: &Project, machine: &Id<{ Kind::Machine }>,
     let known = match held.split('.').collect::<Vec<_>>().as_slice() {
         ["app", app, ..] => name(app).map(|app| Segment::App(app).into()),
         [held] => {
-            let instance =
-                [Some(*held), held.strip_suffix(POOLER).and_then(|held| held.strip_suffix('-'))].into_iter().flatten().filter_map(name).find(|held| state.services.instances.contains_key(held));
+            let instance = [Some(*held), held.strip_suffix(pgbouncer::NAME).and_then(|held| held.strip_suffix('-'))]
+                .into_iter()
+                .flatten()
+                .filter_map(name)
+                .find(|held| state.services.instances.contains_key(held));
             instance.map(|instance| claimed(&state.services.address(&instance))).or_else(|| name(held).map(|held| Segment::Container(held).into()))
         }
         _ => None,

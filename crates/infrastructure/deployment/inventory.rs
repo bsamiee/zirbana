@@ -31,10 +31,12 @@ use zirbana_provisioning::graph::Action;
 
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
+use crate::changes::Live;
 use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
 use crate::plan::Planner;
 use crate::report::ErrorReport;
+use crate::retirement::data::holds_data;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted, storage};
 
@@ -83,6 +85,10 @@ pub struct Inventory {
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
     #[serde(skip)]
+    pub(crate) live: BTreeMap<Address, Live>,
+    #[serde(skip)]
+    pub(crate) leaving: BTreeMap<Address, Name>,
+    #[serde(skip)]
     outside: BTreeSet<Name>,
 }
 
@@ -101,11 +107,11 @@ pub enum Stays {
 
 impl Stays {
     pub(crate) fn of(state: &Snapshot, address: &Address) -> Self {
-        match (state.protection(address), state.services.home(address)) {
+        match state.protection(address) {
             _ if state.is_borrowed(address) => Self::Read,
-            (Some(protected), _) => Self::Protected(protected.clone()),
-            (None, Some(_)) => Self::Data,
-            (None, None) => Self::Undeclared,
+            Some(protected) => Self::Protected(protected.clone()),
+            None if holds_data(state, address) => Self::Data,
+            None => Self::Undeclared,
         }
     }
 }
@@ -561,3 +567,4 @@ pub(crate) mod demand;
 pub mod holdings;
 pub mod rollout;
 pub mod ssh;
+pub(crate) mod supervision;

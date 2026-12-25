@@ -1,6 +1,6 @@
 """Two apps whose queues are homed in different databases."""
 
-from zirbana import app, aws, azure, backend, cloudflare, environment, instance, local, machine, node, place, postgres, queue, receive, route
+from zirbana import app, aws, azure, backend, cloudflare, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route
 
 orders = postgres()
 invoices = queue("invoices", database=orders)
@@ -34,6 +34,7 @@ production = environment(
     ),
     place(billing, on=primary),
     route(shop.processes["web"]),
+    ingress(primary),
     zone=cloudflare.zone("example.com"),
     apps=[billing, shop, mail],
 )

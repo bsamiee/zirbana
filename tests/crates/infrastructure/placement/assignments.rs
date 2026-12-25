@@ -304,10 +304,10 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4), .. } if needed.values().copied().collect::<Vec<_>>() == [3, 3])
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000), .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
 #[case::a_port_that_the_ingress_opens(
-    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
+    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
     &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
 )]

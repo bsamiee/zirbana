@@ -161,9 +161,9 @@ pub(crate) struct Serve {
     pub(crate) bind: SocketAddr,
     #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
     pub(crate) request_bytes: NonZero<u32>,
-    #[arg(long, default_value_t = Limits::default().requests, help = "Maximum concurrent ingestion and query requests")]
+    #[arg(long, default_value_t = Limits::default().requests, help = "Exports in work at once, and queries as many again. Others wait")]
     pub(crate) in_flight: NonZero<u16>,
-    #[arg(long, help = "Time to receive and store one request")]
+    #[arg(long, help = "Time one export or query may take, its wait included")]
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
     pub(crate) format: Format,

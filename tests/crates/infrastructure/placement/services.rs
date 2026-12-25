@@ -177,7 +177,7 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 #[case::under_the_label_of_its_environment(r#"{"web":{"port":3000}}"#, r#","label":"live""#, &[("live.example.com", "app:shop/process:web")])]
 fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &str, #[case] fields: &str, #[case] want: &[(&str, &str)]) -> Result<(), Failure> {
     let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{processes}}}"#);
-    let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}]"#;
+    let surroundings = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"ingress":{"machine":"machine:web","addresses":["203.0.113.7"]}"#;
     let routes = realized(&production(&[shop], &format!("{surroundings}{fields}")))?.routes;
     let got = routes.iter().filter_map(|routed| Some((routed.address.fqdn.to_string(), routed.route.target.declared()?.to_string())));
     assert_eq!(got.sorted().collect::<Vec<_>>(), want.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect::<Vec<_>>(), "{processes}{fields}");

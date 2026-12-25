@@ -142,12 +142,12 @@ fn published_names_never_change() -> Result<(), Failure> {
     let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let shares = resources.instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name.as_ref(), share.native_name.as_str())));
     let want = [
-        ("app:ingest2/bucket:THUMBS", "object-storage-app-ingest2-thumbs", "ingest2-thumbs"),
+        ("app:ingest2/bucket:THUMBS", "bucket-app-ingest2-thumbs", "ingest2-thumbs"),
         ("app:ingest2/database:db", "main-app-ingest2-db", "ingest2_db"),
-        ("app:photo-desk/bucket:Files", "object-storage-app-photo-desk-files", "photo-desk-files"),
+        ("app:photo-desk/bucket:Files", "bucket-app-photo-desk-files", "photo-desk-files"),
         ("app:photo-desk/cache:sessionCache", "cache-app-photo-desk-sessioncache", "photo-desk_sessioncache"),
         ("app:photo-desk/database:mainDb", "main-app-photo-desk-maindb", "photo-desk_maindb"),
-        ("app:photo-desk/kv:loginState", "key-value-app-photo-desk-loginstate", "photo-desk_loginstate"),
+        ("app:photo-desk/kv:loginState", "kv-app-photo-desk-loginstate", "photo-desk_loginstate"),
         ("app:photo-desk/stream:orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
     ];
     assert_eq!(shares.sorted_unstable().collect::<Vec<_>>(), want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)), "a derived name is recorded by every deployment that used it");

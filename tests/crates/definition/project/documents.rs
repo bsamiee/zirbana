@@ -48,7 +48,7 @@ fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Re
             }
             let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
             let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
-            for wrong in [Some(json!(0.5)), unspoken, extended].into_iter().flatten() {
+            for wrong in [Some(json!(-0.5)), unspoken, extended].into_iter().flatten() {
                 let refusal = Document::decode(replaced(&stated, place, wrong.clone())?.to_string().as_bytes()).err().ok_or_else(|| format!("{place} took {wrong}"))?;
                 let found = places.found(places.map()?.shape(&refusal)).ok_or("a position")?;
                 let above = iter::successors(Some(place.clone()), |inner| inner.0.split_last().map(|(_, outer)| Pointer(outer.to_vec())));

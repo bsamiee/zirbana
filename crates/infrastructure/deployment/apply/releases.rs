@@ -34,7 +34,6 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Attempt, Task};
 use crate::application::{AppHost, Runtime};
-use crate::changes::within;
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
@@ -303,10 +302,10 @@ impl<'run> Deploying<'run> {
         self.ingress.get().ok_or_else(|| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: "the ingress proxy is not running".to_owned() })
     }
 
-    pub(super) async fn connect_tunnel(&self, address: &Address) -> Result<(), DeploymentError> {
+    pub(super) async fn connect_tunnel(&self, address: &Address, within: Duration) -> Result<(), DeploymentError> {
         let tunnel = address.parent().unwrap_or_else(|| address.clone());
         let held = self.claim.state().held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
-        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within(&tunnel)).await
+        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within).await
     }
 
     pub(super) async fn publish_app(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -344,8 +343,8 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
-        let (connected, limit) = (self.host(ingress.gateway.owner.name())?.ready()?.connection.host(), within(&step.change.address));
-        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state(), limit).await
+        let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
+        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state()).await
     }
 
     // --- [COMMITS]

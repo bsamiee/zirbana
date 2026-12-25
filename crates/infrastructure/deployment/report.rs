@@ -6,7 +6,6 @@ use std::error::Report;
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use oci_spec::image::Digest;
-use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DisplayFromStr, SerializeAs, serde_as};
@@ -16,27 +15,29 @@ use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
-use zirbana::route::Addressed;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
+use zirbana::route::Addressed;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
-use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::scheduling::Choice;
 use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
 use self::local::observed;
+use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::continuity::Coverage;
@@ -61,16 +62,7 @@ impl<E: Error> SerializeAs<E> for ErrorReport {
 pub(crate) struct Outcome;
 
 impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
-    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
-        match outcome {
-            Ok(value) => value.serialize(serializer),
-            Err(error) => {
-                let mut failure = serializer.serialize_map(Some(1))?;
-                failure.serialize_entry("error", &format_args!("{}", Report::new(error)))?;
-                failure.end()
-            }
-        }
-    }
+    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
 }
 
 #[derive(Debug, Serialize)]
@@ -96,6 +88,9 @@ pub enum Scope {
     Local {
         exec: BTreeMap<Name, Vec<Name>>,
         observed: Option<BTreeMap<String, ObservedContainer>>,
+        #[serde_as(as = "Vec<ErrorReport>")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        failures: Vec<DeploymentError>,
     },
     Named {
         #[serde(skip_serializing_if = "Selection::is_empty")]
@@ -222,7 +217,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
+            Scope::Local { failures, .. } => !failures.is_empty() || self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =
@@ -257,6 +252,13 @@ impl Plan {
         self.changes = Some(proposed);
     }
 
+    pub(crate) fn unresolved(mut self, unread: Vec<DeploymentError>) -> Self {
+        if let Scope::Local { failures, .. } = &mut self.scope {
+            *failures = unread;
+        }
+        self
+    }
+
     pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Result<Self, PlanError> {
         let runs = local::runs(document)?.into_iter().map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
@@ -265,7 +267,7 @@ impl Plan {
             resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
-        let scope = Scope::Local { exec, observed: seen.map(observed) };
+        let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
         Ok(Self { changes: Some(changes), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
     }
@@ -389,7 +391,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
 fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id<{ Kind::Machine }>>>, local: bool, proxy: Option<&Name>) -> Service {
     let (name, engine) = (instance.name(), placed.engine());
     let proxied = interface(instance.category).routing == Routing::Proxied;
-    let host = |index| if (engine, index) == (Some(ServiceEngine::Postgres), 1) { format!("{name}-{POOLER}") } else { name.to_string() };
+    let host = |index| if (engine, index) == (Some(ServiceEngine::Postgres), 1) { format!("{name}-{}", pgbouncer::NAME) } else { name.to_string() };
     let bridge = engine.filter(|_| local && !proxied).into_iter().flat_map(ports).enumerate().map(|(index, &port)| (port, host(index))).collect();
     let roles = instance.shares.iter().filter(|_| engine == Some(ServiceEngine::Postgres)).map(|share| (share.native_name.clone(), roles(share))).collect();
     let major = placed.major.or_else(|| engine.map(major));

@@ -89,7 +89,7 @@ fn at(address: &str) -> Result<Subject, InvalidValue> { address.parse::<Address>
         credential(at("zone:example.com")?, None, CLOUDFLARE, Operation::Access)?,
         credential(at("machine:web")?, None, DIGITALOCEAN, Operation::Access)?,
         credential(at("environment:production")?, None, BACKBLAZE, Operation::Backup)?,
-        credential(at("instance:object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
+        credential(at("instance:bucket-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
     ])
 )]
 #[case::machineless_environment_of_a_backend_with_machines(

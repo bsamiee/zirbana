@@ -1,5 +1,7 @@
+use core::time::Duration;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::thread;
 
 use rmcp::model::TASKS_EXTENSION_ID;
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
@@ -165,5 +167,6 @@ fn until_ended(client: &mut Client, task: &Value) -> io::Result<Value> {
         if seen.pointer("/result/status") != Some(&json!("working")) {
             break Ok(seen);
         }
+        thread::sleep(Duration::from_millis(seen.pointer("/result/pollIntervalMs").and_then(Value::as_u64).unwrap_or(1_000)));
     }
 }

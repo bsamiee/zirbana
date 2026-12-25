@@ -65,11 +65,12 @@ pub enum Reason {
     Standing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Interruption {
     None,
+    Queries,
     Connections,
     Service,
     Unknown,
@@ -293,17 +294,18 @@ impl Display for Charge {
 
 impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { address, action, reason, work, inputs, scope, interruption, data, cost, .. } = self;
+        let Self { address, action, reason, work, inputs, observed, scope, interruption, data, cost, .. } = self;
         write!(out, "{action} {address}")?;
         scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
         writeln!(out, ", as {reason}")?;
-        let is_stated = |value: &Value| !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty));
+        let seen = |name: &str| observed.as_ref().is_some_and(|observed| observed.get(name).is_some());
         match serde_json::to_value(work) {
             Ok(Value::Null) => Ok(()),
-            Ok(Value::Object(fields)) => fields.iter().filter(|(_, value)| is_stated(value)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
+            Ok(Value::Object(fields)) => fields.iter().filter(|(name, value)| is_stated(value) && !seen(name)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
             Ok(value) => writeln!(out, "  {value}"),
             Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
         }?;
+        observed.iter().try_for_each(|observed| nested(out, observed, 2))?;
         inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
         writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", priced(cost.as_deref()))
     }
@@ -321,6 +323,25 @@ impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
             None => writeln!(out, "nothing to change"),
             Some(_) => writeln!(out, "total cost: {}", priced(self.cost().as_deref())),
         }
+    }
+}
+
+fn is_stated(value: &Value) -> bool { !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty)) }
+
+fn nested(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
+    let within = |text: &str| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2));
+    match value {
+        Value::Object(fields) => fields.iter().filter(|(_, held)| is_stated(held)).try_for_each(|(name, held)| match held {
+            Value::Object(_) | Value::Array(_) => {
+                writeln!(out, "{:depth$}{name}:", "")?;
+                nested(out, held, depth + 2)
+            }
+            Value::String(text) => writeln!(out, "{:depth$}{name}: {}", "", within(text)),
+            plain => writeln!(out, "{:depth$}{name}: {plain}", ""),
+        }),
+        Value::Array(items) => items.iter().try_for_each(|item| nested(out, item, depth)),
+        Value::String(text) => writeln!(out, "{:depth$}{}", "", within(text)),
+        plain => writeln!(out, "{:depth$}{plain}", ""),
     }
 }
 

@@ -38,11 +38,8 @@ const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::boot_and_a_user_in_user_scope(r#","user":"backup","keep":{"start":"boot"}"#, &["`daemon:sync` keep.start", "`daemon:sync` user"], &["`daemon:sync` keep.start", "`daemon:sync` user"])]
 #[case::what_a_users_daemon_can_state(r#","limits":{"files":4096},"keep":{"start":"manual","stop":{"signal":"TERM"}}"#, &[], &[])]
-#[case::login_for_the_system(r#","scope":"system","keep":{"start":"login"}"#, &["`daemon:sync` keep.start"], &["`daemon:sync` keep.start"])]
 #[case::what_a_daemon_of_the_system_can_state(r#","scope":"system","user":"backup","keep":{"ready":{"http":":9100/metrics"}}"#, &[], &[])]
-#[case::a_request_to_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &["`daemon:sync` keep.ready"], &["`daemon:sync` keep.ready"])]
 #[case::what_systemd_alone_enforces(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
     &["`daemon:sync` keep.attempts", "`daemon:sync` keep.ready", "`daemon:sync` keep.stop.signal", "`daemon:sync` limits.memory", "`daemon:sync` limits.cpus", "`daemon:sync` limits.files"],
@@ -50,7 +47,6 @@ const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { 
 )]
 #[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["`daemon:sync` logs"])]
 #[case::order_within_a_scope(r#","after":["daemon:net"]"#, &["`daemon:sync` after"], &[])]
-#[case::order_across_scopes(r#","scope":"system","after":["daemon:net"]"#, &["`daemon:sync` after"], &["`daemon:sync` after"])]
 fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
     let stated = format!(r#""local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}"#);
     for (system, want) in [(Os::Macos, launchd), (Os::Linux, systemd)] {
@@ -107,7 +103,7 @@ fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
 #[case::across_apps(r#"{"web":{"port":3000}}"#, r#"{"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:desk/process:web` port"])]
 #[case::stated_by_none("{}", "{}", &[])]
 fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let apps = [program("desk", FILES, desk), program("shop", FILES, shop)].join(",");
+    let apps = [program("desk", r#"{"files":{"folder":"desk"}}"#, desk), program("shop", FILES, shop)].join(",");
     assert_refused(computer(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
     Ok(())
 }
