@@ -130,7 +130,7 @@ async fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Re
     let [reached, unreached, public] = planned.as_slice() else { return Err("three environments were planned".into()) };
     assert_eq!((reached.pointer("/exposure/private"), refusal(reached)), (Some(&json!([machine.private])), 0), "{reached}");
     assert_eq!((unreached.pointer("/exposure/private"), refusal(unreached)), (Some(&json!([])), 1), "{unreached}");
-    let open = public.pointer("/exposure/public").and_then(Value::as_array).ok_or("the plan names the public addresses")?;
+    let open = public.pointer("/exposure/public").and_then(Value::as_array).ok_or_else(|| format!("the plan names no public addresses: {public}"))?;
     assert!(!open.iter().any(|address| address == &json!(machine.private) || address.as_str().is_some_and(|address| address.starts_with("127."))), "{public}");
     assert_eq!(refusal(public), usize::from(open.is_empty()), "{public}");
     assert_eq!(texts(reached, "notes").iter().filter(|note| note.contains("app:web/bucket:files is public")).count(), 1, "{reached}");
