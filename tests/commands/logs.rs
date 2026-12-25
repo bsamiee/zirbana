@@ -9,7 +9,6 @@ use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::reference::{Address, LOCAL, ProcessReference};
 use zirbana_deployment::ownership::{NAMESPACE, checkout};
 use zirbana_docker::Label;

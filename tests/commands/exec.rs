@@ -7,7 +7,6 @@ use std::process::{Command, Stdio};
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use zirbana::literal;
-use zirbana::names::Name;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
