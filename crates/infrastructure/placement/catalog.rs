@@ -8,8 +8,10 @@ use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 
-use crate::postgres::{POOLER_PORT, PORT, longest_name};
+use crate::postgres::longest_name;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,11 +53,16 @@ impl ServiceEngine {
         match self {
             Self::Postgres => Offering {
                 serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] },
-                ports: &[PORT, POOLER_PORT],
+                ports: &[PORT, pgbouncer::PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
             },
             Self::Valkey | Self::Redis => Offering {
-                serves: const { &[(ServiceKind::Resource(ResourceKind::Cache), Some(Size(NonZero::new(512 << 20).unwrap()))), (ServiceKind::Resource(ResourceKind::Kv), Some(Size(NonZero::new(1024 << 20).unwrap())))] },
+                serves: const {
+                    &[
+                        (ServiceKind::Resource(ResourceKind::Cache), Some(Size(NonZero::new(512 << 20).unwrap()))),
+                        (ServiceKind::Resource(ResourceKind::Kv), Some(Size(NonZero::new(1024 << 20).unwrap()))),
+                    ]
+                },
                 ports: const { &[NonZero::new(6379).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
             },

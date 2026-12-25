@@ -8,7 +8,7 @@ use zirbana::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
 use zirbana::daemon::Scope;
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
-use zirbana_placement::resources::{Os, Resources, Run, resolved};
+use zirbana_placement::resources::{Os, Resources, resolved, runs};
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, checked, decode};
 
@@ -118,8 +118,7 @@ fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] sh
 fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
     let document = decode(&production(&[program("shop", source, processes)], ""))?;
     let app = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let (name, process) = app.processes().next().ok_or(Failure::Missing("process"))?;
-    let command = Run::local(app, name, process)?.command(&app.source);
+    let command = runs([app], Start::Manual).next().ok_or(Failure::Missing("process"))?.command(&app.source);
     let got = command.map_err(|error| if let PlanError::Unconnected { subject, .. } = error { subject.to_string() } else { error.to_string() });
     assert_eq!(got, want, "{source} {processes}");
     Ok(())

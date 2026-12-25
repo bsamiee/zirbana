@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::TerminationReason;
-use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, NonEmptyIterator};
+use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::app::process::Start;
@@ -74,14 +74,12 @@ impl Placement {
     pub fn connections<'placement>(&'placement self, apps: &'placement [App]) -> BTreeMap<[&'placement Id<{ Kind::Machine }>; 2], BTreeSet<&'placement Name>> {
         let bindings = Bindings::new(&self.resources.instances);
         grouped(apps.iter().flat_map(|app| {
+            let sources = self.processes.iter().filter(|run| run.process.app == app.id).flat_map(|run| run.on.keys()).collect_vec();
             let served = bindings.resolve(app).filter_map(|(_, _, binding)| match binding {
                 Ok(Binding::Service(service)) => Some((service.instance.placed.machine()?, service.instance.name())),
                 Ok(Binding::Process(_)) | Err(_) => None,
             });
-            served.flat_map(move |(target, instance)| {
-                let sources = self.processes.iter().filter(move |run| run.process.app == app.id).flat_map(|run| run.on.keys());
-                sources.filter(move |source| *source != target).map(move |source| ([source, target], [instance]))
-            })
+            served.cartesian_product(sources).filter(|((target, _), source)| source != target).map(|((target, instance), source)| ([source, target], [instance]))
         }))
     }
 }
@@ -97,7 +95,7 @@ impl Candidates {
     pub fn count(&self) -> usize {
         match self.replicas {
             Replicas::Each => self.machines.len().get(),
-            Replicas::Count(count) => NonZero::<usize>::from(count).get(),
+            Replicas::Count(count) => count.get().into(),
         }
     }
 }
@@ -105,29 +103,28 @@ impl Candidates {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
-    let within = Subject::from(&environment.id);
     let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
-    let on = |workload: Workload| Validated::from(candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload)));
-    let containers = environment.containers.iter().map(|stated| Validated::from(container(stated)).map2(on((&stated.id).into()), |held, on| Container { on, ..held }));
+    let on = |workload: Workload| candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload));
+    let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..container(stated) }));
     let daemons = environment.daemons.iter().map(|stated| {
         let held = daemon(stated, Os::Linux, Scope::System);
-        held.map2(on((&stated.id).into()), |held, on| Daemon { on, ..held })
+        held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
-    let resolving = here.iter().flat_map(|app| {
+    let running = here.iter().flat_map(|app| {
         app.processes().map(move |(name, process)| {
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
-            let (process, on) = (environment.sized(&reference, process), on((&reference).into()));
-            Validated::from(Run::of(app, reference, &process, Start::Boot)).map2(on, |run, on| Run { on, ..run })
+            let (on, process) = (on((&reference).into()), environment.sized(&reference, process));
+            on.map(|on| Run { on, ..Run::of(app, reference, &process, Start::Boot) })
         })
     });
-    let runs = resolving.collect::<Validated<Vec<_>, _>>();
-    let copies = grouped::<_, _, Vec<_>>(runs.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
+    let running = running.collect::<Validated<Vec<_>, _>>();
+    let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
     let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
-    let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &within));
+    let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    let resolved = refused.map4(containers.collect(), daemons.collect(), runs, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
+    let resolved = refused.map4(containers.collect(), daemons.collect(), running, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
     let (resources, processes) = resolved.ok()?;
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
     let mut dependencies = Dependencies::new(here, &resources);
@@ -142,9 +139,9 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
 
 pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<&Place>) -> Result<Candidates, Refusal> {
     let machines = match row.and_then(|row| row.on.as_ref()) {
-        Some(on) => on.nonempty_iter().cloned().collect(),
-        None => NEBTreeSet::try_from_set(environment.machines.iter().map(|machine| machine.id.clone()).collect())
-            .ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?,
+        Some(on) => on.iter().cloned().collect(),
+        None => environment.machines.iter().map(|machine| machine.id.clone()).collect(),
     };
-    Ok(Candidates { machines, replicas: row.map_or_else(Replicas::default, |row| row.replicas) })
+    let machines = NEBTreeSet::try_from_set(machines).ok_or_else(|| Site::from(&environment.id).key("machines").refuse(format!("no machine runs {workload}")))?;
+    Ok(Candidates { machines, replicas: row.map_or_default(|row| row.replicas) })
 }
