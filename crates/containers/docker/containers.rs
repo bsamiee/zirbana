@@ -20,12 +20,11 @@ use bollard::models::{
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::future;
-use hmac_sha256::Hash;
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use zirbana_registry::PinnedImage;
+use zirbana_registry::{PinnedImage, canonical_digest, sha256};
 
 use self::comparison::{fields, inherited, variable};
 use self::files::{Upload, UploadChange};
@@ -123,7 +122,7 @@ impl ContainerSpec {
         let uploads = self
             .uploads
             .iter()
-            .map(|Upload { path, mode, uid, gid, bytes, on_change, .. }| (path, mode, uid, gid, (*on_change == UploadChange::Recreate).then(|| hex::encode(Hash::hash(bytes.expose_secret())))))
+            .map(|Upload { path, mode, uid, gid, bytes, on_change, .. }| (path, mode, uid, gid, (*on_change == UploadChange::Recreate).then(|| sha256(bytes.expose_secret()).digest().to_owned())))
             .collect::<Vec<_>>();
         let uploaded = (!uploads.is_empty()).then(|| fingerprint(&uploads).map(|hash| (Label::Uploads, hash))).transpose()?;
         let derived = [
@@ -289,7 +288,7 @@ impl Docker {
     }
 }
 
-fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(hex::encode(Hash::hash(&serde_jcs::to_vec(value)?))) }
+fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(canonical_digest(value)?.digest().to_owned()) }
 
 // --- [INSPECTION]
 

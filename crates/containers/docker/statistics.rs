@@ -12,7 +12,8 @@ use bytesize::ByteSize;
 use futures::{Stream, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
+use zirbana_machine::facts;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::client::{Docker, within};
@@ -23,9 +24,9 @@ use crate::errors::DockerError;
 
 #[derive(Debug, Serialize)]
 pub struct ContainerUsage {
-    #[serde(serialize_with = "outcome")]
+    #[serde(serialize_with = "facts::outcome")]
     pub container: Result<ContainerState, DockerError>,
-    #[serde(serialize_with = "outcome")]
+    #[serde(serialize_with = "facts::outcome")]
     pub sample: Result<Option<Measurements>, DockerError>,
 }
 
@@ -282,12 +283,5 @@ fn line(out: &mut fmt::Formatter<'_>, subject: &str, facts: impl IntoIterator<It
     match facts.into_iter().flatten().collect::<Vec<_>>().as_slice() {
         [] => Ok(()),
         stated => writeln!(out, "  {subject} {}", stated.iter().format(" · ")),
-    }
-}
-
-fn outcome<T: Serialize, S: Serializer>(outcome: &Result<T, DockerError>, serializer: S) -> Result<S::Ok, S::Error> {
-    match outcome {
-        Ok(value) => value.serialize(serializer),
-        Err(error) => serializer.collect_map([("error", Report::new(error).to_string())]),
     }
 }

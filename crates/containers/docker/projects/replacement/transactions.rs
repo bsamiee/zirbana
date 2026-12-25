@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary};
-use hmac_sha256::Hash;
 use itertools::Itertools;
 use uuid::Uuid;
+use zirbana_registry::sha256;
 
 use crate::client::Docker;
 use crate::containers::{labels, name_of, names};
@@ -163,7 +163,7 @@ impl Transaction {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn key(name: &str) -> String { hex::encode(Hash::hash(name.as_bytes())) }
+fn key(name: &str) -> String { sha256(name.as_bytes()).digest().to_owned() }
 
 fn staged_prefix(project: &Project) -> String { format!("{}.replacement.", project.namespace) }
 

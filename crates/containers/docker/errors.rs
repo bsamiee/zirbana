@@ -10,7 +10,6 @@ use bollard::errors::Error;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
-use serde_path_to_error::Track;
 use zirbana_registry::RegistryError;
 #[cfg(feature = "ssh")]
 use zirbana_ssh::SshError;
@@ -233,10 +232,5 @@ pub(crate) fn all(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> 
 pub(crate) fn unclaimed(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
-    let decoded = serde_path_to_error::deserialize(&mut json).and_then(|value| {
-        let ended = json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source));
-        ended.map(|()| value)
-    });
-    decoded.map_err(|source| DockerError::Decode { subject: subject.to_owned(), source })
+    zirbana_registry::decode(bytes).map_err(|source| DockerError::Decode { subject: subject.to_owned(), source })
 }

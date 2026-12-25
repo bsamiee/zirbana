@@ -10,11 +10,11 @@ use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, Network, Volume};
 use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions};
 use futures::{StreamExt, TryFutureExt, future};
-use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
 use tokio_util::io::StreamReader;
 use validated::Validated;
+use zirbana_registry::sha256;
 
 use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
@@ -53,7 +53,7 @@ impl Scope<'_> {
 
     fn reaper_name(&self) -> Result<String, DockerError> {
         let filter = serde_json::to_vec(&self.filter(None))?;
-        Ok(format!("{}.reaper.{}", self.namespace, hex::encode(Hash::hash(&filter))))
+        Ok(format!("{}.reaper.{}", self.namespace, sha256(&filter).digest()))
     }
 }
 

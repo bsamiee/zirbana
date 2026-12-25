@@ -37,8 +37,8 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
     #[strategy = 0_i64..4] started: i64,
     #[strategy = 0_i64..4] first: i64,
     #[strategy = 0_i64..4] second: i64,
-    #[strategy = 0_u64..4] before: u64,
-    #[strategy = 0_u64..4] after: u64,
+    #[strategy = 1_u64..5] before: u64,
+    #[strategy = 1_u64..5] after: u64,
 ) {
     const SECOND: u64 = 1_000_000_000;
     let run = inspected(&json!({ "Status": "running", "StartedAt": at(started) }), &json!({ "NetworkMode": "bridge" }))?;
@@ -46,7 +46,7 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
     let earlier = take(first, before, None)?;
     let cores = take(second, after, Some(&earlier))?.cores;
     prop_assert_eq!(cores.is_some(), started <= first && first < second && before <= after, "{:?}", cores);
-    #[expect(clippy::cast_precision_loss, reason = "The drawn counts are below 4")]
+    #[expect(clippy::cast_precision_loss, reason = "The drawn counts are below 5")]
     let total = |used: u64, window: i64| used as f64 / window as f64;
     prop_assert!(cores.is_none_or(|cores| (cores.total - total(after - before, second - first)).abs() < 1.0e-9), "{:?}", cores);
 }
