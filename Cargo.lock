@@ -10683,6 +10683,8 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "futures",
+ "proptest",
  "rlimit",
  "rstest",
  "rustix",
