@@ -111,14 +111,16 @@ impl Schedule {
         options: &mut SolveOptions,
     ) -> Result<(Option<Assignment>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
         let tried = units.len();
-        let (assigned, refused) = units.into_iter().try_fold((assigned, refused), |(assigned, mut refused), unit| {
-            let mut chosen = NEBTreeSet::new(unit.clone());
-            chosen.extend(assigned.iter().flat_map(|held| &held.change.chosen).flatten().cloned());
-            let earlier = refused.remove(&unit);
-            match self.assign(Change { chosen: Some(chosen), ..self.change }, Search::Fitting, options).map_err(|error| withheld(error, earlier)) {
+        let reviewed = units.iter().filter(|unit| refused.is_empty() && self.evidence.reviews(unit)).cloned().collect::<BTreeSet<_>>();
+        let singly = units.into_iter().filter(|unit| !reviewed.contains(unit)).map(|unit| BTreeSet::from([unit])).collect_vec();
+        let groups = core::iter::once(reviewed).filter(|group| !group.is_empty()).chain(singly);
+        let (assigned, refused) = groups.into_iter().try_fold((assigned, refused), |(assigned, mut refused), group| {
+            let chosen = group.iter().chain(assigned.iter().flat_map(|held| &held.change.chosen).flatten()).cloned().collect();
+            let earlier = group.iter().find_map(|unit| refused.remove(unit));
+            match self.assign(Change { chosen: NEBTreeSet::try_from_set(chosen), ..self.change }, Search::Fitting, options).map_err(|error| withheld(error, earlier)) {
                 Ok(together) => Ok((Some(together), refused)),
                 Err(Ok(conflicts)) => {
-                    refused.insert(unit, conflicts);
+                    refused.extend(group.into_iter().map(|unit| (unit, conflicts.clone())));
                     Ok((assigned, refused))
                 }
                 Err(Err(error)) => Err(error),

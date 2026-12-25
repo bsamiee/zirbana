@@ -175,7 +175,7 @@ pub(crate) async fn execute(
             stop.cancel();
         }
     };
-    let executing = Execute { limit: run.parallel, limits, stop: stop.clone(), records: Some(claim), events: Some(&events), settles };
+    let executing = Execute { limit: run.parallel, limits, stop: stop.clone(), records: Some(claim), release: claim.begun(), events: Some(&events), settles };
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
         claim.admit().await?;
         tokio::select! {
@@ -423,5 +423,5 @@ async fn begin(
         state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
         Ok(identity)
     });
-    beginning.await
+    beginning.await.inspect(|identity| claim.begin(identity.revision.id))
 }

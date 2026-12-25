@@ -17,7 +17,7 @@ type Place = &'static str;
 
 fn standing(dependencies: &[Place], protected: bool) -> Record<Place> {
     let mut record = Record::default();
-    record.intend(Action::Create, serde_json::Value::Null, serde_json::Value::Null);
+    record.intend(Action::Create, serde_json::Value::Null, serde_json::Value::Null, None);
     record.complete(Outputs::default());
     Record { standing: record.standing.map(|request| Request { dependencies: dependencies.iter().copied().collect(), protected, ..request }), ..record }
 }

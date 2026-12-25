@@ -194,7 +194,7 @@ impl Account {
         let made = Outputs::default().with("object", &object)?.with("scope", &retired.capacity.provider_scope())?;
         let recording = self.checkout.update(|state| {
             let record = state.records.entry((&retired.machine).into()).or_default();
-            _ = record.intend(Action::Create, Value::Null, Value::Null);
+            _ = record.intend(Action::Create, Value::Null, Value::Null, None);
             record.complete(made);
             state.hosts.insert(retired.machine.name().clone(), format!("host key of {}", retired.machine));
         });

@@ -1,6 +1,6 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -81,14 +81,10 @@ impl fmt::Display for Import<'_> {
     }
 }
 
-struct Extent {
-    covers: BTreeSet<Name>,
-    ended: Option<Timestamp>,
-}
-
 struct Release<'state> {
     revision: Revision,
     ended: Option<Timestamp>,
+    is_recorded: bool,
     requests: Vec<(Address, &'state Request<Address>)>,
 }
 
@@ -132,25 +128,19 @@ pub async fn import<'document>(
 // --- [ATTRIBUTION]
 
 fn performed(state: &Snapshot) -> Vec<Release<'_>> {
-    let committed = state.history().rev().map(|held| {
-        let revision = held.release.revision;
-        (revision, Extent { covers: held.covers, ended: Some(held.at.max(revision.at)) })
+    let committed = state.history().rev().map(|held| (held.release.revision, Some(held.at.max(held.release.revision.at))));
+    let pending = state.holders().filter_map(|holder| Some((state.unsettled(&zirbana_state::Scope::write([holder]))?.revision, None)));
+    let recorded = committed.chain(pending).collect::<BTreeMap<_, _>>();
+    let made = state.records.iter().flat_map(|(address, record)| record.requests().map(move |request| (address.clone(), request)));
+    let made = made.chain(state.released().map(|(app, request)| (app.child(Segment::Release), request))).unique_by(|(_, request)| request.id);
+    let mut made = grouped::<_, _, Vec<_>>(made.filter_map(|(address, request)| Some((request.release?, [(address, request)]))));
+    let recorded = recorded.into_iter().map(|(revision, ended)| Release { revision, ended, is_recorded: true, requests: made.remove(&revision.id).unwrap_or_default() }).collect_vec();
+    let left = made.into_iter().filter_map(|(id, requests)| {
+        let at = requests.iter().map(|(_, request)| request.at).min()?;
+        let ended = requests.iter().map(|(_, request)| request.ended).collect::<Option<Vec<_>>>().and_then(|ended| ended.into_iter().max());
+        Some(Release { revision: Revision { at, id }, ended, is_recorded: false, requests })
     });
-    let pending = state.holders().filter_map(|holder| {
-        let held = state.unsettled(&zirbana_state::Scope::write([holder]))?;
-        Some((held.revision, Extent { covers: holder.root().try_as_app_ref().cloned().into_iter().collect(), ended: None }))
-    });
-    let extents = committed.chain(pending).into_grouping_map().reduce(|earlier, _, later| Extent { covers: &earlier.covers | &later.covers, ended: later.ended });
-    let extents = extents.into_iter().collect::<BTreeMap<_, _>>();
-    let during = |address: &Address, request: &Request<Address>| {
-        let reached = request.ended.unwrap_or(request.at);
-        let open = extents.iter().filter(|(revision, extent)| revision.at <= reached && extent.ended.is_none_or(|ended| reached <= ended));
-        open.max_by_key(|(revision, extent)| (address.root().try_as_app_ref().is_some_and(|app| extent.covers.contains(app)), **revision)).map(|(revision, _)| *revision)
-    };
-    let recorded = state.records.iter().flat_map(|(address, record)| record.requests().map(move |request| (address.clone(), request)));
-    let requests = recorded.chain(state.released().map(|(app, request)| (app.child(Segment::Release), request))).unique_by(|(_, request)| request.id);
-    let mut requests = grouped::<_, _, Vec<_>>(requests.filter_map(|(address, request)| Some((during(&address, request)?, [(address, request)]))));
-    extents.iter().map(|(&revision, extent)| Release { revision, ended: extent.ended, requests: requests.remove(&revision).unwrap_or_default() }).collect()
+    recorded.into_iter().chain(left).sorted_by_key(|release| release.revision).collect()
 }
 
 // --- [SIGNALS]
@@ -163,9 +153,9 @@ impl Release<'_> {
     }
 
     fn signals(&self, backend: &Name, environment: &Name, stored: &[Batch]) -> [Batch; 2] {
-        let Self { revision, ended, requests } = self;
+        let Self { revision, ended, is_recorded, requests } = self;
         let release = revision.id;
-        let root = Operation { release, address: Segment::Release.into(), action: Action::Update, id: release, began: revision.at, ended: *ended, failure: None };
+        let root = is_recorded.then(|| Operation { release, address: Segment::Release.into(), action: Action::Update, id: release, began: revision.at, ended: *ended, failure: None });
         let performed = requests.iter().map(|(address, request)| Operation {
             release,
             address: address.clone(),
@@ -175,7 +165,7 @@ impl Release<'_> {
             ended: request.ended.map(|at| at.max(request.at)),
             failure: request.outcome.as_ref().and_then(|outcome| outcome.as_ref().err()).map(String::as_str),
         });
-        let operations = core::iter::once(root).chain(performed).collect::<Vec<_>>();
+        let operations = root.into_iter().chain(performed).collect::<Vec<_>>();
         let is_unseen = |span: &Span| stored.iter().flat_map(Batch::spans).all(|(_, held)| held != span);
         let spans = operations.iter().filter_map(|operation| Some((operation.service(backend, environment), [operation.span().filter(is_unseen)?])));
         let spans = grouped::<_, _, Vec<_>>(spans).into_iter().map(|(service, held)| resource_spans(service.attributes(), held));

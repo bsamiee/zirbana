@@ -2,7 +2,7 @@ use core::error::Error;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::nonpoison::Mutex;
 
 use futures::TryFutureExt;
@@ -47,6 +47,7 @@ pub struct Claim {
     outside: Snapshot,
     held: zirbana_state::Claim<Address, Snapshot>,
     joined: Mutex<Option<(u64, Arc<Snapshot>)>>,
+    begun: OnceLock<Uuid>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -107,7 +108,7 @@ impl ClaimStore {
             self.rename(environment, holder).await?;
         };
         let outside = joined(Snapshot::default(), held.found(), |address| !scope.covers(address));
-        Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() })
+        Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default(), begun: OnceLock::new() })
     }
 
     pub(crate) async fn claimed<T>(&self, run: &Run, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -212,6 +213,10 @@ impl Claim {
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
 
     pub(crate) const fn id(&self) -> Uuid { self.held.id() }
+
+    pub(crate) fn begin(&self, release: Uuid) { _ = self.begun.set(release); }
+
+    pub(crate) fn begun(&self) -> Option<Uuid> { self.begun.get().copied() }
 
     pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
 

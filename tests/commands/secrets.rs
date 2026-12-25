@@ -178,7 +178,7 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     let declared = json!({ "id": "environment:production", "machines": [guest] });
     *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "declared": declared }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
-    database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
+    database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null, None);
     database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
     Ok(())
 }

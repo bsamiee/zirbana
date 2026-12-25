@@ -76,7 +76,7 @@ impl Edit {
             Self::Added | Self::Replaced => replace(state, &address),
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => state.volumes.extend([(instance, machine)]),
-            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running()),
+            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running(), None),
             Self::Forgotten => state.records.retain(|held, _| *held != address),
             Self::Protected => state.records.entry(address.clone()).or_default().protect(true),
         }
@@ -88,7 +88,7 @@ impl Edit {
 
 fn replace(state: &mut Snapshot, address: &Address) {
     let record = state.records.entry(address.clone()).or_default();
-    record.intend(Action::Update, Value::Null, Value::Null);
+    record.intend(Action::Update, Value::Null, Value::Null, None);
     record.complete(Outputs::default());
 }
 
@@ -107,11 +107,11 @@ fn guarded() -> Result<Document, Box<dyn Error>> {
 }
 
 fn release(state: &mut Snapshot, app: &App, contents: &str, holder: Address) -> Result<(), Box<dyn Error>> {
-    let (fingerprint, covered) = (Fingerprint::of(&contents)?, BTreeSet::from([holder]));
+    let (fingerprint, covered, revision) = (Fingerprint::of(&contents)?, BTreeSet::from([holder]), Revision::new(Timestamp::now()));
     let record = state.records.entry(Address::from(&app.id).child(Segment::Release)).or_default();
-    record.intend(Action::Update, json!({ "app": app, "place": [], "overrides": [], "routes": [], "schemas": [], "identity": fingerprint }), Value::Null);
+    record.intend(Action::Update, json!({ "app": app, "place": [], "overrides": [], "routes": [], "schemas": [], "identity": fingerprint }), Value::Null, Some(revision.id));
     record.complete(Outputs::default().with("release", &running())?);
-    state.begin_release(&DeploymentIdentity { revision: Revision::new(Timestamp::now()), fingerprint, source: None, restores: None }, &covered)?;
+    state.begin_release(&DeploymentIdentity { revision, fingerprint, source: None, restores: None }, &covered)?;
     Ok(state.commit_release(&covered).map(drop)?)
 }
 
@@ -263,7 +263,7 @@ fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()
     }
     for (address, record) in &mut state.records {
         match record.open().cloned() {
-            Some(open) => prop_assert_eq!(record.intend(open.action, open.work, open.receipt.unwrap_or_default()), open.id, "{} continues its request", address),
+            Some(open) => prop_assert_eq!(record.intend(open.action, open.work, open.receipt.unwrap_or_default(), open.release), open.id, "{} continues its request", address),
             None => {
                 record.complete(Outputs::default());
                 record.reject("it was settled before".to_owned());

@@ -158,6 +158,7 @@ pub struct Run<'run, Address, E> {
     pub stop: CancellationToken,
     pub limits: BTreeMap<Option<String>, NonZero<usize>> = BTreeMap::new(),
     pub records: Option<&'run dyn Ledger<Address>> = None,
+    pub release: Option<Uuid> = None,
     pub events: Option<&'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync)> = None,
     pub settles: bool = false,
 }
@@ -402,10 +403,11 @@ impl<'run, Address: Clone + Ord, E: Error + From<ChangeError<Address>>> Step<'ru
             return Err(Either::Right(BTreeSet::new()));
         }
         let request = match open {
-            Some(open) => Request { inputs: inputs.unwrap_or(open.inputs), protected: change.protected, ..open },
+            Some(open) => Request { release: open.release.or(scheduler.run.release), inputs: inputs.unwrap_or(open.inputs), protected: change.protected, ..open },
             None => Request {
                 id: Uuid::new_v4(),
                 at: Timestamp::now(),
+                release: scheduler.run.release,
                 action: change.action,
                 work,
                 inputs: inputs.unwrap_or_default(),

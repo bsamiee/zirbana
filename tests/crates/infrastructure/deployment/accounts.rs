@@ -96,13 +96,9 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
         action: Action::Create,
         work,
         inputs: Outputs::default(),
-        dependencies: BTreeSet::new(),
-        scope: None,
-        protected: false,
         basis: None,
-        receipt: None,
         outcome: Some(Ok(outputs)),
-        ended: None,
+        ..
     };
     Ok(Record { standing: Some(request), latest: None, .. })
 }

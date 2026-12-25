@@ -44,6 +44,8 @@ impl Evidence {
         }
     }
 
+    pub(super) fn reviews(&self, unit: &Address) -> bool { self.reviewed.keys().any(|workload| unit.contains(workload)) }
+
     pub(super) fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
         let stored = self.retained.iter().map(|(instance, machine)| (instance.clone(), (machine, 1)));
         let running = self.running.iter().filter(|(workload, _)| !self.retained.contains_key(*workload));
