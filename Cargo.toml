@@ -21,6 +21,7 @@ zirbana-costs = { path = "crates/cloud/costs", version = "=0.0.0" }
 zirbana-postgres = { path = "crates/databases/postgres", version = "=0.0.0" }
 zirbana-managed-databases = { path = "crates/databases/managed-databases", version = "=0.0.0" }
 zirbana-bindings = { path = "crates/definition/bindings", version = "=0.0.0" }
+zirbana-code-hosts = { path = "crates/infrastructure/code-hosts", version = "=0.0.0" }
 zirbana-configuration = { path = "crates/definition/configuration", version = "=0.0.0" }
 zirbana-deployment = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
 zirbana-dns = { path = "crates/networking/dns", version = "=0.0.0" }
@@ -126,7 +127,6 @@ walkdir = { version = "3.1.1", default-features = false }
 # --- [GIT]
 
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
-gix-hash = { version = "0.29.0", default-features = false, features = ["sha1", "sha256"] }
 gix-validate = "0.13.2"
 
 # --- [BUILD]
@@ -529,6 +529,9 @@ trim-paths = "all"
 debug = false
 
 [profile.dev.package.hmac-sha256]
+opt-level = 3
+
+[profile.dev.package.microlp]
 opt-level = 3
 
 [profile.dev.package.zirbana-cli]

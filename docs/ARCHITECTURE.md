@@ -47,6 +47,7 @@ Named apply runs on that graph. Every order to a supplier is recorded at the add
 - Recheck the claim before another mutation. A claim cannot cancel a request already accepted by a supplier
 - Keep ownership and partial outcomes through failure. A replacement must distinguish the predecessor from the successor before retiring either
 - Register a checkout for SQL fixtures after publishing app files. Hold its lock during registration and cleanup
+- Take the lease of a session before the lock of its checkout. An ending session holds its lease while it waits for that lock
 
 ## [04]-[LIBRARIES]
 
@@ -57,7 +58,7 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 |  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
 |  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
 |  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, execution and requests     |
-|  [04]   | `infrastructure` | `provisioning`, `state`                    | Change graphs, claims and records      |
+|  [04]   | `infrastructure` | `provisioning`, `state`, `code-hosts`      | Change graphs, records and checkouts   |
 |  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
 |  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
 |  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |

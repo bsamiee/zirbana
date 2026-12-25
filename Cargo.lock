@@ -9753,6 +9753,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-code-hosts"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "gix",
+ "jiff 1.1.1",
+ "secrecy",
+ "serde",
+ "serde_with",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+ "zirbana-accounts",
+ "zirbana-terminal",
+]
+
+[[package]]
 name = "zirbana-compute"
 version = "0.0.0"
 dependencies = [
@@ -9862,8 +9880,6 @@ dependencies = [
  "erased-serde",
  "fs-err",
  "futures",
- "gix",
- "gix-hash",
  "heck",
  "hex",
  "hmac-sha256",
@@ -9908,6 +9924,7 @@ dependencies = [
  "zirbana-accounts",
  "zirbana-backup",
  "zirbana-build",
+ "zirbana-code-hosts",
  "zirbana-compute",
  "zirbana-configuration",
  "zirbana-costs",
@@ -10381,6 +10398,7 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
+ "proptest",
  "rstest",
  "rust_decimal",
  "secrecy",

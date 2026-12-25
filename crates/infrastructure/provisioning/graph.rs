@@ -55,6 +55,8 @@ pub enum Reason {
     Unfinished,
     #[display("{_0} requires it")]
     Required(String),
+    #[display("its adoption {_0}")]
+    Adopted(String),
     #[display("it is stopped")]
     Stopped,
     #[display("it was requested")]

@@ -209,6 +209,8 @@ impl Serialize for Bucket {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ObjectStorage {
+    pub async fn bucket_names(&self) -> Result<BTreeSet<String>, ProviderError> { Ok(self.listed(None).await?.into_iter().filter_map(|bucket| bucket.name).collect()) }
+
     pub async fn bucket(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
         let head = match self.s3.head_bucket().bucket(name).send().await {
             Err(error) if error.raw_response().is_some_and(|response| response.status().as_u16() == StatusCode::NOT_FOUND.as_u16()) => return Ok(None),
