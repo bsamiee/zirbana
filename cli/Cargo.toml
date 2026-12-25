@@ -81,7 +81,6 @@ sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
 temp-env.workspace = true
 tempfile.workspace = true
-tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
