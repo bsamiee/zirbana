@@ -22,7 +22,7 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
         device: "/dev/vdb".into(),
         kind: "ext4".into(),
         mount: mount.into(),
-        options: "rw".into(),
+        read_only: false,
         capacity_bytes: 1_000,
         free_bytes,
         available_bytes: 350,
