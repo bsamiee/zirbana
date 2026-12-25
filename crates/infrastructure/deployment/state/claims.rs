@@ -201,10 +201,10 @@ impl Claim {
         (self.state().basis()? == expected).ok_or_else(|| self.changed(&super::environment()))
     }
 
-    pub(crate) async fn require_parts(&self, expected: &BTreeMap<Address, Fingerprint>, is_carried: impl Fn(&Address) -> bool) -> Result<(), StateFailure> {
+    pub(crate) async fn require_parts(&self, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.require_current().await?;
         let current = self.state().parts(&self.scope)?;
-        differing(&current, expected).find(|part| !is_carried(part)).map_or(Ok(()), |part| Err(self.changed(part)))
+        differing(&current, expected).next().map_or(Ok(()), |part| Err(self.changed(part)))
     }
 
     fn changed(&self, address: &Address) -> StateFailure { StateFailure::Changed { environment: self.environment.to_string(), address: address.to_string() } }

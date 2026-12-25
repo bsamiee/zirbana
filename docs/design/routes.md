@@ -1,69 +1,122 @@
 # [ROUTES]
 
-Routes give processes, containers and buckets addresses. Environments select DNS, certificates, ingress, edge and traffic protection independently.
+Routes give processes and containers a hostname. One machine, which `ingress` names, receives the requests of an environment, and a Traefik proxy in a container there passes them on.
 
-Current [DNS](../../crates/networking/dns/README.md), [Traefik](../../crates/networking/reverse-proxy/README.md) and [Cloudflare edge](../../crates/networking/edge/README.md) operations are documented by their packages. Shared ingress, generalized traffic policy and engine-owned certificates follow the contract below.
+```ts
+import { acme, app, backend, environment, ingress, machine, node, route, ssh } from 'zirbana';
+import { cloudflare } from 'zirbana/cloudflare';
 
-## [01]-[ADDRESSES]
+const shop = app('shop', node('./shop'), {
+    processes: { web: { port: 3000 }, api: { entry: ['node', 'api.ts'], port: 4000 } },
+});
+const web = machine('web', ssh({ host: '203.0.113.7' }));
 
-With a default zone, the only process that listens in an environment answers at the zone, under the environment label if there is one. It stops doing so once a route names it, or another route takes that hostname. With several listening processes, state a route for each one that the outside reaches, such as `route(web)` and `route(api, { subdomain: 'api' })`. A process without a route stays internal. An environment that states a zone, several listening processes and no route is refused.
+export default backend(
+    'shop',
+    shop,
+    environment(
+        'production',
+        web,
+        ingress(web, acme('ops@example.com')),
+        route(shop.processes.web),
+        route(shop.processes.api, { subdomain: 'api' }),
+        { zone: cloudflare.zone('example.com') },
+    ),
+);
+```
 
-Planned routing matches hostname, port, protocol, path and headers. Conflicts name both owners.
+After `zirbana apply production`, `web` answers at `https://example.com` and `api` at `https://api.example.com`. Libraries for the [proxy](../../crates/networking/reverse-proxy/README.md), [DNS](../../crates/networking/dns/README.md) and [edge](../../crates/networking/edge/README.md) do the same work for a program without a project.
 
-| [INDEX] | [PROTOCOL] | [ROUTING_INPUT]                    |
-| :-----: | :--------- | :--------------------------------- |
-|  [01]   | HTTP       | Host, path, headers and method     |
-|  [02]   | TLS        | Server name and termination policy |
-|  [03]   | TCP        | Listener address and port          |
-|  [04]   | UDP        | Listener address and port          |
+## [01]-[HOSTNAMES]
 
-Private routes publish only to declared callers' networks. Names can survive backend, machine and supplier changes. Public and private endpoints have independent reachability and certificate requirements.
+Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone. Evaluation refuses a hostname that more than one environment states.
 
-## [02]-[DNS]
+- If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname
+- If more than one listens, state a route for each one the outside reaches. Zones without any route are then refused
+- Without a `zone` nothing has a hostname. Processes listen on `127.0.0.1` of its machine alone
 
-| [INDEX] | [SUPPLIER]           | [UPDATE_BOUNDARY]                               |
-| :-----: | :------------------- | :---------------------------------------------- |
-|  [01]   | BIND, Knot, PowerDNS | RFC 2136 update and prerequisites where enabled |
-|  [02]   | Route 53, Cloud DNS  | Provider record-set changes with prior values   |
-|  [03]   | Azure DNS            | Conditional write per record set                |
-|  [04]   | Cloudflare           | Batch transaction, distributed propagation      |
-|  [05]   | DigitalOcean         | Resource operations by record                   |
-|  [06]   | External DNS         | Expected records observed over DNS              |
+Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
 
-Zone and record ownership are separate. Compare exact owned record sets, including TTL and routing policy, and preserve foreign records. A new zone becomes usable after parent delegation. Zone transfer copies applicable records, coordinates nameserver and DNSSEC delegation, and holds the old zone until cached answers can expire. Removal preserves externally owned or still-delegated zones.
+Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. Uploads have no time limit. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
 
-Provider acceptance and authoritative DNS responses are separate outcomes. Recursive caches can serve prior data until TTL expiry. Cloudflare commits batches centrally while individual records can propagate independently. [Cloudflare DNS batch API](https://developers.cloudflare.com/api/dns/records/methods/bulk-apply/)
+`visibility: 'private'` publishes neither a DNS record nor a certificate. Such a route answers plain HTTP on port 8081 of the ingress machine, at its addresses in the subnets of a [`vpc`](networks.md#03-provider_networks). Callers need the hostname in the request, so add it to your own resolver.
 
-## [03]-[CERTIFICATES]
+## [02]-[CERTIFICATES]
 
-ACME orders record their URL and authorization state. DNS-01 publishes and observes challenge records at the appropriate authority. HTTP-01 publishes a reachable challenge path first. Wildcards use DNS-01. Issuance and renewal observe CA order status, retry advice and the ACME Renewal Information window when supplied. Install the full chain and use the certificate's names and expiration to determine readiness at every serving endpoint. Remove the operation's challenge records after use.
+Without `acme(...)`, public routes speak plain HTTP on port 80. With it, the proxy orders a certificate for each hostname from Let's Encrypt, or from the `directory` you state. It also renews them and redirects port 80 to HTTPS.
 
-Choose a public CA, private ACME authority or certificates from an explicitly selected hosted termination service. A provider-issued certificate can be usable only at that provider's listener. CAA, ownership and delegation are independent of the machine account. A named route can use a private authority for partner or device clients, with separate trust and revocation from its public server certificate. [ACME](https://www.rfc-editor.org/rfc/rfc8555.html) and [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773.html)
+Certificate authorities check the hostname over port 80. Orders therefore start once the DNS records lead to the ingress, and port 80 has to be open to the internet. Until the certificate arrives, visitors of a new hostname see a self-signed one and a browser warning.
 
-## [04]-[TRAFFIC]
+DNS and certificate of a hostname have 15 minutes together. Zirbana repeats a failed order at growing distances to stay within the limits of the authority. If the time ends, the error holds the authority's reason, and the app returns to its [previous version](processes.md#03-handover). Hostnames that already had records from the engine get them back. Records of a new hostname stay. Correct the cause and run `apply` again.
 
-Traefik or Envoy on company machines, Gateway API implementations on clusters and load balancers from AWS, Google Cloud, Azure and DigitalOcean can serve routes. The chosen supplier states supported protocols, timeouts, matching, session affinity, weighting and health checks. Planning refuses a required behavior the combination cannot deliver.
+Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Until the next one, nobody watches the renewal, so point a [probe](observability.md) at the hostname. Wildcard certificates and certificate files of your own are not supported.
 
-- Stage routes with ready backends and observe the installed revision at each serving proxy before moving addresses
-- Drain old backends after announcing the new revision, with an explicit deadline for remaining connections
-- Preserve upgrades, streaming, WebSockets and gRPC where declared. Proxies drain connections and apps own graceful closure and reconnect state
-- Retry only when request semantics and the downstream effect permit it. Distinguish connection failures from app responses
-- Remove unreachable endpoints according to health evidence while retaining the last recoverable route configuration
+## [03]-[DNS_RECORDS]
 
-## [05]-[EDGE_AND_SIGNED_ACCESS]
+Zirbana creates no zone. It finds one in your account and writes a record for each public hostname: `A` or `AAAA` with the addresses of the ingress, or `CNAME` for a tunnel.
 
-Environments can use an ingress proxy, public gateway into a private mesh, hosted tunnel or CDN. Cloudflare, CloudFront, Cloud CDN, Front Door, Fastly and Bunny have different origin, zone, TLS and signed-access requirements. Report them before selecting a route. Record tunnel connectors, origins and DNS records independently. Trust visitor headers only from configured proxies or edge networks.
+| [INDEX] | [ZONE]              | [FOUND_BY]                             | [TTL]                |
+| :-----: | :------------------ | :------------------------------------- | :------------------- |
+|  [01]   | `cloudflare.zone`   | Domain, and `account` if more match    | Automatic            |
+|  [02]   | `digitalocean.zone` | Domain                                 | Required, 30 or more |
+|  [03]   | `azure.dns`         | Domain in its resource group           | Required             |
+|  [04]   | `aws.route53`       | Zone ID as `existing` or `adopt`       | Required             |
+|  [05]   | `google.dns`        | Zone name or ID as `existing`, `adopt` | Required             |
+|  [06]   | `externalZone`      | Its name servers                       | You write the record |
 
-Cache policies derive from origin headers and route rules. Preserve cache variance across representation and authorization boundaries. Use purge by path, tag or version where the supplier supports it. An unsupported purge has a visible expiry delay. [HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111.html)
+State the TTL in seconds as `ttl` of `ingress`. Without one, `apply` fails late, when the routes of the app already moved, and the app returns to its previous version.
 
-Signed playback grants an object or path prefix, for a stated expiration, without giving customers the origin credential. HLS and DASH manifests and their segments remain reachable under that grant. Verify access before serving cached content. Use the edge's native signed URLs or cookies when they match the declared behavior, or verify at the controlled gateway. During an edge move, let old grants finish or list the grants that need renewal. [CloudFront signed cookies](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-signed-cookies.html)
+State `addresses` of `ingress` unless the engine reaches the machine over SSH at its public IP address. Otherwise the record gets the address that SSH uses, also a private one. Hostnames in `ssh({ host })` are refused without `addresses`.
 
-## [06]-[PROTECTION]
+- Records at other names, or of another type, are never touched. Delete an old `AAAA`, or IPv6 visitors go elsewhere
+- Records of that name and type from somebody else stop `apply`, even with the right address, as does a `CNAME`. Delete them first
+- If somebody changed a record of the engine, `apply` refuses it too. Restore the value, or delete the record and `apply` writes it again
 
-Routes can require client certificates, authorization, request budgets or web filtering. Count by declared key (client, customer or route) with stated scope and burst. Distributed enforcement reports its approximation and outage behavior. When a counter or WAF is unavailable, apply the declared fail-open or fail-closed policy and record affected requests.
+Cloudflare records hold their owner in the comment, as `owning-request=<id>`. Elsewhere the engine compares a record with what it published last.
 
-Self-hosted filtering can use CrowdSec AppSec or Coraza with OWASP CRS. Hosted alternatives include AWS WAF, Cloud Armor, Azure WAF, Cloudflare WAF and Fastly. Rules specify scope, identity, action and exclusions. Detection and blocking report separate results. Volumetric protection is contingent on the network in front of the origin. [CrowdSec AppSec](https://docs.crowdsec.net/docs/next/appsec/intro/) and [OWASP Coraza](https://www.coraza.io/docs/)
+Every `apply` reads the records at the supplier and asks all name servers of the zone. One that does not answer holds back each app with a hostname there. Resolvers of visitors can return the old record until its TTL has passed. For an `externalZone`, write the records first, as `apply` waits up to 15 minutes for them and then fails.
 
-## [07]-[CUTOVER_AND_REMOVAL]
+## [04]-[NEW_VERSIONS]
 
-Add or replace a route by staging backend, certificate and ingress before accepting production traffic, with challenge-specific DNS ordering. Changing DNS or the edge keeps both reachable through the previous TTL and connection drain. Removing a route withdraws its records, drains traffic and releases owned certificate or listener state after other routes stop referencing it. If a supplier cannot stage both paths, the plan states the interruption and recovery method.
+[Handover](processes.md#03-handover) describes how requests move from old copies to new ones. Routes of one app change together, and its hostnames are checked before the old copies stop. If one hostname fails, all routes of the app lead back to the previous version. Other apps are not affected.
+
+Requests are spread evenly over the copies of a process. No visitor is bound to one copy, and no share of the traffic can be set. Copies that stopped answering keep their share, and a [restarted copy](processes.md#06-restarts_and_reboots) can need an `apply`.
+
+Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` does not show that. Adding the first public route or the first `acme` causes it.
+
+## [05]-[TUNNELS]
+
+Tunnels publish a route without an open port. One `cloudflared` container beside the proxy connects to Cloudflare, and visitors reach the hostname there.
+
+```ts
+route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
+```
+
+- Tunnel routes have to be public, with their zone at Cloudflare. All tunnel routes of a zone share one tunnel
+- Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
+- `cache: true` lets Cloudflare cache what `Cache-Control` of the app permits. Responses without that header are not cached
+- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
+
+Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
+
+## [06]-[MOVES_AND_REMOVAL]
+
+When `ingress` names another machine, one `apply` moves all routes. Its new proxy starts with the certificates of the old one and takes the routes, then the DNS records change. Until then, the old proxy and the containers behind it serve on until the TTL of the replaced records has passed, and `apply` waits for that. Then the old proxy goes with its certificates.
+
+Keep the old machine in the definition for that `apply`. Without it the engine cannot copy the certificates, and new ones can be ordered only after DNS has moved.
+
+To remove a route:
+1. Remove the route and run `apply`, which takes the hostname from the proxy. With the last route go the proxy and its certificates
+2. Run `zirbana destroy production --apply`. It deletes the DNS record, the cache rule and an unused tunnel, and waits until all name servers agree
+
+Until then the record still leads to the machine. `destroy` refuses a record while the proxy serves its hostname, and also while the ingress machine cannot be reached. Adopted zones stay unless you name it with `--delete`, and go only when empty, once their parent no longer delegates to them.
+
+## [07]-[NOT_BUILT]
+
+- Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
+- Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
+- Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route
+- Forwarded headers are accepted from the tunnel or a declared edge alone, as any other client could invent its address
+- Model gateways try another model only until the caller sees a part of the answer or a tool call, as it can have acted on that
+- Spending limits for models reserve the highest possible charge before a call. Calls without a reply keep it until the supplier states their usage
+- Signed grants for playback cover a path prefix, so that one grant plays a manifest and its segments. They are checked before the cache answers

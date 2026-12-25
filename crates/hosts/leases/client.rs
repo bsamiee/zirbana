@@ -1,7 +1,7 @@
 use core::iter;
-use core::mem::DropGuard;
 use core::num::NonZero;
 use core::str::FromStr;
+use core::task::Poll;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -53,7 +53,7 @@ pub enum LeaseState {
     Grace { expires_in_ms: Option<u64> },
     Queued { waiters: usize },
     Cleaning { waiters: usize },
-    Failed { attempts: u32, retry_in_ms: Option<u64>, reason: String },
+    Failed { attempts: u32, reason: String },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -127,13 +127,12 @@ pub(crate) struct Return {
 #[derive(Debug)]
 pub struct Client<T> {
     stream: Framed<T, Frame>,
-    limit: NonZero<usize>,
     next: u64,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     #[must_use]
-    pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, Frame::new(protocol::FRAME_LIMIT)), limit: protocol::FRAME_LIMIT, next: 0 } }
+    pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, Frame::new(protocol::FRAME_LIMIT)), next: 0 } }
 
     pub async fn attach(transport: T, limit: NonZero<usize>) -> Result<(Self, LeaseKey), LeaseError> {
         let mut client = Self { next: 1, ..Self::new(transport).with_frame_limit(limit) };
@@ -142,7 +141,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     #[must_use]
-    pub fn with_frame_limit(self, limit: NonZero<usize>) -> Self { Self { stream: self.stream.map_codec(|_| Frame::new(limit)), limit, ..self } }
+    pub fn with_frame_limit(self, limit: NonZero<usize>) -> Self { Self { stream: self.stream.map_codec(|_| Frame::new(limit)), ..self } }
 
     pub async fn hold(&mut self, key: &LeaseKey, ttl: Option<Duration>) -> Result<(), LeaseError> {
         self.call::<IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms: ttl.map(millis).transpose()? })).await.map(drop)
@@ -157,67 +156,72 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     pub async fn ping(&mut self) -> Result<(), LeaseError> { self.call(Method::Ping, None::<&()>).await }
 
     pub async fn closed(&mut self) -> LeaseError {
-        match protocol::answer::<IgnoredAny>(&mut self.stream, self.next).await {
-            Ok((Id::Null, Err(error))) | Err(error) => error,
-            Ok(_) => unsolicited(),
+        let mut idle = Exchange { client: self, awaited: BTreeSet::new() };
+        match idle.answer::<IgnoredAny>().await {
+            Err(error) => error,
+            Ok((id, _)) => protocol::unasked(&Id::Number(id)),
         }
     }
 
-    pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Vec<Result<Lease<V>, LeaseError>> {
-        self.exchange(Method::Fixture, requests.into_iter().map(Some)).await
+    pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Result<Vec<Result<Lease<V>, LeaseError>>, LeaseError> {
+        let mut asked = self.ask(Method::Fixture, requests.into_iter().map(Some))?;
+        let mut leases = BTreeMap::new();
+        while !asked.awaited.is_empty() {
+            leases.extend([asked.answer().await?]);
+        }
+        Ok(leases.into_values().collect())
     }
 
     pub async fn return_lease(&mut self, handle: Handle) -> Result<(), LeaseError> { self.call(Method::Release, Some(&Return { handle })).await }
 
     async fn call<R: DeserializeOwned>(&mut self, method: Method, params: Option<&impl Serialize>) -> Result<R, LeaseError> {
-        self.exchange(method, iter::once(params)).await.pop().unwrap_or(Err(LeaseError::Closed))
+        let (_, answer) = self.ask(method, iter::once(params))?.answer().await?;
+        answer
     }
 
-    async fn exchange<R: DeserializeOwned>(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Vec<Result<R, LeaseError>> {
-        let (mut answers, mut refused, first) = (BTreeMap::new(), Vec::new(), self.next);
-        let (awaited, frames): (BTreeSet<_>, Vec<_>) = (first..)
-            .zip(requests)
-            .filter_map(|(id, params)| match protocol::request(id, method, params.as_ref(), self.limit) {
-                Ok(frame) => Some((id, Ok(frame))),
-                Err(unencoded) => {
-                    answers.insert(id, Err(unencoded));
-                    None
-                }
-            })
-            .unzip();
-        self.next = awaited.last().map_or(first, |last| last + 1);
-        let mut frames = stream::iter(frames);
-        let mut asked = DropGuard::new((&mut self.stream, awaited), |(transport, abandoned)| {
-            drop(transport.send_all(&mut stream::iter(abandoned.into_iter().map(cancellation))).now_or_never());
+    fn ask(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Result<Exchange<'_, T>, LeaseError> {
+        let limit = self.stream.codec().limit();
+        let encoded = (self.next..).zip(requests).map(|(id, params)| protocol::request(id, method, params.as_ref(), limit).map(|frame| (id, frame)));
+        let (awaited, frames) = encoded.collect::<Result<(BTreeSet<_>, Vec<_>), LeaseError>>()?;
+        self.next = awaited.last().map_or(self.next, |last| last + 1);
+        frames.into_iter().try_for_each(|frame| self.stream.start_send_unpin(frame))?;
+        Ok(Exchange { client: self, awaited })
+    }
+}
+
+struct Exchange<'client, T: AsyncWrite + Unpin> {
+    client: &'client mut Client<T>,
+    awaited: BTreeSet<u64>,
+}
+
+impl<T: AsyncRead + AsyncWrite + Unpin> Exchange<'_, T> {
+    async fn answer<R: DeserializeOwned>(&mut self) -> Result<(u64, Result<R, LeaseError>), LeaseError> {
+        let Self { client: Client { stream: transport, next }, awaited } = self;
+        let mut lines = stream::poll_fn(|context| match transport.poll_next_unpin(context) {
+            Poll::Pending if let Poll::Ready(Err(unsent)) = transport.poll_flush_unpin(context) => Poll::Ready(Some(Err(unsent))),
+            line => line,
         });
-        let (transport, waiting) = &mut *asked;
-        let (mut sink, mut lines) = transport.split();
-        let receiving = async {
-            for _ in 0..waiting.len() {
-                match protocol::answer(&mut lines, first).await? {
-                    (Id::Number(id), answer) if waiting.remove(&id) => drop(answers.insert(id, answer)),
-                    (Id::Null, Err(error)) => refused.push(error),
-                    _ => return Err(unsolicited()),
-                }
+        loop {
+            match protocol::answer(&mut lines).await? {
+                (Id::Number(id), answer) if awaited.remove(&id) => break Ok((id, answer)),
+                (Id::Number(abandoned), _) if abandoned < *next => (),
+                (id, _) => break Err(protocol::unasked(&id)),
             }
-            Ok(())
-        };
-        let failure = tokio::select! {
-            biased;
-            received = receiving => received.err(),
-            Err(unsent) = sink.send_all(&mut frames) => Some(unsent),
-        };
-        let causes = refused.into_iter().chain(failure).chain(iter::repeat_with(|| LeaseError::Closed));
-        answers.extend(waiting.iter().copied().zip(causes.map(Err)));
-        answers.into_values().collect()
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> Drop for Exchange<'_, T> {
+    fn drop(&mut self) {
+        let Self { client: Client { stream: transport, .. }, awaited } = self;
+        drop(awaited.iter().try_for_each(|id| transport.start_send_unpin(cancellation(*id)?)));
+        drop(transport.flush().now_or_never());
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn cancellation(id: u64) -> Result<String, LeaseError> { Ok(serde_json::to_string(&Notification::new(<&str>::from(Method::Cancel).into(), json!({ "id": id })))?) }
-
-fn unsolicited() -> LeaseError { LeaseError::protocol("an unsolicited response") }
 
 fn millis(ttl: Duration) -> Result<NonZero<u64>, LeaseError> {
     u64::try_from(ttl.as_nanos().div_ceil(Duration::from_millis(1).as_nanos())).ok().and_then(NonZero::new).ok_or(LeaseError::InvalidLifetime { ttl })

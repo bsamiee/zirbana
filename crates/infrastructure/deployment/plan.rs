@@ -1,6 +1,7 @@
 mod saved;
 pub(crate) mod works;
 
+use core::iter;
 use core::num::NonZero;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -36,8 +37,7 @@ use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::supervision::supervised;
-use crate::inventory::{Inventory, Reached, Stays, inventory, unread};
-use crate::machines::servers::Access;
+use crate::inventory::{Inventory, Observed, Reached, Stays, unread};
 use crate::operator::Operator;
 use crate::release::{Contents, Running};
 use crate::report::Plan;
@@ -219,9 +219,8 @@ async fn observe<'project>(
     let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await;
-    let (access, state) = inventory.settle(&named.id, access).unzip();
-    let machines = inventory.observe(&planner, &mut candidates, access.unwrap_or_default(), state.as_ref()).await?;
+    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =   planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await?;
+    iter::zip(&mut candidates.resources.instances, majors).for_each(|(instance, major)| instance.placed.major = major);
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
     if let Some((accepted, state)) = assigned.as_ref().zip(state.as_ref()) {
         let reviewing = inventory.rollout(&planner, accepted, &machines, &artifacts.schemas, state);
@@ -289,7 +288,7 @@ impl<'project> Planner<'project> {
         candidates: &Placement<Candidates, Candidates>,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
-    ) -> (Inventory, Artifacts<'project>, Result<(BTreeMap<Name, Result<Access, DeploymentError>>, Snapshot), DeploymentError>) {
+    ) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
         let applied = self.restored.and(stored.as_ref().ok()).map(|state| SchemaInputs::applied(&candidates.resources.instances, state));
@@ -299,8 +298,9 @@ impl<'project> Planner<'project> {
                 None => SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound).await,
             }
         };
-        let (mut inventory, discovered, access, (schemas, unread_schemas)) =
-            tokio::join!(inventory(self, candidates, missing), registry.resolve_all(users.iter().map(|(_, image)| *image)), crate::apply::access(operator, self.named, stored, self.bound), schemas);
+        let (observed, discovered, (schemas, unread_schemas)) =
+            tokio::join!(Box::pin(Inventory::observe(self, candidates, missing, stored)), registry.resolve_all(users.iter().map(|(_, image)| *image)), schemas);
+        let (mut inventory, observed) = observed?;
         let (found, failed): (Vec<_>, Vec<_>) = discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, answer)| match answer {
             Ok((image, platforms)) => Either::Left(((reference.clone(), image), (reference.whole(), linux_architectures(&platforms)))),
             Err(error) => Either::Right((reference, Report::new(error).to_string())),
@@ -314,8 +314,8 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
-        (inventory, Artifacts { builds, images, schemas }, access)
+        let builds = Builds { registry, repository, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
     // --- [ARTIFACTS]

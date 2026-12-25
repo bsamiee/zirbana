@@ -9,14 +9,12 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Stop};
-use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -38,8 +36,6 @@ use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
-use crate::machines::servers;
-use crate::operator::Operator;
 use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
@@ -71,18 +67,6 @@ struct Deploying<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ACCESS]
-
-pub(crate) async fn access(
-    operator: &Operator<'_>,
-    named: &Environment,
-    state: Result<Snapshot, DeploymentError>,
-    bound: NonZero<usize>,
-) -> Result<(BTreeMap<Name, Result<servers::Access, DeploymentError>>, Snapshot), DeploymentError> {
-    let (state, connections) = (state?, operator.connections(named));
-    let hosts = named.machines.iter().filter(|machine| machine.uses_ssh());
-    let reached = stream::iter(hosts).map(async |machine| (machine.id.name().clone(), servers::observe(&connections, machine, &state).await)).buffer_unordered(bound.get()).collect().await;
-    Ok((reached, state))
-}
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
     let Opening { planner: Planner { operator, named, .. }, basis } = opening;
@@ -120,7 +104,7 @@ pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, pro
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
         }
-        claim.require_parts(&deployment.basis, |_| false).await?;
+        claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
         if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())
             && (state.pending().is_none() || matches!(state.progress(reviewed), Progress::Applied(_)))

@@ -3,17 +3,20 @@
 use core::error::Error;
 use core::mem::discriminant;
 use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use futures::TryStreamExt;
 use ipnet::IpNet;
 use itertools::Itertools;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Location, Observation, Provider, Scope, Supplier, azure, digitalocean, google};
-use zirbana_accounts_tests::{Internet, Loss, Outcome, Shelf, bought, converges, google_key, keeps_the_contract, online, swept};
+use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
 use zirbana_virtual_networks::resources::{Connection, IngressRule, NatGateway, Network, Peering, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
@@ -103,6 +106,28 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await
 }
 
+#[derive(Debug)]
+struct Busy {
+    shelf: Shelf,
+    call: (Method, &'static str),
+    answer: (StatusCode, &'static str),
+    is_met: AtomicBool,
+}
+
+#[async_trait]
+impl Cloud for Busy {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let (method, place) = &self.call;
+        if request.method() == method && request.uri().path().contains(place) && !self.is_met.swap(true, Ordering::Relaxed) {
+            reply(self.answer.0, self.answer.1)
+        } else {
+            self.shelf.answer(request).await
+        }
+    }
+
+    async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -138,7 +163,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
     let shelf = Shelf::digitalocean(|objects| {
         ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" })));
         for (id, size) in [(8, "s-1vcpu-1gb"), (9, "gpu-h100x1-80gb")] {
-            objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "vpc_uuid": "1", "size_slug": size, "tags": [] }));
+            objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "vpc_uuid": Uuid::from_u128(1), "size_slug": size, "tags": [] }));
         }
         let by_hand = json!({ "id": "by-hand", "name": "by-hand", "droplet_ids": [8], "inbound_rules": [{ "protocol": "tcp", "ports": "5432", "sources": { "addresses": ["0.0.0.0/0"] } }] });
         objects.stock("firewalls", "firewalls/by-hand", &by_hand);
@@ -153,7 +178,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
         assert_eq!((&firewall.unmanaged, firewall.undecoded.len()), (&BTreeSet::new(), 1), "a rule for one Droplet is no rule of the network: {firewall:?}");
         for (query, kind) in [([].as_slice(), "a Droplet"), ([("type", "gpus")].as_slice(), "a GPU Droplet")] {
             let droplets = team.client.list::<Value>(["droplets"], query.iter().copied()).await?;
-            let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!("vpc:1")))).count();
+            let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!(format!("vpc:{}", Uuid::from_u128(1)))))).count();
             assert_eq!((droplets.len(), tagged), (1, 1), "{kind} of the network stands behind its firewall");
         }
         Ok(())
@@ -189,4 +214,25 @@ fn google_keeps_the_contract() -> Outcome {
         keep_the_contract(internet, &project).await?;
         converge(internet, Arc::new(project)).await
     })
+}
+
+#[test]
+fn a_network_waits_for_the_work_a_provider_still_does_on_it() -> Outcome {
+    let settles = async |networks: Arc<dyn Networks>| {
+        let specs = [("shop", NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..spec("10.20.0.0/16")? }), ("warehouse", spec("10.30.0.0/16")?)];
+        let declared = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
+        declared.reconcile(None, SETTLES).await?;
+        Topology::new([], BTreeMap::new())?.reconcile(Some(&declared), SETTLES).await?;
+        Ok(())
+    };
+    let in_progress = r#"{"error":{"code":400,"message":"There is a peering operation in progress on the local or peer network. Try again later."}}"#;
+    let google = Busy { shelf: Shelf::google(|_| ()), call: (Method::POST, "addPeering"), answer: (StatusCode::BAD_REQUEST, in_progress), is_met: AtomicBool::new(false) };
+    online(google, async |_| {
+        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
+        settles(Arc::new(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })).await
+    })?;
+    let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
+    let occupied = r#"{"id":"forbidden","message":"Can not delete VPC with members"}"#;
+    let digitalocean = Busy { shelf, call: (Method::DELETE, "/v2/vpcs/"), answer: (StatusCode::FORBIDDEN, occupied), is_met: AtomicBool::new(false) };
+    online(digitalocean, async |_| settles(Arc::new(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned())))).await)
 }

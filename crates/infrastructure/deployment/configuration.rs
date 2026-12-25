@@ -50,7 +50,8 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
     });
     let read = join_all(databases.map(async |(app, key, database, directory)| {
         let statements = statements(app, key, &directory).await?;
-        Ok::<_, DeploymentError>(((app.id.name(), key, directory), (app.fixture(database), statements)))
+        let subject = Request::Postgres(database.clone()).address(&app.id, key);
+        Ok::<_, DeploymentError>(((app.id.name(), key, directory), (subject, app.fixture(database), statements)))
     }));
     let (named, requests): (Vec<_>, Vec<_>) = collected(read.await)?.into_iter().unzip();
     let described = Box::pin(describe(root, host, bound, requests)).await?;
@@ -62,7 +63,8 @@ pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app A
     collected(located.into_iter().map(|(app, file)| {
         let statements = queries.get(app.id.name()).map_or(&[][..], Vec::as_slice);
         let text = file.target.render_with_queries(app, statements);
-        let text = text.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
+        let text =
+            text.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
         Ok((app, file.path, text))
     }))
 }

@@ -12,10 +12,10 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, Host as Endpoint, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
-use zirbana_state::{Holder, Scope};
+use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::entries;
-use crate::application::image::is_built_for;
+use crate::application::image::{built, built_app};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -79,9 +79,20 @@ impl Checkout {
 
 pub(crate) async fn locked(home: &Path, project: &str) -> io::Result<Lock> { Lock::acquire_async(EngineHome::User(home).path(Location::CheckoutLock { project }), Access::Exclusive).await }
 
+async fn opened(store: &ClaimStore, _holding: &Lock, holder: &Holder) -> Result<Claim, StateFailure> {
+    let (local, scope) = (literal!(Name, LOCAL), Scope::everything());
+    match store.open(&local, scope.clone(), holder).await {
+        Err(StateFailure::Held { .. }) => {
+            store.environment(&local).take_over(&scope).await?;
+            store.open(&local, scope, holder).await
+        }
+        opened => opened,
+    }
+}
+
 pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = locked(&host.home, &project.name).await?;
-    let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
+    let claim = opened(&store, &holding, &host.claimant("run the local environment")).await?;
     let registering = claim.update(|state| {
         _ = state.checkout.get_or_insert_with(|| Checkout { folder: host.root.clone().into_os_string(), docker: None });
         state.keep_key(&Snapshot::fresh_key());
@@ -92,6 +103,9 @@ pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -
 }
 
 pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
+    if registered(&host.home, &project.name).await?.is_some() {
+        return Ok(());
+    }
     let (_holding, claim) = claimed(host, project, ClaimStore::checkout(&host.home, &project.name)).await?;
     released(claim, Ok(())).await
 }
@@ -105,23 +119,11 @@ pub(super) async fn reclaimed(home: &Path, project: &str, holder: &Holder) -> Re
     if !is_registered().await? {
         return Ok(None);
     }
-    Ok(Some((holding, ClaimStore::checkout(home, project).open(&literal!(Name, LOCAL), Scope::everything(), holder).await?)))
+    let claim = opened(&ClaimStore::checkout(home, project), &holding, holder).await?;
+    Ok(Some((holding, claim)))
 }
 
 pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> { Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.checkout) }
-
-async fn is_abandoned(folder: &Path, backend: &str) -> Result<bool, DeploymentError> {
-    let listed = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
-    let projects = listed.iter().filter_map(|(path, _)| path.file_name()?.to_str()).filter(|project| project.split_once('.').is_some_and(|(held, _)| held == backend));
-    for project in projects {
-        if let Some(checkout) = registered(folder, project).await?
-            && fs_err::tokio::try_exists(&checkout.folder).await?
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
 
 // --- [REMOVAL]
 
@@ -152,11 +154,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            if let Some((backend, _)) = project.name.split_once('.')
-                && is_abandoned(folder, backend).await?
-            {
-                docker.prune_images(|held| !is_built_for(backend, held), bound).await?;
-            }
+            docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await?;
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;
