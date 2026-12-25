@@ -27,6 +27,7 @@ mod helpers;
 mod images;
 mod replacement;
 mod scopes;
+mod statistics;
 mod storage;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
