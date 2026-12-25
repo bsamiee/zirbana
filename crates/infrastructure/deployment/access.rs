@@ -88,13 +88,7 @@ impl<'run> Lookup<'run> {
         let declared = environment.map_or_else(|| vec![(operator.name(), None)], |named| named.machines.iter().map(|machine| (machine.id.name().clone(), Some(machine))).collect());
         let machines = declared.into_iter().filter(|(name, _)| selected.is_none_or(|stated| stated == name)).collect::<Vec<_>>();
         selected.filter(|_| machines.is_empty()).map_or(Ok(()), |name| Err(unavailable(address, format!("the environment holds no machine `{name}`"))))?;
-        let state = match (environment, operator.state().await) {
-            (None, Err(error)) => {
-                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so clients open without their credentials");
-                Snapshot::default()
-            }
-            (_, state) => state?,
-        };
+        let state = operator.known_state().await?;
         Ok(Self { address, subject, document, operator, state, machines })
     }
 

@@ -77,6 +77,7 @@ Settings are written one after another. If one fails, the earlier ones stay, and
 - `versioned: None` leaves versions as they are. `Some(false)` stops new ones, and is refused once Object Lock is on
 - `Bucket::unresolved` lists settings the login could not read. Only a change that needs one of them is refused
 - `remove` deletes an empty bucket alone. Versions count as content
+- `delete_bucket` deletes an empty bucket by its name and asks nobody whose it is
 
 Everything else on the bucket stays. The package takes these names for its own and replaces what it finds under them: policy statement `PublicRead`, lifecycle rule `expiration` and R2 lock rule `retention`. Keep the tags `owning-request` and `object-lock-*`, which are bucket info on B2 beside `expiration-rule`. Without them the package no longer knows its bucket or its lock.
 

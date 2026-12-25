@@ -63,7 +63,7 @@ Commands that change an environment first claim the addresses they write. If ano
 
 With state in local files, a claim ends with its process. In a shared store, a run keeps renewing its claim, which ends a minute after the last renewal. The next run then takes over by itself. A laptop that slept longer than that can record nothing more, and its command stops.
 
-[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, but a request that it already sent to a machine or supplier takes effect.
+[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
 State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and `adopt` refuses an object that carries the mark of a lost order. Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
 
@@ -115,7 +115,9 @@ export default backend('shop', app('site', files('./public')), production, stagi
 |  [03]   | Pull request closed                               | Removes its preview. After a merge, applies the head of the branch |
 |  [04]   | `drift` schedule, or every 5 minutes for previews | Compares production with its last delivery, removes ended previews |
 
-Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again. Its scheduled job succeeds when it finds differences, so read the plan it prints. It fails when the last release was applied by hand, as that names no commit.
+Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again.
+
+Scheduled runs compare production with the commit of its last release, or with the head of the branch when that release names none, as after an `apply` by hand. They print the plan and change nothing in production. When the plan has changes, the job fails with status 65, the commit and the addresses that differ. When the plan is incomplete, for example because a machine does not answer, the job fails with status 69 and names no difference, as such a plan also has changes for what it could not read.
 
 ### [06.1]-[PREVIEWS]
 

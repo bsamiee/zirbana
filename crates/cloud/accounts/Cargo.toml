@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "google"]
+required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "google", "object-store"]
 
 [features]
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-http-client", "dep:aws-smithy-types-convert", "dep:aws-types"]
@@ -34,6 +34,7 @@ google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]
 incus = []
+object-store = ["dep:object_store"]
 
 [dependencies]
 aws-config = { workspace = true, features = ["default-https-client"], optional = true }
@@ -66,6 +67,7 @@ http = { workspace = true, optional = true }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
+object_store = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["gzip", "http2", "json", "query", "rustls"] }
 serde.workspace = true

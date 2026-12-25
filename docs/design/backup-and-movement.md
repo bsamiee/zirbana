@@ -49,10 +49,10 @@ When a database fails, its former archives stay and the run continues with the n
 
 ```sh
 zirbana backup list production
-zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-shop.production.service --lines 50
+zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.production.backup.service --lines 50
 ```
 
-Its unit name ends in `<backend>.<environment>`. `backup list` also says until when the lock of an archive holds.
+Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state. `backup list` also says until when the lock of an archive holds.
 
 After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Runs of the timer remove what earlier runs left half uploaded, and `backup create` does so for an interrupted command. Neither can at [Google and Azure](../../crates/storage/backup/README.md#06-stores). Azure removes it after a week, and Google with a lifecycle rule alone.
 

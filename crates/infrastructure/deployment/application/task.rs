@@ -28,6 +28,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::Fingerprint;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::AppHost;
 use super::configuration::Configuration;
@@ -58,7 +59,7 @@ pub(crate) struct TaskRun {
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) container: String,
     pub(crate) timeout: Option<quantities::Duration>,
-    pub(crate) exit: Option<i64>,
+    pub(crate) exit: Option<u32>,
     pub(crate) cause: Option<String>,
 }
 
@@ -287,8 +288,9 @@ async fn ended(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Outp
     }
     let container = docker.container(id).await?.as_ref().and_then(name_of).unwrap_or(id).to_owned();
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
-    let stderr = run.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container, command: address.to_string(), status: run.exit.unwrap_or_default(), stderr }.into())
+    let diagnostic = run.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
+    let status = ExitStatus::Exited(run.exit.unwrap_or_default());
+    Err(DockerError::exited(&container)(CommandError { command: address.to_string(), status, diagnostic }).into())
 }
 
 // --- [REPETITION]
