@@ -369,3 +369,23 @@ async fn a_removed_cache_leaves_nothing_behind() -> Result<(), Box<dyn Error>> {
     }))
     .await
 }
+
+#[rstest]
+#[case::an_expiry(json!({}), json!({ "expire": "30d" }), true)]
+#[case::a_shorter_expiry(json!({ "expire": "30d" }), json!({ "expire": "7d" }), true)]
+#[case::a_longer_expiry(json!({ "expire": "7d" }), json!({ "expire": "30d" }), false)]
+#[case::no_expiry_any_more(json!({ "expire": "7d" }), json!({}), false)]
+#[case::no_lock_any_more(json!({ "lock": true }), json!({}), true)]
+#[tokio::test]
+async fn a_plan_says_when_a_new_policy_deletes_what_a_bucket_holds(#[case] held: Value, #[case] next: Value, #[case] deletes: bool) -> Result<(), Box<dyn Error>> {
+    let app = |policy: &Value| json!({ "id": "app:web", "source": source(), "resources": { "media": { "bucket": policy } }, "processes": { "serve": { "entry": ENTRY } } });
+    Box::pin(prepared("expire-bucket", (json!([app(&held)]), json!([]), None), async |trial| {
+        trial.converge().await?;
+        trial.define(&[app(&next)], &[], &[])?;
+        let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;
+        let effect = plan.lines().skip_while(|line| !line.contains("app:web/bucket:media,")).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of the bucket: {plan}"))?;
+        assert_eq!(effect.contains("data: deleted"), deletes, "{held} becomes {next}: {plan}");
+        Ok(())
+    }))
+    .await
+}

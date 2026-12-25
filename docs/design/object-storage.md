@@ -34,7 +34,7 @@ Options take effect on the running server with the next `apply`, without a resta
 
 `public` lets anyone who reaches the endpoint read an object by its key. Taking it out makes every object private again.
 
-`expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`, although the plan calls the data retained. Uploads in parts that stay unfinished for seven days go as well.
+`expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`. The plan then says `data: deleted`, and also when `lock` leaves the bucket. Uploads in parts that stay unfinished for seven days go as well.
 
 `lock` keeps an app from replacing or deleting an object. Each object is held for `expire` from the time it was written, or for 36,500 days without `expire`. State `expire` beside `lock` if you ever want that disk space back.
 

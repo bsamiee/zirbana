@@ -15,6 +15,7 @@ use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
+use zirbana::quantities::Days;
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::prices::{self, Measure, Period, Price};
 use zirbana_docker::projects::Storage;
@@ -160,7 +161,7 @@ impl Live {
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
 
-fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
     match (change.action, &change.reason) {
@@ -170,6 +171,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)
         }
+        _ if expires_sooner(&change.address, held, &change.work) => (nature.changed.0, DataEffect::Deleted, cost),
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
@@ -236,7 +238,8 @@ impl Decisions<'_> {
         let changes = decided.iter().map(|(address, change)| {
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
             let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
-            let (interruption, data, cost) = effects(&change, live(address), priced(address));
+            let held = self.state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+            let (interruption, data, cost) = effects(&change, held, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
@@ -338,8 +341,20 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
     Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
 }
 
+fn origin(stated: &Value) -> Option<Origin> { Origin::deserialize(stated.get("origin")?).ok() }
+
+fn expires_sooner(address: &Address, held: Option<&Value>, work: &Value) -> bool {
+    let days = |stated: &Value| stated.pointer("/settings/expire")?.as_str()?.parse::<Days>().ok();
+    let is_locked = |stated: &Value| stated.pointer("/settings/lock").and_then(Value::as_bool) == Some(true);
+    let is_shorter = |earlier: Option<Days>| days(work).is_some_and(|next| earlier.is_none_or(|earlier| next < earlier));
+    address.kind() == Kind::Bucket
+        && match held {
+            Some(held) => is_shorter(days(held)) || is_locked(held) && !is_locked(work),
+            None => matches!(origin(work), Some(Origin::Adopt(_))) && is_shorter(None),
+        }
+}
+
 fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<String> {
-    let origin = |stated: &Value| Origin::deserialize(stated.get("origin")?).ok();
     let is_adopted = address.kind() == Kind::Database && matches!((held.and_then(origin), origin(work)), (None | Some(Origin::Existing(_)), Some(Origin::Adopt(_))));
     let login = work.get("name").filter(|_| is_adopted)?.as_str()?;
     Some(format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
