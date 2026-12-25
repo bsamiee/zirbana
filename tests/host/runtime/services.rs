@@ -88,7 +88,7 @@ async fn call<T: FromRedisValue>(connection: &MultiplexedConnection, words: &[&s
 async fn an_app_reaches_its_own_keys_and_channels_of_a_shared_cache_alone(#[case] engine: ServiceEngine, #[case] global: &[&[&str]]) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-cache").await?;
     cache(engine, &["portfolio", "shop"], &case).await?;
-    let held = case.stored(ServiceKind::Cache).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Cache)).await?;
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
     let port = recorded_port(&held, REDIS)?;
     let (user, other) = (login(port, owner, credential(&held, owner, Generated::Password)?).await?, login(port, peer, credential(&held, peer, Generated::Password)?).await?);
@@ -125,7 +125,7 @@ async fn logins_of_a_shared_cache_are_repaired_withdrawn_and_kept_through_a_fail
     let case = LocalServices::new("host-cache").await?;
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
     cache(engine, &["portfolio", "shop"], &case).await?;
-    let held = case.stored(ServiceKind::Cache).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Cache)).await?;
     let (port, admin) = (recorded_port(&held, REDIS)?, secret(&held, Generated::Password)?);
     let [password, peer_password] = [credential(&held, owner, Generated::Password)?, credential(&held, peer, Generated::Password)?];
     let logins = async || Ok::<_, RedisError>([logged(port, owner, password).await?, logged(port, peer, peer_password).await?]);
@@ -142,12 +142,12 @@ async fn logins_of_a_shared_cache_are_repaired_withdrawn_and_kept_through_a_fail
     cache(engine, &["portfolio", "shop"], &case).await?;
     assert_eq!(call::<String>(&login(port, owner, password).await?, &["GET", "portfolio_cache:a"]).await?, "kept", "an app that returns finds its keys");
 
-    command(&case, ServiceKind::Cache, &["chmod", "a-w", "/data"], None).await?;
+    command(&case, ServiceKind::Resource(ResourceKind::Cache), &["chmod", "a-w", "/data"], None).await?;
     let unsaved = deployment_failure(cache(engine, &["portfolio"], &case).await);
-    command(&case, ServiceKind::Cache, &["chmod", "u+w", "/data"], None).await?;
+    command(&case, ServiceKind::Resource(ResourceKind::Cache), &["chmod", "u+w", "/data"], None).await?;
     assert_matches!(unsaved.as_ref().and_then(cause), Some(ValkeyError::Command { command: "ACL SAVE", .. }), "the unsaved withdrawal is reported");
     cache(engine, &["portfolio"], &case).await?;
-    restarted(&case, ServiceKind::Cache, engine, port, admin).await?;
+    restarted(&case, ServiceKind::Resource(ResourceKind::Cache), engine, port, admin).await?;
     assert_eq!(logins().await?, [true, false], "a repeated apply saved the withdrawal, which the restart keeps");
     Ok(())
 }
@@ -162,11 +162,11 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     let key = format!("{user}:lock");
     let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, selection.as_slice())).await;
     apply().await?;
-    let held = case.stored(ServiceKind::KeyValue).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let port = recorded_port(&held, REDIS)?;
     let password = credential(&held, user, Generated::Password)?;
     let admin = secret(&held, Generated::Password)?;
-    let container = case.container(ServiceKind::KeyValue);
+    let container = case.container(ServiceKind::Resource(ResourceKind::Kv));
     let inspect = async || {
         let observed = case.docker.api().inspect_container(&container, None).await?;
         let volume = observed.mounts.into_iter().flatten().find(|mount| mount.destination.as_deref() == Some("/data")).and_then(|mount| mount.name).ok_or("Docker shows no volume at /data")?;
@@ -182,7 +182,7 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     };
     acknowledge(&mut writer, "held").await?;
     drop(writer);
-    restarted(&case, ServiceKind::KeyValue, engine, port, admin).await?;
+    restarted(&case, ServiceKind::Resource(ResourceKind::Kv), engine, port, admin).await?;
     assert_eq!(inspect().await?, previous);
     let mut after = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
@@ -190,7 +190,7 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     drop(after);
     case.docker.remove(&container).await?;
     apply().await?;
-    let again = case.stored(ServiceKind::KeyValue).await?;
+    let again = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let replacement = inspect().await?;
     assert_ne!(replacement.0, previous.0);
     assert_eq!((recorded_port(&again, REDIS)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
@@ -282,7 +282,7 @@ async fn buckets(case: &LocalServices, portfolio: Option<Value>) -> Result<(), B
 async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_unless_it_is_locked() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
     buckets(&case, Some(json!({ "lock": true }))).await?;
-    let held = case.stored(ServiceKind::ObjectStorage).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
     let (own, peer) = (Buckets::open(&held, Some(Buckets::OWNER))?, Buckets::open(&held, Some(Buckets::PEER))?);
     let unsigned = reqwest::Client::new().get(format!("http://127.0.0.1:{}/{}/page", recorded_port(&held, S3)?, Buckets::OWNER));
     (own.write(Buckets::OWNER, "first").await.and(peer.write(Buckets::PEER, "peer").await)).map_err(|refused| format!("{refused:?}"))?;
@@ -306,7 +306,7 @@ async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_
 async fn an_app_that_leaves_and_returns_finds_its_bucket_its_key_and_the_rules_others_set() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
     buckets(&case, Some(json!({ "expire": "11d" }))).await?;
-    let held = case.stored(ServiceKind::ObjectStorage).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
     let (own, admin) = (Buckets::open(&held, Some(Buckets::OWNER))?, Buckets::open(&held, None)?);
     let shown = |refused: Refused| format!("{refused:?}");
     own.write(Buckets::OWNER, "kept").await.map_err(shown)?;

@@ -9438,7 +9438,6 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
- "nutype",
  "oci-spec",
  "petgraph",
  "regex",
@@ -10415,6 +10414,7 @@ dependencies = [
 name = "zirbana-placement-tests"
 version = "0.0.0"
 dependencies = [
+ "http",
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
