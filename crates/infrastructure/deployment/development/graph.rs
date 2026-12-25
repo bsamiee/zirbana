@@ -4,6 +4,7 @@ use std::error::Report;
 use futures::future::{OptionFuture, join_all};
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
@@ -15,6 +16,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Change;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Resources;
+use zirbana_placement::resources::runs;
 use zirbana_provisioning::graph::{Action, Graph};
 
 use super::{Lifetime, LocalEnvironment, guest};
@@ -99,7 +101,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &local::runs(self.document)?, |_| Ok(true))?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| Ok(true))?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
@@ -152,7 +154,7 @@ impl LocalEnvironment<'_> {
         };
         let graph = self.graph(state, is_docker_used, reading)?;
         let failures = refused.into_iter().map(|(owner, error)| error.at(owner)).collect();
-        Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed))?.unresolved(failures))
+        Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed)).unresolved(failures))
     }
 
     async fn runtime(&self) -> Result<Vec<Effect>, DeploymentError> {

@@ -51,6 +51,7 @@ impl program::Failure for Failed {
             CliError::Transport(TransportError::Serve(source)) if source.is_panic() => status(FailureClass::Defect),
             CliError::Transport(_) => status(FailureClass::Unavailable),
             CliError::Worker(ServeError::Connection { source }) => status(source.into()),
+            CliError::Worker(ServeError::Protocol { .. }) => status(FailureClass::Refused),
             CliError::Worker(ServeError::Worker(failure)) => status(failure.into()),
             CliError::Deployment(error) => status(error.class()),
         }

@@ -4,7 +4,7 @@ use std::io;
 use backon::{ExponentialBuilder, Retryable};
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{ImageConfig, ImageInspect};
+use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
@@ -42,6 +42,11 @@ pub struct Image {
 }
 
 impl Image {
+    fn listed(ImageSummary { id, repo_tags, repo_digests, labels, .. }: ImageSummary) -> Result<Self, DockerError> {
+        let id = id.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {id}"), source))?;
+        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests })
+    }
+
     fn read(name: &str, platform: Option<&Platform>, held: ImageInspect) -> Result<Self, DockerError> {
         let digest = |text: &str| text.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
         let digests = held.repo_digests.unwrap_or_default();
@@ -206,20 +211,24 @@ impl Docker {
     pub async fn prune_images(&self, pattern: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
         let chosen = ListImagesOptions { filters: pattern.map(|pattern| filters("reference", vec![pattern.to_owned()])), ..ListImagesOptions::default() };
         let summaries = self.api().list_images(Some(chosen)).await.map_err(DockerError::from)?;
-        let unused = summaries.into_iter().filter(|summary| summary.containers == 0);
-        let removing = stream::iter(unused).map(async |summary| {
-            let Some(held) = self.image(&summary.id, None).await? else { return Ok(Vec::new()) };
+        let unneeded = |held: &Image| {
             let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
-            let (kept, unneeded): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| keep(&held, name));
+            names.into_iter().partition::<Vec<_>, _>(|name| !keep(held, name))
+        };
+        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !unneeded(listed).0.is_empty());
+        let unused = unused.collect::<Result<Vec<_>, _>>()?;
+        let removing = stream::iter(unused).map(async |listed| {
+            let Some(held) = self.image(listed.id.as_ref(), None).await? else { return Ok(Vec::new()) };
+            let (removed, kept) = unneeded(&held);
             let references = match (kept.as_slice(), held.digests.as_slice()) {
                 ([], []) => vec![format!("moby-dangling@{}", held.id)],
                 ([], digests) => digests.to_vec(),
-                _ => unneeded.clone(),
+                _ => removed.clone(),
             };
             let discarding = stream::iter(references).then(async |name| found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
             match discarding.try_collect::<Vec<_>>().await {
                 Err(used) if used.status() == Some(409) => Ok(Vec::new()),
-                removed => removed.map(|removed| if removed.iter().flatten().next().is_some() { unneeded } else { Vec::new() }),
+                gone => gone.map(|gone| if gone.iter().flatten().next().is_some() { removed } else { Vec::new() }),
             }
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();

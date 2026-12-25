@@ -18,7 +18,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Segment};
-use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject};
+use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -118,6 +118,8 @@ fn shares<P>(instances: &[Instance<P>]) -> impl Iterator<Item = (&Instance<P>, &
 pub struct Backups {
     pub archives: Vec<Archive>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<Failure>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub excluded: BTreeSet<Exclusion>,
@@ -137,6 +139,7 @@ impl Backups {
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, .. }| writeln!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes)))?;
+        self.unread.iter().try_for_each(|unread| writeln!(out, "{unread}"))?;
         self.failures.iter().try_for_each(|failure| writeln!(out, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
     }
@@ -251,7 +254,11 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, data
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
-    run.bounded(async || Ok(Backups { archives: storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?, ..Backups::default() })).await
+    run.bounded(async || {
+        let (archives, unread) = storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        Ok(Backups { archives, unread, ..Backups::default() })
+    })
+    .await
 }
 
 async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
