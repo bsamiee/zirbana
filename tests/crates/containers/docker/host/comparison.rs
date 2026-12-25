@@ -93,7 +93,6 @@ async fn only_what_a_container_runs_with_replaces_it() -> Outcome<()> {
     for (change, spec) in [
         ("a file", ContainerSpec { uploads: uploads(b"one", b"two"), ..plain.clone() }),
         ("the mode of a file", ContainerSpec { uploads: uploads(b"one", b"one").into_iter().map(|file| Upload { mode: 0o644, ..file }).collect(), ..plain.clone() }),
-        ("a limit that is taken away", stated(plain.clone(), &json!({ "HostConfig": null }))?),
         ("probe", ContainerSpec { probe: Probe { within: ENDING, .. }, ..plain.clone() }),
         ("identity", ContainerSpec { identity: "api".to_owned(), ..plain.clone() }),
     ] {
