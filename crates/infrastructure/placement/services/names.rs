@@ -8,10 +8,10 @@ use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_postgres::connection::ADMINISTRATOR;
-use zirbana_postgres::pgbouncer;
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
 use crate::catalog::{instance, interface};
+use crate::postgres::POOLER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,7 +47,7 @@ pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled
 
 pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(pgbouncer::NAME) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(POOLER) }
 
 pub(super) fn derived(category: ServiceKind, owner: Option<&Address>) -> Result<Name, InvalidValue> {
     let service = instance(category);
