@@ -14,7 +14,7 @@ use zirbana::names::{Key, Name};
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::postgres::Postgres;
-use zirbana::resource::queue::{Queue, Role as QueueRole};
+use zirbana::resource::queue::{Queue, Received, Role as QueueRole};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
@@ -147,7 +147,8 @@ fn arrivals() -> impl Strategy<Value = Release> {
                 let received = others.iter().flat_map(|app| app.resources.iter()).find(|(_, request)| request.queue_role() == Some(QueueRole::Receiver));
                 let sent = received.into_iter().filter_map(|(key, request)| {
                     let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
-                    let queue = Queue { database: Some(database.clone()), ..receive.queue.clone() };
+                    let Received { name, retention, options } = receive.queue.clone();
+                    let queue = Queue { name: Some(name), retention, options, database: Some(database.clone()) };
                     Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
                 });
                 last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));
