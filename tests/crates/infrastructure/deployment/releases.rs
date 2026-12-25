@@ -77,7 +77,7 @@ fn replace(state: &mut Snapshot, address: &Address) {
 }
 
 async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
-    let emptied = Environment::new(backend.environment.id.clone());
+    let emptied = Environment { id: backend.environment.id.clone(), .. };
     let checkout = Checkout::of(Document { environments: vec![emptied], ..Document::new(backend.document.backend.clone()) })?;
     checkout.update(|held| *held = state).await?;
     Ok(checkout)
