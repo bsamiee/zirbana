@@ -1,5 +1,5 @@
-use core::iter;
 use core::str::FromStr;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
@@ -24,8 +24,6 @@ use crate::provider::Store;
 use crate::provider::github::Delivery;
 use crate::quantities::Duration;
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
-use crate::resource::Request;
-use crate::resource::postgres::check_settings;
 use crate::schema::{Annotation, builder, omit_null, record};
 use crate::telemetry::Telemetry;
 use crate::{app, environment, hosting, local};
@@ -118,19 +116,23 @@ impl Document {
 
     fn check(&self) -> Vec<Refusal> {
         let root = Site::from(Subject::Backend);
-        let apps = &index(self.apps.iter().map(|app| (&app.id, app)));
+        let apps = &Index::new(&self.apps, |app| &app.id);
         let own = self.environments.iter().map(|environment| (Some(environment), environment.declarations()));
         let declared = iter::chain([(None, self.shared(None).collect()), (None, self.local.declarations().collect())], own).collect::<Vec<(_, Vec<_>)>>();
         let scopes = declared.iter().filter_map(|(environment, declarations)| Some(Scope::new(self, (*environment)?, apps, declarations))).collect_vec();
-        local::check(&self.local, &self.apps)
+
+        let unconditional = self.state.as_ref().filter(|state| !state.supports_conditional_writes());
+        let unconditional = unconditional.map(|_| root.key("state").refuse("Backblaze B2 lacks the conditional `PutObject` that remote state needs. It can hold backups"));
+        let environments = Index::new(&self.environments, |environment| &environment.id);
+        let targets = self.delivery.iter().flat_map(Delivery::targets);
+        let undeclared = targets.filter_map(|(target, path)| Some(root.key("delivery").keys(path).refuse(environments.find(target).err()?)));
+        local::check(self, apps)
             .into_iter()
             .chain(hosting::check_hosted(&root, &self.hosted))
-            .chain(app::check(&self.apps))
-            .chain(app::check_processes(&self.apps, &self.environments, apps))
-            .chain(check_stores(self))
-            .chain(check_servers(self))
-            .chain(check_delivery(self))
-            .chain(environment::check(&scopes, &self.apps))
+            .chain(app::check(self, apps))
+            .chain(unconditional)
+            .chain(undeclared)
+            .chain(environment::check(&scopes))
             .chain(check_names(&declared))
             .chain(declared.iter().flat_map(|(_, declarations)| check_aliases(declarations)))
             .collect()
@@ -223,6 +225,18 @@ impl Renames {
     fn beneath(&self, address: &Address) -> Address { address.parent().and_then(|above| address.moved(&above, &self.current(&above))).unwrap_or_else(|| address.clone()) }
 }
 
+#[derive(Debug)]
+pub(crate) struct Index<'document, K, T>(BTreeMap<&'document K, Option<&'document T>>);
+
+impl<'document, K: Ord + fmt::Display, T> Index<'document, K, T> {
+    pub(crate) fn new(rows: &'document [T], identity: impl Fn(&'document T) -> &'document K) -> Self {
+        let held = grouped::<_, _, Vec<_>>(rows.iter().map(|row| (identity(row), [row])));
+        Self(held.into_iter().map(|(key, sharing)| (key, sharing.into_iter().exactly_one().ok())).collect())
+    }
+
+    pub(crate) fn find(&self, key: &K) -> Result<Option<&'document T>, String> { self.0.get(key).copied().ok_or_else(|| format!("`{key}` is not declared")) }
+}
+
 #[derive(derive_more::Debug, thiserror::Error)]
 pub enum DocumentError {
     #[error(transparent)]
@@ -234,47 +248,9 @@ pub enum DocumentError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn index<'document, K: Ord, T>(rows: impl IntoIterator<Item = (&'document K, &'document T)>) -> BTreeMap<&'document K, Option<&'document T>> {
-    let held = grouped::<_, _, Vec<_>>(rows.into_iter().map(|(key, value)| (key, [value])));
-    held.into_iter().map(|(key, values)| (key, values.into_iter().exactly_one().ok())).collect()
-}
-
 pub(crate) fn cycles<T: NodeTrait>(edges: impl IntoIterator<Item = (T, T)>) -> BTreeSet<T> {
     let graph = DiGraphMap::<T, ()>::from_edges(edges);
     tarjan_scc(&graph).into_iter().filter(|group| group.len() > 1 || group.iter().any(|&node| graph.contains_edge(node, node))).flatten().collect()
-}
-
-fn check_stores(document: &Document) -> impl Iterator<Item = Refusal> {
-    let at = Site::from(Subject::Backend).key("state");
-    let unconditional = document.state.as_ref().filter(|state| !state.supports_conditional_writes());
-    let unconditional = unconditional.map(|_| at.clone().refuse("Backblaze B2 lacks the conditional `PutObject` that remote state needs. It can hold backups"));
-    let backups = document.environments.iter().filter_map(move |environment| {
-        let backup = Site::from(&environment.id).keys(&["backup", "store"]);
-        match &environment.backup.as_ref()?.store {
-            Store::Postgres(_) => Some(backup.refuse("a PostgreSQL store holds state alone. Backups need object storage")),
-            store if document.state.as_ref().is_some_and(|state| state.shares_bucket(store)) =>
-                Some(Refusal { related: Box::new([at.clone()]), ..backup.refuse("the backend keeps its state in this bucket. Backups need another") }),
-            _ => None,
-        }
-    });
-    unconditional.into_iter().chain(backups)
-}
-
-fn check_servers(document: &Document) -> impl Iterator<Item = Refusal> {
-    let local = (Site::from(Subject::Local).key("postgres"), &document.local.postgres);
-    let servers = document.environments.iter().map(|environment| (Site::from(&environment.id).key("postgres"), &environment.postgres));
-    let servers = iter::chain([local], servers).flat_map(|(at, settings)| check_settings(settings).map(move |(name, reason)| at.key(name).refuse(reason)));
-    let databases = document.apps.iter().flat_map(|app| {
-        let databases = app.resources.iter().filter_map(|(key, request)| if let Request::Postgres(database) = request { Some((key, database)) } else { None });
-        databases.flat_map(|(key, database)| database.check(&app.request_site(key).key("postgres")))
-    });
-    servers.chain(databases)
-}
-
-fn check_delivery(document: &Document) -> impl Iterator<Item = Refusal> {
-    let targets = document.delivery.iter().flat_map(Delivery::targets);
-    let undeclared = targets.filter(move |(target, _)| document.environments.iter().all(|environment| environment.id != **target));
-    undeclared.map(|(target, path)| Site::from(Subject::Backend).key("delivery").keys(path).refuse(format!("`{target}` is not declared")))
 }
 
 fn check_names(declared: &[(Option<&Environment>, Vec<Declaration<'_>>)]) -> Vec<Refusal> {
@@ -300,15 +276,12 @@ fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
     let refused = grouped::<_, _, BTreeMap<_, _>>(claims).into_iter().flat_map(|(former, claimants)| match declared.get(&former) {
         Some(&live) => {
             let others = claimants.into_iter().filter(|(address, _)| **address != former);
-            let refused = others.map(|(address, at)| {
-                let reason = format!("`{former}` is declared beside `{address}`. Drop the alias if its rename was applied, or pass the name on in a later apply");
-                Refusal { related: Box::new([live.clone()]), ..at.refuse(reason) }
-            });
-            refused.collect_vec()
+            let refused = others.map(|(address, at)| at.refuse(format!("`{former}` is declared beside `{address}`. Drop the alias if its rename was applied, or pass the name on in a later apply")));
+            refused.map(|refusal| refusal.beside(live.clone())).collect_vec()
         }
         None => {
             let names = claimants.keys().map(|address| format!("`{address}`")).join(" and ");
-            repeated(claimants.into_values().map(|at| ((), at)), |()| format!("`{former}` is the former address of {names}. One declaration alone can take its place"))
+            Refusal::among(claimants.into_values(), |_| format!("`{former}` is the former address of {names}. One declaration alone can take its place")).into_iter().collect()
         }
     });
     iter::chain(impossible, refused).collect()

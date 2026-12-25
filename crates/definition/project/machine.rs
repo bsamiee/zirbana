@@ -46,6 +46,9 @@ impl Machine {
         }
     }
 
+    #[must_use]
+    pub fn server(&self) -> Option<ServerConnection> { if let Reach::Created(login) | Reach::Found(login) = self.reach() { Some(login) } else { None } }
+
     pub(crate) fn check(&self, at: &Site, scope: &Scope<'_>) -> impl Iterator<Item = Refusal> + use<> {
         let Self { id, capacity, connection: Connection { user, port, private, .. }, origin, .. } = self;
         let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());

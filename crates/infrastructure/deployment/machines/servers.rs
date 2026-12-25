@@ -34,9 +34,10 @@ pub(crate) const SCOPE: &str = "scope";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Access {
+#[expect(unevaluated_default_field_value, reason = "the default is the same for every connection")]
+pub(crate) struct Access<Connection = zirbana_ssh::Client> {
     pub(crate) instance: Option<Observation<machines::Machine>> = None,
-    pub(crate) connection: Result<Option<zirbana_ssh::Client>, DeploymentError>,
+    pub(crate) connection: Result<Option<Connection>, DeploymentError>,
     pub(crate) provision: Option<Provision> = None,
 }
 

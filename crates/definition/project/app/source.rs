@@ -135,7 +135,6 @@ impl Base {
     fn check(&self, root: &Site) -> Vec<Refusal> {
         const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
         let Package { path, cache, env, secrets, .. } = self.package();
-        let plain = |folder: &Folder| folder.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
         let source = plain(&self.folder());
 
         let is_project = path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.ends_with("proj"));
@@ -270,6 +269,8 @@ pub enum RegistryConnection {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn plain(folder: &Folder) -> PathBuf { folder.components().filter(|&part| part != Component::CurDir).collect() }
 
 pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
     let read = || {

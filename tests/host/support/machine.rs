@@ -61,7 +61,7 @@ pub(crate) struct Machine {
     pub(crate) docker: Docker,
     pub(crate) project: Project,
     pub(crate) private: String,
-    container: String,
+    pub(crate) container: String,
     pub(crate) author: TempDir,
     pub(crate) runner: TempDir,
     folder: TempDir,
@@ -179,9 +179,9 @@ impl Machine {
 
     pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> { self.apply().await?.whole() }
 
-    pub(crate) async fn saved(&self, arguments: &[&str]) -> Result<String, Box<dyn Error>> { succeeded(self.engine(arguments).arg("--out").arg(self.path("plan.json")).output().await?) }
+    pub(crate) async fn saved(&self, arguments: &[&str]) -> Result<String, Box<dyn Error>> { succeeded(self.engine(arguments).arg("--out").arg(self.path("plan.json")).envs(internet()).output().await?) }
 
-    pub(crate) async fn replayed(&self) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).output()).await??) }
+    pub(crate) async fn replayed(&self) -> Result<Output, Box<dyn Error>> { Ok(timeout(WITHIN, self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).envs(internet()).output()).await??) }
 
     pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store))), &self.backend, None) }
 

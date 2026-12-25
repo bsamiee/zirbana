@@ -1,15 +1,22 @@
 use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
+use std::{env, io};
 
+use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
+use zirbana_docker_tests::docker;
 
 use crate::support::machine::{Machine, app, unrouted, with};
+use crate::support::{Report, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const APART: &str = "198.51.100.0/24";
+
+const LISTENER: &str = "/run/operators.pid";
 
 const STORING: &str = "public.ecr.aws/docker/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
 
@@ -29,13 +36,21 @@ impl Cloud for Mesh {
 }
 
 #[derive(Debug)]
-struct Digitalocean(Shelf);
+struct Digitalocean {
+    supplier: Shelf,
+    admits: Option<Vec<String>>,
+}
 
 #[async_trait::async_trait]
 impl Cloud for Digitalocean {
-    async fn answer(&self, request: Request<Bytes>) -> Reply { self.0.answer(request).await }
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let admits = self.admits.as_ref().filter(|_| request.method() != http::Method::GET && request.uri().path().contains("/firewalls"));
+        let answered = self.supplier.answer(request).await;
+        admits.into_iter().for_each(|listen| drop(docker(&listen.iter().map(String::as_str).collect::<Vec<_>>(), "")));
+        answered
+    }
 
-    async fn reset(&self) -> Outcome { self.0.reset().await }
+    async fn reset(&self) -> Outcome { self.supplier.reset().await }
 
     fn is_near(&self) -> bool { false }
 }
@@ -52,6 +67,34 @@ pub(super) fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Ma
         let variables = [(credential, Some("token".into())), ("SSL_CERT_FILE", Some(both.into_os_string())), ("NO_PROXY", Some("public.ecr.aws,.cloudfront.net".into()))];
         temp_env::with_vars(variables, || runtime.block_on(run(&machine)))
     })
+}
+
+fn listening(machine: &Machine) -> [String; 5] {
+    ["/usr/sbin/sshd".to_owned(), "-o".to_owned(), format!("ListenAddress={}:2222", machine.private), "-o".to_owned(), format!("PidFile={LISTENER}")]
+}
+
+async fn droplet(machine: &Machine, supplier: &Client) -> Outcome<Value> {
+    machine.exec(&listening(machine).each_ref().map(String::as_str))?;
+    let ordered = supplier.write::<Value>(http::Method::POST, ["droplets"], &json!({ "networks": { "v4": [{ "ip_address": machine.private, "type": "public" }], "v6": [] } })).await?;
+    let named = machine.named("machine:web");
+    let droplet = json!({
+        "existing": ordered.pointer("/droplet/id").ok_or("the supplier names the droplet")?.to_string(),
+        "capacity": { "digitalocean.droplet": { "region": "nyc3", "size": "s-1vcpu-1gb" } },
+        "connection": with(named.get("connection").cloned().unwrap_or_default(), &json!({ "port": 2222 })),
+    });
+    Ok(with(named, &droplet))
+}
+
+fn guarded(machine: &Machine, web: &Value, word: &str, operators: &[&str]) -> io::Result<()> {
+    let subnet = json!({ "cidr": "192.168.40.0/24", "machines": ["machine:web"] });
+    let office = json!({ "id": "network:office", "provider": { "digitalocean.vpc": { "region": "nyc3" } }, "blocks": ["192.168.40.0/24"], "operators": operators, "subnets": [subnet] });
+    machine.define(&json!([app("web", &json!({}), &json!({ "serve": unrouted(word) }))]), &json!({ "machines": [web], "networks": [office] }))
+}
+
+async fn admitted(supplier: &Client) -> Outcome<BTreeSet<String>> {
+    let firewalls = supplier.list::<Value>(["firewalls"], []).await?;
+    let rules = firewalls.iter().filter_map(|firewall| firewall.get("inbound_rules")?.as_array()).flatten().filter(|rule| rule.get("ports") == Some(&json!("2222")));
+    Ok(rules.filter_map(|rule| rule.pointer("/sources/addresses")?.as_array()).flatten().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 fn answering(word: &str, port: u16) -> Value {
@@ -120,38 +163,20 @@ fn a_private_route_is_served_over_a_mesh_alone() -> Outcome {
 
 #[test]
 fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
-    const APART: &str = "198.51.100.0/24";
     supplied(
         "operators",
-        |_| Digitalocean(Shelf::digitalocean(|_| ())),
+        |_| Digitalocean { supplier: Shelf::digitalocean(|_| ()), admits: None },
         "DIGITALOCEAN_TOKEN",
         async |machine| {
-            machine.exec(&["/usr/sbin/sshd", "-o", &format!("ListenAddress={}:2222", machine.private)])?;
             let supplier = Client::connect("token")?;
-            let ordered = supplier.write::<Value>(http::Method::POST, ["droplets"], &json!({ "networks": { "v4": [{ "ip_address": machine.private, "type": "public" }], "v6": [] } })).await?;
-            let named = machine.named("machine:web");
-            let droplet = json!({
-                "existing": ordered.pointer("/droplet/id").ok_or("the supplier names the droplet")?.to_string(),
-                "capacity": { "digitalocean.droplet": { "region": "nyc3", "size": "s-1vcpu-1gb" } },
-                "connection": with(named.get("connection").cloned().unwrap_or_default(), &json!({ "port": 2222 })),
-            });
-            let web = with(named, &droplet);
-            let define = |word: &str, operators: &str| {
-                let subnet = json!({ "cidr": "192.168.40.0/24", "machines": ["machine:web"] });
-                let office = json!({ "id": "network:office", "provider": { "digitalocean.vpc": { "region": "nyc3" } }, "blocks": ["192.168.40.0/24"], "operators": [operators], "subnets": [subnet] });
-                machine.define(&json!([app("web", &json!({}), &json!({ "serve": unrouted(word) }))]), &json!({ "machines": [web], "networks": [office] }))
-            };
+            let web = droplet(machine, &supplier).await?;
+            let define = |word: &str, operators: &str| guarded(machine, &web, word, &[operators]);
             let is_told = |failures: &[String]| !failures.is_empty() && failures.iter().all(|failure| failure.contains("network:office") && failure.contains(&machine.private));
             let planned = async |operators: &str, is_refused: bool| -> Outcome {
                 define("first", operators)?;
                 let failures = texts(&machine.plan().await?, "failures");
                 assert_eq!((failures.is_empty(), is_told(&failures)), (!is_refused, is_refused), "{operators}: {failures:?}");
                 Ok(())
-            };
-            let admitted = async || -> Outcome<BTreeSet<String>> {
-                let firewalls = supplier.list::<Value>(["firewalls"], []).await?;
-                let rules = firewalls.iter().filter_map(|firewall| firewall.get("inbound_rules")?.as_array()).flatten().filter(|rule| rule.get("ports") == Some(&json!("2222")));
-                Ok(rules.filter_map(|rule| rule.pointer("/sources/addresses")?.as_array()).flatten().filter_map(Value::as_str).map(str::to_owned).collect())
             };
 
             define("first", "203.0.113.0/24")?;
@@ -160,7 +185,7 @@ fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
 
             define("first", "10.0.0.0/8")?;
             machine.converge().await?;
-            assert_eq!(admitted().await?, BTreeSet::from(["10.0.0.0/8".to_owned()]), "the former rule never admitted this login, so it closed");
+            assert_eq!(admitted(&supplier).await?, BTreeSet::from(["10.0.0.0/8".to_owned()]), "the former rule never admitted this login, so it closed");
             planned(&format!("{}/32", machine.private), false).await?;
             planned(APART, true).await?;
 
@@ -168,7 +193,7 @@ fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
             define("second", APART)?;
             let applied = machine.apply().await?;
             assert!(is_told(&applied.failures), "{applied:?}");
-            assert_eq!(admitted().await?, BTreeSet::from(["10.0.0.0/8", APART].map(str::to_owned)), "the old rule stands beside the new one: {applied:?}");
+            assert_eq!(admitted(&supplier).await?, BTreeSet::from(["10.0.0.0/8", APART].map(str::to_owned)), "the old rule stands beside the new one: {applied:?}");
             let after = machine.running().await?;
             let replaced = before.get("app.web.serve.1").zip(after.get("app.web.serve.1")).map(|(former, next)| former != next);
             assert_eq!((replaced, applied.withheld.len()), (Some(true), 0), "the app does not wait for the rule: {applied:?}");
@@ -178,6 +203,44 @@ fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
             let theirs = json!({ "name": "theirs", "tags": tags, "inbound_rules": [{ "protocol": "tcp", "ports": "2222", "sources": { "addresses": ["10.0.0.0/8"] } }] });
             supplier.submit(http::Method::POST, ["firewalls"], Some(&theirs)).await?;
             planned(APART, false).await
+        },
+    )
+}
+
+#[rstest]
+#[case::in_the_run_that_opens_it(true)]
+#[case::in_the_run_after_one_that_ended_behind_the_opening(false)]
+fn a_saved_plan_opens_ssh_from_a_computer_that_is_shut_out_and_continues_behind_its_own_opening(#[case] is_served: bool) -> Outcome {
+    supplied(
+        "shut-out",
+        |machine| {
+            let listen = ["exec".to_owned(), machine.container.clone()].into_iter().chain(listening(machine));
+            Digitalocean { supplier: Shelf::digitalocean(|_| ()), admits: is_served.then(|| listen.collect()) }
+        },
+        "DIGITALOCEAN_TOKEN",
+        async |machine| {
+            let supplier = Client::connect("token")?;
+            let web = droplet(machine, &supplier).await?;
+            guarded(machine, &web, "first", &["10.0.0.0/8"])?;
+            machine.converge().await?;
+            let before = machine.running().await?;
+            guarded(machine, &web, "second", &["10.0.0.0/8", APART])?;
+            machine.saved(&["plan", "production"]).await?;
+            machine.exec(&["sh", "-c", &format!("kill \"$(cat {LISTENER})\"")])?;
+
+            let opened = machine.replayed().await?;
+            assert_eq!(admitted(&supplier).await?, BTreeSet::from(["10.0.0.0/8", APART].map(str::to_owned)), "the plan opens SSH for the range it declares: {opened:?}");
+            let resumed = if is_served {
+                opened
+            } else {
+                assert_eq!((opened.status.success(), machine.running().await?), (false, before.clone()), "the machine does not answer yet, so nothing else changes: {opened:?}");
+                machine.exec(&listening(machine).each_ref().map(String::as_str))?;
+                machine.replayed().await?
+            };
+            let report = Report::read(&resumed)?;
+            let replaced = before.get("app.web.serve.1").zip(machine.running().await?.get("app.web.serve.1")).map(|(former, next)| former != next);
+            assert_eq!((report.failures, report.release.is_some(), replaced), (Vec::new(), true, Some(true)), "the reviewed release runs behind the opening");
+            succeeded(machine.replayed().await?).map(drop)
         },
     )
 }

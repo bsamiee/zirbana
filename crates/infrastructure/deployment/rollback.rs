@@ -178,8 +178,8 @@ fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, R
 }
 
 fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)> {
-    let standing = state.records.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?)));
-    standing.chain(state.released()).filter_map(|(address, request)| if let [Segment::App(app)] | [Segment::App(app), Segment::Release] = address.segments() { Some((app, request)) } else { None })
+    let standing = state.apps().filter_map(|(app, record)| Some((app, record.standing.as_ref()?)));
+    standing.chain(state.released().filter_map(|(app, request)| Some((app.root().try_as_app_ref()?, request))))
 }
 
 // --- [RETENTION]

@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, PathBuf};
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use schemars::JsonSchema;
@@ -11,13 +10,12 @@ use serde_json::Value;
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::app::process::{IMPLIED, Process, Trigger};
-use crate::app::source::{Base, Crate, Source};
-use crate::environment::Environment;
-use crate::errors::{Refusal, Site, Subject, repeated};
+use crate::app::source::{Base, Crate, Source, plain};
+use crate::errors::{Refusal, Site, grouped, repeated};
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, Name, VariableName};
-use crate::project::{Declaration, cycles};
-use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
+use crate::project::{Declaration, Document, Index, cycles};
+use crate::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use crate::resource::Request;
 use crate::resource::connection::Connection;
 use crate::resource::postgres::{self, Postgres, Structure};
@@ -67,28 +65,28 @@ impl App {
         }
     }
 
-    pub(crate) fn unserved(&self, name: &Name) -> Option<String> {
-        match self.process(name).map(|process| self.serving_port(process)) {
-            None => Some(format!("`{}` has no process `{name}`", self.id)),
-            Some(None) => Some(format!("`{}/process:{name}` listens on no port", self.id)),
-            Some(Some(_)) => None,
-        }
-    }
+    pub(crate) fn declared(&self, name: &Name) -> Result<&Process, String> { self.process(name).ok_or_else(|| format!("`{}` has no process `{name}`", self.id)) }
+
+    pub(crate) fn served(&self, name: &Name) -> Result<NonZero<u16>, String> { self.serving_port(self.declared(name)?).ok_or_else(|| format!("`{}/process:{name}` listens on no port", self.id)) }
 
     fn databases(&self) -> impl Iterator<Item = &Key> { self.resources.iter().filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(key, _)| key) }
 
-    fn unrequested(&self, database: &Key) -> Option<String> { self.databases().all(|held| held != database).then(|| format!("`{}` has no PostgreSQL request `{database}`", self.id)) }
+    fn database(&self, key: &Key) -> Result<&Key, String> { self.databases().find(|&held| held == key).ok_or_else(|| format!("`{}` has no PostgreSQL request `{key}`", self.id)) }
 
-    #[must_use]
-    pub fn publishing_database(&self, key: &Key) -> Option<&Key> {
-        match self.resources.get(key)? {
-            Request::Queue(Queue { database, .. }) | Request::Receive(Receive { database, .. }) | Request::Stream(Stream { database, .. }) => match database {
-                Some(stated) => self.databases().find(|&held| held == stated),
-                None => self.databases().at_most_one().ok().flatten(),
-            },
-            _ => None,
+    fn message_database(&self, request: &Request) -> Result<Option<&Key>, String> {
+        let (Request::Queue(Queue { database: stated, .. }) | Request::Receive(Receive { database: stated, .. }) | Request::Stream(Stream { database: stated, .. })) = request else {
+            return Ok(None);
+        };
+        match (stated, self.databases().at_most_one()) {
+            (Some(stated), _) => self.database(stated).map(Some),
+            (None, Ok(only)) => Ok(only),
+            (None, Err(_)) if matches!(request, Request::Stream(_)) => Ok(None),
+            (None, Err(several)) => Err(format!("the app has more than one database. State {}", several.map(|database| format!("`{database}`")).join(" or "))),
         }
     }
+
+    #[must_use]
+    pub fn publishing_database(&self, key: &Key) -> Option<&Key> { self.message_database(self.resources.get(key)?).ok().flatten() }
 
     pub(crate) fn queues(&self) -> impl Iterator<Item = (&Key, Role, Address)> + Clone {
         self.resources.iter().filter_map(|(key, request)| Some((key, request.queue_role()?, request.address(&self.id, key))))
@@ -138,10 +136,7 @@ impl App {
     #[must_use]
     pub fn structure(&self, postgres: &Postgres) -> Option<Structure> {
         let structure = postgres.structure.clone()?;
-        let folder = match self.source.folder() {
-            Some(root) => root.join(&structure.folder),
-            None => structure.folder,
-        };
+        let folder = self.source.folder().map_or_else(|| structure.folder.clone(), |root| root.join(&structure.folder));
         Some(Structure { folder, ..structure })
     }
 
@@ -185,29 +180,29 @@ impl<'de> Deserialize<'de> for Setting {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
-    let own = apps.iter().flat_map(|app| {
+pub(crate) fn check(document: &Document, apps: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
+    let own = document.apps.iter().flat_map(|app| {
         let source = app.source.check(&Site::from(&app.id).key("source"));
         let processes = app.processes.iter().flat_map(move |(name, process)| check_process(app, name, process));
         source.into_iter().chain(check_logins(app)).chain(check_keys(app)).chain(check_requests(app)).chain(processes).chain(check_settings(app))
     });
-    own.chain(check_sharing(apps, &Subject::Backend)).chain(check_folders(apps)).collect()
+    own.chain(check_sharing(&document.apps)).chain(check_folders(&document.apps)).chain(check_links(document, apps)).collect()
 }
 
-fn check_folders(apps: &[App]) -> Vec<Refusal> {
+fn check_folders(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let sources = apps.iter().filter_map(|app| {
-        let folder = app.source.folder()?.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
-        let binary = if let Some(Base::Rust(Crate { bin, .. })) = app.source.base() { bin.as_ref() } else { None };
-        Some(((app.source.base().is_some(), folder), binary, Site::from(&app.id).key("source")))
+        let base = app.source.base();
+        let binary = if let Some(Base::Rust(Crate { bin, .. })) = base { bin.as_ref() } else { None };
+        Some(((base.is_some(), plain(&app.source.folder()?)), [(binary, Site::from(&app.id).key("source"))]))
     });
-    let sources = sources.collect_vec();
-    let whole = sources.iter().filter(|(_, binary, _)| binary.is_none()).map(|(folder, ..)| folder).collect::<BTreeSet<_>>();
-    let claims = sources.iter().map(|(folder, binary, at)| ((folder, binary.filter(|_| !whole.contains(folder))), at.clone()));
-    repeated(claims, |((_, folder), _)| {
-        format!(
-            "another app has its source in `{}` too, and the code generated for one would replace the other's. Give each app a folder, or each Rust app of one crate its own `bin`",
-            folder.display()
-        )
+    grouped::<_, _, Vec<_>>(sources).into_iter().flat_map(|((_, folder), rows)| {
+        let is_whole = rows.iter().any(|(binary, _)| binary.is_none());
+        repeated(rows.into_iter().map(|(binary, at)| (binary.filter(|_| !is_whole), at)), |_| {
+            format!(
+                "another app has its source in `{}` too, and the code generated for one would replace the other's. Give each app a folder, or each Rust app of one crate its own `bin`",
+                folder.display()
+            )
+        })
     })
 }
 
@@ -237,36 +232,32 @@ fn check_keys(app: &App) -> Vec<Refusal> {
 
 fn check_requests(app: &App) -> impl Iterator<Item = Refusal> {
     app.resources.iter().flat_map(move |(key, request)| {
-        let at = |fields: &[&str]| app.request_site(key).key(<&str>::from(request)).keys(fields);
-        let queried = matches!(request, Request::Postgres(Postgres { queries: Some(_), .. })) && !matches!(app.source, Source::Base(Base::Node(_) | Base::Python(_)));
-        let queried = queried.then(|| at(&["queries"]).refuse("named SQL queries need a Node or Python app"));
-        let homeless = match request {
-            Request::Queue(Queue { database: Some(stated), .. }) | Request::Receive(Receive { database: Some(stated), .. }) | Request::Stream(Stream { database: Some(stated), .. }) =>
-                app.unrequested(stated),
-            Request::Queue(Queue { database: None, .. }) | Request::Receive(Receive { database: None, .. }) if app.databases().nth(1).is_some() =>
-                Some(format!("the app has more than one database. State {}", app.databases().map(|database| format!("`{database}`")).join(" or "))),
-            _ => None,
-        };
-        iter::chain(queried, homeless.map(|reason| at(&["database"]).refuse(reason)))
+        let (at, database) = (app.request_site(key).key(<&str>::from(request)), request.try_as_postgres_ref());
+        let is_unread = database.is_some_and(|database| database.queries.is_some()) && !matches!(app.source, Source::Base(Base::Node(_) | Base::Python(_)));
+        let unread = is_unread.then(|| "named SQL queries need a Node or Python app".to_owned());
+        let own = database.map_or_default(|database| database.check(&at));
+        own.into_iter().chain(at.faults([(&["queries"], unread), (&["database"], app.message_database(request).err())]))
     })
 }
 
 fn check_process(app: &App, name: &Name, process: &Process) -> impl Iterator<Item = Refusal> + use<> {
-    let root = Site::from(&app.id).keys(&["processes", name.as_ref()]);
-    let (is_task, is_served) = (process.run.is_task(), matches!(app.source, Source::Files(_)));
-    let entry = (is_served && process.entry.is_some()).then(|| root.key("entry").refuse("a file server runs its own program"));
-    let run = (is_served && is_task).then(|| root.key("run").refuse("a file server has no command to run once. Declare the task in an app with a program"));
-    let unseeded = if let Trigger::Seed(database) = &process.run { app.unrequested(database) } else { None };
-    let unseeded = unseeded.map(|reason| root.keys(&["run", "seed"]).refuse(reason));
-    let port = (is_task && process.port.is_some()).then(|| root.key("port").refuse("a task listens on no port"));
-    let limited = (!is_task && process.timeout.is_some()).then(|| root.key("timeout").refuse("only a task ends, and this process runs continuously. State `run`, or drop the limit"));
-    let unready = match (&process.keep.ready, is_task) {
+    let Process { entry, port, run, timeout, keep, .. } = process;
+    let (is_task, is_served) = (run.is_task(), matches!(app.source, Source::Files(_)));
+    let refused = |is_refused: bool, reason: &str| is_refused.then(|| reason.to_owned());
+    let unseeded = if let Trigger::Seed(database) = run { app.database(database).err() } else { None };
+    let unready = match (&keep.ready, is_task) {
         (None, _) => None,
         (Some(_), true) => Some("a task is ready when it exits".to_owned()),
         (Some(ready), false) => ready.unanswered(app.serving_port(process)).map(|reason| format!("the process {reason}")),
     };
-    let ready = unready.map(|reason| root.keys(&["keep", "ready"]).refuse(reason));
-    [entry, run, unseeded, port, limited, ready].into_iter().flatten()
+    Site::from(&app.id).keys(&["processes", name.as_ref()]).faults([
+        (&["entry"], refused(is_served && entry.is_some(), "a file server runs its own program")),
+        (&["run"], refused(is_served && is_task, "a file server has no command to run once. Declare the task in an app with a program")),
+        (&["run", "seed"], unseeded),
+        (&["port"], refused(is_task && port.is_some(), "a task listens on no port")),
+        (&["timeout"], refused(!is_task && timeout.is_some(), "only a task ends, and this process runs continuously. State `run`, or drop the limit")),
+        (&["keep", "ready"], unready),
+    ])
 }
 
 fn check_settings(app: &App) -> impl Iterator<Item = Refusal> {
@@ -279,26 +270,35 @@ fn check_settings(app: &App) -> impl Iterator<Item = Refusal> {
     })
 }
 
-pub(crate) fn check_processes(apps: &[App], environments: &[Environment], declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
-    let links = apps.iter().flat_map(|app| app.resources.iter().filter_map(move |(key, request)| if let Request::Process(reference) = request { Some((app, key, reference)) } else { None }));
+fn check_links(document: &Document, apps: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
+    let links = document.apps.iter().flat_map(|app| {
+        let requests = app.resources.iter().filter_map(|(key, request)| Some((key, request.try_as_process_ref()?)));
+        requests.map(move |(key, reference)| {
+            let target = apps.find(&reference.app).and_then(|target| target.map(|target| target.served(&reference.process).map(|_| target)).transpose());
+            (app, key, reference, target)
+        })
+    });
     let links = links.collect_vec();
-    let calls = links.iter().filter_map(|&(app, _, reference)| {
-        let target = declared.get(&reference.app).copied().flatten().filter(|target| target.id != app.id && target.unserved(&reference.process).is_none())?;
-        let is_waiting = !matches!(app.source, Source::Files(_)) && declared.get(&app.id).is_some_and(Option::is_some);
-        is_waiting.then_some((&app.id, &target.id))
+    let calls = links.iter().filter_map(|(app, _, _, target)| match target {
+        Ok(Some(target)) if target.id != app.id && !matches!(app.source, Source::Files(_)) && matches!(apps.find(&app.id), Ok(Some(_))) => Some((&app.id, &target.id)),
+        _ => None,
     });
     let looped = cycles(calls);
-    let looped = apps.iter().filter(|app| looped.contains(&app.id)).map(|app| Site::from(&app.id).key("resources").refuse("the app waits on itself through the processes it needs"));
+    let looped = document.apps.iter().filter(|app| looped.contains(&app.id)).map(|app| Site::from(&app.id).key("resources").refuse("the app waits on itself through the processes it needs"));
 
-    let refused = links.iter().flat_map(|&(app, key, reference)| {
+    let refused = links.iter().flat_map(|(app, key, reference, target)| {
         let denied = matches!(app.source, Source::Files(_)).then(|| "static files run no process that could reach it".to_owned());
-        let reasons = match declared.get(&reference.app) {
-            None => vec![format!("`{}` is not declared", reference.app)],
-            Some(None) => Vec::new(),
-            Some(Some(target)) => {
-                let apart = environments.iter().filter(|environment| environment.runs(&app.id) && !environment.runs(&target.id));
-                let apart = apart.map(|environment| format!("`{}` runs `{}` without `{}`", environment.id, app.id, target.id));
-                target.unserved(&reference.process).map_or_else(|| iter::chain(premature(app, reference), apart).collect(), |reason| vec![reason])
+        let reasons = match target {
+            Err(reason) => vec![reason.clone()],
+            Ok(None) => Vec::new(),
+            Ok(Some(target)) if target.id == app.id => match app.processes().find(|(_, process)| process.run == Trigger::Release) {
+                Some((task, _)) => vec![format!("the release task `{task}` runs before `{reference}` starts, and every process of an app needs what the app requests")],
+                None if app.processes().count() == 1 => vec![format!("`{reference}` is the only process of its app and would wait on itself")],
+                None => Vec::new(),
+            },
+            Ok(Some(target)) => {
+                let apart = document.environments.iter().filter(|environment| environment.runs(&app.id) && !environment.runs(&target.id));
+                apart.map(|environment| format!("`{}` runs `{}` without `{}`", environment.id, app.id, target.id)).collect()
             }
         };
         iter::chain(denied, reasons).map(move |reason| app.request_site(key).refuse(reason))
@@ -306,13 +306,19 @@ pub(crate) fn check_processes(apps: &[App], environments: &[Environment], declar
     refused.chain(looped).collect()
 }
 
-fn premature(app: &App, reference: &ProcessReference) -> Option<String> {
-    let release = app.processes().find(|(_, process)| process.run == Trigger::Release);
-    match (app.id == reference.app, release) {
-        (false, _) => None,
-        (true, Some((task, _))) => Some(format!("the release task `{task}` runs before `{reference}` starts, and every process of an app needs what the app requests")),
-        (true, None) => (app.processes().count() == 1).then(|| format!("`{reference}` is the only process of its app and would wait on itself")),
-    }
+fn check_sharing(apps: &[App]) -> impl Iterator<Item = Refusal> {
+    let requests = apps.iter().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request)));
+    let shared = requests.filter_map(|(app, key, request)| Some((request.address(&app.id, key), [(app, app.request_site(key), request.sharing()?, request.queue_role())])));
+    grouped::<_, _, Vec<_>>(shared).into_iter().flat_map(|(address, rows)| {
+        let differing = rows.iter().filter_map(|(_, at, sharing, _)| {
+            let (earlier, held, ..) = rows.first().filter(|(_, _, stated, _)| stated != sharing)?;
+            Some(at.clone().refuse(format!("`{}` states other options for `{address}`, which is one object. State the same options in both", earlier.id)).beside(held.clone()))
+        });
+        let sites = |wanted: Role| rows.iter().filter(move |(.., role)| *role == Some(wanted)).map(|(_, at, ..)| at.clone());
+        let contested = Refusal::among(sites(Role::Receiver), |_| format!("another request already receives `{address}`, and a queue has one receiver"));
+        let unreceived = sites(Role::Sender).next().filter(|_| sites(Role::Receiver).next().is_none());
+        differing.chain(contested).chain(unreceived.map(|at| at.refuse(format!("no app of the backend receives `{address}`")))).collect_vec()
+    })
 }
 
 fn valueless<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
@@ -320,26 +326,4 @@ fn valueless<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error>
         Value::Object(fields) if fields.is_empty() => Ok(()),
         _ => Err(D::Error::custom("the value of a secret belongs in the secret store. Write `secret()`, which states only that the app reads one")),
     }
-}
-
-#[must_use]
-pub fn check_sharing<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject) -> Vec<Refusal> {
-    let shared = apps.into_iter().flat_map(|app| {
-        let requests = app.resources.iter().filter(|(_, request)| request.sharing().is_some());
-        requests.map(move |(key, request)| (request.address(&app.id, key), app, key, request))
-    });
-    let shared = shared.collect_vec();
-    let first = shared.iter().rev().map(|(address, app, key, request)| (address, (app, key, request))).collect::<BTreeMap<_, _>>();
-    let differing = shared.iter().filter_map(|(address, app, key, request)| {
-        let (earlier, held, _) = first.get(address).filter(|(.., stated)| stated.sharing() != request.sharing())?;
-        let refusal = app.request_site(key).refuse(format!("`{}` states other options for `{address}`, which is one object. State the same options in both", earlier.id));
-        Some(Refusal { related: Box::new([earlier.request_site(held)]), ..refusal })
-    });
-
-    let received = shared.iter().filter(|(.., request)| request.queue_role() == Some(Role::Receiver)).map(|(address, app, key, _)| (address, app.request_site(key)));
-    let receivers = received.clone().map(|(address, _)| address).collect::<BTreeSet<_>>();
-    let contested = repeated(received, |address| format!("another request already receives `{address}`, and a queue has one receiver"));
-    let sent = shared.iter().filter(|(address, .., request)| request.queue_role() == Some(Role::Sender) && !receivers.contains(address)).unique_by(|&(address, ..)| address);
-    let unreceived = sent.map(|(address, app, key, _)| app.request_site(key).refuse(format!("no app of {within} receives `{address}`")));
-    differing.chain(contested).chain(unreceived).collect()
 }

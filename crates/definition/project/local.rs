@@ -8,10 +8,10 @@ use crate::daemon::Daemon;
 use crate::environment::{check_workloads, declared};
 use crate::errors::{Refusal, Site, Subject, listed};
 use crate::hosting::{Instance, SelfHostedService, check_instances};
-use crate::project::Declaration;
+use crate::project::{Declaration, Document, Index};
 use crate::quantities::Size;
-use crate::reference::Address;
-use crate::resource::postgres;
+use crate::reference::{Address, Id, Kind};
+use crate::resource::postgres::{self, check_settings};
 use crate::schema::{builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -60,11 +60,11 @@ pub enum DockerStart {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(local: &Local, apps: &[App]) -> Vec<Refusal> {
+pub(crate) fn check(Document { local, apps, .. }: &Document, declared: &Index<'_, Id<{ Kind::App }>, App>) -> Vec<Refusal> {
     let root = Site::from(Subject::Local);
-    let instances = check_instances(&root, &local.instances, apps, |app| apps.iter().all(|held| held.id != *app).then(|| format!("`{app}` is not declared")));
+    let instances = check_instances(&root, &local.instances, apps, |app| declared.find(app).err());
     let hosted = root.rows("instances", &local.instances).filter(|(_, instance)| instance.hosted.is_some());
     let hosted = hosted.map(|(at, instance)| at.key("hosted").refuse(format!("`{}` runs on this computer. Omit `hosted`, or declare the instance in an environment", instance.id)));
     let services = listed(&root.key("selfHosted"), &local.self_hosted);
-    check_workloads(&root, &local.containers, &local.daemons).chain(instances).chain(hosted).chain(services).collect()
+    check_workloads(&root, &local.containers, &local.daemons).chain(instances).chain(hosted).chain(services).chain(check_settings(root.key("postgres"), &local.postgres)).collect()
 }

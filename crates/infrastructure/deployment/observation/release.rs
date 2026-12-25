@@ -138,22 +138,20 @@ fn performed(state: &Snapshot) -> Vec<Release<'_>> {
     });
     let pending = state.holders().filter_map(|holder| {
         let held = state.unsettled(&zirbana_state::Scope::write([holder]))?;
-        Some((held.revision, Extent { covers: app(holder).cloned().into_iter().collect(), ended: None }))
+        Some((held.revision, Extent { covers: holder.root().try_as_app_ref().cloned().into_iter().collect(), ended: None }))
     });
     let extents = committed.chain(pending).into_grouping_map().reduce(|earlier, _, later| Extent { covers: &earlier.covers | &later.covers, ended: later.ended });
     let extents = extents.into_iter().collect::<BTreeMap<_, _>>();
     let during = |address: &Address, request: &Request<Address>| {
         let reached = request.ended.unwrap_or(request.at);
         let open = extents.iter().filter(|(revision, extent)| revision.at <= reached && extent.ended.is_none_or(|ended| reached <= ended));
-        open.max_by_key(|(revision, extent)| (app(address).is_some_and(|app| extent.covers.contains(app)), **revision)).map(|(revision, _)| *revision)
+        open.max_by_key(|(revision, extent)| (address.root().try_as_app_ref().is_some_and(|app| extent.covers.contains(app)), **revision)).map(|(revision, _)| *revision)
     };
     let recorded = state.records.iter().flat_map(|(address, record)| record.requests().map(move |request| (address.clone(), request)));
     let requests = recorded.chain(state.released().map(|(app, request)| (app.child(Segment::Release), request))).unique_by(|(_, request)| request.id);
     let mut requests = grouped::<_, _, Vec<_>>(requests.filter_map(|(address, request)| Some((during(&address, request)?, [(address, request)]))));
     extents.iter().map(|(&revision, extent)| Release { revision, ended: extent.ended, requests: requests.remove(&revision).unwrap_or_default() }).collect()
 }
-
-fn app(address: &Address) -> Option<&Name> { if let [Segment::App(name), ..] = address.segments() { Some(name) } else { None } }
 
 // --- [SIGNALS]
 
@@ -192,8 +190,8 @@ impl Release<'_> {
 impl Operation<'_> {
     fn service(&self, backend: &Name, environment: &Name) -> ServiceIdentity {
         let release = self.release.to_string();
-        let service = app(&self.address).map_or(env!("CARGO_PKG_NAME"), AsRef::<str>::as_ref);
-        let host = if let [Segment::Machine(machine), ..] = self.address.segments() { Some(machine.to_string()) } else { None };
+        let service = self.address.root().try_as_app_ref().map_or(env!("CARGO_PKG_NAME"), AsRef::<str>::as_ref);
+        let host = self.address.root().try_as_machine_ref().map(ToString::to_string);
         ServiceIdentity { version: Some(release.clone()), deployment: Some(release), host, ..ServiceIdentity::new(backend.as_ref(), environment.as_ref(), service) }
     }
 

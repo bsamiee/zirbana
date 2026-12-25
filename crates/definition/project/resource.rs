@@ -24,7 +24,7 @@ pub mod stream;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[record(strum::IntoStaticStr, derive_more::From)]
+#[record(strum::EnumTryAs, strum::IntoStaticStr, derive_more::From)]
 #[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]
 #[strum(serialize_all = "lowercase")]
 pub enum Request {

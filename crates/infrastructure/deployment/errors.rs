@@ -30,6 +30,7 @@ use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_machine::docker::{GROUP, PreparationError};
+use zirbana_monitoring::InvalidSetting;
 use zirbana_placement::PlanError;
 use zirbana_postgres::PostgresError;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
@@ -102,7 +103,8 @@ impl RecordError {
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
 }
 
-#[derive(Debug)]
+#[derive(Debug, derive_more::Display)]
+#[display("{source}")]
 pub struct Foreign {
     class: FailureClass,
     source: Box<dyn Error + Send + Sync>,
@@ -111,10 +113,6 @@ pub struct Foreign {
 impl Foreign {
     #[must_use]
     pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> { self.source.downcast_ref() }
-}
-
-impl fmt::Display for Foreign {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.source.fmt(out) }
 }
 
 impl Error for Foreign {
@@ -175,8 +173,6 @@ pub enum DeploymentError {
     #[error("the report lists backups that failed")]
     IncompleteBackup,
     #[error(transparent)]
-    Terminal(#[from] TerminalError),
-    #[error(transparent)]
     Definition(Box<DefinitionError>),
     #[error(transparent)]
     Store(#[from] StateFailure),
@@ -195,13 +191,14 @@ pub enum DeploymentError {
 }
 
 impl DeploymentError {
-    fn leaves(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
+    fn leaves<'held>(&'held self, within: Option<&'held Name>) -> Box<dyn Iterator<Item = (Option<&'held Name>, &'held Self)> + 'held> {
         match self {
-            Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
-            Self::Cleanup { failure, cleanup } => Box::new(failure.leaves().chain(cleanup.leaves())),
-            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.leaves(),
-            Self::Shared(source) => source.leaves(),
-            leaf => Box::new(iter::once(leaf)),
+            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.leaves(Some(name)),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.leaves(within),
+            Self::Shared(source) => source.leaves(within),
+            Self::Failed(errors) => Box::new(errors.iter().flat_map(move |error| error.leaves(within))),
+            Self::Cleanup { failure, cleanup } => Box::new(failure.leaves(within).chain(cleanup.leaves(within))),
+            leaf => Box::new(iter::once((within, leaf))),
         }
     }
 
@@ -210,60 +207,59 @@ impl DeploymentError {
 
     fn advice_within(&self, outer: Option<&Name>) -> Option<Advice> {
         let named = |text: &str| text.parse::<Name>().ok();
-        let advised = |advice: fn(Name) -> Advice| outer.cloned().map(advice);
-        match self {
-            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.advice_within(Some(name)),
-            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.advice_within(outer),
-            Self::Shared(source) => source.advice_within(outer),
-            Self::Failed(failures) => failures.iter().find_map(|failure| failure.advice_within(outer)),
-            Self::Cleanup { failure, cleanup } => failure.advice_within(outer).or_else(|| cleanup.advice_within(outer)),
-            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
-            Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Advice::of::<Inspect>),
-            Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(Advice::of::<releases::Plan>),
-            Self::Stale { environment, .. } => Some(Advice::of::<releases::Plan>(environment.clone())),
-            Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Revisions>(environment.clone())),
-            Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
-            Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
-            Self::Retirement(RemovalError::Stale { selection, .. }) => outer.map(|environment| Advice { selection: Some(selection.clone()), ..Advice::of::<Destroy>(environment.clone()) }),
-            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
-            | Self::Unread(_)
-            | Self::NoArchive(_)
-            | Self::IncompleteBackup => advised(Advice::of::<BackupList>),
-            _ => None,
-        }
+        self.leaves(outer).find_map(|(target, leaf)| {
+            let advised = |advice: fn(Name) -> Advice| target.cloned().map(advice);
+            match leaf {
+                Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
+                Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Advice::of::<Inspect>),
+                Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(Advice::of::<releases::Plan>),
+                Self::Stale { environment, .. } => Some(Advice::of::<releases::Plan>(environment.clone())),
+                Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Revisions>(environment.clone())),
+                Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
+                Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
+                Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
+                Self::Retirement(RemovalError::Stale { selection, .. }) => advised(Advice::of::<Destroy>).map(|advice| Advice { selection: Some(selection.clone()), ..advice }),
+                Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
+                | Self::Unread(_)
+                | Self::NoArchive(_)
+                | Self::IncompleteBackup => advised(Advice::of::<BackupList>),
+                _ => None,
+            }
+        })
     }
 
     pub(crate) fn is_superseded(&self) -> bool {
         let is_ended = |cause: &(dyn Error + 'static)| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }));
-        self.leaves().any(|leaf| match leaf {
+        self.leaves(None).any(|(_, leaf)| match leaf {
             Self::Store(failure) => is_ended(failure),
             leaf => iter::successors(leaf.source(), |&cause| cause.source()).any(is_ended),
         })
     }
 
     #[must_use]
-    pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
+    pub fn is_unfinished(&self) -> bool { self.leaves(None).all(|(_, leaf)| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
 
     #[must_use]
-    pub fn needs_group(&self) -> bool { self.leaves().any(|leaf| matches!(leaf, Self::Regroup)) && !self.leaves().any(|leaf| matches!(leaf, Self::Ended { .. })) }
+    pub fn is_cancelled(&self) -> bool { self.leaves(None).all(|(_, leaf)| matches!(leaf, Self::Ended { cancel: Cancel::Requested, .. })) }
+
+    #[must_use]
+    pub fn needs_group(&self) -> bool { self.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Regroup)) && !self.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Ended { .. })) }
 
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
-            Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
+            Self::Failed(errors) => errors.nonempty_iter().map(Self::class).max(),
             Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Shared(source) => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
-            Self::Terminal(TerminalError { source, .. }) => source.into(),
-            Self::Change(error) => class::change(&error.fault),
-            Self::Store(error) => class::state(error),
-            Self::Session { source, .. } => class::lease(source),
-            Self::Ssh(error) => class::ssh(error),
-            Self::Account(error) => class::account(error),
-            Self::Repository(error) => class::repository(error),
-            Self::Retirement(error) => class::removal(error),
-            Self::Postgres(error) => class::postgres(error),
+            Self::Change(error) => (&error.fault).into(),
+            Self::Store(error) => error.into(),
+            Self::Session { source, .. } => source.into(),
+            Self::Ssh(error) => error.into(),
+            Self::Account(error) => error.into(),
+            Self::Repository(error) => error.into(),
+            Self::Retirement(error) => FailureClass::from(&**error),
+            Self::Postgres(error) => error.into(),
             Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } => FailureClass::Retry,
             Self::Regroup => FailureClass::Forbidden,
@@ -283,16 +279,8 @@ impl DeploymentError {
     pub(crate) fn foreign(class: FailureClass, source: impl Error + Send + Sync + 'static) -> Self { Self::Foreign(Foreign { class, source: Box::new(source) }) }
 
     #[must_use]
-    pub fn is_cancelled(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Ended { cancel: Cancel::Requested, .. })) }
-
-    #[must_use]
     pub fn positions(&self) -> Vec<(&SourcePosition, bool)> {
-        self.leaves()
-            .flat_map(|leaf| match leaf {
-                Self::Definition(error) => error.positions(),
-                _ => Vec::new(),
-            })
-            .collect()
+        self.leaves(None).filter_map(|(_, leaf)| if let Self::Definition(error) = leaf { Some(error.positions()) } else { None }).flatten().collect()
     }
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
@@ -319,7 +307,7 @@ impl DeploymentError {
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {
-            Err(error) if error.leaves().any(|leaf| matches!(leaf, Self::Store(_) | Self::Change(ChangeError { fault: Fault::Unrecorded(_), .. }))) => Err(error),
+            Err(error) if error.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Store(_) | Self::Change(ChangeError { fault: Fault::Unrecorded(_), .. }))) => Err(error),
             result => Ok(result),
         }
     }
@@ -346,24 +334,6 @@ where Self: From<E>
     }
 }
 
-impl From<DocumentError> for DeploymentError {
-    fn from(error: DocumentError) -> Self {
-        match error {
-            DocumentError::Rules { refusals, .. } => Self::Refused { refusals, environment: None },
-            DocumentError::Shape(source) => source.into(),
-        }
-    }
-}
-
-impl From<PlanError> for DeploymentError {
-    fn from(value: PlanError) -> Self {
-        match value {
-            PlanError::Refused(refusals) => Self::Refused { refusals, environment: None },
-            value => Self::foreign(FailureClass::Refused, value),
-        }
-    }
-}
-
 macro_rules! converted {
     ($($source:ty => |$value:ident| $error:expr),+ $(,)?) => {$(
         impl From<$source> for DeploymentError {
@@ -373,8 +343,8 @@ macro_rules! converted {
 }
 
 macro_rules! foreign {
-    ($($source:ty => $class:expr),+ $(,)?) => {
-        converted! { $($source => |value| Self::foreign($class(&value), value)),+ }
+    ($($source:ty),+ $(,)?) => {
+        converted! { $($source => |value| Self::foreign(FailureClass::from(&value), value)),+ }
     };
 }
 
@@ -382,10 +352,16 @@ converted! {
     bollard::errors::Error => |value| DockerError::from(value).into(),
     serde_json::Error => |value| Self::foreign(FailureClass::Defect, value).during("write a value as JSON"),
     serde_path_to_error::Error<serde_json::Error> => |value| Self::foreign(FailureClass::Refused, value).during("read the recorded JSON value"),
+    Arc<PostgresError> => |value| Self::foreign(FailureClass::from(&*value), value),
+    Arc<RegistryError> => |value| Self::foreign(FailureClass::from(&*value), value),
     DefinitionError => |value| Self::Definition(Box::new(value)),
     DockerError => |value| match value {
         DockerError::Cleanup { failure, cleanup } => Self::from(*failure).cleanup(*cleanup),
-        value => Self::foreign(class::docker(&value), value),
+        value => Self::foreign(FailureClass::from(&value), value),
+    },
+    DocumentError => |value| match value {
+        DocumentError::Rules { refusals, .. } => Self::Refused { refusals, environment: None },
+        DocumentError::Shape(source) => source.into(),
     },
     DnsError => |value| AccountError::from(value).into(),
     Failure<Address, ProviderError> => |value| match value {
@@ -397,6 +373,10 @@ converted! {
     InvalidValue => |value| Self::from(Refusal::from(value)),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
+    PlanError => |value| match value {
+        PlanError::Refused(refusals) => Self::Refused { refusals, environment: None },
+        value => Self::foreign(FailureClass::Refused, value),
+    },
     ProviderError => |value| AccountError::from(value).into(),
     RepositoryError => |value| match value {
         RepositoryError::Unread(unread) => Self::Unread(unread),
@@ -406,32 +386,8 @@ converted! {
 }
 
 foreign! {
-    io::Error => FailureClass::from,
-    Arc<RegistryError> => |error: &Arc<RegistryError>| class::registry(error),
-    Arc<PostgresError> => |error: &Arc<PostgresError>| class::postgres(error),
-    DeviceError => class::device,
-    PreparationError => |error: &PreparationError| class::machine(&error.source),
-    zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
-    DeliveryError => class::export,
-    BuildError => class::build,
-    CheckoutError => CheckoutError::class,
-    ReconcileError => class::delivery,
-    Invalid<Address> => |_| FailureClass::Refused,
-    InvalidHost => |_| FailureClass::Refused,
-    LimaError => class::lima,
-    MachineError => class::machine,
-    PathError => |_| FailureClass::Unavailable,
-    ProjectError => |error: &_| match error {
-        ProjectError::Inaccessible { source, .. } => source.as_ref().into(),
-        ProjectError::Unavailable { .. } => FailureClass::Unavailable,
-        _ => FailureClass::Refused,
-    },
-    RecordError => |_| FailureClass::Refused,
-    RegistryError => class::registry,
-    RouteError => class::route,
-    ServiceError => class::service,
-    StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
-    ValkeyError => |error: &_| if let ValkeyError::Snapshot { source } = error { source.into() } else { FailureClass::Unavailable },
+    io::Error, BuildError, CheckoutError, DeliveryError, DeviceError, Invalid<Address>, InvalidHost, InvalidSetting, LimaError, MachineError, PathError, PreparationError, ProjectError, ReconcileError,
+    RecordError, RegistryError, RouteError, ServiceError, StoreError, TerminalError, ValkeyError,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
