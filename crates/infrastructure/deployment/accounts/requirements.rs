@@ -94,7 +94,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
             let relational = ServiceKind::RelationalDatabase;
             let stated = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|offering| offering.serves() == relational);
             let offerings = hosted_service(document, environment, relational).into_iter().chain(stated);
-            offerings.map(|offering| (Secret::from(offering), Subject::from(&environment.id))).chain(networks).collect()
+            offerings.map(|offering| (Secret::from(offering), Subject::from(&environment.id))).chain(networks).chain(environment.backup.iter().map(copies)).collect()
         }
         Scope::Deploy(offerings) => {
             let services = offerings.into_iter().map(|(name, offering)| (Secret::from(offering), Subject::from(Segment::Instance(name.clone()))));

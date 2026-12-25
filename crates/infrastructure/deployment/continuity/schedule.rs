@@ -1,15 +1,13 @@
+use core::future::ready;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use jiff::Timestamp;
-use rand::RngExt;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
+use futures::{StreamExt, stream};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use uuid::Builder;
+use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::provider::Store;
@@ -25,7 +23,7 @@ use zirbana_postgres::server::PORT;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
 
-use super::{Backups, Coverage, Database, capture, repository, saved};
+use super::{Backups, Coverage, Database, Failure, capture, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
@@ -65,13 +63,7 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
 
 pub(crate) fn name(project: &Project) -> String { service_name(&format!("{TIMER}-{project}")) }
 
-pub(crate) fn service(
-    backend: &Name,
-    named: &Environment,
-    instances: &[Instance],
-    record: &Record,
-    held: &BTreeMap<String, SecretString>,
-) -> Result<Option<Service>, DeploymentError> {
+pub(crate) fn service(backend: &Name, named: &Environment, instances: &[Instance], record: &Record, held: &BTreeMap<String, SecretString>) -> Result<Option<Service>, DeploymentError> {
     let wanted = required(named, instances).map(|(store, schedule, databases)| {
         let secret = Secret::from(store);
         let variables = secret.variables().chain(secret.ancillary_variables());
@@ -121,17 +113,27 @@ async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Opti
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
-    let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let archiving = async || {
+    let (run, id, project) = (&lifetime.within(Some(schedule.every)), Uuid::now_v7(), &project(&backend, &environment));
+    let connecting = async || {
         let docker = Host::socket(SYSTEM_SOCKET.as_ref()).answer().await?;
         let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
-        let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
-        let save = async |database: &Database| {
-            let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            let (captured, file) = capture(target, &database.name).await?;
-            Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
-        };
-        Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
+        Ok::<_, DeploymentError>((docker, repository(&backend, &environment, &store, &accounts).await?))
     };
-    lifetime.within(Some(schedule.every)).bounded(archiving).await
+    let (docker, storage) = &run.bounded(connecting).await?;
+    let save = async |database: &Database| {
+        let target = ServiceTarget { docker, project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
+        let (captured, file) = capture(target, &database.name).await?;
+        Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
+    };
+    let discarding = stream::iter(&databases).map(async |database| {
+        let subject = database.subject();
+        let discarding = storage.discard_unfinished(&subject, |upload, _| upload != id && upload.get_version_num() == id.get_version_num(), run.parallel);
+        let discarded = run.bounded(async || discarding.await.map_err(DeploymentError::from)).await;
+        discarded.err().map(|source| Failure::new(database.clone(), source))
+    });
+    let discarding = discarding.buffered(run.parallel.get()).filter_map(ready).collect::<Vec<_>>();
+    let coverage = Coverage { databases: databases.clone(), ..Coverage::default() };
+    let (report, left) = tokio::join!(Box::pin(saved(run, coverage, storage, Some(schedule.keep), save)), discarding);
+    let report = report?;
+    Ok(Backups { failures: report.failures.into_iter().chain(left).collect(), ..report })
 }
