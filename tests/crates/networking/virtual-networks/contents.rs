@@ -32,20 +32,30 @@ async fn inside(networks: &dyn Networks, network: &str) -> Result<Vec<String>, P
     Ok(networks.contents(network).await?.into_iter().map(|found| found.name.unwrap_or(found.identity.id)).sorted().collect())
 }
 
-async fn names_all_inside(internet: &Internet, networks: &dyn Networks, want: &[&str]) -> Outcome {
+async fn tells_all(internet: &Internet, place: &str, want: &[&str], read: impl AsyncFn() -> Result<Vec<String>, ProviderError>) -> Outcome {
+    let whole = read().await?;
+    assert_eq!(whole, want, "inside {place}");
+    for &(fault, loss) in internet.misreads() {
+        let failed = async |line: &Arc<_>| {
+            let answer = internet.losing(line, loss, read()).await;
+            assert_eq!(answer.unwrap_or_else(|_| whole.clone()), whole, "{line} {loss}, and {place} answers without all it holds");
+            Ok(())
+        };
+        swept(fault, failed).await?;
+    }
+    Ok(())
+}
+
+async fn names_all_inside(internet: &Internet, networks: &dyn Networks, want: &[&str], occupants: &[(&str, &[&str])]) -> Outcome {
     let fresh = bought::<Network>(networks, &spec("10.40.0.0/16")?, Uuid::new_v4()).await?;
     assert_eq!(inside(networks, &fresh.identity.id).await?, [""; 0], "a network nobody used holds nothing of anybody");
     let supplier: &dyn Supplier<Network> = networks;
     let shop = supplier.read(Lookup::Id("shop")).await?.ok_or("the account lost its network")?.identity.id;
-    let whole = inside(networks, &shop).await?;
-    assert_eq!(whole, want, "inside {shop}");
-    for &(fault, loss) in internet.misreads() {
-        let failed = async |line: &Arc<_>| {
-            let answer = internet.losing(line, loss, inside(networks, &shop)).await;
-            assert_eq!(answer.unwrap_or_else(|_| whole.clone()), whole, "{line} {loss}, and the network answers without all it holds");
-            Ok(())
-        };
-        swept(fault, failed).await?;
+    tells_all(internet, &shop, want, async || inside(networks, &shop).await).await?;
+    let parts = networks.contents(&shop).await?;
+    for &(name, others) in occupants {
+        let subnet = &parts.iter().find(|part| part.name.as_deref() == Some(name)).ok_or(name)?.identity.id;
+        tells_all(internet, name, others, async || Ok(networks.occupants(&shop, subnet).await?.into_iter().map(|found| found.to_string()).sorted().collect())).await?;
     }
     Ok(())
 }
@@ -84,8 +94,14 @@ fn digitalocean_network_names_all_that_is_inside() -> Outcome {
             let vpcs = served.map(|network| json!({ "vpc_uuid": network, "subnet_uuid": format!("{network}-default"), "default_gateway": false }));
             objects.stock("vpc_nat_gateways", &format!("vpc_nat_gateways/{name}"), &json!({ "id": name, "name": name, "vpcs": vpcs }));
         }
+        for (network, subnet, member) in [("shop", "shop-apps", "nat_gateway:shared-gateway"), ("shop", "shop-apps", "droplet:7"), ("shop", "shop-apps", "loadbalancer:7"), ("depot", "depot-apps", "droplet:9")] {
+            objects.stock("members", &format!("vpcs/{network}/subnets/{subnet}/members/{member}"), &json!({ "name": member, "urn": format!("do:{member}") }));
+        }
     });
-    online(shelf, async |internet| names_all_inside(internet, &team()?, &["shared-gateway", "shop-apps", "shop-depot", "yard-shop"]).await)
+    online(shelf, async |internet| {
+        let occupants: &[(&str, &[&str])] = &[("shop-apps", &["NAT gateway shared-gateway", "do:loadbalancer:7", "machine 7"])];
+        names_all_inside(internet, &team()?, &["shared-gateway", "shop-apps", "shop-depot", "yard-shop"], occupants).await
+    })
 }
 
 #[test]
@@ -103,8 +119,30 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
                 objects.stock(kind, &id.trim_start_matches('/').to_ascii_lowercase(), &json!({ "id": id, "name": name, "etag": "1", "properties": properties }));
             }
         }
+        let group = "/subscriptions/prod/resourceGroups/shop/providers";
+        let interface = |name: &str| format!("{group}/Microsoft.Network/networkInterfaces/{name}");
+        let (machine, front) = (format!("{group}/Microsoft.Compute/virtualMachines/web"), format!("{group}/Microsoft.Network/loadBalancers/front/frontendIPConfigurations/public"));
+        let used = [format!("{}/ipConfigurations/primary", interface("web")), format!("{}/ipConfigurations/primary", interface("spare")), front].map(|id| json!({ "id": id }));
+        for (kind, id, name, properties) in [
+            ("subnets", format!("{group}/Microsoft.Network/virtualNetworks/shop/subnets/shop-apps"), "shop-apps", json!({ "addressPrefix": "10.20.1.0/24", "ipConfigurations": used })),
+            ("networkInterfaces", interface("web"), "web", json!({ "virtualMachine": { "id": machine } })),
+            ("networkInterfaces", interface("spare"), "spare", json!({})),
+            ("virtualMachines", machine.clone(), "web", json!({ "vmId": "5f0c" })),
+        ] {
+            objects.stock(kind, &id.trim_start_matches('/').to_ascii_lowercase(), &json!({ "id": id, "name": name, "etag": "1", "properties": properties }));
+        }
     });
-    online(shelf, async |internet| names_all_inside(internet, &subscription()?, &["shop-apps", "shop-depot"]).await)
+    online(shelf, async |internet| {
+        let occupants: &[(&str, &[&str])] = &[(
+            "shop-apps",
+            &[
+                "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/loadBalancers/front/frontendIPConfigurations/public",
+                "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkInterfaces/spare",
+                "machine /subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web",
+            ],
+        )];
+        names_all_inside(internet, &subscription()?, &["shop-apps", "shop-depot"], occupants).await
+    })
 }
 
 #[test]
@@ -121,6 +159,10 @@ fn google_network_names_all_that_is_inside() -> Outcome {
             let subnet = json!({ "id": id, "name": name, "selfLink": link(&path), "region": link(&format!("regions/{region}")), "network": network, "ipCidrRange": "10.20.1.0/24" });
             objects.stock("subnetworks", &format!("compute/v1/projects/prod/{path}"), &subnet);
         }
+        for (id, zone, name, region, subnet) in [("7006", "europe-west1-b", "web", "europe-west1", "shop-apps"), ("7007", "europe-west1-c", "worker", "europe-west1", "shop-apps"), ("7008", "europe-west1-b", "stock", "europe-west1", "depot-apps")] {
+            let interface = json!({ "subnetwork": link(&format!("regions/{region}/subnetworks/{subnet}")) });
+            objects.stock("instances", &format!("compute/v1/projects/prod/zones/{zone}/instances/{name}"), &json!({ "id": id, "name": name, "networkInterfaces": [interface] }));
+        }
         let gateway = link("global/gateways/default-internet-gateway");
         let route = json!({ "id": "7005", "name": "default-route", "network": link("global/networks/shop"), "destRange": "0.0.0.0/0", "nextHopGateway": gateway });
         objects.stock("routes", "compute/v1/projects/prod/global/routes/default-route", &route);
@@ -128,7 +170,7 @@ fn google_network_names_all_that_is_inside() -> Outcome {
     online(shelf, async |internet| {
         let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("prod")?))?;
         let project = google::Project { client, id: "prod".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } };
-        names_all_inside(internet, &project, &["shop-apps", "shop-depot", "shop-far"]).await
+        names_all_inside(internet, &project, &["shop-apps", "shop-depot", "shop-far"], &[("shop-apps", &["machine web", "machine worker"]), ("shop-far", &[])]).await
     })
 }
 

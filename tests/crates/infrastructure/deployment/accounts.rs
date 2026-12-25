@@ -1,7 +1,9 @@
+use core::error::Error;
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 
+use http::Method;
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -42,17 +44,21 @@ struct Trial {
 
 impl Trial {
     async fn of(named: Value, recorded: impl FnOnce(&mut Snapshot, Timestamp) -> Outcome) -> Outcome<Self> {
-        let document = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(named)] });
-        let (document, home, started) = (Project::from_json(document.to_string().as_bytes())?.into_document(), TempDir::new()?, Timestamp::now());
+        let (document, home, started) = (document(named)?, TempDir::new()?, Timestamp::now());
         let engine = Engine::read(env::current_exe()?)?;
         let host = Host { root: home.path().to_owned(), home: home.path().to_owned(), path: OsString::new(), engine, auth_config: None, doppler_token: None, started };
         let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &document.backend, None);
         let trial = Self { document, environment: "production".parse()?, host, store, _home: home };
-        let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
-        let claim = trial.store.open(&trial.environment, Scope::everything(), &holder).await?;
-        claim.update(|state| recorded(state, started)).await?;
-        claim.release().await?;
+        trial.record(recorded).await?;
         Ok(trial)
+    }
+
+    async fn record(&self, change: impl FnOnce(&mut Snapshot, Timestamp) -> Outcome) -> Outcome {
+        let started = self.host.started;
+        let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
+        let claim = self.store.open(&self.environment, Scope::everything(), &holder).await?;
+        claim.update(|state| change(state, started)).await?;
+        Ok(claim.release().await?)
     }
 
     async fn destroy(&self, data: &[&str]) -> Outcome<Vec<Settlement>> {
@@ -64,9 +70,10 @@ impl Trial {
     async fn holds(&self, address: &Address) -> Outcome<bool> { Ok(self.store.read(&self.environment).await?.record(address).is_some_and(|record| record.standing.is_some())) }
 }
 
-fn with_id(mut named: Value) -> Value {
-    named["id"] = "environment:production".into();
-    named
+fn document(mut named: Value) -> Outcome<Document> {
+    named.as_object_mut().into_iter().for_each(|fields| drop(fields.insert("id".to_owned(), "environment:production".into())));
+    let document = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [named] });
+    Ok(Project::from_json(document.to_string().as_bytes())?.into_document())
 }
 
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
@@ -135,40 +142,48 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
     })
 }
 
-#[test]
-fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it() -> Outcome {
-    const OCCUPANT: &str = "vpcs/office/subnets/apps/members/stranger";
-    const OWN: &str = "network:office/subnet:10.30.1.0/24";
-    let shelf = |is_occupied: bool| {
-        Shelf::digitalocean(move |objects| {
-            objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
-            objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
-            if is_occupied {
-                objects.stock("members", OCCUPANT, &json!({ "name": "stranger", "urn": "do:droplet:99" }));
+#[rstest]
+#[case::with_a_machine_that_leaves_too(&["droplet:7"], None)]
+#[case::with_a_machine_of_somebody_else(&["droplet:7", "droplet:99"], Some("99"))]
+#[case::with_another_object_under_the_number_of_that_machine(&["droplet:7", "loadbalancer:7"], Some("loadbalancer:7"))]
+fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&str], #[case] stranger: Option<&str>) -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
+    });
+    connected(shelf, |_, runtime| {
+        let office = |subnets: Value| json!({ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets });
+        let work = async {
+            let mut trial = Trial::of(json!({ "networks": [office(json!([{ "cidr": "10.30.1.0/24" }]))] }), |_, _| Ok(())).await?;
+            let proposal = Box::pin(Proposal::prepare(&Run::new("plan", Timestamp::now()), &trial.document, &trial.environment, &Apps::new(), &trial.host)).await?;
+            let applied = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?;
+            applied.outcome.failures.into_iter().next().map_or(Ok(()), Err)?;
+
+            let supplier = Client::connect("token")?;
+            let named = |found: &Value| found.get("id").and_then(Value::as_str).map(str::to_owned).ok_or("an object without an ID");
+            let network = supplier.list::<Value>(["vpcs"], []).await?.first().map(named).ok_or("no network")??;
+            let subnets = async || Ok::<_, Box<dyn Error>>(supplier.list::<Value>(["vpcs", &network, "subnets"], []).await?.into_iter().filter(|subnet| subnet.get("default").and_then(Value::as_bool) != Some(true)).collect::<Vec<_>>());
+            let subnet = subnets().await?.first().map(named).ok_or("no subnet")??;
+            for member in members {
+                supplier.submit(Method::POST, ["vpcs", &network, "subnets", &subnet, "members"], Some(&json!({ "urn": format!("do:{member}") }))).await?;
             }
-        })
-    };
-    let office = |subnets: Value| json!({ "networks": [{ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets }] });
-    for is_occupied in [true, false] {
-        connected(shelf(is_occupied), |_, runtime| {
+
+            let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
+            trial.document = document(json!({ "networks": [office(json!([]))], "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] }))?;
             let recorded = |state: &mut Snapshot, at| {
-                let earlier = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(office(json!([{ "cidr": "10.30.1.0/24" }])))] });
-                state.declared = Project::from_json(earlier.to_string().as_bytes())?.into_document().environments.into_iter().next().map(Box::new);
-                for (address, id) in [("network:office", "office"), (OWN, "apps")] {
-                    let object = json!({ "identity": { "id": id, "immutable": id }, "owner": ORDER, "account": "token" });
-                    state.records.insert(address.parse()?, standing(at, Value::Null, &[("object", object)])?);
-                }
+                let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
+                let scope = json!({ "credential": null, "location": { "digitalocean": { "region": "fra1" } } });
+                state.records.insert("machine:web".parse()?, standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
                 Ok(())
             };
-            let trial = runtime.block_on(Trial::of(office(json!([])), recorded))?;
-            let settled = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(&[])))?;
-            let left = runtime.block_on(Client::connect("token")?.list::<Value>(["vpcs", "office", "subnets"], []))?.len();
-            let names_it = matches!(settled.as_slice(), [Settlement::Kept(reason)] if reason.to_string().contains("do:droplet:99"));
-            assert_eq!((names_it, left), (is_occupied, usize::from(is_occupied)), "a machine of somebody else inside: {settled:?}");
-            Ok(())
-        })?;
-    }
-    Ok(())
+            trial.record(recorded).await?;
+            let settled = trial.destroy(&[]).await?;
+            let kept = settled.iter().find_map(|settlement| if let Settlement::Kept(reason) = settlement { Some(reason.to_string()) } else { None });
+            assert_eq!(subnets().await?.len(), usize::from(stranger.is_some()), "subnets left at the provider: {settled:?}");
+            assert!(kept.is_some() == stranger.is_some() && stranger.is_none_or(|stranger| kept.is_some_and(|reason| reason.contains(stranger))), "{settled:?}");
+            Ok::<_, Box<dyn Error>>(())
+        };
+        temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(Box::pin(work)))
+    })
 }
 
 #[rstest]
