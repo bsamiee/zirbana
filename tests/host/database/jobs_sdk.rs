@@ -1,8 +1,12 @@
+use core::num::NonZero;
 use core::error::Error;
 
 use rstest::rstest;
 use sqlx::ConnectOptions;
+use tempfile::TempDir;
 use tokio::process::Command;
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::{DeadLetterCause, NewJob};
 
 use super::queue::{installed, local, remote};
 use crate::support::shared;
@@ -184,5 +188,54 @@ async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: receipt.id, queue: name, message: { id: 29, note }, headers: {} }]);",
     )
+    .await
+}
+
+#[tokio::test]
+async fn a_job_a_csharp_handler_rejects_is_kept_after_one_attempt_with_its_reason() -> Result<(), Failed> {
+    const PROJECT: &str = concat!(
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost></PropertyGroup>
+        <ItemGroup><ProjectReference Include=""#,
+        env!("CARGO_MANIFEST_DIR"),
+        r#"/../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup></Project>"#
+    );
+    const WORKER: &str = r#"using Zirbana;
+
+QueueConnection queue = new("postgres", args[1], args[1], args[2], false);
+using CancellationTokenSource stop = new();
+await new Engine { Executable = args[0] }.WorkAsync(queue, async (job, cancelled) =>
+{
+    if (job.Payload.GetString() == "paid") return Outcome.Failed("order 29 is paid");
+    await stop.CancelAsync();
+    return Outcome.Completed;
+}, stopping: stop.Token);
+"#;
+    let (queue, _) = LOCAL;
+    let folder = TempDir::new()?;
+    fs_err::write(folder.path().join("Worker.csproj"), PROJECT)?;
+    fs_err::write(folder.path().join("Program.cs"), WORKER)?;
+    Box::pin(on("rejected", async |server| {
+        stored(server, "rejected", async |pool| {
+            let schema = Schema::default();
+            let rejected = schema.send(pool, queue, &NewJob::new(&"paid")?).await?;
+            schema.send(pool, queue, &NewJob::new(&"last")?).await?;
+            let mut url = pool.connect_options().to_url_lossy();
+            url.set_query(None);
+            Command::new("dotnet")
+                .args(["run", "--project"])
+                .arg(folder.path())
+                .args(["--", env!("CARGO_BIN_EXE_zirbana"), url.as_str(), queue])
+                .kill_on_drop(true)
+                .status()
+                .await?
+                .exit_ok()
+                .map_err(io::Error::other)?;
+            let letters = schema.dead_letters(pool, queue, NonZero::<u16>::MAX).await?;
+            let kept = letters.iter().map(|letter| (letter.id, letter.attempt.get(), letter.cause, letter.failure.as_deref())).collect::<Vec<_>>();
+            assert_eq!(kept, [(rejected, 1, DeadLetterCause::Failed, Some("order 29 is paid"))]);
+            Ok(())
+        })
+        .await
+    }))
     .await
 }
