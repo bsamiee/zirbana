@@ -55,8 +55,7 @@ impl From<Destination> for Destinations {
 
 impl Destinations {
     pub fn variables(&self) -> impl Iterator<Item = (&'static str, String)> {
-        let shared = self.base.as_ref().and_then(|base| base.protocol).unwrap_or_default();
-        let base = self.base.iter().map(|base| ("OTEL_EXPORTER_OTLP_ENDPOINT", base.endpoint.to_string())).chain([("OTEL_EXPORTER_OTLP_PROTOCOL", shared.to_string())]);
+        let base = self.base.iter().flat_map(|base| [("OTEL_EXPORTER_OTLP_ENDPOINT", base.endpoint.to_string()), ("OTEL_EXPORTER_OTLP_PROTOCOL", base.protocol.unwrap_or_default().to_string())]);
         base.chain(self.signals.iter().flat_map(|(signal, target)| {
             let [endpoint, protocol] = match signal {
                 Signal::Metrics => ["OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"],
@@ -173,11 +172,9 @@ impl DeliveryError {
 
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
-        let has_base = destinations.base.is_some();
-        let is_replaced = |name: &OsStr| has_base && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
-        let laid_over = destinations.variables().filter(|(name, _)| has_base || *name != "OTEL_EXPORTER_OTLP_PROTOCOL");
-        let variables =
-            variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(laid_over.map(|(name, value)| (name.into(), value.into()))).collect::<HashMap<_, _>>();
+        let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
+        let stated = destinations.variables().map(|(name, value)| (name.into(), value.into()));
+        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(stated).collect::<HashMap<_, _>>();
         let mut clients = HashMap::<_, Client>::new();
         let mut route = |signal| -> Result<Route, DeliveryError> {
             let settings = Settings { signal, variables: &variables };

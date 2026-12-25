@@ -66,7 +66,7 @@ const REQUESTS: [(&str, &[&str]); 32] = [
     ("telemetry query", &[]),
     ("telemetry releases", &["production", "--otlp"]),
     ("telemetry retention", &[]),
-    ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
+    ("telemetry slo", &["pages", "--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
     ("up", &[]),
 ];
 
@@ -288,7 +288,7 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
 #[case::store_in_an_argument(json!({}), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#], "--to")]
 #[case::header_without_a_name(json!({}), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"], "--header")]
 #[case::endpoint(json!({}), &["telemetry", "probe", "http://trial:confidential-word@127.0.0.1:99999"], "<ENDPOINT>")]
-#[case::webhook(json!({}), &["telemetry", "slo", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
+#[case::webhook(json!({}), &["telemetry", "slo", "pages", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
 #[case::duty_of_a_service(json!({}), &["internal", "maintain", "--help"], "ZIRBANA_MAINTENANCE")]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;

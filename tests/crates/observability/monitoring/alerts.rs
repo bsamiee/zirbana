@@ -62,7 +62,7 @@ fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
 
 #[test]
 fn a_burn_rate_fires_once_failures_exceed_their_share() -> Result<(), Failure> {
-    let objective = ServiceLevelObjective::new("0.9".parse()?, 2_000 * MINUTE, MINUTE, ["page=0.02:10m:10m".parse()?])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.9".parse()?, 2_000 * MINUTE, MINUTE, ["page=0.02:10m:10m".parse()?])?;
     let through = Timestamp::from_second(600_000)?;
     let firing = |failures| objective.evaluate(PROBE, latest_checks(through, (0..10).map(|back| Some(back < failures))), through).alerts().map(|alert| alert.firing).collect::<Vec<_>>();
     assert_eq!([4, 5].map(firing), [[Some(false)], [Some(true)]], "2% of a budget of 200 failures is 4");
@@ -81,7 +81,7 @@ fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
     let share = budget * (1_000 - target) * u64::from(long * multiple);
     prop_assume!(share < u64::from(long) * 1_000_000, "the rule could never fire");
     let rule = BurnRateRule { name: "page".to_owned(), budget: Decimal::new(budget.cast_signed(), 3), short: MINUTE * short, long: MINUTE * long };
-    let objective = ServiceLevelObjective::new(Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule]).map_err(|refused| TestCaseError::fail(refused.to_string()))?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule])?;
     let through = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(600_000);
     let report = objective.evaluate(PROBE, latest_checks(through, checks.iter().copied()), through);
 

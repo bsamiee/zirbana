@@ -31,7 +31,7 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
     let (minute, limit) = (Duration::from_secs(60), Duration::from_secs(10));
     let identity = ProbeIdentity { namespace: "shop", environment: "production", name: "storefront", location: "frankfurt" };
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?.timeout(limit);
-    let objective = ServiceLevelObjective::new("0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
     let store = MonitoringStore::new(Path::new("observations.sqlite3"));
     let webhook = Webhook::new(receiver, limit)?;
 
@@ -40,8 +40,8 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
         store.record_check(&check).await?;
         let now = Timestamp::now();
         let report = store.evaluate(identity, &objective, now, now).await?;
-        let rules = report.rules().collect::<Vec<_>>();
-        let stated = Definition { name: "storefront", rules: &rules, destinations: &["oncall"] };
+        let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
+        let stated = Definition { name: &definition, rules: &rules, destinations: &["oncall"] };
         store.record_alerts(&stated, report.alerts(), report.through).await?;
         let deliveries = store.deliver("oncall", &webhook).await?;
         for (alert, error) in deliveries.refused.iter().chain(&deliveries.failures) {
@@ -142,9 +142,11 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
 
 ### [03.3]-[DEFINITIONS]
 
-Rule name and subject identify an alert, where the subject is a probe or a series. A new target, window, limit or webhook address continues it. `Definition` names a group of rules that you evaluate together. It has to list all of them each time, because `record_alerts` ends the alerts of its rules that are missing.
+Names of its definition and its rule, with the subject, identify an alert. Its subject is a probe or a series. A new target, window, limit or webhook address continues it. `Definition` names a group of rules that you evaluate together. It has to list all of them each time, because `record_alerts` ends the alerts of its rules that are missing.
 
-- Programs that evaluate one probe separately need different names for their definitions and for their rules. Otherwise they end or overwrite each other's alerts
+- Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers
+- `ObjectiveReport::definition` joins the names of probe and objective
+- Programs that share one definition name and state different rules end each other's alerts at every run
 - Alerts on a probe or series you no longer evaluate keep firing. To end them, call `record_alerts` once without their rule
 
 ### [03.4]-[DELIVERY]

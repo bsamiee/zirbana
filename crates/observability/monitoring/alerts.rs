@@ -16,13 +16,15 @@ use crate::probes::ProbeIdentity;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AlertIdentity {
+    pub definition: String,
     pub rule: String,
     pub subject: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Alert<Evidence> {
-    pub identity: AlertIdentity,
+    pub rule: String,
+    pub subject: BTreeMap<String, String>,
     pub firing: Option<bool>,
     pub evidence: Evidence,
 }
@@ -111,10 +113,13 @@ impl BurnRateRule {
 }
 
 impl ObjectiveReport<'_> {
+    #[must_use]
+    pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective) }
+
     pub fn rules(&self) -> impl Iterator<Item = &str> { self.alerts.iter().map(|state| state.rule.name.as_str()) }
 
     pub fn alerts(&self) -> impl Iterator<Item = Alert<&Self>> {
-        self.alerts.iter().map(move |state| Alert { identity: AlertIdentity { rule: state.rule.name.clone(), subject: self.probe.into() }, firing: state.firing, evidence: self })
+        self.alerts.iter().map(move |state| Alert { rule: state.rule.name.clone(), subject: self.probe.into(), firing: state.firing, evidence: self })
     }
 }
 
@@ -141,6 +146,6 @@ impl ThresholdRule {
             Bound::Absent => (latest, Some(latest.is_none_or(|(at, _)| age(at) >= self.held))),
         };
         let evidence = ThresholdState { rule: self.clone(), since: began.map(|(at, _)| at), latest };
-        Alert { identity: AlertIdentity { rule: self.name.clone(), subject }, firing, evidence }
+        Alert { rule: self.name.clone(), subject, firing, evidence }
     }
 }

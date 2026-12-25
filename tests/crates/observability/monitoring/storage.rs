@@ -47,9 +47,11 @@ fn checks() -> io::Result<(TempDir, MonitoringStore)> {
 
 fn at(second: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second) }
 
-fn identity(rule: &str, name: &str) -> AlertIdentity { AlertIdentity { rule: rule.to_owned(), subject: BTreeMap::from([("name".to_owned(), name.to_owned())]) } }
+fn subject(name: &str) -> BTreeMap<String, String> { BTreeMap::from([("name".to_owned(), name.to_owned())]) }
 
-fn alert(firing: bool) -> Alert<()> { Alert { identity: identity("availability", "cart"), firing: Some(firing), evidence: () } }
+fn alert(rule: &str, name: &str, firing: Option<bool>) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), firing, evidence: () } }
+
+fn identity(definition: &str, rule: &str, name: &str) -> AlertIdentity { AlertIdentity { definition: definition.to_owned(), rule: rule.to_owned(), subject: subject(name) } }
 
 fn told(notification: Notification) -> (AlertIdentity, bool, [Timestamp; 2]) { (notification.alert, notification.firing, [notification.since, notification.through]) }
 
@@ -87,7 +89,7 @@ impl Receiver {
 // --- [MODEL] ---------------------------------------------------------------------------
 
 const RECEIVERS: [&str; 2] = ["oncall", "archive"];
-const ALERTS: [(&str, &str, &str); 4] = [("mail", "queue", "cart"), ("shop", "page", "blog"), ("shop", "page", "cart"), ("shop", "ticket", "cart")];
+const ALERTS: [(&str, &str, &str); 4] = [("mail", "page", "cart"), ("shop", "page", "blog"), ("shop", "page", "cart"), ("shop", "ticket", "cart")];
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -103,7 +105,7 @@ struct View {
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let leaving = prop_oneof![3 => Just(Vec::new()), 1 => subsequence(vec!["page", "ticket", "queue"], 1..=3)];
+    let leaving = prop_oneof![3 => Just(Vec::new()), 1 => subsequence(vec!["page", "ticket"], 1..=2)];
     let verdicts = uniform4(select(vec![Some(true), Some(false), None]));
     let evaluate = (select(vec!["shop", "mail"]), leaving, verdicts, subsequence(RECEIVERS.to_vec(), 0..=2), select(vec![-1, 0, 1, 3 * 24 * 60 * 60]));
     let evaluate = evaluate.prop_map(|(definition, left, firing, destinations, after)| Step::Evaluate { definition, left, firing, destinations, after });
@@ -126,12 +128,13 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
             match step {
                 Step::Evaluate { definition, left, firing, destinations, after } => {
                     now += SignedDuration::from_secs(*after);
-                    let own = iter::zip(ALERTS, *firing).filter(|((owner, ..), _)| owner == definition).map(|((_, rule, service), verdict)| (rule, identity(rule, service), verdict));
+                    let own = iter::zip(ALERTS, *firing).filter(|((owner, ..), _)| owner == definition).map(|((_, rule, service), verdict)| (rule, service, verdict));
                     let own = own.collect::<Vec<_>>();
                     let rules = own.iter().map(|(rule, ..)| *rule).filter(|rule| !left.contains(rule)).collect::<Vec<_>>();
-                    let alerts = own.iter().filter(|(rule, ..)| rules.contains(rule)).map(|(_, alert, verdict)| Alert { identity: alert.clone(), firing: *verdict, evidence: () });
+                    let alerts = own.iter().filter(|(rule, ..)| rules.contains(rule)).map(|(rule, service, verdict)| alert(rule, service, *verdict));
                     store.record_alerts(&Definition { name: definition, rules: &rules, destinations }, alerts, now).await?;
-                    for (rule, alert, verdict) in own {
+                    for (rule, service, verdict) in own {
+                        let alert = identity(definition, rule, service);
                         let (before, is_stated) = (states.remove(&alert), rules.contains(&rule));
                         let verdict = match before {
                             Some((_, [_, through])) if now < through => None,
@@ -205,14 +208,14 @@ async fn a_series_that_left_the_window_is_absent_until_it_returns() -> Result<()
         let window = [0, 56].into_iter().filter(|sampled| (now - 5..=now).contains(sampled)).map(series).collect::<Vec<_>>();
         let alerts = judged(&stated, &window, now).await?;
         assert_eq!(judged(&Definition { name: "mail", ..stated }, &[], now).await?, [], "another definition knows nothing of the subjects of this one");
-        assert_matches!(alerts.as_slice(), [alert] if alert.identity.subject.get("metric").is_some_and(|name| name == "jobs"), "hour {now}");
+        assert_matches!(alerts.as_slice(), [alert] if alert.subject.get("metric").is_some_and(|name| name == "jobs"), "hour {now}");
         firing.extend(alerts.iter().filter(|alert| alert.firing == Some(true)).map(|_| now));
         store.record_alerts(&stated, alerts, hour(now)).await?;
     }
     assert_eq!(firing, (6..=55).collect::<Vec<_>>());
     assert_eq!(owed(&store, None).await?.into_iter().map(|(_, is_firing, _)| is_firing).collect::<Vec<_>>(), [true, false]);
 
-    let retired = judged(&stated, &[], 62).await?.into_iter().map(|alert| Alert { identity: alert.identity, firing: Some(false), evidence: () });
+    let retired = judged(&stated, &[], 62).await?.into_iter().map(|alert| Alert { rule: alert.rule, subject: alert.subject, firing: Some(false), evidence: () });
     store.record_alerts(&stated, retired, hour(62)).await?;
     assert_eq!(judged(&stated, &[], 63).await?, [], "a subject whose alert ended without evidence is forgotten");
     Ok(())
@@ -224,13 +227,13 @@ async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_de
     let path = folder.path().join("checks.sqlite");
     assert_eq!(owed(&store, None).await?, []);
     assert!(!fs_err::exists(&path)?, "reading a store that is absent creates none");
-    store.record_alerts(&SHOP, [alert(true)], at(24)).await?;
+    store.record_alerts(&SHOP, [alert("availability", "cart", Some(true))], at(24)).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
-    sqlx::raw_sql("ALTER TABLE monitoring_alert DROP COLUMN definition").execute(&mut file).await?;
+    sqlx::raw_sql("ALTER TABLE monitoring_alert ADD COLUMN note TEXT").execute(&mut file).await?;
     let reopened = MonitoringStore::new(&path);
-    let cart = identity("availability", "cart");
+    let cart = identity("shop", "availability", "cart");
     assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [at(24); 2])], "the notification queued before is read");
-    reopened.record_alerts(&SHOP, [alert(false)], at(25)).await?;
+    reopened.record_alerts(&SHOP, [alert("availability", "cart", Some(false))], at(25)).await?;
     assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [at(24); 2]), (cart, false, [at(25); 2])]);
     Ok(())
 }
@@ -238,7 +241,7 @@ async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_de
 #[tokio::test]
 async fn a_refusal_is_reported_with_the_first_4_kib_of_its_reason() -> Result<(), Failure> {
     let ((_folder, store), receiver) = (checks()?, Receiver::default());
-    store.record_alerts(&SHOP, [alert(true)], at(24)).await?;
+    store.record_alerts(&SHOP, [alert("availability", "cart", Some(true))], at(24)).await?;
     let (webhook, _serving) = receiver.served().await?;
     receiver.held().answer = StatusCode::BAD_REQUEST;
     receiver.held().reason = "evidence is too deep. ".repeat(1_000);
@@ -258,8 +261,7 @@ async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Resu
     for (probe, second) in [(cart, 10), (cart, 20), (mail, 20)] {
         record(probe, second).await?;
     }
-    let identity = AlertIdentity { rule: "availability".to_owned(), subject: cart.into() };
-    store.record_alerts(&SHOP, [Alert { identity, firing: Some(true), evidence: () }], at(15)).await?;
+    store.record_alerts(&SHOP, [Alert { rule: "availability".to_owned(), subject: cart.into(), firing: Some(true), evidence: () }], at(15)).await?;
     record(ship, 100).await?;
     let everything = Timestamp::UNIX_EPOCH..at(200);
     let held = async |probe| Ok::<_, Failure>(store.results(probe, everything.clone()).await?.iter().map(|check| check.started.as_second()).collect::<Vec<_>>());
@@ -279,7 +281,7 @@ async fn an_objective_over_stored_checks_reads_the_checks_of_its_probe_alone() -
         let failure = failure.map(|kind: &str| probes::Failure { kind: kind.to_owned(), message: String::new() });
         store.record_check(&Check { probe, endpoint: String::new(), started: at(second), failure, .. }).await?;
     }
-    let objective = ServiceLevelObjective::new("0.5".parse()?, 3 * minute, minute, [])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.5".parse()?, 3 * minute, minute, [])?;
     let report = store.evaluate(cart, &objective, end, end).await?;
     assert_eq!((report.measured, report.met), (Availability { available: 1, failed: 1, unobserved: 1 }, None));
 

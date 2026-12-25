@@ -71,7 +71,7 @@ impl MonitoringStore {
         let seen = sqlx::query_as::<_, (Json<BTreeMap<String, String>>, Json<(Timestamp, Option<f64>)>)>(
             "
             SELECT identity -> 'subject', evidence -> 'latest' FROM monitoring_alert
-            WHERE definition = ? AND identity ->> 'rule' = ? AND through <= ? AND evidence ->> 'latest' IS NOT NULL AND ?
+            WHERE identity ->> 'definition' = ? AND identity ->> 'rule' = ? AND through <= ? AND evidence ->> 'latest' IS NOT NULL AND ?
             ",
         );
         let seen = seen.bind(definition.name).bind(&rule.name).bind(UnixNanos::from(through)).bind(rule.bound == Bound::Absent).fetch_all(&self.database.reader().await?).await?;
@@ -89,13 +89,14 @@ impl MonitoringStore {
         let mut transaction = self.database.writer().await?.begin().await?;
         sqlx::query(
             "
-            INSERT INTO monitoring_alert (identity, definition, firing, since, through, evidence)
-            SELECT value -> 'identity', ?1 ->> 'name', value ->> 'firing', ?3, ?3, value -> 'evidence' FROM json_each(?2) WHERE value ->> 'firing' IS NOT NULL
+            INSERT INTO monitoring_alert (identity, firing, since, through, evidence)
+            SELECT json_object('definition', ?1 ->> 'name', 'rule', value ->> 'rule', 'subject', value -> 'subject'), value ->> 'firing', ?3, ?3, value -> 'evidence'
+            FROM json_each(?2) WHERE value ->> 'firing' IS NOT NULL
             UNION ALL
-            SELECT identity, definition, FALSE, ?3, ?3, evidence FROM monitoring_alert
-            WHERE definition = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'))
+            SELECT identity, FALSE, ?3, ?3, evidence FROM monitoring_alert
+            WHERE identity ->> 'definition' = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'))
             ON CONFLICT (identity) DO UPDATE SET
-                definition = excluded.definition, firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
+                firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
             WHERE excluded.through >= through;
 
             WITH stated AS (SELECT value AS destination FROM json_each(?1, '$.destinations')), told AS (
@@ -107,9 +108,9 @@ impl MonitoringStore {
                 'delivery', lower(hex(randomblob(16))), 'alert', json(identity), 'firing', json(iif(firing, 'true', 'false')), 'since', since, 'through', through, 'evidence', json(evidence)
             )
             FROM (SELECT destination FROM stated UNION SELECT destination FROM told) CROSS JOIN monitoring_alert
-            WHERE definition = ?1 ->> 'name' AND firing <> ((destination, identity) IN told) AND (NOT firing OR destination IN stated);
+            WHERE identity ->> 'definition' = ?1 ->> 'name' AND firing <> ((destination, identity) IN told) AND (NOT firing OR destination IN stated);
 
-            DELETE FROM monitoring_alert WHERE NOT firing AND definition = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'));
+            DELETE FROM monitoring_alert WHERE NOT firing AND identity ->> 'definition' = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'));
             ",
         )
         .bind(Json(definition))
