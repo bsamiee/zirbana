@@ -215,6 +215,25 @@ async fn a_project_that_fits_no_app_file_is_refused_by_name_with_the_reason(#[ca
     );
 }
 
+#[rstest]
+#[case::node(json!({ "node": { "path": "apps/absent" } }), "apps/absent")]
+#[case::python(json!({ "python": { "path": "apps/absent" } }), "apps/absent")]
+#[case::rust(json!({ "rust": { "path": "apps/absent" } }), "apps/absent/Cargo.toml")]
+#[case::crate_without_a_manifest(json!({ "rust": { "path": FOLDER } }), "apps/portfolio/Cargo.toml")]
+#[case::dotnet(json!({ "dotnet": { "path": "apps/portfolio/Absent.csproj" } }), "apps/portfolio/Absent.csproj")]
+#[case::static_files(json!({ "files": { "folder": "apps/absent" } }), "apps/absent")]
+#[case::static_files_of_a_build(json!({ "files": { "folder": "dist", "from": { "node": { "path": "apps/absent" } } } }), "apps/absent")]
+#[tokio::test]
+async fn a_path_that_leads_nowhere_is_named(#[case] source: Value, #[case] want: &str) {
+    assert_matches!(located(&[], &source).await, Err(Failure::Placed(ProjectError::Inaccessible { path, source })) if path == Path::new(want) && source.kind() == io::ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_folder_is_no_project_file_of_dotnet() {
+    let refused = located(&[], &json!({ "dotnet": { "path": FOLDER } })).await;
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER) && reason.contains("`.csproj`"));
+}
+
 #[tokio::test]
 async fn a_binary_the_crate_does_not_have_is_refused() {
     let refused = located(&[("Cargo.toml", cargo!("")), ("src/main.rs", "")], &json!({ "rust": { "path": FOLDER, "bin": "tiles" } })).await;

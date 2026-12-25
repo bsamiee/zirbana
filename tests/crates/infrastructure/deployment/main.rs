@@ -22,9 +22,11 @@ use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::reference::{Address, Segment};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
-use zirbana_deployment::{DeploymentError, RecordError, site_configuration};
+use zirbana_deployment::{DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_placement::catalog::Generated;
+use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
 use zirbana_state::StateFailure;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -221,6 +223,33 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
         prop_assert!(asked.contains(slot) && (!is_published || sharing(&before, native).len() > 1), "{:?} left {} without a reason", slot, native);
         prop_assert!(!is_published || !sharing(&after, native).is_empty(), "nobody kept the published {}", native);
     }
+}
+
+// --- [FAILURES]
+
+#[rstest]
+#[case::its_time_passed(Fault::Unfinished(Pending::Expired), FailureClass::Retry)]
+#[case::its_supplier_waits_for_someone(Fault::Unfinished(Pending::Awaiting("the owner confirms the order".to_owned())), FailureClass::Retry)]
+#[case::another_run_came_first(Fault::Stale, FailureClass::Retry)]
+#[case::another_holder_took_the_claim(Fault::Unrecorded(Box::new(StateFailure::Ended { environment: "production".to_owned() })), FailureClass::Retry)]
+#[case::the_supplier_refused(Fault::Rejected("no such size".to_owned()), FailureClass::Refused)]
+#[case::the_engine_lost_an_input(Fault::Unusable { name: "disk".to_owned(), source: None }, FailureClass::Defect)]
+#[case::nobody_knows_its_outcome(Fault::Unresolved("the supplier gave no answer".to_owned()), FailureClass::Refused)]
+fn what_stopped_a_change_decides_whether_a_later_run_continues_it(#[case] fault: Fault, #[case] want: FailureClass) -> Result<(), Failure> {
+    let machine = Address::from(Segment::Machine(Name::try_new("web")?));
+    let stopped = DeploymentError::from(ChangeError { address: machine, request: None, fault });
+    assert_eq!(stopped.at(Segment::Environment(Name::try_new("production")?)).class(), want);
+    Ok(())
+}
+
+#[test]
+fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Result<(), Failure> {
+    let machine = Segment::Machine(Name::try_new("local")?);
+    let refused = || DeploymentError::Unresolved("a neighbor");
+    let beside = |failure| DeploymentError::all([refused(), failure]).map_or_else(|failed| failed.needs_group(), |()| false);
+    let place = |failure: DeploymentError| failure.at(machine.clone()).during("start the services");
+    assert_eq!([beside(place(DeploymentError::Regroup)), beside(place(refused()))], [true, false]);
+    Ok(())
 }
 
 // --- [VOLUMES]
