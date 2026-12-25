@@ -48,7 +48,7 @@ fn a_zone_is_served_unless_every_route_in_it_is_private(#[case] routes: &str, #[
 #[rstest]
 #[case::reached_over_ssh(r#""capacity":{"ssh":{"host":"a.internal"}}"#, true, None)]
 #[case::priced(r#""capacity":{"digitalocean.droplet":{"size":"s"}}"#, false, None)]
-#[case::bought(r#""capacity":{"digitalocean.droplet":{"size":"s","region":"r","image":"i"}}"#, true, Some(("root", 22, false)))]
+#[case::bought(r#""capacity":{"digitalocean.droplet":{"size":"s","region":"r","image":"i"}},"connection":{"user":"deploy"}"#, true, Some(("deploy", 22, false)))]
 #[case::found(r#""existing":"1","capacity":{"digitalocean.droplet":{"size":"s"}},"connection":{"user":"deploy","port":2222,"private":true}"#, true, Some(("deploy", 2222, true)))]
 #[case::bought_at_google(
     r#""capacity":{"google.compute":{"project":"p","zone":"z","machineType":"m","image":"i","subnetwork":"n"}},"connection":{"user":"deploy"}"#,
