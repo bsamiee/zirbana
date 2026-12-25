@@ -83,6 +83,16 @@ fn a_file_the_team_owns_stops_generation_before_anything_is_written(#[case] path
 }
 
 #[test]
+fn a_wrong_path_of_one_app_is_named_before_anything_is_written() -> io::Result<()> {
+    let project = Project::new(&FILES)?;
+    fs_err::write(project.path("backend.ts"), fs_err::read_to_string(project.path("backend.ts"))?.replace("./shop", "./shpo"))?;
+    let before = tracked(&project)?;
+    let answer = Answer::of(&mut project.engine(&["generate"]))?;
+    assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`shpo`"), tracked(&project)?), (Some(65), "", true, before), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
 fn a_file_an_interrupted_run_or_a_colleague_left_is_brought_up_to_date() -> io::Result<()> {
     let project = Project::new(&[&FILES[..], &[("shop/zirbana/..gitignore.a1b2c3", "")]].concat())?;
     let before = tracked(&project)?;
