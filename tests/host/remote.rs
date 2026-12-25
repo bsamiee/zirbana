@@ -8,3 +8,5 @@ mod previews;
 #[cfg(target_os = "linux")]
 mod release;
 mod ssh;
+#[cfg(target_os = "linux")]
+mod takeover;
