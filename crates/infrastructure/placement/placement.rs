@@ -15,9 +15,8 @@ use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 pub use zirbana::route::Addressed;
-use zirbana::route::Target;
 
 use crate::catalog::{ServiceEngine, service_memory};
 use crate::connection::{Binding, Bindings};
@@ -135,7 +134,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        routed.route.target.declared().map(|answering| Link::new(answering, Relation::Configures, route)).into_iter().chain(entered)
+        routed.route.target.declared().map(|answering| Link::new(answering.clone(), Relation::Configures, route)).into_iter().chain(entered)
     }));
     let (selection, paths, workloads) = (Selection::default(), Routes::default(), Workloads::default());
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })

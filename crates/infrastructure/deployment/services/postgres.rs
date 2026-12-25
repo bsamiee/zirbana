@@ -8,7 +8,7 @@ use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::postgres::{Extension, Limits, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
 use zirbana_placement::services::Share;
@@ -87,7 +87,7 @@ impl<'request> DatabaseRequest<'request> {
             schema: schema.map(SchemaInput::declared),
             replicas: *replicas,
             reserved_connections: *reserved_connections,
-            temp_file_percent: *temp_file_percent,
+            temp_file_percent: temp_file_percent.map(Percent::get),
         }
     }
 }

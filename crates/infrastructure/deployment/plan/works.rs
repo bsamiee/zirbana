@@ -51,7 +51,7 @@ pub(super) async fn read(
     let apps = operator.document.apps.iter().map(|app| {
         let name = app.id.name();
         let source = match (&app.source, builds.restored.get(name), builds.planned.get(name).and_then(Option::as_ref)) {
-            (Source::Image(source), ..) => json!({ "image": image(source.reference()) }),
+            (Source::Image(source), ..) => json!({ "image": image(&source.reference.reference) }),
             (_, Some((_, restored)), _) => json!({ "image": restored.values().next().map(|held| held.digest.to_string()) }),
             (_, None, Some(planned)) => json!({ "source": planned.capture.to_string() }),
             (_, None, None) => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
@@ -70,7 +70,7 @@ pub(super) async fn read(
     });
     let containers = resources.containers.iter().map(|container| {
         let environment = sealed(serde_json::to_value(&container.env)?)?;
-        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": environment })))
+        Ok((Address::from(&container.id), json!({ "image": image(container.image.as_ref()), "environment": environment })))
     });
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {

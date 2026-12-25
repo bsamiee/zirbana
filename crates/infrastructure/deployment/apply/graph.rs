@@ -372,7 +372,7 @@ impl<'plan> Relations<'plan> {
         let (named, gateway) = (planning.named, &planning.gateway);
         let Some(gateway) = gateway.as_ref().filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(Vec::new()) };
         let is_proxied =
-            |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(&route.address.zone) == *zone);
+            |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(route.address.zone.id()) == *zone);
         let tunnels = edge::tunnels(named).into_iter().filter(|(tunnel, _)| tunnel.parent().is_some_and(|zone| is_proxied(&zone))).flat_map(|(tunnel, (_, declared))| {
             let held = serde_json::to_value(&declared.origin).map(|work| Wanted::new(tunnel.clone(), Goal::Supplied(acquisition(&declared.origin)), work));
             [held, Ok(Wanted::step(tunnel.child(Segment::Runtime), Action::Check))]
@@ -381,7 +381,7 @@ impl<'plan> Relations<'plan> {
             let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), ..route.route.clone() })).collect::<Vec<_>>();
             let goal = if owner.kind() == Kind::Container { Goal::Recorded } else { Goal::Workload };
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
-                let zone = Address::from(&route.address.zone);
+                let zone = Address::from(route.address.zone.id());
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
                 let work = json!({ "zone": zone, "edge": route.route.edge, "at": named.ingress.as_ref().map(|ingress| &ingress.addresses) });
                 Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))

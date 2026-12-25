@@ -73,7 +73,7 @@ impl Workload<'_> {
         let represented =
             |bytes: Size| i64::try_from(bytes.0.get()).map_err(|_| Site::from(&app.id).keys(&["processes", process.as_ref(), "memory"]).refuse("exceeds the memory Docker can represent"));
         let memory = stated.memory.map(represented).transpose()?;
-        let nano_cpus = stated.cpus.map(|cores| i64::from(cores.get()) * 1_000_000_000);
+        let nano_cpus = stated.cpus.map(|count| i64::from(count.thousandths().get()) * 1_000_000);
         let device = stated.gpus.map(|devices| {
             let assigned = match mode {
                 Mode::Session => Some(gpu_request(devices)),

@@ -143,7 +143,7 @@ impl Snapshot {
 
     pub(crate) fn declaration(&self, current: &Environment) -> Environment {
         let live = |address: &Address| self.record(address).is_some_and(|record| !record.is_vacant());
-        let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(current.id.clone()));
+        let prior = self.declared.as_deref().cloned().unwrap_or_else(|| Environment { id: current.id.clone(), .. });
         let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<Vec<_>>();
         let held = |asset: Asset<'_>| current.assets().all(|stated| stated.address() != asset.address()) && (live(&asset.address()) || sources.contains(&asset.address()));
         let hosts = prior.assets().filter(|asset| held(*asset)).filter_map(|asset| asset.machine().cloned()).collect::<BTreeSet<_>>();
@@ -162,7 +162,8 @@ impl Snapshot {
             images: current.images.iter().chain(prior.images.iter().filter(|image| held(Asset::Image(image)))).cloned().collect(),
             routes: zoned.into_iter().chain(routes).collect(),
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
-            ..Environment::new(current.id.clone())
+            id: current.id.clone(),
+            ..
         }
     }
 

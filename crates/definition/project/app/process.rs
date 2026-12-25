@@ -62,7 +62,14 @@ pub struct Cpus(NonZero<u32>);
 
 impl Cpus {
     #[must_use]
+    pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| count.get() >= 10).map(Self) }
+
+    #[must_use]
     pub const fn thousandths(self) -> NonZero<u32> { self.0 }
+}
+
+impl From<NonZero<u16>> for Cpus {
+    fn from(whole: NonZero<u16>) -> Self { Self(NonZero::<u32>::from(whole).saturating_mul(const { NonZero::new(1000).unwrap() })) }
 }
 
 impl TryFrom<f64> for Cpus {
@@ -70,8 +77,8 @@ impl TryFrom<f64> for Cpus {
 
     fn try_from(count: f64) -> Result<Self, Self::Error> {
         let exact = core::time::Duration::try_from_secs_f64(count).ok().filter(|seconds| seconds.subsec_nanos().is_multiple_of(1_000_000));
-        let thousandths = exact.and_then(|seconds| u32::try_from(seconds.as_millis()).ok()).filter(|&thousandths| thousandths >= 10);
-        thousandths.and_then(NonZero::new).map(Self).ok_or_else(|| InvalidValue::new("a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`", count.to_string()))
+        let thousandths = exact.and_then(|seconds| u32::try_from(seconds.as_millis()).ok());
+        thousandths.and_then(Self::from_thousandths).ok_or_else(|| InvalidValue::new("a number of CPUs from 0.01 up with three decimals at most, such as `2` or `0.5`", count.to_string()))
     }
 }
 

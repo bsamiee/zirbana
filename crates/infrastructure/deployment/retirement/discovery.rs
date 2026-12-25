@@ -58,7 +58,7 @@ impl<'definition> Inputs<'definition> {
             (!is_hostless || named.routes.is_empty() && named.daemons.is_empty()).ok_or_else(|| RemovalError::refused("the environment still declares routes or supervisor jobs"))?;
             let is_empty = is_hostless && named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty();
             let placed = (!is_empty).then(|| crate::plan::placement(document, named, &state.native())).transpose()?;
-            let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone()));
+            let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment { id: named.id.clone(), .. });
             let accounts = accounts(document, named, &recorded, &state, host).await?;
             Ok(Self { named, operator, recorded, accounts, placed, state })
         })

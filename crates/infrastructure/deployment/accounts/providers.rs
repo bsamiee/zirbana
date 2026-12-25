@@ -191,15 +191,15 @@ impl Accounts {
     }
 
     pub(crate) fn database_account(&self, target: impl fmt::Display, spec: &provider::digitalocean::Postgres) -> Result<digitalocean::Team, AccountError> {
-        Ok(digitalocean::Team::new(self.scope(spec.credential.as_ref()).digitalocean(target)?, Some(spec.region.clone())))
+        Ok(digitalocean::Team::new(self.scope(spec.credential.as_ref()).digitalocean(target)?, Some(spec.region.to_string())))
     }
 
     pub(crate) async fn database_offer(&self, offering: &HostedService, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
         let sold = match offering {
-            HostedService::AwsRds(spec) => Some((Engine::Postgres, &spec.class, None)),
-            HostedService::AzurePostgres(spec) => Some((Engine::Postgres, &spec.size, Some(spec.tier.as_str()))),
-            HostedService::GoogleCloudSql(spec) => Some((Engine::Postgres, &spec.tier, None)),
-            HostedService::DigitaloceanPostgres(spec) => Some((Engine::Postgres, &spec.size, None)),
+            HostedService::AwsRds(spec) => Some((Engine::Postgres, spec.class.as_ref(), None)),
+            HostedService::AzurePostgres(spec) => Some((Engine::Postgres, spec.size.as_ref(), Some(spec.tier.as_ref()))),
+            HostedService::GoogleCloudSql(spec) => Some((Engine::Postgres, spec.tier.as_ref(), None)),
+            HostedService::DigitaloceanPostgres(spec) => Some((Engine::Postgres, spec.size.as_ref(), None)),
             HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => None,
         };
         let Some(((engine, size, tier), place)) = sold.zip(Place::of_service(offering)) else { return Ok(None) };
@@ -233,7 +233,7 @@ impl Accounts {
     pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> {
         let (account, domain) = (self.scope(zone.credential_scope()), zone.id().domain().as_ref());
         let provider: Arc<dyn ZoneProvider> = match (zone, Place::of_zone(zone)) {
-            (DnsZone::Cloudflare(place), _) => Arc::new(Zones { client: account.cloudflare(zone.id())?, account: place.at.account.clone() }),
+            (DnsZone::Cloudflare(place), _) => Arc::new(Zones { client: account.cloudflare(zone.id())?, account: place.at.account.as_ref().map(ToString::to_string) }),
             (_, Some(place)) => account.cloud(place, zone.id()).await?,
             (_, None) => return Ok(ZoneClient::external(domain).await?),
         };

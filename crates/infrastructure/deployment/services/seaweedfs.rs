@@ -2,11 +2,12 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::uri::PathAndQuery;
 use itertools::Itertools;
 use nonempty_collections::NonEmptyArrayExt;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use zirbana::app::process::{Http, HttpPath, Probe, Ready};
+use zirbana::app::process::{Http, Probe, Ready};
 use zirbana::quantities::Size;
 use zirbana_accounts::{Lookup, Provider, Refusal, Supplier};
 use zirbana_object_storage::AccessKey;
@@ -23,7 +24,7 @@ use crate::DeploymentError;
 
 const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
-pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PORT, Ready::Probe { probe: Probe::Http(Http { port: PORT, path: HttpPath::from_static("/healthz") }), .. });
+pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PORT, Ready::Probe { probe: Probe::Http(Http { port: PORT, path: PathAndQuery::from_static("/healthz") }), .. });
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -79,7 +80,7 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
     let stored = target.stored;
     let wanted = requests.iter().filter_map(|request| {
         let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
-        let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
+        let expiration_days = expire.map(|days| days.0.into());
         Some((request.share.native_name.as_str(), (request.share, BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() })))
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();

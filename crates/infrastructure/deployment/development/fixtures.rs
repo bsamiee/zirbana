@@ -10,7 +10,7 @@ use secrecy::SecretString;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
-use zirbana::resource::postgres::Postgres;
+use zirbana::resource::postgres::{Percent, Postgres};
 use zirbana_docker::{Docker, projects};
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
@@ -61,7 +61,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         schema: files.as_ref().map(SchemaInput::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
-        temp_file_percent: postgres.limits.temp_file_percent,
+        temp_file_percent: postgres.limits.temp_file_percent.map(Percent::get),
     };
     Ok(Box::pin(Fixture::lease(docker, &project, &installed.configuration(), &declared, isolation)).await?)
 }

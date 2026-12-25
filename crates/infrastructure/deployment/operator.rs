@@ -3,7 +3,7 @@ use core::fmt::Display;
 use zirbana::environment::Environment;
 use zirbana::errors::Refusal;
 use zirbana::literal;
-use zirbana::machine::Machine;
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;

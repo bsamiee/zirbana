@@ -9,6 +9,7 @@ use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
 use zirbana_machine::Machine;

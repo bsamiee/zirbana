@@ -121,9 +121,9 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
-        ServiceKind::Resource(ResourceKind::Postgres) | ServiceKind::Queue | ServiceKind::Resource(ResourceKind::Stream) => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
         ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
-        ServiceKind::Resource(ResourceKind::Cache) | ServiceKind::Resource(ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
         ServiceKind::Resource(ResourceKind::Identity) => Interface { engine: Some(ServiceEngine::Zitadel), .. },
         ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
         ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },

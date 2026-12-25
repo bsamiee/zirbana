@@ -6,6 +6,7 @@ use bytesize::ByteSize;
 use itertools::{Either, Itertools};
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
+use rust_decimal::Decimal;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};

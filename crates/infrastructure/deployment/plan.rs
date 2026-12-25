@@ -15,8 +15,9 @@ use secrecy::SecretString;
 use serde_with::DeserializeFromStr;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana::environment::{Environment, Scheduling};
+use zirbana::environment::Environment;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
@@ -259,10 +260,10 @@ impl<'project> Planner<'project> {
     pub(crate) fn images<'placed>(&'placed self, candidates: &'placed Placement<Candidates, Candidates>) -> Vec<(Address, &'placed Reference)> {
         let runs = candidates.processes.iter().map(|run| (&run.process.app, Address::from(&run.process)));
         let runs = runs.filter_map(|(id, process)| match &self.operator.document.apps.iter().find(|app| app.id == *id)?.source {
-            Source::Image(image) => Some((process, image.reference())),
+            Source::Image(image) => Some((process, &image.reference.reference)),
             Source::Base(_) | Source::Files(_) => None,
         });
-        runs.chain(candidates.resources.containers.iter().map(|container| (Address::from(&container.id), &container.image))).collect()
+        runs.chain(candidates.resources.containers.iter().map(|container| (Address::from(&container.id), container.image.as_ref()))).collect()
     }
 
     fn unavailable(&self, candidates: &Placement<Candidates, Candidates>) -> Vec<Refusal> {
@@ -273,8 +274,7 @@ impl<'project> Planner<'project> {
         let volumes = volumes.map(|(index, _)| root.key("instances").index(index).key("volume").refuse("selecting a volume is unavailable"));
         let unstated = self.named.machines.iter().filter(|machine| machine.reach() == Reach::Priced);
         let unstated = unstated.map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"));
-        let clustered = (self.named.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("K3s deployment is unavailable"));
-        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).chain(clustered).collect()
+        unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(volumes).collect()
     }
 
     async fn survey(

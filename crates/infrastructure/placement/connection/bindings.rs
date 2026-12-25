@@ -3,7 +3,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::errors::Subject;
 use zirbana::hosting::ServiceKind;

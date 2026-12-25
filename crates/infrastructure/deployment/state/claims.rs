@@ -70,7 +70,7 @@ impl ClaimStore {
     #[must_use]
     pub fn renaming(self, document: &Document) -> Self {
         let named = document.environments.iter().map(|environment| (environment.id.name().clone(), document.renames(Some(environment))));
-        let renames = named.chain([(literal!(Name, LOCAL), document.renames(None))]).filter(|(_, renames)| renames.iter().next().is_some());
+        let renames = named.chain([(literal!(Name, LOCAL), document.renames(None))]).filter(|(_, renames)| !renames.is_empty());
         Self { renames: Arc::new(renames.collect()), ..self }
     }
 
@@ -110,7 +110,7 @@ impl ClaimStore {
     fn renamed(&self, environment: &Name, held: zirbana_state::Snapshot<Address, Snapshot>) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
         let Some(renames) = self.renames.get(environment) else { return Ok((held, BTreeMap::new())) };
         let known = held.iter().map(|(address, _)| address).chain(held.releases().flat_map(|release| &release.addresses)).collect::<BTreeSet<_>>();
-        let moving = renames.iter().filter(|(former, _)| known.iter().any(|address| former.contains(address))).map(|(former, _)| (former.clone(), renames.current(former))).collect();
+        let moving = known.into_iter().flat_map(|address| renames.moves(address)).collect();
         let state =
             held.renamed(|address| renames.current(address), |part| serde_path_to_error::deserialize(renames.rewritten(serde_json::to_value(part)?)).map_err(serde_path_to_error::Error::into_inner))?;
         Ok((state, moving))

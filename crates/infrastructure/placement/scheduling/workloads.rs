@@ -4,7 +4,7 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::Trigger;
+use zirbana::app::process::{Cpus, Trigger};
 use zirbana::container::Logs;
 use zirbana::errors::grouped;
 use zirbana::hosting::{Replicas, ServiceKind};
@@ -117,14 +117,14 @@ impl Placement<Candidates, Candidates> {
             };
             Demand { workload, copies: on.count(), machines: on.machines.iter().map(|machine| (machine.clone(), bounds.clone())).collect(), compute, .. }
         };
-        let entered = self.routes.iter().filter_map(target).collect::<BTreeSet<_>>();
+        let entered = self.routes.iter().filter_map(|routed| routed.route.target.declared().cloned()).collect::<BTreeSet<_>>();
         let processes = self.processes.iter().map(move |run| {
             let workload = Address::from(&run.process);
             let ports = run.published.filter(|_| !entered.contains(&workload)).into_iter().collect();
             Demand { ports, ..spread(workload, &run.on, Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, disk_bytes: written(Logs { .. }) }) }
         });
         let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: written(container.logs), .. }));
-        let daemons = self.resources.daemons.iter().map(move |daemon| spread((&daemon.id).into(), &daemon.on, Compute { cpus: daemon.limits.cpus, memory: daemon.limits.memory, .. }));
+        let daemons = self.resources.daemons.iter().map(move |daemon| spread((&daemon.id).into(), &daemon.on, Compute { cpus: daemon.limits.cpus.map(Cpus::from), memory: daemon.limits.memory, .. }));
         let instances = self.resources.instances.iter().filter_map(move |instance| match &instance.placed.hosting {
             Hosting::Machine { engine, on } => {
                 let disk_bytes = ports(*engine).iter().map(|_| written(Logs { .. })).sum();

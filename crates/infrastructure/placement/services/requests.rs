@@ -12,7 +12,7 @@ use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
-use zirbana::resource::queue::{Queue, Receive, Role};
+use zirbana::resource::queue::{Queue, Receive, Received, Role};
 use zirbana::resource::stream::Stream;
 
 use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind, sender_role};
@@ -34,9 +34,9 @@ impl Need<'_> {
     fn deliveries(&self, sending: &BTreeMap<&Address, Vec<&Self>>) -> Option<BTreeMap<Address, DeliveryMode>> {
         let Self { app, request, address, owner, database, .. } = self;
         let (home, outboxes, stored) = match request {
-            Request::Stream(Stream { retention, partition, size, .. }) =>
-                Some((owner, database.iter().collect_vec(), DeliveryMode::Stored { retention: *retention, partition: *partition, size: *size, senders: BTreeMap::new() })),
-            Request::Queue(Queue { name: None, retention, .. }) | Request::Receive(Receive { queue: Queue { retention, .. }, .. }) => {
+            Request::Stream(Stream { retention, entries_per_partition, size, .. }) =>
+                Some((owner, database.iter().collect_vec(), DeliveryMode::Stored { retention: *retention, partition: *entries_per_partition, size: *size, senders: BTreeMap::new() })),
+            Request::Queue(Queue { name: None, retention, .. }) | Request::Receive(Receive { queue: Received { retention, .. }, .. }) => {
                 let (outboxes, senders) = sending.get(address).into_iter().flatten().partition_map(|sender| match &sender.database {
                     Some(outbox) => Either::Left(outbox),
                     None => Either::Right((sender.owner.clone(), sender.replicas)),

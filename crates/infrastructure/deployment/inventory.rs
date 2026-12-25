@@ -10,10 +10,11 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
+use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::errors::{Refusal, Subject};
-use zirbana::hosting::{HostedService, Replicas, ResourceKind};
+use zirbana::hosting::{HostedService, Replicas};
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
@@ -189,7 +190,8 @@ pub struct Demand {
     pub containers: u128,
     pub services: u128,
     pub daemons: u128,
-    pub cpus: u128,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub cpus: Decimal,
     pub memory_bytes: u128,
     pub gpus: u128,
     pub unspecified_cpu: u128,
@@ -205,7 +207,7 @@ impl fmt::Display for Demand {
             stated(containers, "containers"),
             stated(services, "services"),
             stated(daemons, "daemons"),
-            stated(cpus, "CPUs"),
+            (cpus > Decimal::ZERO).then(|| format!("{cpus} CPUs")),
             (memory_bytes > 0).then(|| format!("{} memory", ByteSize(u64::try_from(memory_bytes).unwrap_or(u64::MAX)))),
             stated(gpus, "GPUs"),
             stated(unspecified_cpu, "without a CPU limit"),
@@ -281,7 +283,7 @@ pub(crate) async fn inventory(Planner { operator, named, bound, .. }: &Planner<'
     let capacities = named.machines.iter().filter(is_offered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let (capacities, zones, hosted) = tokio::join!(
         each(capacities, bound, async |capacity| (capacity, accounts.offering(capacity, at).await.map_err(Arc::new))),
-        each(named.served_zones(&document.apps), bound, async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))),
+        each(named.served_zones(&placement.routes), bound, async |zone| (zone.id(), accounts.zone_client(zone).await.map(|client| client.zone().clone()))),
         each(instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?))), bound, async |(instance, offering)| {
             let (offer, buckets) = tokio::join!(accounts.database_offer(offering, instance.placed.major, at), buckets(accounts, offering, &instance.shares, bound));
             (instance, offer, buckets)
@@ -329,7 +331,7 @@ async fn buckets<'placed>(
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
     let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
     let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
-        let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
+        let expiration_days = expire.map(|days| days.0.into());
         let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
         match (Box::pin(storage.bucket(share.object())).await?, share.origin.id()) {
             (Some(found), _) => {

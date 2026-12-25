@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rust_decimal::Decimal;
 use serde::Serialize;
+use zirbana::app::process::Cpus;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::quantities::Size;

@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
