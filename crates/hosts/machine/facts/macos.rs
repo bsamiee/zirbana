@@ -7,7 +7,8 @@ use sysctl::{Ctl, Sysctl};
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
-use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Swap, platform};
+use super::storage::Filesystem;
+use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, platform};
 use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -41,7 +42,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
         cpus: read(machine, "online CPU count", thread::available_parallelism().and_then(|count| NonZero::try_from(count).map_err(io::Error::other))),
         memory: read(machine, "memory", System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()))).and_then(|system| {
             let total = NonZero::new(system.total_memory()).ok_or_else(|| machine.malformed("memory", None))?;
-            let swap = NonZero::new(system.total_swap()).map(|total| Swap { total, free: system.free_swap() });
+            let swap = NonZero::new(system.total_swap()).map(|size| Swap { total: size, free: system.free_swap() });
             Ok(Memory { total, available: Some(system.available_memory()).filter(|&available| available > 0), swap })
         }),
         load: read(machine, "load average", System::load_average().map(|LoadAvg { one, five, fifteen }| [one, five, fifteen].map(|load| load as f32))),
@@ -59,16 +60,18 @@ pub(super) fn observe(machine: &Machine) -> Host {
             interfaces: read(machine, "network activity", Networks::new_with_refreshed_list())
                 .and_then(|networks| Ok(networks.iter().map(|(name, network)| (name.display().to_string(), interface(network))).collect())),
             filesystems: disks.and_then(|disks| {
-                let used = disks.iter().map(|disk| FilesystemUsage {
+                let held = disks.iter().map(|disk| Filesystem {
                     device: disk.name().display().to_string(),
                     kind: disk.file_system().display().to_string(),
                     mount: disk.mount_point().to_owned(),
-                    read_only: disk.is_read_only(),
+                    options: if disk.is_read_only() { "ro" } else { "rw" }.to_owned(),
                     capacity_bytes: disk.total_space(),
-                    used_bytes: disk.total_space().saturating_sub(disk.available_space()),
+                    free_bytes: disk.available_space(),
                     available_bytes: disk.available_space(),
+                    total_inodes: 0,
+                    free_inodes: 0,
                 });
-                Ok(used.collect())
+                Ok(held.collect())
             }),
         },
     }
