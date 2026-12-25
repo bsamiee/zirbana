@@ -21,11 +21,15 @@ use zirbana_leases::server::wait_ready;
 pub(crate) mod checkout;
 pub(crate) mod container;
 pub(crate) mod endpoint;
+#[cfg(target_os = "linux")]
+pub(crate) mod machine;
 pub(crate) mod registry;
 pub(crate) mod services;
 pub(crate) mod shared;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const BUSYBOX: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 
 pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 
