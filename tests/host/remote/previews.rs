@@ -319,3 +319,21 @@ fn a_closed_preview_takes_its_protected_data_with_it_and_names_each_volume() -> 
         Ok(())
     })
 }
+
+#[test]
+fn the_schedule_ends_the_previews_of_a_production_that_left_the_definition() -> Result<(), Box<dyn Error>> {
+    delivering("previews-orphaned", None, async |delivery| {
+        let head = delivery.push("next", "next")?;
+        delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
+        delivery.delivered(PULL, Some(7)).await?;
+        assert_eq!(delivery.pages("pr-7-").await?, vec!["next".to_owned(); 2]);
+
+        let shop = delivery.hosts.repository("acme/shop");
+        git(&shop, &["checkout", "--quiet", "main"])?;
+        let renamed = delivery.without_template.replace("environment:production", "environment:live");
+        committed(&shop, &[("backend.ts", &renamed)], &[])?;
+        let Output { stderr, .. } = timeout(WITHIN, delivery.command("schedule", None)?.env("ZIRBANA_DELIVERY_ENVIRONMENT", "live").output()).await??;
+        assert_eq!(delivery.served().await?, BTreeMap::new(), "the preview of the former production: {}", String::from_utf8_lossy(&stderr));
+        Ok(())
+    })
+}
