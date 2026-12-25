@@ -1,19 +1,19 @@
 use core::time::Duration;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
+use std::io::{self, BufReader, ErrorKind, Read, Seek};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{self, Path, PathBuf};
 use std::sync::OnceLock;
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::MultiGzDecoder;
-use hmac_sha256::Hash;
 use reqwest::{Client, StatusCode};
+use sha2::{Digest, Sha256};
 use tar::Archive;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::locks::{Access, Lock};
 use crate::replacement::Taken;
-use crate::{blocking, directories, existing, replacement};
+use crate::{blocking, digest, directories, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -151,7 +151,7 @@ impl Download<'_> {
         let mut answer = client.get(url).send().await.map_err(|source| self.failed(source))?;
         match answer.status() {
             StatusCode::OK => {
-                let (mut target, mut hash) = (target()?, Hash::new());
+                let (mut target, mut hash) = (target()?, Sha256::new());
                 while let Some(chunk) = answer.chunk().await.map_err(|source| self.failed(source))? {
                     hash.update(&chunk);
                     target.write_all(&chunk).await?;
@@ -177,25 +177,9 @@ impl Download<'_> {
     fn failed(&self, source: reqwest::Error) -> DownloadError { DownloadError::Request { url: self.url.to_owned(), source } }
 }
 
-pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let Some(file) = existing(fs_err::File::open(path))? else { return Ok(None) };
-    let mut file = BufReader::new(file);
-    let mut digest = Hash::new();
-    loop {
-        let bytes = file.fill_buf()?;
-        match bytes.len() {
-            0 => return Ok(Some(digest.finalize())),
-            length => {
-                digest.update(bytes);
-                file.consume(length);
-            }
-        }
-    }
-}
-
 fn is_program(path: &Path, sha256: [u8; 32]) -> io::Result<bool> {
     let held = existing(fs_err::symlink_metadata(path))?;
-    Ok(held.is_some_and(|held| held.is_file() && held.permissions().mode() & 0o7777 == 0o755) && digest(path)? == Some(sha256))
+    Ok(held.is_some_and(|held| held.is_file() && held.permissions().mode() & 0o7777 == 0o755) && digest(fs_err::File::open(path)?)? == sha256)
 }
 
 fn has_executable(root: &Path, executable: &Path) -> io::Result<bool> {
