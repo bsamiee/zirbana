@@ -1262,7 +1262,7 @@ export function backups(...stated: unknown[]): unknown {
 }
 
 /**
- * A package folder of a pnpm workspace.
+ * A package folder of a Node project locked by pnpm, npm, Yarn or Bun.
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */

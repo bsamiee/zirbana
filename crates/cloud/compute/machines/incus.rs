@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row};
-use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size, user_data};
 use crate::disks::check_exclusive;
@@ -117,9 +116,11 @@ struct InterfaceAddress {
 
 #[async_trait]
 impl Kind<Project> for Machine {
+    type Native = Row;
+
     const ENDPOINT: Endpoint = Endpoint { names: &["instances"], query: &[("recursion", "1")] };
 
-    fn id(_: &Project, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
+    fn id(_: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
 
     async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let instance = PROVIDER.decode::<Instance>(native)?;
@@ -222,10 +223,7 @@ impl Kind<Project> for Machine {
         }
     }
 
-    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        check_exclusive(project, found, None).await?;
-        project.erase(<Self as Kind<Project>>::ENDPOINT, &found.identity.id, None, request).await
-    }
+    async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
 }
 
 pub async fn rebuild(project: &Project, machine: &Observation<Machine>, source: ImageSource<'_>) -> Result<Option<Operation>, ProviderError> {
