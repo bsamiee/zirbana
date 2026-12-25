@@ -100,7 +100,7 @@ impl<'run> AppRelease<'run> {
 
     fn declared(&self) -> Result<&'run App, DeploymentError> { self.app.ok_or_else(|| DeploymentError::Unplaced { environment: self.name.clone() }) }
 
-    fn images(&self) -> BTreeMap<Name, Digest> { self.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect() }
+    pub(super) fn images(&self) -> BTreeMap<Name, Digest> { self.runnable.get().into_iter().flatten().map(|(machine, (_, digest))| (machine.clone(), digest.clone())).collect() }
 
     fn runnable(&self, on: &Name) -> Result<&Runnable, DeploymentError> {
         self.runnable.get().and_then(|held| held.get(on)).map(|(runnable, _)| runnable).ok_or_else(|| DockerError::Missing { subject: self.name.to_string() }.into())
