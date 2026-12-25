@@ -248,8 +248,7 @@ impl Snapshot {
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
     pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        let key = self.release_key.get_or_insert_with(Self::fresh_key);
-        Ok(Fingerprint::of(&(key.expose_secret(), inputs))?)
+        Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?)
     }
 
     // --- [RELEASES]
@@ -261,6 +260,12 @@ impl Snapshot {
 
     #[must_use]
     pub fn applied(&self) -> Option<&DeploymentIdentity> { self.releases.values().filter_map(|held| held.last()).max_by_key(|committed| committed.at).map(|committed| &committed.release) }
+
+    pub(crate) fn release(&self, revision: Revision) -> Option<&DeploymentIdentity> {
+        self.pending.values().chain(self.releases.values().flatten().map(|committed| &committed.release)).find(|held| held.revision == revision)
+    }
+
+    pub(crate) fn is_releasing(&self, revision: Revision) -> bool { self.pending.values().any(|held| held.revision == revision) }
 
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
         covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
@@ -355,6 +360,8 @@ impl Snapshot {
         self.moving.extend(moving);
     }
 }
+
+pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 

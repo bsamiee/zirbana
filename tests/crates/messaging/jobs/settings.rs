@@ -47,6 +47,6 @@ fn a_length_reads_the_grammar_of_the_definition(#[case] text: &str, #[case] seco
 #[case::beyond_a_calendar(r#""worker":{"timeout":"366001d"}"#, "worker.timeout")]
 #[case::on_no_schedule(r#""worker":{"schedules":[{"cron":"0,,5 3 * * *"}]}"#, "worker.schedules[0].cron")]
 fn a_setting_the_worker_cannot_keep_is_refused_at_its_field(#[case] setting: &str, #[case] field: &str) {
-    let refused = decoded::<WorkerOptions>(&format!(r#"{{"source":{{"url":"postgres://db/media","name":"uploads"}},{setting}}}"#));
+    let refused = decoded::<WorkerOptions>(&format!(r#"{{"protocol":"any","source":{{"url":"postgres://db/media","name":"uploads"}},{setting}}}"#));
     assert_eq!(refused.err().map(|error| error.path().to_string()).as_deref(), Some(field), "{setting}");
 }

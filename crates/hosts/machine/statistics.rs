@@ -20,6 +20,10 @@ use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::facts::{Fact, Host, Memory, PressureResource};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DEVICE_NUMBER: &str = "system.device.number";
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host {
@@ -47,7 +51,8 @@ impl Host {
         });
         let disks = read(&self.activity.disks).flatten().flat_map(|(device, disk)| {
             [("read", disk.read_bytes, disk.reads), ("write", disk.written_bytes, disk.writes)].into_iter().flat_map(move |(direction, bytes, count)| {
-                let attributes = vec![attribute(SYSTEM_DEVICE, device), attribute(DISK_IO_DIRECTION, direction)];
+                let numbered = disk.number.as_ref().map(|held| attribute(DEVICE_NUMBER, held));
+                let attributes = [attribute(SYSTEM_DEVICE, device), attribute(DISK_IO_DIRECTION, direction)].into_iter().chain(numbered).collect::<Vec<_>>();
                 iter::once((SYSTEM_DISK_IO, "By", Counter, number(bytes), attributes.clone())).chain(count.map(|count| (SYSTEM_DISK_OPERATIONS, "{operation}", Counter, number(count), attributes)))
             })
         });
@@ -62,7 +67,7 @@ impl Host {
                 attribute(SYSTEM_DEVICE, &held.device),
                 attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, held.mount.display()),
                 attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind),
-                attribute(SYSTEM_FILESYSTEM_MODE, if held.is_read_only() { "ro" } else { "rw" }),
+                attribute(SYSTEM_FILESYSTEM_MODE, if held.read_only { "ro" } else { "rw" }),
             ];
             let (used, reserved) = (held.capacity_bytes.saturating_sub(held.free_bytes), held.free_bytes.saturating_sub(held.available_bytes));
             let usage = [("used", used), ("free", held.available_bytes), ("reserved", reserved)]
