@@ -31,7 +31,7 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 ## [01]-[GENERATED_FILES]
 
-`render` takes the name and version of your package and returns texts with paths. It writes nothing. The same schema gives the same text.
+`render` takes the name and version of your package and returns texts with paths. It writes nothing.
 
 | [INDEX] | [CONTENT]                       | [TYPESCRIPT]            | [PYTHON]                                         |
 | :-----: | :------------------------------ | :---------------------- | :----------------------------------------------- |
@@ -65,6 +65,5 @@ Generated code calls a small runtime that `render` does not return. Copy it from
 - Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
 - `null` is refused, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
 - Refused as well are `allOf`, maps of any value, and fields beside variants or a map, as `#[serde(flatten)]` can make them
-- So are positions that name no field, references to a name nothing declares, and builders that share a name
 
 Fields keep their names, such as `max-size` or `from`. Python functions take them as `max_size` and `from_`. Start every name with a letter, and spell definitions as identifiers. Builders and fields taken by position cannot have a reserved word of JavaScript, such as `delete`, as their name. Nothing refuses such names, and the generated file does not parse.
