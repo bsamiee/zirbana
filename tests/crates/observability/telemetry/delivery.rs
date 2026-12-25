@@ -186,10 +186,17 @@ async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
 }
 
 #[tokio::test]
-async fn a_page_in_place_of_a_reason_is_kept_in_part() -> Result<(), Failure> {
-    let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(4096)))).await?;
-    let refused = exporter(&endpoint, Protocol::HttpProtobuf)?.send(&note("first")).await;
-    core::assert_matches!(refused, Err(DeliveryError::Status { message: Some(text), .. }) if text.matches("page").count() == 819, "4 KiB of it");
+async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_it() -> Result<(), Failure> {
+    let (folder, store) = history()?;
+    for batch in [note("first"), gauge(&[])] {
+        store.record(&batch, at(9), None, &["collector"]).await?;
+    }
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
+    sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
+    let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(100_000)))).await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector").await?;
+    assert!(export.refused.iter().all(|batch| batch.reason.contains("page page") && batch.reason.len() < 65_536), "{:?}", export.refused);
+    assert_eq!((export.refused.len(), export.failures.len(), export.pending), (2, 2, 2), "both are named, and both are asked again");
     Ok(())
 }
 

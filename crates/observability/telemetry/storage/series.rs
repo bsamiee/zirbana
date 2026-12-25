@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
+use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, DEPLOYMENT_ID, SERVICE_VERSION};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -34,6 +35,15 @@ pub struct Sample {
 struct Observed {
     start: Option<Timestamp>,
     value: Option<f64>,
+}
+
+impl StoredSeries {
+    #[must_use]
+    pub fn subject(&self) -> BTreeMap<String, String> {
+        let lasting = self.resource.iter().filter(|(name, _)| ![CONTAINER_ID, DEPLOYMENT_ID, SERVICE_VERSION].contains(&name.as_str()));
+        let labels = lasting.chain(&self.attributes).map(|(name, value)| (name.clone(), value.as_str().map_or_else(|| value.to_string(), str::to_owned)));
+        labels.chain([("metric".to_owned(), self.name.clone())]).collect()
+    }
 }
 
 impl Reading<'_> {

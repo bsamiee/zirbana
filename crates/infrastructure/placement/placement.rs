@@ -6,7 +6,6 @@ use microlp::TerminationReason;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::Start;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
@@ -58,6 +57,9 @@ pub struct Placement {
 impl Placement {
     #[must_use]
     pub fn path(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Option<&PrivatePath> { self.paths.between(source, destination).first() }
+
+    #[must_use]
+    pub fn is_routed(&self, workload: &Address) -> bool { self.routes.iter().any(|routed| routed.route.target.declared() == Some(workload)) }
 
     #[must_use]
     pub fn instance(&self, address: &Address) -> Option<&Instance<InstancePlacement>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
@@ -119,18 +121,20 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
         let held = daemon(stated, Os::Linux, Scope::System);
         held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
+    let (routes, unaddressed) = environment.addressed_routes(&document.apps);
+    let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
+    let answering = &routes.iter().filter_map(|routed| routed.route.target.declared()).collect::<BTreeSet<_>>();
     let running = here.iter().flat_map(|app| {
         app.processes().map(move |(name, process)| {
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
+            let published = process.port.filter(|_| !answering.contains(&Address::from(&reference)));
             let (on, process) = (on((&reference).into()), environment.sized(&reference, process));
-            on.map(|on| Run { on, ..Run::of(app, reference, &process, Start::Boot) })
+            on.map(|on| Run { published, on, ..Run::of(app, reference, &process) })
         })
     });
     let running = running.collect::<Validated<Vec<_>, _>>();
     let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
-    let (routes, unaddressed) = environment.addressed_routes(&document.apps);
-    let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
     let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     let resolved = refused.map4(containers.collect(), daemons.collect(), running, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
@@ -140,7 +144,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        routed.route.target.declared().map(|answering| Link::new(answering.clone(), Relation::Configures, route)).into_iter().chain(entered)
+        routed.route.target.declared().map(|workload| Link::new(workload.clone(), Relation::Configures, route)).into_iter().chain(entered)
     }));
     Ok(Intent { resources, processes, routes, ingress, dependencies })
 }

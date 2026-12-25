@@ -219,8 +219,7 @@ pub struct Probe {
 #[serde_as]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(clippy::struct_field_names, reason = "The argument is called what it names")]
-pub struct Objective {
+pub struct Evaluation {
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
@@ -231,8 +230,8 @@ pub struct Objective {
     #[arg(long, help = "Target availability as a fraction between zero and one")]
     #[schemars(with = "f64")]
     pub target: Decimal,
-    #[arg(long, default_value_t = Objective::week(), help = "Period the objective covers")]
-    #[serde(default = "Objective::week")]
+    #[arg(long, default_value_t = Evaluation::week(), help = "Period the objective covers")]
+    #[serde(default = "Evaluation::week")]
     pub window: Duration,
     #[arg(long, help = "End of the period in RFC 3339 or Unix seconds. Defaults to the current time")]
     pub until: Option<Moment>,
@@ -245,12 +244,12 @@ pub struct Objective {
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[schemars(with = "Option<Url>")]
     pub webhook: Option<Url>,
-    #[arg(long, default_value_t = Objective::webhook_limit(), help = "Maximum time for one request to the webhook")]
-    #[serde(default = "Objective::webhook_limit")]
+    #[arg(long, default_value_t = Evaluation::webhook_limit(), help = "Maximum time for one request to the webhook")]
+    #[serde(default = "Evaluation::webhook_limit")]
     pub webhook_timeout: Duration,
 }
 
-impl Objective {
+impl Evaluation {
     const fn week() -> Duration { Duration::from_secs(const { NonZero::new(7 * 24 * 60 * 60).unwrap() }) }
 
     const fn webhook_limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
@@ -361,8 +360,8 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
     }
 }
 
-pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let Objective { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
+pub(super) async fn evaluate(request: Evaluation, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let Evaluation { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
     let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
     let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
     let (store, probe) = (MonitoringStore::new(&history.path(host)), identity.identity());

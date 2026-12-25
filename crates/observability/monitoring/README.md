@@ -138,7 +138,7 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
 - When the latest sample is older than `fresh_for`, the rule is undecided. State more than the interval between samples
 - Set `Query::limit` above the number of series. Series in `Page::omitted` are not judged, and count as absent if they were seen before
 - `Bound::Absent` knows a series once `record_alerts` stored it. One that never reported raises nothing
-- All attributes of a series identify it. With a release ID among them, `Bound::Absent` fires for each release you replaced and does not end by itself
+- Attributes of a series identify it, except for `deployment.id`, `service.version` and `container.id`. The next release therefore continues an alert, and does not leave one behind that never ends
 
 ### [03.3]-[DEFINITIONS]
 

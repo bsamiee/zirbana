@@ -111,4 +111,11 @@ impl Up {
         let (ended, released) = timeout(Duration::from_mins(1), ending).await?;
         Ok(ended?.exit_ok().and(released?.exit_ok())?)
     }
+
+    pub(crate) async fn killed(self) -> Result<(), Box<dyn Error>> {
+        let Self { mut child, mut session, .. } = self;
+        session.kill().await?;
+        let ended = timeout(Duration::from_mins(1), child.wait()).await??;
+        (!ended.success()).ok_or_else(|| "up outlives the process that held its session".into())
+    }
 }

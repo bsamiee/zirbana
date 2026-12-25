@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::{assert_matches, mem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
@@ -21,21 +21,22 @@ use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::accounts::AccountError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inspection::{Decision, decide, repair};
-use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::plan::{Proposal, Target, inspect};
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_provisioning::execution::{ChangeError, Fault, Outputs};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::Files;
+use zirbana_state::{Files, Scope, StateFailure};
 
+use super::environments::holder;
 use super::incus;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -126,18 +127,25 @@ struct Studio {
 }
 
 impl Studio {
-    fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
-        let web = json!({
-            "id": "machine:web",
+    fn machine(home: &Path, id: &str) -> Value {
+        json!({
+            "id": id,
             "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
             "connection": {"identity": {"sshAgent": {}}},
-        });
+        })
+    }
+
+    fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
         let stated = disk.iter().flat_map(|stated| stated.as_object().into_iter().flatten()).map(|(field, value)| (field.clone(), value.clone()));
         let placed = json!({"id": "disk:data", "on": "machine:web", "detached": true});
         let data = placed.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), value.clone())).chain(stated).collect::<Value>();
         let (disks, first) = (disk.iter().map(|_| data.clone()).collect::<Vec<_>>(), json!({"id": "snapshot:first", "source": "disk:data"}));
         let snapshots = disk.iter().filter(|disk| disk.get("size").is_some()).map(|_| first.clone()).collect::<Vec<_>>();
-        let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
+        let production = json!({"id": "environment:production", "machines": [Self::machine(home, "machine:web")], "disks": disks, "snapshots": snapshots});
+        Self::reading(&production)
+    }
+
+    fn reading(production: &Value) -> Result<Project, DocumentError> {
         Project::from_json(json!({"schema": Version::VERSION, "backend": "tools", "environments": [production]}).to_string().as_bytes())
     }
 
@@ -175,9 +183,18 @@ impl Studio {
         decide(&Run::new("state settle", Timestamp::now()), self.project.document(), &self.host, &self.environment, request, object).await
     }
 
-    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> {
-        let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store))), &self.project.document().backend, None);
-        Ok(store.read(&self.environment).await?)
+    fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store))), &self.project.document().backend, None) }
+
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&self.environment).await?) }
+
+    async fn attached(&self, disk: &str, machine: &str) -> Result<(), Box<dyn Error>> {
+        let mut record = Record::default();
+        _ = record.intend(Action::Update, json!(machine), Value::Null);
+        record.complete(Outputs::default().with("attachment", &json!({"machine": machine, "object": {"identity": {"id": "studio", "immutable": "studio"}}, "interface": null}))?);
+        let address = format!("{disk}/attachment").parse::<Address>()?;
+        let claim = self.store().open(&self.environment, Scope::everything(), &holder()).await?;
+        let recorded = claim.update(|state| Ok::<_, StateFailure>(state.records.insert(address, record))).await;
+        Ok(claim.release().await.and(recorded.map(drop))?)
     }
 
     async fn recorded(&self) -> Result<Request<Address>, Box<dyn Error>> {
@@ -373,5 +390,62 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     assert_eq!((owner().await?, studio.peer().writes.len()), (None, 1), "and then lets go of it");
     drop(studio.apply(&declaring(None)?).await?);
     assert_eq!(studio.peer().writes.len(), 1, "nothing removes a disk the environment only read");
+    Ok(())
+}
+
+#[rstest]
+#[case::new_disks_attach_in_turn_and_on_two_machines_at_once(
+    &[("disk:audit", None, "machine:web"), ("disk:data", None, "machine:web"), ("disk:logs", None, "machine:web"), ("disk:queue", None, "machine:worker")],
+    &[
+        ("disk:audit/attachment", ""),
+        ("disk:data/attachment", "disk:audit/attachment"),
+        ("disk:logs/attachment", "disk:audit/attachment, disk:data/attachment"),
+        ("disk:queue/attachment", ""),
+        ("machine:web", ""),
+        ("machine:worker", ""),
+    ],
+)]
+#[case::a_disk_leaves_before_its_machine_starts_and_before_another_arrives(
+    &[("disk:audit", None, "machine:web"), ("disk:data", Some("machine:web"), "machine:worker"), ("disk:logs", Some("machine:worker"), "machine:worker")],
+    &[
+        ("disk:audit/attachment", "disk:data/attachment"),
+        ("disk:data/attachment", ""),
+        ("disk:logs/attachment", "disk:data/attachment"),
+        ("machine:web", "disk:data, disk:data/attachment"),
+        ("machine:worker", "disk:logs"),
+    ],
+)]
+#[case::two_machines_exchange_their_disks(
+    &[("disk:data", Some("machine:web"), "machine:worker"), ("disk:queue", Some("machine:worker"), "machine:web")],
+    &[("disk:data/attachment", ""), ("disk:queue/attachment", "disk:data/attachment"), ("machine:web", "disk:data"), ("machine:worker", "disk:queue")],
+)]
+#[tokio::test]
+async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&str>, &str)], #[case] want: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let machines = ["machine:web", "machine:worker"].map(|id| Studio::machine(&studio.host.home, id));
+    let declared = disks.iter().map(|(id, _, on)| json!({"id": id, "on": on, "size": "1GiB"})).collect::<Vec<_>>();
+    let project = Studio::reading(&json!({"id": "environment:production", "machines": machines, "disks": declared}))?;
+    for (disk, from) in disks.iter().filter_map(|(disk, from, _)| Some((disk, (*from)?))) {
+        studio.attached(disk, from).await?;
+    }
+    let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
+    let changes = plan.changes.ok_or("the plan names no changes")?;
+    let acting = changes.iter().filter(|change| matches!(change.address.kind(), Kind::Attachment | Kind::Machine));
+    let waits = acting.map(|change| (change.address.to_string(), change.after.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))).collect::<BTreeMap<_, _>>();
+    let want = want.iter().map(|(change, earlier)| ((*change).to_owned(), (*earlier).to_owned())).collect::<BTreeMap<_, _>>();
+    assert_eq!(waits, want, "each change and what it waits for");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_stated_as_detached_leaves_its_machine_before_that_machine_starts() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    studio.attached("disk:data", "machine:web").await?;
+    let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), studio.project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
+    let changes = plan.changes.ok_or("the plan names no changes")?;
+    let attachment = "disk:data/attachment".parse::<Address>()?;
+    let left = changes.iter().filter(|change| change.address == attachment).map(|change| change.action).collect::<Vec<_>>();
+    assert_eq!(left, [Action::Remove]);
+    assert!(changes.iter().any(|change| change.address.kind() == Kind::Machine && change.after.contains(&attachment)));
     Ok(())
 }

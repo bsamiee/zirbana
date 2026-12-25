@@ -32,9 +32,7 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn new(frame_limit: NonZero<usize>, max_pending: NonZero<usize>) -> Self {
-        Self { closed: CancellationToken::new(), frame_limit, max_pending, running: Mutex::default() }
-    }
+    pub(super) fn new(frame_limit: NonZero<usize>, max_pending: NonZero<usize>) -> Self { Self { closed: CancellationToken::new(), frame_limit, max_pending, running: Mutex::default() } }
 
     pub(super) async fn serve(
         &self,

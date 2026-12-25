@@ -8,6 +8,7 @@ use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Domain;
@@ -20,12 +21,12 @@ use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
 use zirbana_provisioning::record::Record;
 
 use super::edge;
 use crate::accounts::{AccountError, Accounts};
-use crate::changes::within;
+use crate::changes::{Live, Standing, within};
 use crate::state::{Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::obtain;
@@ -65,20 +66,9 @@ pub(super) struct Names<'route> {
 // --- [PUBLICATION]
 
 impl Names<'_> {
-    pub(super) fn addresses(&self, origins: &[IpAddr], ttl: Option<NonZero<u32>>, state: &Snapshot) -> Result<Vec<RecordSet>, DeploymentError> {
-        let address = Segment::Route(self.host.clone()).into();
-        let previous = standing(state, &address)?.unwrap_or_default();
-        let sets = RecordSet::addresses(self.host.as_ref(), Ttl::Automatic, origins.iter().copied())?.into_iter().map(|set| {
-            let kept = || previous.iter().find(|held| held.key() == set.key()).map(RecordSet::ttl);
-            let lifetime = ttl.map(|value| Ttl::Seconds(value.get())).or_else(kept).or_else(|| self.zone.chooses_ttl().then_some(Ttl::Automatic));
-            Ok(set.clone().with_ttl(lifetime.ok_or_else(|| refused(&address, format!("needs a DNS TTL for its new records of {}", set.key())))?)?)
-        });
-        sets.collect()
-    }
-
     pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<(Published, Vec<RecordSet>), DeploymentError> {
         let Self { zone, owner, .. } = *self;
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let (standing, sent) = (state.output::<Published>(address, PUBLISHED)?, step.receipt::<Published>()?);
         let elsewhere = standing.iter().chain(&sent).map(|held| &held.publication.zone).find(|held| !zone.is(held));
         let moved = |held: &Zone| format!("has records in {held}, where {} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", zone.zone().observed);
@@ -134,6 +124,19 @@ pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec
     Ok(state.output::<Published>(address, PUBLISHED)?.map(|held| held.publication.desired))
 }
 
+pub(super) fn addresses(host: &Domain, origins: &BTreeSet<IpAddr>, ttl: Option<NonZero<u32>>) -> Result<Vec<RecordSet>, DnsError> {
+    RecordSet::addresses(host.as_ref(), ttl.map_or(Ttl::Automatic, |seconds| Ttl::Seconds(seconds.get())), origins.iter().copied())
+}
+
+pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>, ttl: Option<NonZero<u32>>) -> Result<Option<Live>, DeploymentError> {
+    let Some(held) = standing(state, &Segment::Route(host.clone()).into())?.filter(|held| !held.is_empty()) else { return Ok(None) };
+    let changes_entrance = held.iter().any(RecordSet::is_proxied) == origins.is_some();
+    let wanted = origins.filter(|origins| !origins.is_empty()).map(|origins| addresses(host, origins, ttl)).transpose()?;
+    let differs = changes_entrance || wanted.is_some_and(|wanted| wanted != held);
+    let interruption = if changes_entrance { Interruption::Service } else { Interruption::None };
+    Ok(differs.then(|| Live { standing: Standing::Differs(BTreeSet::from(["addresses".to_owned()])), effects: (interruption, DataEffect::None), shown: json!({ "addresses": origins }) }))
+}
+
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {
     let concerned = state.records.iter().filter(|(address, _)| concerns(address)).map(|(_, record)| recorded(record.outputs().or_else(|| record.removed())));
     let latest = concerned.process_results(|held| held.flatten().filter_map(|held| held.publication.cached_until()).max())?;
@@ -177,7 +180,7 @@ pub(crate) async fn withdraw<'docker>(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let Some(leaving) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
     let Some(zone) = opened(accounts, &leaving.declared, leaving.account.as_deref()).await? else { return Ok(Outputs::default()) };
     let is_sent = step.receipt::<Published>()?.is_some();
@@ -237,18 +240,18 @@ pub(crate) fn followed<'named>(environment: &'named Environment, state: &Snapsho
 pub(crate) fn selected(origin: &Origin, serving: &Identity) -> Origin { if *origin == Origin::Create { Origin::Existing(serving.id.clone()) } else { origin.clone() } }
 
 pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let declared = serde_path_to_error::deserialize::<_, DnsZone>(&step.request.work)?;
     let (origin, _) = declared.managed().ok_or_else(|| refused(address, "is served outside the selected providers"))?;
     let bound = accounts.zone_client(&declared).await?;
     let origin = &selected(origin, &bound.zone().identity);
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
-    let (held, _) = obtain::<Zone>(bound.managed()?, address, origin, state.acquired(address, origin)?, step, created).await?;
+    let (held, _) = obtain::<Zone>(bound.managed()?, origin, state.acquired(address, origin)?, step, created).await?;
     object(step, &Recorded { account: bound.account().await?, ..held }, origin)
 }
 
 pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     if let Some((bound, held)) = held(accounts, state, address).await? {
         step.remove::<Zone>(bound.managed()?, &held).await?;
     }

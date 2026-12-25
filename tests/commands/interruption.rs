@@ -70,8 +70,8 @@ fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Re
 #[test]
 fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
     let project = Project::declaring(MACHINE)?;
-    let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("lock"), Access::Exclusive)?;
-    let answer = Answer::of(&mut project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]))?;
+    let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock"), Access::Exclusive)?;
+    let answer = Answer::of(project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]).env("ZIRBANA_MACHINE_WEB_KEY", "trial"))?;
     assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`state adopt`")), (Some(75), "", true), "{}", answer.stderr);
     Ok(())
 }
@@ -93,13 +93,14 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 }
 
 #[rstest]
-#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "production")]
-fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
+#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "error: machine:web in `production` is claimed")]
+#[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"], "error: `production` is claimed")]
+fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] told: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
-    project.claim(environment)?;
+    project.claim("production")?;
     let refused = Answer::of(&mut project.engine(claiming))?;
     let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).unwrap_or_default().split_whitespace().collect::<Vec<_>>();
-    assert_eq!((refused.status, next.is_empty()), (Some(75), false), "{}", refused.stderr);
+    assert_eq!((refused.status, next.is_empty(), refused.stderr.starts_with(told)), (Some(75), false, true), "{}", refused.stderr);
     let advised = Answer::of(&mut project.engine(&next))?;
     let again = Answer::of(&mut project.engine(claiming))?;
     assert_eq!((advised.status, advised.stdout.contains("Claimed since"), again.status), (Some(0), true, Some(75)), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
