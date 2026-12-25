@@ -53,7 +53,7 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
         repository.retain(&orders, const { NonZero::new(2).unwrap() }, NonZero::<usize>::MIN).await
     };
     let ended = line.until_killed(run(&cut)).await;
-    let listed = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
+    let (listed, _) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
     assert!(listed.len() >= 2, "{} archives are left after {ended:?}", listed.len());
     for archive in &listed {
         let bytes = opened(&whole, archive).await?;
@@ -61,13 +61,13 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
     }
     for _ in 0..2 {
         run(&whole).await?;
-        let kept = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
-        assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [third, second], "the newest two stay after {ended:?}");
+        let (kept, unread) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
+        assert_eq!((kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread), (vec![third, second], Vec::new()), "the newest two stay after {ended:?}");
         for (archive, original) in kept.iter().zip([&large, &small]) {
             assert!(opened(&whole, archive).await? == *original, "archive {} differs from its file", archive.id);
         }
     }
-    assert_eq!(whole.list(None, NonZero::<usize>::MIN).await?.len(), 3, "the archive of another database stays");
+    assert_eq!(whole.list(None, NonZero::<usize>::MIN).await?.0.len(), 3, "the archive of another database stays");
     Ok(())
 }
 

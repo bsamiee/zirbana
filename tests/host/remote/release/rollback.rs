@@ -2,7 +2,7 @@ use core::error::Error;
 
 use serde_json::json;
 use tokio::time::timeout;
-use zirbana_placement::postgres::PORT;
+use zirbana_postgres::server::PORT;
 
 use super::{WITHIN, prepared, source, succeeded};
 

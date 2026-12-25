@@ -17,7 +17,13 @@ bench = false
 [[test]]
 name = "servers"
 path = "../../../tests/crates/databases/managed-databases/servers.rs"
-required-features = ["digitalocean"]
+required-features = ["aws", "azure", "digitalocean", "google"]
+
+[[test]]
+name = "host"
+path = "../../../tests/crates/databases/managed-databases/host.rs"
+test = false
+required-features = ["aws"]
 
 [features]
 aws = [
@@ -59,12 +65,11 @@ zirbana-accounts.workspace = true
 zirbana-costs.workspace = true
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
-futures.workspace = true
 rstest.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
+zirbana-accounts-tests.workspace = true
+zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true

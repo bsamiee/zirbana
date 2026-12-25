@@ -75,7 +75,7 @@ impl Kind<Team> for Disk {
             "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
             "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
         });
-        team.post::<Self>(&["volumes"], body).await
+        team.post(&["volumes"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -105,6 +105,6 @@ impl Kind<Team> for Snapshot {
     }
 
     async fn create(team: &Team, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
+        team.post(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
     }
 }
