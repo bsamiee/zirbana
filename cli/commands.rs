@@ -57,7 +57,9 @@ impl Project {
         self.run(R::NAME, async |run, host| request.answer(run, host, &mut output).await.map(|()| ExitCode::SUCCESS))
     }
 
-    pub(crate) fn attach<C: requests::Command>(self, command: C) -> Result<ExitCode, CliError> { self.run(C::NAME, async |run, host| command.attach(run, host).await.map(Into::into)) }
+    pub(crate) fn attach<C: requests::Command>(self, command: C) -> Result<ExitCode, CliError> {
+        self.run(C::NAME, async |run, host| command.execute(run, host, None).await?.map(Into::into).map_err(|cancel| run.ended(cancel)))
+    }
 }
 
 pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, Failed> {

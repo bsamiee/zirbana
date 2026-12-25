@@ -15,7 +15,7 @@ use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Pro
 
 use super::nat_gateway::NAT_GATEWAYS;
 use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, attached, observed, owner_of, parent, refer, rewrite, sibling};
-use crate::networks::{named, part_name};
+use crate::networks::part_name;
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -27,7 +27,6 @@ const FORWARDING: &str = "ip-forwarding";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Table {
     #[serde(default)]
     routes: Vec<Native<Value>>,
@@ -70,12 +69,12 @@ impl Kind<Subscription> for RouteTable {
     }
 
     async fn create(account: &Subscription, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&named(owner), owner, json!({ "properties": { "routes": routed(&wanted, owner, Vec::new())? } })).await
+        account.put::<Self>(&wanted, owner, json!({ "properties": { "routes": routed(&wanted, owner, Vec::new())? } })).await
     }
 
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Routing<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(id, "its routes need an owner"))?;
+        let owner = PROVIDER.owner(found)?;
         let (held, next) = (nat_gateway(&found.observed), wanted.routes.values().flatten().find_map(NextHop::try_as_nat_gateway_ref).map(String::as_str));
         let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), routes: table.routes.into_iter().map(|route| led(route, owner, next)).collect(), ..table });
         let (is_replaced, is_joined) = (held.is_some() && held != next, found.observed.subnets.contains(wanted.subnet));

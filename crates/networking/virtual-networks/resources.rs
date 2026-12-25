@@ -1,11 +1,12 @@
-use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use uuid::Uuid;
 use zirbana_accounts::{Identity, Observation, Provider, Refusal, Standing};
 
 use crate::topology::NetworkSpec;
@@ -182,29 +183,27 @@ impl zirbana_accounts::Resource for Firewall {
 }
 
 impl Firewall {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn new(owner: Option<uuid::Uuid>, subnets: Option<BTreeSet<IpNet>>, natives: impl IntoIterator<Item = NativeRule>, planned: impl IntoIterator<Item = (IngressRule, i32)>) -> Self {
-        let (own, others): (Vec<_>, Vec<_>) = natives.into_iter().partition(|native| owner.is_some() && native.mark == owner);
-        let (denials, admissions): (Vec<_>, Vec<_>) = others.into_iter().partition(|native| native.denies);
-        let ahead = |place: i32| denials.iter().filter(move |denial| denial.precedence <= place);
+    pub fn new(owner: Option<Uuid>, subnets: Option<BTreeSet<IpNet>>, natives: impl IntoIterator<Item = NativeRule>, planned: impl IntoIterator<Item = (IngressRule, i32)>) -> Self {
+        let (natives, planned) = (natives.into_iter().collect::<Vec<_>>(), planned.into_iter().collect::<BTreeMap<_, _>>());
+        let is_own = |native: &NativeRule| owner.is_some() && native.mark == owner;
+        let denials = natives.iter().filter(|native| native.denies && !is_own(native)).collect::<Vec<_>>();
+        let ahead = |place: i32| denials.iter().copied().filter(move |denial| denial.precedence <= place);
         let lists = denials.iter().map(|denial| &denial.list).collect::<BTreeSet<_>>();
         let obstacle = |rule: &IngressRule, place: i32| lists.iter().find_map(|list| rule.denial(ahead(place).filter(|denial| &denial.list == *list)));
-        let planned = planned.into_iter().collect::<BTreeMap<_, _>>();
         let is_cut = |rule: &IngressRule, native: &NativeRule| {
-            let is_near = |denial: &&NativeRule| denial.list == native.list || !planned.contains_key(rule);
-            let mut near = ahead(native.precedence).filter(is_near);
+            let mut near = ahead(native.precedence).filter(|denial| denial.list == native.list || !planned.contains_key(rule));
             near.any(|denial| denial.traffic.as_ref().is_none_or(|closed| closed.iter().any(|closed| closed.meets(rule)))) || obstacle(rule, native.precedence).is_some()
         };
-        let (admitted, edited): (Vec<_>, Vec<_>) = own.into_iter().partition(|native| !native.denies && native.traffic.is_some());
-        let (open, unclear): (Vec<_>, Vec<_>) = admissions.into_iter().partition(|native| native.traffic.as_ref().is_some_and(|rules| !rules.iter().any(|rule| is_cut(rule, native))));
-        let held = admitted.into_iter().flat_map(|NativeRule { precedence, traffic, .. }| traffic.into_iter().flatten().map(move |rule| (rule, precedence)));
-        let held = held.collect::<BTreeMap<_, _>>();
+        let is_clear = |native: &&NativeRule| !native.denies && native.traffic.as_ref().is_some_and(|rules| is_own(native) || !rules.iter().any(|rule| is_cut(rule, native)));
+        let (clear, unclear): (Vec<_>, Vec<_>) = natives.iter().partition(is_clear);
+        let (own, open): (Vec<_>, Vec<_>) = clear.into_iter().partition(|native| is_own(native));
+        let held = own.into_iter().flat_map(|native| native.traffic.iter().flatten().map(move |rule| (*rule, native.precedence))).collect::<BTreeMap<_, _>>();
         Self {
             subnets,
             ingress: held.keys().copied().collect(),
             blocked: planned.into_iter().chain(held).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(rule, place)| Some((rule, obstacle(&rule, place)?))).collect(),
-            unmanaged: open.into_iter().filter_map(|native| native.traffic).flatten().collect(),
-            undecoded: edited.into_iter().chain(unclear).chain(denials).map(|native| native.text).collect(),
+            unmanaged: open.into_iter().flat_map(|native| &native.traffic).flatten().copied().collect(),
+            undecoded: unclear.into_iter().map(|native| native.text.clone()).collect(),
         }
     }
 
@@ -213,21 +212,23 @@ impl Firewall {
 
     fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|held| held.covers(rule)) }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn obstacle(&self, wanted: &BTreeSet<IngressRule>) -> Option<String> {
+    #[must_use]
+    pub fn obstacle(&self, wanted: &BTreeSet<IngressRule>) -> Option<String> {
         wanted.iter().filter(|rule| !self.is_open(rule)).find_map(|rule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule)?)))
     }
 
     pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool { self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range))) }
 
-    pub(crate) fn opens(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.ingress.contains(rule) && !self.is_open(rule)).copied().collect() }
+    #[must_use]
+    pub fn opens(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.ingress.contains(rule) && !self.is_open(rule)).copied().collect() }
 
-    pub(crate) fn closes(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { if wanted.closes { &self.ingress - &wanted.ingress } else { BTreeSet::new() } }
+    #[must_use]
+    pub fn closes(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { if wanted.closes { &self.ingress - &wanted.ingress } else { BTreeSet::new() } }
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-pub(crate) struct NativeRule {
-    pub mark: Option<uuid::Uuid> = None,
+#[derive(Debug, Clone)]
+pub struct NativeRule {
+    pub mark: Option<Uuid> = None,
     pub precedence: i32 = 0,
     pub denies: bool = false,
     pub list: Option<String> = None,
@@ -246,57 +247,29 @@ impl IngressRule {
     #[must_use]
     pub fn covers(&self, other: &Self) -> bool { self.protocol.covers(other.protocol) && self.source.contains(&other.source) }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn denial<'native>(&self, ahead: impl Iterator<Item = &'native NativeRule>) -> Option<String> {
-        let met = ahead.filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(self))).collect::<Vec<_>>();
-        let is_closed = |part: Protocol| {
-            let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().filter(|closed| closed.protocol.covers(part));
-            IpNet::aggregate(&closed.map(|closed| closed.source).collect()).iter().any(|source| source.contains(&self.source))
-        };
-        let edges = met.iter().flat_map(|denial| &denial.traffic).flatten().flat_map(|closed| match closed.protocol {
-            Protocol::Tcp(ports) | Protocol::Udp(ports) => vec![ports.first, ports.last.saturating_add(1)],
-            Protocol::Icmp | Protocol::Any => Vec::new(),
-        });
-        let edges = edges.collect::<BTreeSet<_>>();
-        let split = |ports: Ports| edges.iter().copied().filter(move |edge| (ports.first..=ports.last).contains(edge)).chain([ports.first]).map(Ports::from);
-        let parts = match self.protocol {
-            Protocol::Tcp(ports) => split(ports).map(Protocol::Tcp).collect(),
-            Protocol::Udp(ports) => split(ports).map(Protocol::Udp).collect(),
-            Protocol::Icmp => vec![Protocol::Icmp],
-            Protocol::Any => split(Ports::ALL).flat_map(|port| [Protocol::Tcp(port), Protocol::Udp(port)]).chain([Protocol::Icmp]).collect(),
-        };
-        parts.into_iter().all(is_closed).then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
-    }
+    #[must_use]
+    pub fn meets(&self, other: &Self) -> bool { self.protocol.shared(other.protocol).is_some() && overlap(&self.source, &other.source) }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn meets(&self, other: &Self) -> bool {
-        let is_shared = match (self.protocol, other.protocol) {
-            (Protocol::Tcp(held), Protocol::Tcp(ports)) | (Protocol::Udp(held), Protocol::Udp(ports)) => held.first <= ports.last && ports.first <= held.last,
-            (held, protocol) => held.covers(protocol) || protocol.covers(held),
-        };
-        is_shared && overlap(&self.source, &other.source)
-    }
-
-    #[cfg(feature = "aws")]
-    pub(crate) fn without(self, admitted: &Self) -> Vec<Self> {
-        match (self.protocol, admitted.protocol) {
-            _ if !self.meets(admitted) => vec![self],
-            _ if !admitted.source.contains(&self.source) => {
-                let halves = self.source.subnets(self.source.prefix_len() + 1).into_iter().flatten();
-                halves.flat_map(|source| Self { source, ..self }.without(admitted)).collect()
-            }
-            (Protocol::Tcp(held), Protocol::Tcp(ports)) => held.without(ports).map(|left| Self { protocol: Protocol::Tcp(left), ..self }).collect(),
-            (Protocol::Udp(held), Protocol::Udp(ports)) => held.without(ports).map(|left| Self { protocol: Protocol::Udp(left), ..self }).collect(),
-            (Protocol::Any, Protocol::Tcp(_) | Protocol::Udp(_) | Protocol::Icmp) => {
-                let parts = [Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp];
-                parts.into_iter().flat_map(|protocol| Self { protocol, ..self }.without(admitted)).collect()
-            }
+    pub fn without(self, taken: &[Self]) -> Box<dyn Iterator<Item = Self> + '_> {
+        let Some(cut) = taken.iter().find(|cut| cut.meets(&self)) else { return Box::new(iter::once(self)) };
+        let over = |protocol| Self { protocol, ..self };
+        let left = match (self.protocol, cut.protocol) {
+            _ if !cut.source.contains(&self.source) => self.source.subnets(self.source.prefix_len() + 1).into_iter().flatten().map(|source| Self { source, ..self }).collect(),
+            (Protocol::Tcp(held), Protocol::Tcp(ports)) => held.without(ports).map(Protocol::Tcp).map(over).collect(),
+            (Protocol::Udp(held), Protocol::Udp(ports)) => held.without(ports).map(Protocol::Udp).map(over).collect(),
+            (Protocol::Any, Protocol::Tcp(_) | Protocol::Udp(_) | Protocol::Icmp) => Vec::from([Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp].map(over)),
             _ => Vec::new(),
-        }
+        };
+        Box::new(left.into_iter().flat_map(|part| part.without(taken)))
     }
 
-    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn read<'text>(protocol: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
+    pub fn denial<'native>(&self, ahead: impl IntoIterator<Item = &'native NativeRule>) -> Option<String> {
+        let met = ahead.into_iter().filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(self))).collect::<Vec<_>>();
+        let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().copied().collect::<Vec<_>>();
+        self.without(&closed).next().is_none().then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
+    }
+
+    pub fn read<'text>(protocol: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
         let ports = ports.into_iter().map(|ports| ports.parse::<Ports>().ok()).collect::<Option<Vec<_>>>()?;
         let ports = if ports.is_empty() { vec![Ports::ALL] } else { ports };
         let protocols = ports.into_iter().map(|ports| Protocol::read(protocol, ports)).collect::<Option<Vec<_>>>()?.concat();
@@ -324,16 +297,22 @@ pub enum Protocol {
 
 impl Protocol {
     #[must_use]
-    pub const fn covers(self, other: Self) -> bool {
+    pub fn covers(self, other: Self) -> bool { self.shared(other) == Some(other) }
+
+    #[must_use]
+    pub fn shared(self, other: Self) -> Option<Self> {
+        let common = |held: Ports, ports: Ports| Some(Ports { first: held.first.max(ports.first), last: held.last.min(ports.last) }).filter(|ports| ports.first <= ports.last);
         match (self, other) {
-            (Self::Any, _) | (Self::Icmp, Self::Icmp) => true,
-            (Self::Tcp(held), Self::Tcp(ports)) | (Self::Udp(held), Self::Udp(ports)) => held.first <= ports.first && held.last >= ports.last,
-            _ => false,
+            (Self::Any, narrow) | (narrow, Self::Any) => Some(narrow),
+            (Self::Tcp(held), Self::Tcp(ports)) => common(held, ports).map(Self::Tcp),
+            (Self::Udp(held), Self::Udp(ports)) => common(held, ports).map(Self::Udp),
+            (Self::Icmp, Self::Icmp) => Some(Self::Icmp),
+            _ => None,
         }
     }
 
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn read(name: &str, ports: Ports) -> Option<Vec<Self>> {
+    #[must_use]
+    pub fn read(name: &str, ports: Ports) -> Option<Vec<Self>> {
         match (name.to_ascii_lowercase().as_str(), ports) {
             ("tcp" | "6", ports) => Some(vec![Self::Tcp(ports)]),
             ("udp" | "17", ports) => Some(vec![Self::Udp(ports)]),
@@ -354,7 +333,6 @@ pub struct Ports {
 impl Ports {
     pub const ALL: Self = Self { first: 0, last: u16::MAX };
 
-    #[cfg(feature = "aws")]
     fn without(self, taken: Self) -> impl Iterator<Item = Self> {
         let below = taken.first.checked_sub(1).map(|last| Self { last, ..self });
         let above = taken.last.checked_add(1).map(|first| Self { first, ..self });

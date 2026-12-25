@@ -10,7 +10,8 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 
 #[cfg(feature = "async-locks")]
 use crate::blocking;
-use crate::{directories, existing};
+use crate::existing;
+use crate::replacement::prepared;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,10 +59,7 @@ impl Lock {
         held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Shared).map(|granted| !granted))
     }
 
-    fn open(path: &Path) -> io::Result<Self> {
-        path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(directories::create).transpose()?;
-        fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map(|file| Self { file })
-    }
+    fn open(path: &Path) -> io::Result<Self> { fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(prepared(path)?).map(|file| Self { file }) }
 
     fn is_granted(&self, access: Access) -> io::Result<bool> {
         let attempt = match access {

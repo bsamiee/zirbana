@@ -99,10 +99,7 @@ impl Zone {
 
     pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain) }
 
-    pub(crate) fn holding(&self, key: &RecordKey) -> Result<Name, DnsError> {
-        let apex = self.apex()?;
-        if apex.zone_of(&key.name) { Ok(apex) } else { Err(DnsError::refused(key, "it is outside the selected zone")) }
-    }
+    pub(crate) fn check_holds(&self, key: &RecordKey) -> Result<(), DnsError> { self.apex()?.zone_of(&key.name).ok_or_else(|| DnsError::refused(key, "it is outside the selected zone")) }
 }
 
 impl fmt::Display for Zone {
@@ -127,7 +124,7 @@ impl fmt::Display for Zone {
 pub trait ZoneProvider: Supplier<Zone> {
     fn capabilities(&self) -> Capabilities;
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone>;
+    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone>;
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
 
@@ -148,7 +145,7 @@ impl ZoneClient {
         let found = match id {
             Some(id) => provider.find(Lookup::Id(id)).await?,
             None => {
-                let zones = public_zones(&*provider, domain).await?;
+                let zones = public_zones(&*provider, &absolute(domain)?).await?;
                 supplier.unique(identified(domain, &zones), zones)?
             }
         };
@@ -200,18 +197,19 @@ impl ZoneClient {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn made(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
-    let zones = public_zones(provider, domain).await?;
+pub async fn create_once(provider: &dyn ZoneProvider, domain: &str, owner: Uuid, create: impl AsyncFnOnce(Name) -> Result<Submission, ProviderError>) -> Result<Submission, ProviderError> {
+    let apex = apex(provider.provider(), domain)?;
+    let zones = public_zones(provider, &apex).await?;
     match zones.iter().find(|zone| zone.is_owned_by(owner)) {
-        Some(own) => Ok(Some(Submission::new(&own.identity.id, None))),
-        None if zones.is_empty() => Ok(None),
+        Some(own) => Ok(Submission::new(&own.identity.id, None)),
+        None if zones.is_empty() => create(apex).await,
         None => Err(provider.provider().refuse(identified(domain, &zones), Refusal::State("the account already has a zone for it"))),
     }
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 async fn owned(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> {
-    Ok(public_zones(provider, domain).await?.into_iter().find(|zone| zone.is_owned_by(owner)))
+    Ok(public_zones(provider, &apex(provider.provider(), domain)?).await?.into_iter().find(|zone| zone.is_owned_by(owner)))
 }
 
 pub async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> Result<(), ProviderError> {
@@ -227,23 +225,26 @@ pub async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> R
     left.map_or(Ok(()), |record| Err(supplier.refuse(format_args!("{} with {record}", zone.domain), Refusal::State("it still holds records"))))
 }
 
-async fn public_zones(provider: &dyn ZoneProvider, domain: &str) -> Result<Vec<Observation<Zone>>, ProviderError> {
-    let name = bare_name(provider.provider(), domain)?;
-    let zones = provider.serving(&name).try_filter(|found| ready(found.observed.visibility != Some(Visibility::Private) && found.observed.serves(&name)));
-    zones.try_collect().await
+async fn public_zones(provider: &dyn ZoneProvider, apex: &Name) -> Result<Vec<Observation<Zone>>, ProviderError> {
+    let is_public = |zone: &Zone| zone.visibility != Some(Visibility::Private) && zone.apex().is_ok_and(|own| own == *apex);
+    provider.serving(apex).try_filter(|found| ready(is_public(&found.observed))).try_collect().await
 }
 
 fn identified(domain: &str, zones: &[Observation<Zone>]) -> String { format!("{domain} ({})", zones.iter().map(|zone| &zone.identity.id).format(", ")) }
 
 fn apex(provider: Provider, domain: &str) -> Result<Name, ProviderError> { absolute(domain).map_err(ProviderError::sdk(provider, "read the domain")) }
 
-fn bare_name(provider: Provider, domain: &str) -> Result<String, ProviderError> { apex(provider, domain).map(|name| TextForm::ZONE.name(&name).trim_end_matches('.').to_owned()) }
+#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
+fn bare_name(name: &Name) -> String { TextForm::ZONE.name(name).trim_end_matches('.').to_owned() }
 
 async fn contents(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Result<BTreeSet<RecordKey>, DnsError> {
     let apex = zone.observed.apex()?;
     let is_own = |key: &RecordKey| key.name == apex && matches!(key.kind, RecordType::NS | RecordType::SOA);
     Ok(provider.records(zone, None).await?.into_iter().map(|row| row.observed.key).filter(|key| !is_own(key)).collect())
 }
+
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+fn sought_names(keys: &BTreeSet<RecordKey>) -> BTreeSet<&Name> { keys.iter().map(|key| &key.name).collect() }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 async fn sought_rows<T, Place, Rows>(places: Option<BTreeSet<Place>>, page: usize, whole: impl Stream<Item = Result<T, ProviderError>>, read: impl Fn(Place) -> Rows) -> Result<Vec<T>, ProviderError>

@@ -17,7 +17,6 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_machine::Machine;
 use zirbana_placement::services::Instance;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 
@@ -33,7 +32,7 @@ use crate::disclosure::Kept;
 use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, service, service_prefix, supervise};
+use crate::machines::daemons::supervise;
 use crate::rollout::Outcome;
 use crate::services::Services;
 use crate::services::ports::{settle, start};
@@ -85,7 +84,7 @@ pub(super) struct Starting<'run> {
 
 impl<'run> Starting<'run> {
     pub(super) async fn new(environment: &'run LocalEnvironment<'run>, claim: &'run Claim, reached: Option<(Docker, Daemon)>) -> Result<Self, DeploymentError> {
-        let (project, apps) = (environment.owned()?, &environment.document.apps);
+        let (project, apps) = (environment.project.clone().owned_by(environment.owner()?), &environment.document.apps);
         let (inputs, uncaptured) = environment.schemas().await;
         let (services, unresolved) = environment.resolved(&inputs);
         let continuous = apps.iter().flat_map(|app| app.processes().filter(|(_, process)| !process.run.is_task()).map(move |(name, _)| (app.id.name(), name)));
@@ -103,7 +102,7 @@ impl<'run> Starting<'run> {
             apps: apps.iter().map(|app| (app.id.name(), LocalApp { app, .. })).collect(),
             processes,
             proxies: tokio::sync::Mutex::default(),
-            session: Mutex::new(Session { home: environment.host.home.clone(), ..Session::default() }),
+            session: Mutex::default(),
         })
     }
 
@@ -162,13 +161,10 @@ impl<'run> Starting<'run> {
 
     async fn prepare(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, host, project, resources, lifetime, bound, .. } = self.environment;
-        let (home, needs) = (EngineHome::User(&host.home), self.environment.needs_docker());
         let reached = match &self.reached {
             Some(reached) => Some(reached.clone()),
-            None => {
-                guest::converge(document, host, needs, *bound).await?;
-                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await?.left() }
-            }
+            None if self.environment.needs_docker() => Some(self.environment.reach().await?),
+            None => guest::observe(EngineHome::User(&host.home)).await?.0,
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
         let docker = self.claim.fenced(docker);
@@ -200,10 +196,8 @@ impl<'run> Starting<'run> {
     }
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        let prefix = service_prefix(project);
-        let services = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
-        supervise(&manager(Machine::Local, &host.home), &prefix, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
+        let (manager, prefix, wanted) = self.environment.daemons();
+        supervise(&manager, &prefix, None, &wanted, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), self.environment.bound).await
     }
 
     // --- [SERVICES]
@@ -218,9 +212,7 @@ impl<'run> Starting<'run> {
                 None => observed.clone(),
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
-            let state = self.claim.state();
-            let disposable = self.environment.disposable(docker, observed, &state).await?;
-            let (record, replaced, operations) = self.environment.operations(services, docker, daemon, disposable, state.services.clone(), taken).await?;
+            let (record, replaced, operations) = self.environment.operations(services, (docker, daemon), observed, &self.claim.state(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = self.claim.update(|next| {

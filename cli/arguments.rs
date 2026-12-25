@@ -1,5 +1,6 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,13 +12,13 @@ use zirbana::app::process::Ready;
 use zirbana::decoding::read;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::requests::telemetry::History;
-use zirbana_deployment::requests::{self, Request, Visitor, each};
-use zirbana_deployment::{Language, worker};
+use zirbana_deployment::requests::{self, Answer, Reply, Request, Visitor, each};
+use zirbana_deployment::{DeploymentError, Language, worker};
 use zirbana_telemetry::receive::Limits;
+use zirbana_terminal::program::ignore_broken_pipe;
 
 use crate::commands::serve;
 use crate::errors::CliError;
-use crate::output::Output;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -106,8 +107,6 @@ impl Operation {
         Self { path, about, arguments: A::augment_args, read: Box::new(read) }
     }
 
-    fn of<Stated: requests::Operation, A: Args + 'static>(run: fn(Project, A) -> Result<ExitCode, CliError>) -> Self { Self::new(Stated::NAME, Stated::ABOUT, run) }
-
     fn all() -> Vec<Self> {
         let mut listed = Listed(vec![Self::new("telemetry serve", "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver", serve::telemetry)]);
         each(&mut listed);
@@ -118,9 +117,9 @@ impl Operation {
 struct Listed(Vec<Operation>);
 
 impl Visitor for Listed {
-    fn request<R: Request>(&mut self) { self.0.push(Operation::of::<R, _>(Project::answer::<R>)); }
+    fn request<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
 
-    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::of::<C, _>(Project::attach::<C>)); }
+    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::new(C::NAME, C::ABOUT, Project::attach::<C>)); }
 }
 
 #[derive(Debug, Args)]
@@ -129,6 +128,20 @@ pub(crate) struct Report<R: Args> {
     pub(crate) request: R,
     #[command(flatten)]
     pub(crate) output: Output,
+}
+
+#[derive(Debug, Clone, Copy, Default, Args)]
+pub(crate) struct Output {
+    #[arg(long, global = true, help = "Print each result as compact JSON")]
+    pub(crate) json: bool,
+}
+
+impl Reply for Output {
+    fn send(&mut self, value: &dyn Answer) -> Result<(), DeploymentError> {
+        let text = if self.json { format!("{}\n", serde_json::to_string(value)?) } else { value.to_string() };
+        let mut out = io::stdout().lock();
+        ignore_broken_pipe(out.write_all(text.as_bytes()).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
+    }
 }
 
 #[derive(Debug, Args)]

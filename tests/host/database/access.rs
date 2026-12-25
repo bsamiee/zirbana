@@ -120,7 +120,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
         let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, Streams { stdout: &mut stdout, stderr: &mut stderr })).await?;
+        let ended = Box::pin(exec.execute(&Run::new(Exec::NAME, host.started), &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr }))).await?;
         match ended {
             Ok(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
@@ -148,7 +148,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
             stdin: Some(format!("\\set QUIET on\n\\pset format unaligned\n\\pset tuples_only on\n{input}")),
         };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
-        let ended = Box::pin(connect.capture(&Run::new(Connect::NAME, host.started), &host, Streams { stdout: &mut stdout, stderr: &mut stderr })).await?;
+        let ended = Box::pin(connect.execute(&Run::new(Connect::NAME, host.started), &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr }))).await?;
         let printed = String::from_utf8(stdout)?;
         let answered = printed.lines().collect::<Vec<_>>();
         let answered = answered.split_inclusive(|line| line.starts_with("= ")).filter_map(|lines| lines.split_last()).map(|(state, rows)| match state.trim_start_matches("= ") {

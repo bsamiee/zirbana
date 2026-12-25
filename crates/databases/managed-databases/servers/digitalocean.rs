@@ -20,10 +20,6 @@ use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider,
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, admitted};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -102,7 +98,7 @@ impl Kind<Team> for Server {
     const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collection: |_| "databases", listings: &[("databases", &[])], tagged_as: Some("database") };
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
-        let cluster = PROVIDER.decode::<Cluster>(native)?;
+        let cluster = Provider::Digitalocean.decode::<Cluster>(native)?;
         let trusted = match cluster.rules {
             None => team.client.find::<Answer<Option<Vec<Rule>>>>(["databases", &cluster.id, "firewall"]).await?.map(|answer| answer.item.unwrap_or_default()),
             stated => stated,
@@ -134,10 +130,10 @@ impl Kind<Team> for Server {
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Capacity { size, nodes, storage_bytes } = request.capacity;
         let (version, copied) = match request.origin {
-            Origin::Empty { administrator: Some(login), .. } => Err(PROVIDER.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
+            Origin::Empty { administrator: Some(login), .. } => Err(Provider::Digitalocean.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
             Origin::Empty { version, .. } => Ok((version.map(str::to_owned), None)),
             Origin::Restored { server, point } => {
-                let source = Supplier::<Self>::find(team, Lookup::Id(server)).await?.ok_or_else(|| PROVIDER.refuse(server, Refusal::Absent));
+                let source = Supplier::<Self>::find(team, Lookup::Id(server)).await?.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Absent));
                 source.map(|held| (held.observed.version.clone(), Some((held, point.timestamp()))))
             }
         }?;
@@ -177,11 +173,11 @@ impl Access for Team {
         let id = &server.identity.id;
         let issuer = (server.observed.engine != Software::Known(Engine::Valkey)).then(|| self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
         let (found, issuer) = futures::join!(self.client.find::<Answer<Cluster>>(["databases", id]), OptionFuture::from(issuer));
-        let cluster = found?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.item;
+        let cluster = found?.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::Absent))?.item;
         let selected = if connection.endpoint.private == Some(true) { cluster.private_connection } else { cluster.connection };
-        let Credentials { user, password, database, .. } = selected.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("the selected connection is not available")))?;
-        let certificate = issuer.transpose()?.map(|answer| STANDARD.decode(answer.item.certificate)).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the cluster's authority"))?;
-        let authority = certificate.map(String::from_utf8).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the cluster's authority"))?;
+        let Credentials { user, password, database, .. } = selected.ok_or_else(|| Provider::Digitalocean.refuse(id, Refusal::State("the selected connection is not available")))?;
+        let certificate = issuer.transpose()?.map(|answer| STANDARD.decode(answer.item.certificate)).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
+        let authority = certificate.map(String::from_utf8).transpose().map_err(ProviderError::sdk(Provider::Digitalocean, "decode the cluster's authority"))?;
         Ok(Connection { login: user.zip(password).map(|(user, password)| Login { user, password }), database, authority, ..connection })
     }
 
@@ -209,8 +205,8 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
         };
         Some(json!({ "type": kind, "value": value }))
     };
-    (!sources.is_empty()).ok_or_else(|| PROVIDER.refuse("an empty set of sources", Refusal::Unsupported("a cluster without rules is open to every address")))?;
-    if sources.iter().eq([&Source::EVERYONE]) { Ok(json!([])) } else { admitted(sources, PROVIDER, "DigitalOcean admits networks, Droplets, tags, Kubernetes clusters and apps", rule) }
+    (!sources.is_empty()).ok_or_else(|| Provider::Digitalocean.refuse("an empty set of sources", Refusal::Unsupported("a cluster without rules is open to every address")))?;
+    if sources.iter().eq([&Source::EVERYONE]) { Ok(json!([])) } else { admitted(sources, Provider::Digitalocean, "DigitalOcean admits networks, Droplets, tags, Kubernetes clusters and apps", rule) }
 }
 
 pub(crate) const fn slug(engine: Engine) -> &'static str {

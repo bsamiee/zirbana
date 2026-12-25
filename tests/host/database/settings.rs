@@ -70,7 +70,7 @@ impl Own {
         Server { endpoints: Endpoints { server, pooler: Some(pooler), password: &self.password, container: Some(container), .. }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. }
     }
 
-    pub(crate) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
+    pub(crate) fn configuration(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { image: self.image.clone(), settings: settings.clone(), memory: Some(MEMORY) } }
 
     pub(crate) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
 

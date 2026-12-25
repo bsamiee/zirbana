@@ -42,7 +42,6 @@ azure_core = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["addresses", "firewalls", "instances", "networks", "routers", "routes", "subnetworks"], optional = true }
 
 async-trait.workspace = true
-backon.workspace = true
 derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "from", "from_str", "try_into"] }
 futures = { workspace = true, features = ["alloc"] }
 ipnet = { workspace = true, features = ["serde"] }

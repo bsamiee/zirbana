@@ -13,7 +13,7 @@ url = "2"
 uuid = "1"
 zirbana-accounts = { version = "0.0.0", features = ["cloudflare"] }
 zirbana-dns = { version = "0.0.0", features = ["cloudflare"] }
-zirbana-edge = { version = "0.0.0", features = ["cloudflare"] }
+zirbana-edge = "0.0.0"
 ```
 
 This function publishes a local server, for example `http://localhost:3000`, at `www.example.com`.
@@ -32,8 +32,7 @@ use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Lookup, Recorded, Refusal, Scope, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{Publication, ZoneClient};
-use zirbana_edge::Connector;
-use zirbana_edge::cloudflare::Tunnels;
+use zirbana_edge::{Connector, Tunnels};
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publication, Box<dyn Error>> {
     let account = Account { client: Client::connect(token)?, id: None };
@@ -66,7 +65,7 @@ Each run starts another connector, so in your own program let `run` leave a runn
 
 Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, `Cache Rules Edit` if you set cache rules, and `SSL and Certificates Read` if you check deeper hostnames. If it lists more than one account, `Tunnels::open` refuses it, unless `Account` states the ID. Zone and tunnel must be in one account, and the record must be proxied.
 
-Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `cloudflare::check_certificate` reads the active certificates of the zone and refuses a hostname that none covers.
+Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `check_certificate` reads the active certificates of the zone and refuses a hostname that none covers.
 
 ## [02]-[CONNECTOR]
 

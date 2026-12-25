@@ -60,13 +60,13 @@ impl ClaimStore {
         Self { environments: Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }, renames: Arc::default() }
     }
 
-    pub(crate) fn checkout(home: &std::path::Path, project: &str) -> Self {
+    pub(crate) fn checkout(home: EngineHome<'_>, project: &str) -> Self {
         let root = Path::from(project.split_once('.').map_or(project, |(backend, _)| backend));
-        let store = Arc::new(Files::new(EngineHome::User(home).path(Location::Checkout { project })));
+        let store = Arc::new(Files::new(home.path(Location::Checkout { project })));
         Self { environments: Environment { store, root, .. }, renames: Arc::default() }
     }
 
-    pub(crate) fn local(document: &Document, host: &Host) -> Self { Self::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document) }
+    pub(crate) fn local(document: &Document, host: &Host) -> Self { Self::checkout(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).renaming(document) }
 
     pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;

@@ -27,13 +27,14 @@ required-features = ["storage"]
 
 [features]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-storage = ["dep:serde_json", "dep:sqlx", "dep:sqlx-sqlite", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
+storage = ["dep:serde_json", "dep:sqlx", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
 [dependencies]
+derive_more = { workspace = true, features = ["display"] }
 futures = { workspace = true, features = ["alloc"] }
-itertools.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs"], optional = true }
@@ -44,8 +45,6 @@ rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
-sqlx-sqlite = { workspace = true, optional = true }
-strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
@@ -56,10 +55,10 @@ zirbana-telemetry = { workspace = true, features = ["signals"], optional = true 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 fs-err.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
 proptest = { workspace = true, features = ["attr-macro"] }
 rcgen.workspace = true
 rstest.workspace = true
+sqlx-sqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 zirbana-faults.workspace = true

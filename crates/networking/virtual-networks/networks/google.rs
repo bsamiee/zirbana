@@ -1,9 +1,7 @@
 use core::future::ready;
 use std::collections::BTreeSet;
-use std::error::Report;
 
 use async_trait::async_trait;
-use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::network_peering::State as PeeringState;
 use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
@@ -13,11 +11,11 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Location, Mutation, Native, Path, described, last, region_of, resource_path};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::{NAME, Networks, Reach, looped, named, named_owner, uncontended, untranslatable};
+use super::{Capabilities, Claim, NAME, Networks, Reach, named};
 use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Segment, State, Subnet};
-use crate::topology::{NetworkSpec, Source};
+use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,25 +31,18 @@ const PROVIDER: Provider = Provider::Google;
 
 #[async_trait]
 impl Networks for Project {
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let made = || spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create);
-        let unfit = made().map(|(range, _)| range).find(|range| !range.addr().is_ipv4() || !(4..=29).contains(&range.prefix_len()));
-        let unfit = unfit.map(|range| PROVIDER.refuse(range, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29")));
-        let mut routes = spec.subnets.values().flat_map(|subnet| &subnet.routes);
-        let shadowed = routes.find(|(destination, via)| via.is_some() && spec.subnets.keys().any(|range| range.contains(*destination)));
-        let shadowed = shadowed.map(|(destination, _)| PROVIDER.refuse(destination, Refusal::Invalid("a static route cannot lead into a subnet of its network")));
-        let unplaced = made().find(|(_, subnet)| subnet.location.is_none()).and_then(|_| region_of(self, &self.location).err());
-        let shaped = untranslatable(PROVIDER, spec, |range, nat| {
-            (nat.size.is_some() || nat.uplink.is_some_and(|uplink| uplink != range)).then_some(Refusal::Unsupported("Cloud NAT takes no size and no uplink"))
-        });
-        unfit.or(shadowed).or(shaped).or(unplaced).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
+    fn capabilities(&self) -> Capabilities { Capabilities { routes_nat_gateways: false, admits: Reach::Nothing, .. } }
+
+    fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
+        Some(match claim {
+            Claim::Subnet(range, _) if !range.addr().is_ipv4() || !(4..=29).contains(&range.prefix_len()) => Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29"),
+            Claim::Subnet(_, subnet) if subnet.location.is_none() => return region_of(self, &self.location).err()?.refusal(),
+            Claim::NatGateway(range, nat) if nat.size.is_some() || nat.uplink.is_some_and(|uplink| uplink != range) => Refusal::Unsupported("Cloud NAT takes no size and no uplink"),
+            Claim::Route { destination, via: Some(_), .. } if spec.subnets.keys().any(|range| range.contains(&destination)) =>
+                Refusal::Invalid("a static route cannot lead into a subnet of its network"),
+            _ => return None,
+        })
     }
-
-    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
-
-    fn routes_nat_gateways(&self) -> bool { false }
-
-    fn admits(&self) -> Reach { Reach::Nothing }
 
     async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         let is_inside = |native: &Instance| native.network_interfaces.iter().any(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
@@ -78,32 +69,16 @@ fn by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, netwo
     grouped.try_flatten().boxed()
 }
 
-async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>> + Send) -> Result<Option<Operation>, ProviderError> {
-    let (sent, refused): (Vec<_>, Vec<_>) = join_all(writes).await.into_iter().partition_result();
-    match (refused.into_iter().min_by_key(ProviderError::is_rejected), sent.into_iter().flatten().next_back()) {
-        (None, operation) => Ok(operation),
-        (Some(error), None) => Err(error),
-        (Some(error), Some(_)) => Err(error.unconfirmed()),
-    }
-}
-
-async fn insert<N: Native + Clone + Sync>(project: &Project, name: &str, body: &N) -> Result<Option<Operation>, ProviderError> {
-    match uncontended(is_contended, async || body.clone().insert(project, Path { place: Location::Global, name }).await).await {
+async fn insert<N: Native>(project: &Project, name: &str, body: N) -> Result<Option<Operation>, ProviderError> {
+    match body.insert(project, Path { place: Location::Global, name }).await {
         Err(error) if error.status().is_some_and(|status| status.as_u16() == 409) => Ok(None),
         made => made.map(Some),
     }
 }
 
-async fn remove<N: Native>(project: &Project, name: &str) -> Result<Option<Operation>, ProviderError> {
-    present(uncontended(is_contended, async || N::delete(project, Path { place: Location::Global, name }).await).await)
-}
+async fn remove<N: Native>(project: &Project, name: &str) -> Result<Option<Operation>, ProviderError> { present(N::delete(project, Path { place: Location::Global, name }).await) }
 
-fn is_contended(error: &ProviderError) -> bool {
-    match error.status().map(|status| status.as_u16()) {
-        Some(400) => ["There is a peering operation in progress", "is not ready"].into_iter().any(|reason| Report::new(error).to_string().contains(reason)),
-        status => status == Some(412),
-    }
-}
+fn is_stale(error: &ProviderError) -> bool { error.status().is_some_and(|status| status.as_u16() == 412) }
 
 // --- [NETWORKS]
 
@@ -116,8 +91,8 @@ impl Kind<Project> for Network {
 
     async fn observe(_: &Project, native: model::Network) -> Result<Observation<Self>, ProviderError> { native.observation(true, Self::default()) }
 
-    async fn create(project: &Project, _: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        project.insert(named(owner), model::Network::new().set_description(owner).set_auto_create_subnetworks(false)).await
+    async fn create(project: &Project, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
+        project.insert::<Self, _>(&spec, owner, model::Network::new().set_description(owner).set_auto_create_subnetworks(false)).await
     }
 }
 
@@ -128,7 +103,10 @@ impl Kind<Project> for Subnet {
     const ENDPOINT: &'static str = NAME;
     const MARKS: bool = false;
 
-    fn id(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { subnetwork(project, wanted, owner).map(Some) }
+    fn id(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
+        Ok(Some(regional::<Subnetwork>(project, region, owner)))
+    }
 
     async fn observe(_: &Project, native: Subnetwork) -> Result<Observation<Self>, ProviderError> {
         let own = [&native.ip_cidr_range, &native.internal_ipv_6_prefix, &native.external_ipv_6_prefix].into_iter().flatten();
@@ -140,12 +118,8 @@ impl Kind<Project> for Subnet {
 
     async fn create(project: &Project, wanted: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string());
-        project.insert(subnetwork(project, &wanted, owner)?, body).await
+        project.insert::<Self, _>(&wanted, owner, body).await
     }
-}
-
-fn subnetwork(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<String, ProviderError> {
-    Ok(regional::<Subnetwork>(project, wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?, owner))
 }
 
 // --- [PEERINGS]
@@ -165,7 +139,7 @@ impl Supplier<Peering> for Project {
         let peering = NetworkPeering::new().set_name(&name).set_network(wanted.remote).set_exchange_subnet_routes(true).set_import_subnet_routes_with_public_ip(true);
         let call = AddPeeringRequest::new().set_network(model::Network::path(self, &self.location, wanted.network)?.name);
         let call = call.set_body(NetworksAddPeeringRequest::new().set_network_peering(peering));
-        Ok(Submission::new(format!("{}/{name}", wanted.network), uncontended(is_contended, || call.clone().submit(self)).await?))
+        Ok(Submission::new(format!("{}/{name}", wanted.network), call.submit(self).await?))
     }
 
     fn marks(&self) -> bool { false }
@@ -175,7 +149,7 @@ impl Supplier<Peering> for Project {
     async fn delete(&self, found: &Observation<Peering>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = RemovePeeringRequest::new().set_network(model::Network::path(self, &self.location, &found.observed.network)?.name);
         let call = call.set_body(NetworksRemovePeeringRequest::new().set_or_clear_name(found.name.clone()));
-        present(uncontended(is_contended, || call.clone().submit(self)).await)
+        present(call.submit(self).await)
     }
 }
 
@@ -185,7 +159,7 @@ fn peerings(native: &model::Network) -> Vec<Observation<Peering>> {
         let name = held.name.as_deref().unwrap_or_default();
         let state = if held.state == Some(PeeringState::Active) { State::Active } else { State::Pending };
         let id = format!("{network}/{name}");
-        let found = Observation::new(&id, &id, named_owner(name), state == State::Active, Peering { network: network.clone(), remote: linked(held.network.as_deref()), state });
+        let found = Observation::new(&id, &id, Owner::named(NAME, name), state == State::Active, Peering { network: network.clone(), remote: linked(held.network.as_deref()), state });
         Observation { name: Some(name.to_owned()), ..found }
     });
     observed.collect()

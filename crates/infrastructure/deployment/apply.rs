@@ -41,6 +41,7 @@ use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
+use crate::network::Topology;
 use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
@@ -76,23 +77,19 @@ struct Deploying<'run> {
 // --- [ACCESS]
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
-    let Opening { planner: Planner { operator, named, .. }, state: planned } = opening;
-    let topology = operator.topology(named);
+    let Opening { planner: Planner { operator, named, .. }, ingress, state: planned } = opening;
+    let topology = Topology { ingress: *ingress, ..operator.topology(named) };
     let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
-    let excluded = networks
-        .filter_map(|(name, network)| Some((Address::from(Segment::Network(name.clone())).child(Segment::Ingress), network.internet_access.as_ref().filter(|access| !access.admits_operators())?)));
-    let excluded = excluded.collect::<BTreeMap<_, _>>();
-    let scope = Scope::write(excluded.keys()).reading([environment()]);
+    let excluded = networks.filter(|(_, network)| network.internet_access.as_ref().is_some_and(|access| !access.admits_operators()));
+    let excluded = excluded.map(|(name, _)| Address::from(Segment::Network(name.clone())).child(Segment::Ingress)).collect::<BTreeSet<_>>();
+    let scope = Scope::write(&excluded).reading([environment()]);
     let basis = planned.parts(&scope)?;
     let admitting = operator.claimed(run, scope, format!("apply {}", named.id.name()), async |claim| {
         claim.require_basis(promotion.and_then(|promotion| promotion.expected), &basis).await?;
         let state = claim.state();
-        let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
+        let changes = excluded.iter().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
         let graph = Graph::new(changes, &state.records)?;
-        let admitted = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
-            let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?;
-            Box::pin(topology.converge(|_| access.desired.clone(), step, &state)).await
-        });
+        let admitted = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| Box::pin(topology.converge(None, step, &state)).await);
         completed(admitted.await)?;
         Ok(claim.state().basis()?)
     });
@@ -264,7 +261,7 @@ impl Deploying<'_> {
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let gateway = match step.change.address.segments() {
-            [Segment::Machine(name), Segment::Forwarding] if self.topology.gateways().any(|gateway| gateway == name) => Some(self.host(name)?),
+            [Segment::Machine(name), Segment::Forwarding] if self.topology.gateways().any(|(gateway, _)| gateway == name) => Some(self.host(name)?),
             _ => None,
         };
         let login = OptionFuture::from(gateway.map(|host| self.login(host, step))).await.transpose()?;

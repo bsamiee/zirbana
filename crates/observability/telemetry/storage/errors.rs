@@ -50,7 +50,6 @@ pub struct Exception {
 
 #[derive(Debug, Serialize)]
 pub(super) struct ErrorRow {
-    event: Option<i64>,
     at: UnixNanos,
     name: Option<String>,
     exception: Exception,
@@ -65,21 +64,18 @@ impl ErrorRow {
         let thrown = Exception::read(&log.attributes, &[]);
         (thrown.is_some() || log.severity_number >= SeverityNumber::Error.into()).then(|| {
             let exception = thrown.unwrap_or_default();
-            Self { event: None, at: at.into(), name: stated(&log.event_name), exception: Exception { message: exception.message.or_else(|| body.and_then(stated)), ..exception } }
+            Self { at: at.into(), name: stated(&log.event_name), exception: Exception { message: exception.message.or_else(|| body.and_then(stated)), ..exception } }
         })
     }
 
     pub(super) fn from_span(span: &Span, ended: Timestamp) -> Vec<Self> {
-        let row = |event, at: Timestamp, exception| Self { event: Some(event), at: at.into(), name: stated(&span.name), exception };
-        let thrown = (0..).zip(&span.events).filter(|(_, event)| event.name == "exception");
-        let thrown = thrown.filter_map(|(index, event)| Some(row(index, timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes)?)));
-        let thrown = thrown.collect::<Vec<_>>();
-        if thrown.is_empty() && is_failed(span) {
-            let message = span.status.as_ref().and_then(|status| stated(&status.message));
-            vec![row(-1, ended, Exception { message, ..Exception::default() })]
-        } else {
-            thrown
+        let thrown = span.events.iter().filter(|event| event.name == "exception");
+        let thrown = thrown.filter_map(|event| Some((timestamp(event.time_unix_nano).unwrap_or(ended), Exception::read(&event.attributes, &span.attributes)?)));
+        let mut failures = thrown.collect::<Vec<_>>();
+        if failures.is_empty() && is_failed(span) {
+            failures.push((ended, Exception { message: span.status.as_ref().and_then(|status| stated(&status.message)), ..Exception::default() }));
         }
+        failures.into_iter().map(|(at, exception)| Self { at: at.into(), name: stated(&span.name), exception }).collect()
     }
 }
 
@@ -114,15 +110,16 @@ impl TelemetryStore {
             now,
             &["trace", "severity", "contains"],
             "selected AS (
-                 SELECT error.id, error.event, error.at, error.name, error.message, error.exception, thrown.kind, thrown.function, thrown.file, thrown.frame,
+                 SELECT error.id, error.at, error.name, error.message, error.exception, thrown.kind, thrown.function, thrown.file, thrown.frame,
                         ifnull(thrown.first, error.at) AS first, thrown.deployment AS first_deployment, record.batch, severity, trace, attributes AS resource, namespace, service, environment
                  FROM telemetry_error AS error JOIN record ON record.id = error.record LEFT JOIN telemetry_exception AS thrown ON thrown.id = error.exception
                  WHERE at BETWEEN ?1 ->> 'since' AND ?1 ->> 'until'
              ), ranked AS (
-                 SELECT *, row_number() OVER (whole ORDER BY at DESC, trace DESC, id DESC) AS rank, count(event) OVER whole AS span_events, count(*) OVER whole AS occurrences
+                 SELECT *, row_number() OVER (whole ORDER BY at DESC, trace DESC, id DESC) AS rank,
+                        count(*) FILTER (WHERE severity IS NULL) OVER whole AS span_events, count(severity) OVER whole AS log_records
                  FROM selected WINDOW whole AS (PARTITION BY ifnull(exception, -id))
              )
-             SELECT *, at AS last, nullif(lower(hex(trace)), '') AS latest_trace, occurrences - span_events AS log_records, count(*) OVER () AS total
+             SELECT *, at AS last, nullif(lower(hex(trace)), '') AS latest_trace, count(*) OVER () AS total
              FROM ranked WHERE rank = 1 ORDER BY at DESC, id DESC",
         )
         .await

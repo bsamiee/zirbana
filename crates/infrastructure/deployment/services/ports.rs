@@ -14,7 +14,6 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::ServiceTarget;
-use super::postgres::InstalledServer;
 use crate::DeploymentError;
 use crate::record::created;
 use crate::state::Claim;
@@ -23,7 +22,7 @@ use crate::state::Claim;
 
 pub(crate) struct Installing {
     pub(super) name: Name,
-    pub(super) postgres: Option<(InstalledServer, Installation)>,
+    pub(super) postgres: Option<(docker::Configuration, Installation)>,
 }
 
 #[derive(Default)]
@@ -140,7 +139,7 @@ impl Installing {
             keeping.await?;
         }
         let Some((server, installation)) = postgres.filter(|_| is_started) else { return Ok(()) };
-        ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server.configuration()).await?;
+        ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server).await?;
         let system = match stored.instance.system_identifier {
             Some(_) if stored.instance.postgres.as_deref() == Some(&installation) => return Ok(()),
             Some(system) => system,

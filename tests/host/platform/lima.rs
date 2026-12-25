@@ -63,7 +63,7 @@ impl GuestHome {
         let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(Manager::Launchd.default_path())).map_err(io::Error::other)?;
         let configuration = Configuration { provision: provision(installer.to_owned()), ..configuration(wanted) };
         let observed = time::timeout(Duration::from_secs(30), lima.instance(LIMA_INSTANCE)).await?.map_err(io::Error::other)?;
-        let change = configuration.change(LIMA_INSTANCE, observed.as_ref()).map_err(io::Error::other)?;
+        let change = configuration.change(observed.as_ref());
         time::timeout(Duration::from_secs(120), lima.apply(LIMA_INSTANCE, &configuration, &change)).await?.map_err(io::Error::other)
     }
 

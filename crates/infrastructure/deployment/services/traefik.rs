@@ -8,7 +8,7 @@ use zirbana::app::process::{Probe, Ready};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
 use zirbana_reverse_proxy::RouteError;
-use zirbana_reverse_proxy::traefik::configuration::{Headers, LoadBalancer, Middleware, Router, Server, segment_rule};
+use zirbana_reverse_proxy::traefik::configuration::{Middleware, Router, Server, segment_rule};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
 use zirbana_reverse_proxy::traefik::{Administration, Proxy, Routes, configuration};
 
@@ -48,14 +48,14 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
         let flags = EntryPoint { name: name.as_ref(), port: listen.get(), sanitizes_path: false, read_timeout: Some(Duration::ZERO) }.arguments();
         let every = router(name, 1, "PathPrefix(`/`)".to_owned());
         let created = Router { middlewares: vec![writes.clone()], ..router(name, 2, "Method(`PUT`) || Method(`POST`)".to_owned()) };
-        let create_only = Middleware { headers: Headers { custom_request_headers: BTreeMap::from([("If-None-Match".to_owned(), "*".to_owned())]) } };
-        let load_balancer = LoadBalancer { servers: vec![Server { url: format!("http://{name}:{upstream}") }], servers_transport: None };
-        (flags, [(name.to_string(), every), (writes.clone(), created)], (writes, create_only), (name.to_string(), configuration::Service { load_balancer }))
+        let create_only = Middleware::Headers { custom_request_headers: BTreeMap::from([("If-None-Match".to_owned(), "*".to_owned())]) };
+        let service = configuration::Service::LoadBalancer { servers: vec![Server { url: format!("http://{name}:{upstream}") }], servers_transport: None };
+        (flags, [(name.to_string(), every), (writes.clone(), created)], (writes, create_only), (name.to_string(), service))
     });
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();
     let http = Routes { routers: routers.into_iter().flatten().collect(), middlewares, services, ..Routes::default() };
     let (uid, gid) = USER;
-    Ok((flags.into_iter().flatten().collect(), Upload { path: format!("{DIRECTORY}/fronts.toml"), uid, gid, bytes: http.render()?.into(), .. }))
+    Ok((flags.into_iter().flatten().collect(), Upload { path: format!("{DIRECTORY}/fronts.yml"), uid, gid, bytes: http.render()?.into(), .. }))
 }
 
 // --- [BUCKETS]

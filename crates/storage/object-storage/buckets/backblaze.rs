@@ -4,11 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
-use aws_sdk_s3::types::{
-    AbortIncompleteMultipartUpload, BucketVersioningStatus, CorsRule, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
-    ObjectLockConfiguration, ObjectLockRetentionMode,
-};
+use aws_sdk_s3::types::{BucketVersioningStatus, CorsRule, DefaultRetention, LifecycleRule, ObjectLockRetentionMode};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -22,9 +18,7 @@ use zirbana_accounts::http::{self, Grant, Issuer};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
 use super::access::Access;
-use super::lifecycle::{ABANDONED_UPLOAD_DAYS, RULE};
-use super::retention::{default_retention, enabled};
-use super::{Bucket, BucketChange, CONCURRENT_READS, Retained, cors, in_turn, is_made};
+use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, Retained, cors, in_turn, is_made, lifecycle};
 use crate::client::{AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -111,26 +105,6 @@ struct Granted {
     id: String,
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Code {
-    BadBucketId,
-    DuplicateBucketName,
-}
-
-impl Code {
-    fn of(error: &ProviderError) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct Fault {
-            code: Code,
-        }
-        match error {
-            ProviderError::Answered { body, .. } => http::parse::<Fault>(body.as_bytes()).ok().map(|fault| fault.code),
-            _ => None,
-        }
-    }
-}
-
 // --- [BUCKET]
 
 #[derive(Deserialize)]
@@ -146,7 +120,7 @@ struct Native {
     #[serde(default)]
     cors_rules: Vec<NativeCors>,
     file_lock_configuration: Protected<FileLock>,
-    default_server_side_encryption: Protected<Value>,
+    default_server_side_encryption: Protected<Encryption>,
     revision: u64,
 }
 
@@ -160,13 +134,18 @@ impl<T> Protected<T> {
 }
 
 #[derive(Deserialize)]
+struct Encryption {
+    algorithm: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileLock {
     is_file_lock_enabled: bool,
     default_retention: NativeRetention,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct NativeRetention {
     mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,39 +160,34 @@ enum Period {
 }
 
 impl FileLock {
-    fn configuration(&self) -> Option<ObjectLockConfiguration> {
-        let retention = self.default_retention.mode.as_deref().zip(self.default_retention.period).map(|(mode, period)| {
-            let retention = DefaultRetention::builder().mode(ObjectLockRetentionMode::from(&*mode.to_ascii_uppercase()));
-            match period {
-                Period::Days(days) => retention.days(days),
-                Period::Years(years) => retention.years(years),
-            }
-            .build()
+    fn read(&self) -> Option<ObjectLock> {
+        let default_retention = self.default_retention.mode.as_deref().zip(self.default_retention.period).map(|(mode, period)| {
+            let (days, years) = match period {
+                Period::Days(days) => (Some(days), None),
+                Period::Years(years) => (None, Some(years)),
+            };
+            DefaultRetention::builder().mode(ObjectLockRetentionMode::from(&*mode.to_ascii_uppercase())).set_days(days).set_years(years).build()
         });
-        self.is_file_lock_enabled.then(|| enabled(retention))
+        self.is_file_lock_enabled.then_some(ObjectLock { default_retention })
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+impl From<DefaultRetention> for NativeRetention {
+    fn from(value: DefaultRetention) -> Self { Self { mode: value.mode.map(|mode| mode.as_str().to_ascii_lowercase()), period: value.days.map(Period::Days).or(value.years.map(Period::Years)) } }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 struct NativeRule {
-    file_name_prefix: String,
-    days_from_uploading_to_hiding: Option<NonZero<u32>>,
-    days_from_hiding_to_deleting: Option<NonZero<u32>>,
-    days_from_starting_to_canceling_unfinished_large_files: Option<i32>,
+    #[serde(rename = "fileNamePrefix")]
+    prefix: String,
+    #[serde(rename = "daysFromUploadingToHiding")]
+    days: Option<NonZero<i32>>,
+    #[serde(rename = "daysFromHidingToDeleting")]
+    replaced_days: Option<NonZero<i32>>,
+    #[serde(rename = "daysFromStartingToCancelingUnfinishedLargeFiles")]
+    abandoned_days: Option<i32>,
     #[serde(flatten)]
     others: Map<String, Value>,
-}
-
-impl NativeRule {
-    fn read(&self, is_owned: bool) -> Result<LifecycleRule, ProviderError> {
-        let expiration = self.days_from_uploading_to_hiding.map(|days| LifecycleExpiration::builder().days(days.get().cast_signed()).build());
-        let replaced = self.days_from_hiding_to_deleting.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days.get().cast_signed()).build());
-        let abandoned = self.days_from_starting_to_canceling_unfinished_large_files.map(|days| AbortIncompleteMultipartUpload::builder().days_after_initiation(days).build());
-        let rule = LifecycleRule::builder().set_id(is_owned.then(|| RULE.to_owned())).status(ExpirationStatus::Enabled);
-        let rule = rule.filter(LifecycleRuleFilter::builder().prefix(&self.file_name_prefix).build()).set_expiration(expiration).set_noncurrent_version_expiration(replaced);
-        rule.set_abort_incomplete_multipart_upload(abandoned).build().map_err(ProviderError::sdk(PROVIDER, "read the bucket's lifecycle rules"))
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -239,16 +213,10 @@ impl NativeCors {
 }
 
 impl From<CorsRule> for NativeCors {
-    fn from(rule: CorsRule) -> Self {
-        Self {
-            cors_rule_name: rule.id.unwrap_or_default(),
-            allowed_origins: rule.allowed_origins,
-            allowed_operations: rule.allowed_methods.iter().map(|method| format!("s3_{}", method.to_ascii_lowercase())).collect(),
-            allowed_headers: rule.allowed_headers,
-            expose_headers: rule.expose_headers,
-            max_age_seconds: rule.max_age_seconds,
-            others: Map::new(),
-        }
+    fn from(value: CorsRule) -> Self {
+        let CorsRule { id, allowed_origins, allowed_methods, allowed_headers, expose_headers, max_age_seconds, .. } = value;
+        let allowed_operations = allowed_methods.iter().map(|method| format!("s3_{}", method.to_ascii_lowercase())).collect();
+        Self { cors_rule_name: id.unwrap_or_default(), allowed_origins, allowed_operations, allowed_headers, expose_headers, max_age_seconds, others: Map::new() }
     }
 }
 
@@ -266,9 +234,12 @@ impl Native {
         recorded == Some(NativeRule { others: Map::new(), ..rule.clone() })
     }
 
-    fn lifecycle(&self) -> Result<Option<GetBucketLifecycleConfigurationOutput>, ProviderError> {
-        let rules = self.lifecycle_rules.iter().map(|rule| rule.read(self.owns(rule))).collect::<Result<Vec<_>, _>>()?;
-        Ok((!rules.is_empty()).then(|| GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(rules)).build()))
+    fn lifecycle(&self) -> Result<Vec<LifecycleRule>, ProviderError> {
+        let rules = self.lifecycle_rules.iter().map(|rule| {
+            let counts = [rule.days.map(NonZero::get), rule.replaced_days.map(NonZero::get), rule.abandoned_days];
+            lifecycle::rule(self.owns(rule).then_some(lifecycle::RULE), &rule.prefix, counts)
+        });
+        rules.collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "read the bucket's lifecycle rules"))
     }
 
     fn settings(&self) -> [(&'static str, Value); 6] {
@@ -287,33 +258,21 @@ impl Native {
         match change {
             BucketChange::SetPublic(is_public) => Ok(Self { bucket_type: if *is_public { "allPublic" } else { "allPrivate" }.to_owned(), ..self }),
             BucketChange::PutObjectLock { retention_days } => {
-                let held = self.file_lock_configuration.read(&self.bucket_name)?;
-                let lock = held.configuration();
-                let Some((default, retained)) = Retained::read(PROVIDER, self.marks())?.restated(lock.as_ref(), *retention_days) else { return Ok(self) };
-                let default_retention = match default {
-                    kept if kept.as_ref() == default_retention(lock.as_ref()) => held.default_retention.clone(),
-                    stated => {
-                        let mode = stated.as_ref().map(|_| held.default_retention.mode.clone().unwrap_or_else(|| "governance".to_owned()));
-                        NativeRetention { mode, period: stated.and_then(|stated| stated.days()).map(Period::Days) }
-                    }
-                };
-                let value = Some(FileLock { is_file_lock_enabled: held.is_file_lock_enabled || retention_days.is_some(), default_retention });
+                let lock = self.file_lock_configuration.read(&self.bucket_name)?.read();
+                let Some((stated, retained)) = Retained::read(PROVIDER, self.marks())?.restated(lock.as_ref(), *retention_days) else { return Ok(self) };
+                let default_retention = stated.map_or_default(NativeRetention::from);
+                let value = Some(FileLock { is_file_lock_enabled: lock.is_some() || retention_days.is_some(), default_retention });
                 Ok(Self { file_lock_configuration: Protected { value }, ..self }.marked(retained.marks()))
             }
             BucketChange::Expire { days, replaced_days } => {
-                let stated = days.or(*replaced_days).map(|_| NativeRule {
-                    file_name_prefix: String::new(),
-                    days_from_uploading_to_hiding: *days,
-                    days_from_hiding_to_deleting: *replaced_days,
-                    days_from_starting_to_canceling_unfinished_large_files: Some(ABANDONED_UPLOAD_DAYS),
-                    others: Map::new(),
-                });
+                let abandoned_days = Some(lifecycle::ABANDONED_UPLOAD_DAYS);
+                let stated = days.or(*replaced_days).map(|_| NativeRule { days: *days, replaced_days: *replaced_days, abandoned_days, ..NativeRule::default() });
                 let mark = stated.as_ref().map(|rule| json!(rule).to_string());
                 let lifecycle_rules = self.lifecycle_rules.iter().filter(|rule| !self.owns(rule)).cloned().chain(stated).collect();
                 Ok(Self { lifecycle_rules, ..self }.marked([(EXPIRATION, mark)]))
             }
             BucketChange::AllowOrigins(origins) => {
-                let stated = cors::stated(origins, PROVIDER)?.map(NativeCors::from);
+                let stated = cors::stated(origins).map_err(|refusal| PROVIDER.refuse(&self.bucket_name, refusal))?.map(NativeCors::from);
                 let cors_rules = self.cors_rules.into_iter().filter(|rule| rule.cors_rule_name != cors::RULE).chain(stated).collect();
                 Ok(Self { cors_rules, ..self })
             }
@@ -332,9 +291,9 @@ impl Buckets {
             versioning: Ok(Some(BucketVersioningStatus::Enabled)),
             lifecycle: native.lifecycle(),
             cors: native.cors_rules.iter().map(NativeCors::read).collect(),
-            object_lock: native.file_lock_configuration.read(name).map(FileLock::configuration),
+            object_lock: native.file_lock_configuration.read(name).map(FileLock::read),
             retained: Retained::read(PROVIDER, native.marks()),
-            encryption: native.default_server_side_encryption.read(name).map(|held| held.get("algorithm").and_then(Value::as_str).map(str::to_owned).into_iter().collect()),
+            encryption: native.default_server_side_encryption.read(name).map(|held| held.algorithm.iter().cloned().collect()),
             ..
         };
         let found = Observation::new(name, &native.bucket_id, Owner::among(native.marks()), true, observed);
@@ -366,7 +325,7 @@ impl Buckets {
         }
         let body = http::stated(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
         match self.api.ask::<Listing>(["b2_list_buckets"], &body).await {
-            Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(Vec::new()),
+            Err(error) if has_code(&error, "bad_bucket_id") => Ok(Vec::new()),
             listing => listing.map(|listing| listing.buckets),
         }
     }
@@ -401,7 +360,7 @@ impl Supplier<Bucket> for Buckets {
         let info = json!({ (Owner::KEY): owner });
         let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
         match self.api.write::<IgnoredAny>(Method::POST, ["b2_create_bucket"], &body).await {
-            Err(error) if Code::of(&error) == Some(Code::DuplicateBucketName) && is_made(self, name, owner).await? => Ok(Submission::new(name, None)),
+            Err(error) if has_code(&error, "duplicate_bucket_name") && is_made(self, name, owner).await? => Ok(Submission::new(name, None)),
             answer => answer.map(|_| Submission::new(name, None)),
         }
     }
@@ -418,9 +377,12 @@ impl Supplier<Bucket> for Buckets {
         let (name, id) = (&found.identity.id, &found.identity.immutable);
         let changes = found.observed.required(name, spec, PROVIDER)?;
         let native = self.update(id, |live| changes.iter().try_fold(live, Native::merged)).await?;
-        let record = async |retained: Retained| self.update(id, |live| Ok(live.marked(retained.marks()))).await.map(drop);
         let sweep = async |change: &BucketChange| match change {
-            BucketChange::RetainVersions { days } => self.storage.retain_versions(name, *days, Retained::read(PROVIDER, native.marks())?, &record).await,
+            BucketChange::RetainVersions { days } => {
+                let (retained, outcome) = self.storage.retain_versions(name, *days, Retained::read(PROVIDER, native.marks())?).await?;
+                self.update(id, |live| Ok(live.marked(retained.marks()))).await?;
+                outcome
+            }
             _ => Ok(()),
         };
         in_turn(&changes, sweep).await.map(|()| None)
@@ -429,8 +391,16 @@ impl Supplier<Bucket> for Buckets {
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "accountId": self.account, "bucketId": found.identity.immutable });
         match self.api.write::<IgnoredAny>(Method::POST, ["b2_delete_bucket"], &body).await {
-            Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(None),
+            Err(error) if has_code(&error, "bad_bucket_id") => Ok(None),
             answer => answer.map(|_| None),
         }
     }
+}
+
+fn has_code(error: &ProviderError, code: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Fault {
+        code: String,
+    }
+    matches!(error, ProviderError::Answered { body, .. } if http::parse::<Fault>(body.as_bytes()).is_ok_and(|fault| fault.code == code))
 }

@@ -12,7 +12,7 @@ use zirbana_docker_tests::{docker, named};
 use zirbana_faults::Line;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
 use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use zirbana_reverse_proxy::{Route, RouteError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -122,7 +122,7 @@ pub(crate) async fn serving() -> Outcome<(Proxy<Container>, String, [SocketAddr;
 
 pub(crate) fn routes<'text>(stated: impl IntoIterator<Item = (&'text str, &'text str, SocketAddr)>) -> Result<Routes, RouteError> {
     let stated = stated.into_iter().map(|(host, path, backend)| (host, path, NEBTreeSet::new(backend))).collect::<Vec<_>>();
-    Routes::new(stated.iter().map(|(host, path, backends)| Route { host, path: Some(*path), listener: Listener::Http { entry_point: ENTRY_POINT }, backends, response_timeout: None }))
+    Routes::new(stated.iter().map(|(host, path, backends)| Route { host, path: Some(*path), entry_point: ENTRY_POINT, terminates_tls: false, backends, response_timeout: None }))
 }
 
 pub(crate) fn asked(proxy: &str, host: &str, path: &str) -> io::Result<Option<SocketAddr>> {

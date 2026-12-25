@@ -9,10 +9,9 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, Writes, present};
 
-use super::{DROPLET, NAT_GATEWAY, PROVIDER};
-use crate::networks::{each, held};
+use super::{PROVIDER, next_hop};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing, Subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,7 +37,8 @@ impl Supplier<RouteTable> for Team {
     }
 
     async fn recover(&self, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
-        Ok(held(table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?, wanted, PROVIDER))
+        let found = table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?;
+        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER) == Standing::Settled))
     }
 
     async fn create(&self, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -53,8 +53,8 @@ impl Supplier<RouteTable> for Team {
         let path = ["vpcs", wanted.network, "subnets", wanted.subnet, "routes"];
         let writes = wanted.routes.iter().map(async |(destination, hop)| {
             let target = match hop {
-                Some(NextHop::Machine(id)) => Some(format!("{DROPLET}:{id}")),
-                Some(NextHop::NatGateway(id)) => Some(format!("{NAT_GATEWAY}:{id}")),
+                Some(NextHop::Machine(id)) => Some(format!("do:droplet:{id}")),
+                Some(NextHop::NatGateway(id)) => Some(format!("do:nat_gateway:{id}")),
                 Some(_) => return Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
                 None => None,
             };
@@ -66,27 +66,23 @@ impl Supplier<RouteTable> for Team {
                 (Some(route), None) => self.client.delete(path.into_iter().chain([route.id.as_str()])).await,
                 (None, None) => Ok(()),
             }
+            .map(|()| None)
         });
-        each(false, writes).await.map(|_| None)
+        Writes::default().then(writes).await.map(|sent| sent.operation)
     }
 
     async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let owned = found.observed.routes.iter().filter(|route| route.owned);
-        let withdrawn = owned.map(async |route| self.client.delete(["vpcs", &found.observed.network, "subnets", &found.identity.id, "routes", &route.id]).await);
-        each(false, withdrawn).await.map(|_| None)
+        let withdrawn = owned.map(async |route| self.client.delete(["vpcs", &found.observed.network, "subnets", &found.identity.id, "routes", &route.id]).await.map(|()| None));
+        Writes::default().then(withdrawn).await.map(|sent| sent.operation)
     }
 }
 
 async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &Routing<'_>)>) -> Result<Observation<RouteTable>, ProviderError> {
     let read = |Native { id, destination_cidr: destination, target_urns, modifiable }: Native| {
-        let next_hop = target_urns.iter().exactly_one().ok().and_then(|urn| match urn.rsplit_once(':')? {
-            (DROPLET, machine) => Some(NextHop::Machine(machine.to_owned())),
-            (NAT_GATEWAY, gateway) => Some(NextHop::NatGateway(gateway.to_owned())),
-            _ => None,
-        });
         let is_own = modifiable == Some(true);
         let owned = is_own && asked.is_some_and(|(_, wanted)| wanted.routes.contains_key(&destination));
-        let route = Route { destination, id, next_hop, owned, ready: true };
+        let route = Route { destination, id, next_hop: target_urns.iter().exactly_one().ok().and_then(|urn| next_hop(urn)), owned, ready: true };
         if is_own { Either::Left(route) } else { Either::Right(route) }
     };
     let natives = present(team.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await)?.unwrap_or_default();
