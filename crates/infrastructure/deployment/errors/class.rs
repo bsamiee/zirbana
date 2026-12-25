@@ -79,7 +79,7 @@ impl From<&JobsError> for FailureClass {
         match failure {
             JobsError::Schema { source, .. } => postgres(source),
             JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
-            JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
+            JobsError::WorkerStopped { .. } => Self::Defect,
             JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
             _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
             _ => Self::Refused,
