@@ -336,10 +336,10 @@ pub(crate) async fn observe(
 fn interface(asset: Asset<'_>) -> Option<Cow<'_, str>> {
     match asset {
         Asset::Disk(disk) => disk.slot.as_ref().map(|slot| match slot {
-            DiskSlot::Device(name) => Cow::Borrowed(name.as_str()),
+            DiskSlot::Device(name) => Cow::Borrowed(name.as_ref()),
             DiskSlot::Lun(index) => Cow::Owned(index.to_string()),
         }),
-        Asset::Address(address) => address.interface.as_deref().map(Cow::Borrowed),
+        Asset::Address(address) => address.interface.as_ref().map(|name| Cow::Borrowed(name.as_ref())),
         Asset::Snapshot(_) | Asset::Image(_) => None,
     }
 }

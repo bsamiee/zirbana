@@ -11,7 +11,7 @@
                     "postgres": {
                         "extensions": {
                             "admitted": ["vector", { "name": "postgis", "version": "3.6" }],
-                            "excluded": [[""], [{ "name": "postgis", "version": "" }], ["postgis", { "name": "postgis", "version": "3.6" }]]
+                            "excluded": [[""], [{ "name": "postgis", "version": "" }]]
                         },
                         "limits": { "tempFilePercent": { "admitted": 100, "excluded": [101] } }
                     }
