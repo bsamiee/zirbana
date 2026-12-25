@@ -29,7 +29,7 @@ use crate::placement::{Candidates, Intent, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
-use crate::services::{Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
+use crate::services::{DeliveryMode, Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -140,6 +140,10 @@ impl Schedule {
         };
         let instances = candidates.resources.instances.iter().filter(|instance| kept(&instance.address())).cloned().map(|mut instance| {
             instance.shares.retain(|share| kept(&share.owner));
+            for share in instance.shares.iter_mut().filter(|share| !brings(&share.owner)) {
+                let held = evidence.messages.get(&share.owner);
+                share.kind.retain_messages(|message| matches!(message.delivery, DeliveryMode::Stored { .. }) && brings(&message.name) || held.is_none_or(|held| held.contains(&message.native_name)));
+            }
             instance
         });
         let instances = instances.collect_vec();
@@ -151,7 +155,11 @@ impl Schedule {
         let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
         let running = evidence.hosts();
         let held = running.iter().filter(|(workload, _)| !covered.contains_key(*workload)).map(|(workload, hosts)| {
-            let demand = others.remove(workload).unwrap_or_else(|| Demand { workload: workload.clone(), .. }).observed(evidence);
+            let undeclared = || match evidence.servers.get(workload).filter(|_| evidence.running.contains_key(workload)) {
+                Some(&(category, engine)) if category != ServiceKind::ReverseProxy => Demand::server(workload.clone(), category, engine),
+                Some(_) | None => Demand { workload: workload.clone(), .. },
+            };
+            let demand = others.remove(workload).unwrap_or_else(undeclared).observed(evidence);
             (workload.clone(), Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts.clone()))
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();

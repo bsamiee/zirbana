@@ -19,7 +19,9 @@ pub enum RepositoryError {
     Damaged { subject: Subject, id: Uuid, expected: String, found: String },
     #[error("cannot read or write the description of the archive for `{subject}` ({id})")]
     Description { subject: Subject, id: Uuid, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{}", .left.iter().format_with("; ", |(subject, id, source), entry| entry(&format_args!("cannot remove the archive or upload for `{subject}` ({id}): {}", Report::new(source)))))]
+    #[error(
+        "{}",
+        .left.iter().format_with("; ", |(subject, id, source), entry| entry(&format_args!("cannot remove the archive or upload for `{subject}` ({id}): {}", Report::new(source)))))]
     Unremoved { removed: Vec<Archive>, left: Vec<(Subject, Uuid, ProviderError)>, unread: Vec<Unread> },
     #[error(transparent)]
     Unread(Box<Unread>),

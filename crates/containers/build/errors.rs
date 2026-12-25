@@ -19,7 +19,12 @@ pub enum BuildError {
     Source(#[from] SourceError),
     #[error(transparent)]
     Ecosystem(#[from] EcosystemError),
-    #[error("BuildKit failed to build `{name}`{}: {}{}{output}", fmt::from_fn(|out| step.iter().try_for_each(|step| write!(out, " at {step}"))), reason(status), if output.is_empty() { "" } else { "\n" })]
+    #[error(
+        "BuildKit failed to build `{name}`{}: {}{}{output}",
+        fmt::from_fn(|out| step.iter().try_for_each(|step| write!(out, " at {step}"))),
+        reason(status),
+        if output.is_empty() { "" } else { "\n" }
+    )]
     Solve { name: String, step: Option<String>, output: Box<str>, status: Box<Status> },
     #[error("could not connect to BuildKit: {}", reason(_0))]
     Connection(Box<Status>),

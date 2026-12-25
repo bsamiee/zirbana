@@ -79,20 +79,20 @@ impl<H: Host> Proxy<H> {
     }
 
     pub async fn certify(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
+        let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         match self.certificates(names).await? {
-            Some(covered) => Ok(covered),
-            None => self.order(resolver, names, within).await,
+            Some(covered) => self.host.write(&self.path(&file), None).await.map(|()| covered),
+            None => self.order(&file, resolver, names, within).await,
         }
     }
 
-    async fn order(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
+    async fn order(&self, file: &str, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         let orders = orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names);
         loop {
-            let placed = self.install(&file, &orders, left()).await;
-            let withdrawn = self.host.write(&self.path(&file), None).await;
+            let placed = self.install(file, &orders, left()).await;
+            let withdrawn = self.host.write(&self.path(file), None).await;
             placed.and(withdrawn)?;
             let next = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT);
             let wait = Some(next).filter(|next| *next + SHORTEST_WAIT <= left()).unwrap_or_else(left);

@@ -41,7 +41,7 @@ With `schedule`, `apply` installs a systemd timer on each machine that hosts a c
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
 
-`backup create` puts that second copy on the computer that runs it. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
+`backup create` puts that second copy on the computer that runs it. Each command captures the databases again, also after one that was interrupted. If that one had finished its upload, its archive stays beside the new one. If the store it used is gone, the next command stops and prints the `state settle` command that closes the old request.
 
 ## [03]-[FAILURE_AND_RETENTION]
 
@@ -52,9 +52,9 @@ zirbana backup list production
 zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.production.backup.service --lines 50
 ```
 
-Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state.
+Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state. `backup list` also says until when the lock of an archive holds.
 
-After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. When you lower `keep`, the plan says `data: deleted`.
+After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. When you lower `keep`, the plan says `data: deleted`. Runs of the timer remove what earlier runs left half uploaded, and `backup create` does so for an interrupted command. Neither can at [Google and Azure](../../crates/storage/backup/README.md#06-stores). Azure removes it after a week, and Google with a lifecycle rule alone.
 
 Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you remove them.
 
@@ -75,7 +75,7 @@ zirbana backup test production --live app:shop/database:db
 
 Tests use Docker on your computer, or on the machine you name. `--live` captures the running database and tests that copy without storing it.
 
-Passing proves that the archive is undamaged and loads into the server image it came from. Row counts of each table, large objects, sequence positions and locale match the moment of capture, and `pg_amcheck` finds no broken table or index. `--json` lists extensions, materialized views and subscriptions that differ, under `restored.changed`. The test compares counts and no values, and it does not start your app. No schedule runs it.
+Passing proves that the archive is undamaged and loads into the server image it came from. Row counts of each table, large objects, sequence positions and locale match the moment of capture, and `pg_amcheck` finds no broken table or index. Extensions, materialized views and subscriptions that differ are listed below the result, and under `restored.changed` with `--json`. The test compares counts and no values, and it does not start your app. No schedule runs it.
 
 ## [05]-[RECOVERY]
 

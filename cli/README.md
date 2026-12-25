@@ -144,7 +144,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 zirbana apply production
 ```
 
-For a failed `seed` task, the same command releases the app without its rows. [Tasks](../docs/design/processes.md#04-tasks) explains both.
+To run a failed `seed` task again, use the same command. [Tasks](../docs/design/processes.md#04-tasks) explains both.
 
 ### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
@@ -190,7 +190,7 @@ Without `--apply`, the command shows which app returns to which release. Then re
 
 - Another `rollback` goes forward to the release you left
 - `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
-- Interrupted rollback -> repeat it with `--to` and the same release. Without `--to` it returns to the bad one
+- Interrupted rollback -> repeat it. It returns to the same release, also without `--to`
 
 If the rollback is refused, [Rollback](../docs/design/releases.md#05-rollback) says why and what to do.
 

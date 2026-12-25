@@ -18,7 +18,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Segment};
-use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
+use zirbana_backup::{Archive, ArchiveFormat, Capture, Hold, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -153,7 +153,14 @@ impl Backups {
 
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, .. }| writeln!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes)))?;
+        self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, hold, .. }| {
+            write!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes))?;
+            match hold {
+                Some(Hold::Until(until)) => writeln!(out, "  held until {until}"),
+                Some(Hold::Indefinite) => writeln!(out, "  held"),
+                None => writeln!(out),
+            }
+        })?;
         self.unread.iter().try_for_each(|unread| writeln!(out, "{}", DeploymentError::Unread(Box::new(unread.clone()))))?;
         self.failures.iter().try_for_each(|failure| writeln!(out, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
@@ -179,8 +186,12 @@ impl fmt::Display for Recovery {
         archive.iter().try_for_each(|archive| write!(out, " from archive {archive}"))?;
         out.write_str(" in an isolated PostgreSQL instance")?;
         machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
-        let VerifiedRestore { relations, rows, large_objects, .. } = restored;
-        writeln!(out, ". Inventory matched for {relations} relations, {rows} rows and {large_objects} large objects. PostgreSQL consistency checks passed.")
+        let VerifiedRestore { relations, rows, large_objects, changed } = restored;
+        writeln!(
+            out,
+            ". It holds {relations} relations, {rows} rows and {large_objects} large objects. Rows, large objects, sequences and locale match the source, and PostgreSQL consistency checks passed."
+        )?;
+        changed.iter().try_for_each(|difference| writeln!(out, "{difference}"))
     }
 }
 
@@ -274,9 +285,15 @@ async fn recorded(run: &Run, operator: &Operator<'_>, (store, storage): (&Store,
 pub(crate) async fn settle((backend, environment): (&Name, &Name), accounts: &Accounts, claim: &Claim, address: &Address, request: &Request<Address>) -> Result<Option<Outputs>, DeploymentError> {
     let submission = request.receipt.as_ref().ok_or_else(|| refused(address, "has no recorded destination"))?;
     let Submission { database, store } = serde_path_to_error::deserialize(submission)?;
-    let (storage, subject) = (repository(backend, environment, &store, accounts).await?, database.subject());
-    storage.discard_unfinished(&subject, |upload, _| upload == request.id, NonZero::<usize>::MIN).await?;
-    let outputs = storage.find(&subject, request.id).await?.map(|archive| stored(&storage, &subject, archive.id)).transpose()?;
+    let (subject, id) = (database.subject(), request.id);
+    let asking = async {
+        let storage = repository(backend, environment, &store, accounts).await?;
+        storage.discard_unfinished(&subject, |upload, _| upload == id, NonZero::<usize>::MIN).await?;
+        let found = storage.find(&subject, id).await?;
+        Ok::<_, DeploymentError>(found.map(|_| stored(&storage, &subject, id)).transpose()?)
+    };
+    let unanswered = |source: DeploymentError| source.during(format!("ask {store} for an earlier archive. If that store is gone, `state settle {environment} {id} --absent` closes its request"));
+    let outputs = asking.await.map_err(unanswered)?;
     let settling = claim.record(address, |held| match &outputs {
         Some(outputs) => held.complete(outputs.clone()),
         None => held.reject(format!("{store} holds no archive of it")),

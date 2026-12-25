@@ -189,7 +189,7 @@ impl OtlpExporter {
                 Some("gzip") => Ok(true),
                 Some(other) => Err(unsupported(other)),
             })?;
-            let timeout = settings.read("TIMEOUT", |text| Ok(text.map_or(Ok(destinations.timeout), |limit| limit.parse::<u64>().map(Duration::from_millis))?))?;
+            let timeout = settings.read("TIMEOUT", |text| Ok(text.map_or(Ok(destinations.timeout), |millis| millis.parse::<u64>().map(Duration::from_millis))?))?;
             let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION"))))]);
             headers.extend(destinations.headers.clone());
             headers.extend(settings.read("HEADERS", |text| header_list(text.unwrap_or_default()))?);
