@@ -37,6 +37,7 @@ use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
 use self::local::observed;
+use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::continuity::Coverage;
@@ -87,6 +88,9 @@ pub enum Scope {
     Local {
         exec: BTreeMap<Name, Vec<Name>>,
         observed: Option<BTreeMap<String, ObservedContainer>>,
+        #[serde_as(as = "Vec<ErrorReport>")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        failures: Vec<DeploymentError>,
     },
     Named {
         #[serde(skip_serializing_if = "Selection::is_empty")]
@@ -214,7 +218,7 @@ impl Plan {
     #[must_use]
     pub fn partial(&self) -> bool {
         let withheld = match &self.scope {
-            Scope::Local { .. } => self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
+            Scope::Local { failures, .. } => !failures.is_empty() || self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
             Scope::Named { inventory, .. } => inventory.partial(),
         };
         let unconnected =
@@ -249,6 +253,13 @@ impl Plan {
         self.changes = Some(proposed);
     }
 
+    pub(crate) fn unresolved(mut self, unread: Vec<DeploymentError>) -> Self {
+        if let Scope::Local { failures, .. } = &mut self.scope {
+            *failures = unread;
+        }
+        self
+    }
+
     pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Result<Self, PlanError> {
         let runs = local::runs(document)?.into_iter().map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
@@ -257,7 +268,7 @@ impl Plan {
             resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
-        let scope = Scope::Local { exec, observed: seen.map(observed) };
+        let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
         Ok(Self { changes: Some(changes), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
     }
