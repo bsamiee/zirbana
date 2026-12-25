@@ -20,7 +20,7 @@ List the disks of a team and take over one of them.
 use futures::TryStreamExt;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{ProviderError, Recorded, Submission, Supplier};
+use zirbana_accounts::{ProviderError, Submission, Supplier};
 use zirbana_compute::disks::Disk;
 
 pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
@@ -28,7 +28,7 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Submis
     let disks: &dyn Supplier<Disk> = &team;
     let found = disks.discover().try_filter(|disk| std::future::ready(disk.name.as_deref() == Some(name))).try_next().await?;
     match found {
-        Some(disk) => disks.adopt(&Recorded { identity: disk.identity, owner: Some(owner) }).await.map(Some),
+        Some(disk) => disks.adopt(&disks.record(disk.identity, Some(owner)).await?).await.map(Some),
         None => Ok(None),
     }
 }
@@ -73,7 +73,9 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
 |  [09]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
 
-- `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
+- `Recorded` holds the native identity, owner and account a caller stored, and `record` makes one. A change is refused when identity or owner no longer matches
+- `recorded` reads the resource of such a record. Finding nothing counts as gone only with a login of the recorded account, and is a failure with any other. `remove` and `require` follow the same rule
+- Hostinger names no account, so a record of it has none and nothing found counts as gone
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key
 - `Resource::compare` states how a resource you read stands against one change. Compare each field you intend to manage before adopting it
 - `Supplier::marks` is false where the provider records no owner. An empty `Observation::revision` means that it reports no version

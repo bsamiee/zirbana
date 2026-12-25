@@ -105,7 +105,7 @@ async fn is_routed(internet: &Internet, held: BTreeMap<&'static str, u16>, chang
     internet.reset().await?;
     let client = Client::connect("token")?;
     let tunnels = Tunnels::new(client.clone(), Uuid::from_u128(4));
-    let recorded = Recorded { identity: bought::<Tunnel>(&*tunnels, (), Uuid::from_u128(7)).await?.identity, owner: Some(Uuid::from_u128(7)) };
+    let recorded = Recorded { identity: bought::<Tunnel>(&*tunnels, (), Uuid::from_u128(7)).await?.identity, owner: Some(Uuid::from_u128(7)), account: None };
     let at = |method| client.request(method, ["accounts", ACCOUNT, "cfd_tunnel", &recorded.identity.id, "configurations"]);
     let rule = |host: &str, port: u16| json!({ "hostname": host, "service": origin(port), "originRequest": { "connectTimeout": 10 } });
     let scoped = json!({ "hostname": "shop.example.com", "path": "^/files", "service": "http://10.0.0.9" });
@@ -142,7 +142,7 @@ fn a_tunnel_keeps_the_contract() -> Outcome {
         keeps_the_contract::<Tunnel, _>(internet, &tunnels, nothing, |()| ()).await?;
         let opened = async || {
             let (owner, first) = (Uuid::new_v4(), changed([("shop.example.com", Some(8000)), ("old.example.com", Some(8001))])?);
-            let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
+            let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner), account: None };
             tunnels.change(&held, &first, Uuid::new_v4()).await?;
             Ok(held)
         };
@@ -166,7 +166,7 @@ fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
     online(shelf(), async |_| {
         let tunnels = Tunnels::new(Client::connect("token")?, Uuid::from_u128(4));
         let owner = Uuid::new_v4();
-        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
+        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner), account: None };
         let (shop, api) = (changed([("shop.example.com", Some(8000))])?, changed([("api.example.com", Some(8001))])?);
         let (first, second) = join(tunnels.change(&held, &shop, Uuid::new_v4()), tunnels.change(&held, &api, Uuid::new_v4())).await;
         drop((first?, second?));
@@ -185,7 +185,7 @@ fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
 fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'static [Look], #[case] refused: Option<Refusal>) -> Outcome {
     online(Connectors { shelf: shelf(), seen: AtomicUsize::new(0), looks }, async |_| {
         let (tunnels, owner) = (Tunnels::new(Client::connect("token")?, Uuid::from_u128(4)), Uuid::new_v4());
-        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
+        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner), account: None };
         let routes = changed([("shop.example.com", Some(8000))])?;
         let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
         assert_eq!(served.as_ref().err().and_then(ProviderError::refusal), refused, "{looks:?} ended as {served:?}");

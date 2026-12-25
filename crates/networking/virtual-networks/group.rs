@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use futures::future::select_ok;
+use futures::future::{OptionFuture, select_ok};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use serde::Serialize;
@@ -61,7 +61,7 @@ impl<'topology> Group<'topology> {
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
-        let held = held.unwrap_or_else(|| Recorded { identity: named(self.name()), owner: None });
+        let held = held.unwrap_or_else(|| Recorded { identity: named(self.name()), owner: None, account: None });
         Recorded { owner: held.owner.or(Some(request)), ..held }
     }
 
@@ -85,7 +85,10 @@ impl<'topology> Group<'topology> {
 impl Scope for Group<'_> {
     fn provider(&self) -> Provider { self.provider }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        let networks = self.keys.first().and_then(|key| self.topology.supplier(&key.network));
+        OptionFuture::from(networks.map(Scope::account)).await.unwrap_or(Ok(None))
+    }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asked = self.keys.iter().filter_map(|key| self.topology.supplier(&key.network)).map(|networks| networks.status(operation));

@@ -53,11 +53,13 @@ pub(crate) async fn obtain<T: Native>(
     let left = left.filter(|left| T::removal(left) != Standing::Settled).map(|Observation { identity, failure, .. }| {
         let is_stated = origin.id().is_none_or(|id| [&identity.id, &identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match failure.or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
-            None => Ok(Recorded { identity, owner: earlier }),
+            None => Ok(Recorded { identity, owner: earlier, account: None }),
             Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", identity.id))),
         }
     });
-    let (found, owner) = match (origin, held.or(left.transpose()?)) {
+    let held = held.or(left.transpose()?);
+    let account = held.as_ref().and_then(|held| held.account.clone());
+    let (found, owner) = match (origin, held) {
         (Origin::Existing(id), _) if step.request.receipt.is_some() => {
             let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
             Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))
@@ -67,7 +69,11 @@ pub(crate) async fn obtain<T: Native>(
         (Origin::Adopt(id), None) => Ok((step.adopt(supplier, &stated(id).await?.identity).await?, request)),
         (Origin::Create, None) => Ok((create(step).await?, request)),
     }?;
-    Ok((Recorded { identity: found.identity.clone(), owner }, found))
+    let made = match account {
+        Some(_) => Recorded { identity: found.identity.clone(), owner, account },
+        None => supplier.record(found.identity.clone(), owner).await?,
+    };
+    Ok((made, found))
 }
 
 impl Suppliers<'_> {

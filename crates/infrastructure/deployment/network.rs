@@ -293,14 +293,14 @@ impl<'deployment> Topology<'deployment> {
         if matches!(stated, Origin::Existing(_)) {
             let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.ready);
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
-            return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?.with(PROVIDER, &group.provider())?);
+            return Ok(object(&supplier.record(found.identity, None).await?, stated)?.with(PROVIDER, &group.provider())?);
         }
         let is_created = acquired.is_none()
             && origin == Some(&Origin::Create)
             && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
         let created = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
-        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
-        let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
+        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None, account: None }).or(acquired), step.request.id);
+        let made = supplier.record(step.change(supplier, &held, (), None).await?.identity, held.owner).await?;
         let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
         Ok(object(&made, stated)?.with(PROVIDER, &group.provider())?.with(ADOPTED, &is_adopted)?)
     }
@@ -310,9 +310,11 @@ impl<'deployment> Topology<'deployment> {
     pub(crate) async fn find(&self, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
         let native = self.open(state, |_| BTreeSet::new()).await?;
         let (group, held) = (self.group(&native, address, Goal::Absent)?, state.held(address)?);
-        let found = (&group as &dyn Supplier<Members>).read(Lookup::Id(held.as_ref().map_or("", |held| &held.identity.id))).await?;
-        let is_same = found.as_ref().zip(held).is_none_or(|(found, held)| found.is(group.provider(), &held.identity));
-        is_same.ok_or_else(|| refused(address, "has a different native identity from the recorded one"))?;
+        let supplier = &group as &dyn Supplier<Members>;
+        let found = match held {
+            Some(held) => supplier.recorded(&Recorded { owner: None, ..held }).await?,
+            None => supplier.read(Lookup::Id("")).await?,
+        };
         Ok(found.map(|found| found.identity.id))
     }
 

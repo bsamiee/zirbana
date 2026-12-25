@@ -13,7 +13,7 @@ use zirbana::environment::Environment;
 use zirbana::names::Domain;
 use zirbana::provider::{self, DnsZone};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Recorded, Refusal};
+use zirbana_accounts::{Recorded, Refusal, Scope};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_dns::publications::Publication;
@@ -43,6 +43,8 @@ const PUBLISHED: &str = "published";
 pub(super) struct Published {
     gateway: Id<{ Kind::Machine }>,
     declared: DnsZone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     publication: Publication,
 }
 
@@ -83,6 +85,11 @@ impl Names<'_> {
         let moved = |held: &Zone| format!("has records in {held}, where {} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", zone.zone().observed);
         elsewhere.map_or(Ok(()), |held| Err(refused(address, moved(&held.observed))))?;
         let replaced = earlier(standing.as_ref(), sent.as_ref()).cloned().collect();
+        let known = standing.iter().chain(&sent).find_map(|held| held.account.clone()).or_else(|| zone.zone().observed.account.clone());
+        let account = match known {
+            None => OptionFuture::from(zone.managed().ok().map(Scope::account)).await.transpose()?.flatten(),
+            known => known,
+        };
         let is_resumed = sent.as_ref().is_some_and(|sent| sent.publication.desired == desired);
         let publication = match (&sent, standing) {
             (Some(Published { publication, .. }), _) if is_resumed => publication.clone(),
@@ -96,7 +103,7 @@ impl Names<'_> {
         let publication = Publication { zone: zone.zone().clone(), owner, ..publication };
         let plan = zone.plan(&publication, is_resumed).await?;
         let is_due = publication.previous != publication.desired || !plan.changes().is_empty();
-        let sending = Published { gateway: self.gateway.clone(), declared: located(self.declared, &publication.zone.identity.id), publication };
+        let sending = Published { gateway: self.gateway.clone(), declared: located(self.declared, &publication.zone.identity.id), account, publication };
         if is_due && sent.as_ref() != Some(&sending) {
             step.remaining()?;
             step.submit(&sending).await?;
@@ -162,7 +169,7 @@ pub(crate) async fn withdrawn<'docker>(
     let Some(leaving) = withdrawal(address, state)? else { return Ok(None) };
     let docker = gateway(&leaving.gateway)?;
     let planned = async {
-        let Some(zone) = opened(accounts, &leaving.declared).await? else { return Ok(BTreeSet::new()) };
+        let Some(zone) = opened(accounts, &leaving.declared, leaving.account.as_deref()).await? else { return Ok(BTreeSet::new()) };
         let plan = zone.plan(&leaving.publication, true).await?;
         Ok::<_, DeploymentError>(plan.changes().iter().filter_map(RecordChange::previous).cloned().collect())
     };
@@ -180,7 +187,7 @@ pub(crate) async fn withdraw<'docker>(
 ) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let Some(leaving) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
-    let Some(zone) = opened(accounts, &leaving.declared).await? else { return Ok(Outputs::default()) };
+    let Some(zone) = opened(accounts, &leaving.declared, leaving.account.as_deref()).await? else { return Ok(Outputs::default()) };
     let is_sent = step.receipt::<Published>()?.is_some();
     let (plan, delegated) = tokio::join!(zone.plan(&leaving.publication, is_sent), zone.zone().observed.is_delegated());
     let (plan, is_delegated) = (plan?, delegated?);
@@ -257,14 +264,18 @@ pub(crate) async fn others(accounts: &Accounts, state: &Snapshot, address: &Addr
 pub(crate) async fn held(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<(ZoneClient, Recorded)>, DeploymentError> {
     let work = state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
     let Some((work, held)) = work.zip(state.held(address)?) else { return Ok(None) };
-    let Some(bound) = opened(accounts, &serde_path_to_error::deserialize(work)?).await? else { return Ok(None) };
+    let Some(bound) = opened(accounts, &serde_path_to_error::deserialize(work)?, held.account.as_deref()).await? else { return Ok(None) };
     let is_same = bound.zone().is(bound.managed()?.provider(), &held.identity);
     is_same.then_some(Some((bound, held))).ok_or_else(|| refused(address, "has a different native identity from the recorded one"))
 }
 
-async fn opened(accounts: &Accounts, declared: &DnsZone) -> Result<Option<ZoneClient>, DeploymentError> {
+async fn opened(accounts: &Accounts, declared: &DnsZone, account: Option<&str>) -> Result<Option<ZoneClient>, DeploymentError> {
     match accounts.zone_client(declared).await {
-        Err(AccountError::Dns(DnsError::Provider(gone))) if gone.refusal() == Some(Refusal::Absent) => Ok(None),
+        Err(AccountError::Dns(DnsError::Provider(gone))) if gone.refusal() == Some(Refusal::Absent) => {
+            let provider = accounts.zones(declared).await?;
+            OptionFuture::from(provider.as_deref().map(|provider| provider.absent(declared.id().domain.as_ref(), account))).await.transpose()?;
+            Ok(None)
+        }
         bound => Ok(bound.map(Some)?),
     }
 }

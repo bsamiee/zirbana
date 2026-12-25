@@ -70,7 +70,7 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
         match (act, held) {
             (Act::Create(size), _) => drop(step.create(cloud, size).await?),
             (Act::CreateThenResize, _) => {
-                let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id) };
+                let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None };
                 step.change(cloud, &made, Alteration::Resize(2), None).await?;
             }
             (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity).await?),

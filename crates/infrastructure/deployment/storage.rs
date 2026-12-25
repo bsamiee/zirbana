@@ -107,11 +107,11 @@ impl<'definition> AssetWork<'definition> {
     // --- [OBSERVATION]
 
     pub(crate) async fn look(&self) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
-        let lookup = self.held.as_ref().map(|held| held.identity.id.as_str()).or(self.asset.origin().id());
-        let Some(id) = lookup else { return Ok(None) };
-        let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from)));
-        let is_recorded = found.as_ref().zip(self.held.as_ref()).is_none_or(|(found, held)| found.is(self.provider.machines().provider(), &held.identity));
-        is_recorded.ok_or_else(|| self.refuse("has a different native identity from the recorded one"))?;
+        let found = match (&self.held, self.asset.origin().id()) {
+            (Some(held), _) => supplied!(self, supplier => supplier.recorded(&Recorded { owner: None, ..held.clone() }).await?.map(|found| found.map(AssetDetails::from))),
+            (None, Some(id)) => supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from))),
+            (None, None) => None,
+        };
         match (found, self.asset.origin()) {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),

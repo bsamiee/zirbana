@@ -21,7 +21,7 @@ use zirbana::names::Name;
 use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
+use zirbana_accounts::{Declaration, Lookup, Observation, Owner, Recorded, Records, Supplier, Survey};
 use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
@@ -52,7 +52,6 @@ use crate::suppliers::{obtain, unsupported_by};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Configuration {
     resource: String,
-    account: String,
     pub provider: Postgres,
     major: NonZero<u16>,
     #[serde(default)]
@@ -64,12 +63,7 @@ impl Configuration {
 
     fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.holds(&self.capacity())) }
 
-    async fn account(&self, accounts: &Accounts) -> Result<Team, DeploymentError> {
-        let team = accounts.database_account(&self.resource, &self.provider)?;
-        let is_same = team.account().await?.as_ref() == Some(&self.account);
-        let refused = || DeploymentError::Destination { name: self.resource.clone(), reason: format!("the current account differs from the recorded team {}", self.account) };
-        is_same.then_some(team).ok_or_else(refused)
-    }
+    fn account(&self, accounts: &Accounts) -> Result<Team, DeploymentError> { Ok(accounts.database_account(&self.resource, &self.provider)?) }
 
     fn running(&self, address: &Address, found: Observation<Server>) -> Result<Observation<Server>, DeploymentError> {
         let runs = found.observed.runs(&Engine::Postgres, Some(&self.major.to_string()));
@@ -77,8 +71,6 @@ impl Configuration {
     }
 
     async fn recorded(&self, servers: &dyn Supplier<Server>, address: &Address, held: &Recorded) -> Result<Observation<Server>, DeploymentError> { self.running(address, servers.require(held).await?) }
-
-    fn holder(&self, held: &Recorded) -> Uuid { held.owner.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, self.resource.as_bytes())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -98,10 +90,7 @@ impl Change {
         let major = instance.placed.major.ok_or_else(|| refuse("no supported PostgreSQL major was resolved"))?;
         let team = operator.accounts.database_account(&resource, provider)?;
         let servers: &dyn Supplier<Server> = &team;
-        let account = team.account().await?.ok_or_else(|| refuse("no team ID was returned for the managed database account"))?;
-        let is_moved = configuration(state, &address)?.is_some_and(|prior| prior.account != account);
-        (!is_moved).ok_or_else(|| refuse("changing the managed database account requires a data transfer"))?;
-        let configuration = Configuration { resource, account, provider: provider.clone(), major, origin: origin.clone() };
+        let configuration = Configuration { resource, provider: provider.clone(), major, origin: origin.clone() };
         let is_sent = state.record(&address).and_then(Record::open).is_some_and(|request| request.receipt.is_some());
         let held = state.acquired(&address, origin)?;
         let observed = match (&held, origin.id()) {
@@ -149,7 +138,7 @@ pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine
 
 pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
-    let team = configuration.account(accounts).await?;
+    let team = configuration.account(accounts)?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
     let (address, origin) = (&step.change.address.clone(), &configuration.origin);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
@@ -188,8 +177,8 @@ pub(crate) async fn share(
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
     let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
-    let team = change.configuration.account(accounts).await?;
-    let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, change.configuration.holder(&held), &team as &dyn Supplier<Pool>);
+    let team = change.configuration.account(accounts)?;
+    let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, holder(&held), &team as &dyn Supplier<Pool>);
     let access = team.connection(&cluster, false).await?;
     let ((host, port), endpoints) = (endpoint(name, &access.endpoint)?, administered(name, &access)?);
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
@@ -213,7 +202,7 @@ pub(crate) async fn share(
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
         let holder = Uuid::new_v5(&owner, user.as_bytes());
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
-            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &size, owner).await,
+            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder), account: None }, &size, owner).await,
             None => pools.create(pools::Request { server: &cluster, database, user, size }, holder).await,
         }?;
         let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
@@ -238,13 +227,18 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
 
 pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
     let Some(held) = state.held(&address.child(Segment::Runtime))? else { return Ok(()) };
-    let (identity, owner) = (&held.identity, change.configuration.holder(&held));
-    let team = change.configuration.account(accounts).await?;
-    let pools: &dyn Supplier<Pool> = &team;
-    for pool in pools::held(&team, &identity.id).await? {
-        let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
-        if holder.is_some() {
-            pools.remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;
+    close_pools(&change.configuration.account(accounts)?, &held, unclaimed.iter().map(String::as_str)).await
+}
+
+fn holder(held: &Recorded) -> Uuid { held.owner.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, held.identity.id.as_bytes())) }
+
+async fn close_pools(team: &Team, held: &Recorded, databases: impl IntoIterator<Item = &str>) -> Result<(), DeploymentError> {
+    let (owner, supplier) = (holder(held), team as &dyn Supplier<Pool>);
+    let holders = databases.into_iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).collect::<BTreeSet<_>>();
+    for Observation { identity, owner: mark, .. } in pools::held(team, &held.identity.id).await? {
+        let request = mark.as_ref().and_then(Owner::request).filter(|request| holders.contains(request));
+        if request.is_some() {
+            supplier.remove(&Recorded { identity, owner: request, account: None }, owner).await?;
         }
     }
     Ok(())
@@ -307,24 +301,24 @@ pub(crate) fn configuration(state: &Snapshot, address: &Address) -> Result<Optio
 
 pub(crate) async fn find(accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<Observation<Server>>, DeploymentError> {
     let Some((configuration, held)) = configuration(state, address)?.zip(state.held(address)?) else { return Ok(None) };
-    let team = configuration.account(accounts).await?;
+    let team = configuration.account(accounts)?;
     let servers: &dyn Supplier<Server> = &team;
-    let found = servers.read(Lookup::Id(&held.identity.id)).await?;
-    let is_same = found.as_ref().is_none_or(|found| found.is(team.provider(), &held.identity) && servers.owns(found, held.owner));
-    is_same.then_some(found).ok_or_else(|| refused(address, "differs from its recorded owner"))
+    Ok(servers.recorded(&held).await?)
 }
 
 pub(crate) async fn others(address: &Address, known: &BTreeSet<&str>, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<BTreeSet<String>, DeploymentError> {
     let Some((configuration, found)) = configuration(state, address)?.zip(find(accounts, state, address).await?) else { return Ok(BTreeSet::new()) };
-    let (access, name) = (configuration.account(accounts).await?.connection(&found, false).await?, Name::try_new(&*configuration.resource)?);
+    let (access, name) = (configuration.account(accounts)?.connection(&found, false).await?, Name::try_new(&*configuration.resource)?);
     Ok(postgres::server(administered(&name, &access)?, bound).other_databases(known).await?)
 }
 
 pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accounts, state: &Snapshot, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let address = instance.child(Segment::Runtime);
     let (configuration, held) = configuration(state, &address)?.zip(state.held(&address)?).ok_or_else(|| refused(&address, "has no recorded database"))?;
-    let team = configuration.account(accounts).await?;
-    let access = team.connection(&configuration.recorded(&team, &address, &held).await?, false).await?;
+    let team = configuration.account(accounts)?;
+    let found = configuration.recorded(&team, &address, &held).await?;
+    close_pools(&team, &held, [database]).await?;
+    let access = team.connection(&found, false).await?;
     let name = Name::try_new(&*configuration.resource)?;
     Ok(postgres::server(administered(&name, &access)?, bound).drop_database(database, &postgres::role_names(database)).await?)
 }
@@ -332,7 +326,7 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
-    step.remove(&configuration.account(accounts).await? as &dyn Supplier<Server>, &held).await?;
+    step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, &held).await?;
     Ok(Outputs::default())
 }
 

@@ -73,6 +73,8 @@ Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets
 
 Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>`.
 
+The record of an object also names the account it was made in. When a credential opens another account, the object is not there, and `destroy` answers with a failure and keeps the record. It forgets an object only when its own account no longer has it. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
+
 Before a change or removal, the engine reads the object. It refuses when the native ID now belongs to another object, or when the mark is missing or names another order. Leave the mark in place, or the engine can no longer change its own object.
 
 Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt an address or snapshot of that kind, `destroy` never deletes it.

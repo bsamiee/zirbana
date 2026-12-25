@@ -1,6 +1,7 @@
 use core::time::Duration;
 use std::error::Report;
 
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -17,6 +18,8 @@ use crate::record::Record;
 pub struct Receipt {
     pub call: usize,
     pub sent: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub submission: Option<Submission>,
 }
 
@@ -70,7 +73,7 @@ impl<T: Native> Wanted<'_, T> {
     async fn submit(&self, supplier: &dyn Supplier<T>, request: Uuid) -> Result<Submission, ProviderError> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
-            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request) }).await,
+            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
         }
@@ -168,7 +171,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 (Standing::Differs, None, _) => is_expired || acted.as_ref() != Some(&found),
                 (Standing::Differs, Some(_), None) => true,
                 (Standing::Differs, Some(_), Some(_)) if accepted.is_some() && !is_expired => false,
-                (Standing::Differs, Some(replay), Some(Receipt { sent, .. })) => {
+                (Standing::Differs, Some(replay), Some(Receipt { sent, account, .. })) => {
+                    supplier.absent(&format!("the order {id}"), account.as_deref()).await.map_err(Failure::Effect)?;
                     let elapsed = Duration::try_from(Timestamp::now().duration_since(*sent)).unwrap_or(Duration::MAX);
                     let lost = if is_expired { "the supplier no longer reports the operation it accepted" } else { "the supplier gave no answer" };
                     replay.repeats(elapsed).ok_or_else(|| self.refused(Fault::Unresolved(lost.to_owned())))?;
@@ -187,7 +191,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 return Err(stale.into());
             }
             let sent = receipt.as_ref().map_or_else(Timestamp::now, |receipt| receipt.sent);
-            self.record(Receipt { call, sent, submission: None }).await?;
+            let account = match &receipt {
+                Some(receipt) => receipt.account.clone(),
+                None => OptionFuture::from(replay.map(|_| supplier.account())).await.transpose().map_err(Failure::Effect)?.flatten(),
+            };
+            self.record(Receipt { call, sent, account: account.clone(), submission: None }).await?;
             let submitted = match wanted.submit(supplier, id).await {
                 Err(error) if error.rejected() && wanted.insist() => {
                     (acted, is_forced, declined) = (None, true, Some(error));
@@ -200,7 +208,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 Ok(submission) => {
                     self.submitted(submission.id.as_deref());
                     following.clone_from(&submission.operation);
-                    receipt = Some(self.record(Receipt { call, sent, submission: Some(submission) }).await?);
+                    receipt = Some(self.record(Receipt { call, sent, account, submission: Some(submission) }).await?);
                     looks = if acted.as_ref() == Some(&found) { looks } else { Looks::default() };
                     (acted, is_expired) = (Some(found), false);
                 }
@@ -233,10 +241,10 @@ impl<Address> Record<Address> {
         let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source));
         let next = match (object, sent) {
             (Some(object), sent) => {
-                let (call, sent) = sent?.map_or((0, open.at), |receipt| (receipt.call, receipt.sent));
-                Some(Receipt { call, sent, submission: Some(Submission::new(object, None)) })
+                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None });
+                Some(Receipt { submission: Some(Submission::new(object, None)), ..receipt })
             }
-            (None, Ok(Some(Receipt { call, sent, .. }))) => call.checked_sub(1).map(|earlier| Receipt { call: earlier, sent, submission: None }),
+            (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, submission: None, ..receipt }),
             (None, Ok(None) | Err(_)) => None,
         };
         match next {

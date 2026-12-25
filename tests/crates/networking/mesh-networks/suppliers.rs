@@ -42,7 +42,7 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
 async fn keeps_its_peers(internet: &Internet, peers: &dyn Peers, id: &str) -> Outcome {
     let supplier: &dyn Supplier<Peer> = peers;
     let found = supplier.read(Lookup::Id(id)).await?.ok_or("the control plane lost its peer")?;
-    let (held, groups) = (Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) }, BTreeSet::from(["tag:server".to_owned()]));
+    let (held, groups) = (Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None }, BTreeSet::from(["tag:server".to_owned()]));
     let key = EnrollmentKeySpec { request: Uuid::new_v4(), description: "web", groups: &groups, lifetime: Duration::from_hours(24), ephemeral: false };
     for (fault, loss) in Loss::EVERY {
         swept(fault, async |line| {
@@ -91,7 +91,7 @@ fn tailscale_keeps_its_peers_and_writes_routes_that_differ() -> Outcome {
         keeps_its_peers(internet, &peers, "n292kg92CNTRL").await?;
         let supplier: &dyn Supplier<Peer> = &peers;
         let found = supplier.read(Lookup::Id("n292kg92CNTRL")).await?.ok_or("the tailnet lost its device")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
+        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None };
         internet.written();
         supplier.change(&held, &BTreeMap::from([("10.0.3.7/16".parse()?, true)]), Uuid::new_v4()).await?;
         assert_eq!(internet.written(), 0, "a range that is enabled is not written again");
@@ -188,7 +188,7 @@ fn routes_and_approval_of_others_stay() -> Outcome {
         let supplier: &dyn Supplier<Peer> = &peers;
         let found = supplier.read(Lookup::Id("n1")).await?.ok_or("the tailnet lost its device")?;
         assert_eq!((found.ready, found.observed.connected), (false, Some(true)), "a device that nobody approved is connected and not ready");
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
+        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None };
         supplier.change(&held, &BTreeMap::from([("10.0.0.0/16".parse()?, true)]), Uuid::new_v4()).await?;
         let enabled = supplier.require(&held).await?.observed.routes.ok_or("the device lost its routes")?.enabled;
         assert_eq!(enabled, BTreeSet::from(["0.0.0.0/0".parse()?, "10.0.0.0/16".parse()?]), "the exit route somebody else enabled stays");
