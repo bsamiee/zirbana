@@ -126,7 +126,7 @@ impl SchemaObjects<'_> {
         let revoking = sqlx::query_scalar(
             "SELECT 'REVOKE EXECUTE ON ROUTINE ' || string_agg(p.oid::regprocedure::text, ', ') || ' FROM PUBLIC'
              FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-             WHERE $2 AND n.nspname = $1 AND p.proowner = n.nspowner AND has_function_privilege('public', p.oid, 'EXECUTE')
+             WHERE $2 AND n.nspname = $1 AND p.prokind <> 'a' AND p.proowner = n.nspowner AND has_function_privilege('public', p.oid, 'EXECUTE')
                AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') HAVING count(*) > 0",
         );
         revoking.bind(self.name).bind(self.private_functions)

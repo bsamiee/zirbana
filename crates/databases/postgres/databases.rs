@@ -272,6 +272,9 @@ impl<'spec> ServerSpec<'spec> {
     pub fn pooled_connections(&self, observed: &LiveState, concurrency: NonZero<usize>) -> BTreeMap<&'spec str, u64> {
         ConnectionLimits::divide(self, observed, concurrency).pooled.into_iter().collect()
     }
+
+    #[must_use]
+    pub fn unserved_copies(&self, observed: &LiveState, concurrency: NonZero<usize>) -> BTreeMap<&'spec str, u64> { ConnectionLimits::divide(self, observed, concurrency).unserved }
 }
 
 impl LiveState {

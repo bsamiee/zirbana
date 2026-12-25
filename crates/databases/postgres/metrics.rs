@@ -39,7 +39,7 @@ impl ServerSample {
             seconds("postgresql.prepared_transaction.max_duration", Some(self.prepared.first().map_or(0.0, |oldest| oldest.transaction))),
             longest("postgresql.lock.max_wait_duration", wait.map(|wait| wait.waited)),
             current("postgresql.lock.blocker.count", "{backend}", is_visible.then(|| wait.map_or(0, |wait| wait.blockers))),
-            seconds("postgresql.lock.blocker.max_transaction_duration", wait.and_then(|wait| wait.blocker.as_ref()?.transaction)),
+            longest("postgresql.lock.blocker.max_transaction_duration", wait.and_then(|wait| wait.blocker.as_ref()?.transaction)),
             reading("postgresql.wal.replay_backlog", "By", Gauge, standby.and_then(|standby| standby.replay_backlog_bytes).map(number)),
             seconds("postgresql.wal.replay_delay", standby.and_then(|standby| standby.replay_delay)),
             total("postgresql.wal.records", "{record}", self.wal.reset, self.wal.records),
@@ -98,7 +98,8 @@ impl ServerSample {
             .sorted_by_key(|sender| (&sender.client, &sender.application, Reverse(sender.replay_lag_bytes)))
             .dedup_by(|behind, other| (&behind.client, &behind.application) == (&other.client, &other.application));
         let replication = consumers.flat_map(|sender| {
-            let lag = |operation, elapsed: Option<f64>| (series("postgresql.wal.delay", "s", Gauge), elapsed.map(Value::AsDouble), Some(KeyValue::new("operation", operation)));
+            let caught_up = (sender.replay_lag_bytes == Some(0)).then_some(0.0);
+            let lag = |operation, elapsed: Option<f64>| (series("postgresql.wal.delay", "s", Gauge), elapsed.or(caught_up).map(Value::AsDouble), Some(KeyValue::new("operation", operation)));
             let delay = (series("postgresql.replication.data_delay", "By", Gauge), sender.replay_lag_bytes.map(number), None);
             [delay, lag("write", sender.write_lag), lag("flush", sender.flush_lag), lag("replay", sender.replay_lag)].map(|(whole, value, operation)| {
                 let application = sender.application.clone().map(|application| KeyValue::new("postgresql.application_name", application));
@@ -109,7 +110,7 @@ impl ServerSample {
             [
                 (series("postgresql.replication.slot.retained_wal", "By", Gauge), slot.retained_wal_bytes.map(number)),
                 (series("postgresql.replication.slot.safe_wal", "By", Gauge), slot.safe_wal_bytes.map(number)),
-                (series("postgresql.replication.slot.inactive_duration", "s", Gauge), slot.inactive.map(Value::AsDouble)),
+                (series("postgresql.replication.slot.inactive_duration", "s", Gauge), slot.inactive.or((slot.state == SlotState::Active).then_some(0.0)).map(Value::AsDouble)),
             ]
             .map(|(whole, value)| Some(whole.point(value?, [KeyValue::new("postgresql.replication.slot.name", slot.name.clone())])))
         });
