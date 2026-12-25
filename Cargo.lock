@@ -9739,7 +9739,6 @@ dependencies = [
  "tonic-health",
  "tower",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "zirbana-docker",

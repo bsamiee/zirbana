@@ -146,11 +146,11 @@ pub enum EcosystemError {
     Outside { path: PathBuf },
     #[error("could not read {input}")]
     Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State `images` or lock another version", path.display())]
+    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State another range or an exact version", path.display())]
     Unsatisfied { path: PathBuf, tool: &'static str, range: Box<Range> },
     #[error("`{}` pins no exact release of its package manager at `{field}`", path.display())]
     Unmanaged { path: PathBuf, field: &'static str },
-    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies. State `images` to choose one", path.display())]
+    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no SDK on offer satisfies. State another version or `rollForward`", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
 }
 

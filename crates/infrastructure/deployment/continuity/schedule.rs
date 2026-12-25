@@ -65,13 +65,7 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
 
 pub(crate) fn name(project: &Project) -> String { service_name(&format!("{TIMER}-{project}")) }
 
-pub(crate) fn service(
-    backend: &Name,
-    named: &Environment,
-    instances: &[Instance],
-    record: &Record,
-    held: &BTreeMap<String, SecretString>,
-) -> Result<Option<Service>, DeploymentError> {
+pub(crate) fn service(backend: &Name, named: &Environment, instances: &[Instance], record: &Record, held: &BTreeMap<String, SecretString>) -> Result<Option<Service>, DeploymentError> {
     let wanted = required(named, instances).map(|(store, schedule, databases)| {
         let secret = Secret::from(store);
         let variables = secret.variables().chain(secret.ancillary_variables());

@@ -64,7 +64,7 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Resu
     let Lock { package: packages } = toml::from_slice(lock).map_err(EcosystemError::malformed(join(root, LOCK)))?;
     let located = packages.iter().filter_map(|package| match &package.source {
         Source::Editable(at) | Source::Virtual(at) => Some((package, at, at.join(MANIFEST))),
-        Source::Path(at) if !at.to_string_lossy().contains("://") => Some((package, at, at.clone())),
+        Source::Path(at) if at.to_str().is_some_and(|text| !text.contains("://")) => Some((package, at, at.clone())),
         Source::Path(_) | Source::Remote(_) => None,
     });
     let local = located.map(|(package, at, manifest)| Ok((package, join_within(root, at)?, join_within(root, manifest)?))).collect::<Result<Vec<_>, EcosystemError>>()?;

@@ -38,7 +38,7 @@ pub struct Capture {
 #[derive(Debug, Clone)]
 pub enum Artifact {
     Image(PinnedImage),
-    Capture(Capture),
+    Capture(Box<Capture>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,7 +104,7 @@ impl Capture {
     fn nearest<'builders, T>(&self, builders: impl Iterator<Item = (T, &'builders Builder)>, platform: &Platform) -> Result<(T, &'builders Builder), BuildError> {
         let rank = |builder: &Builder| builder.platforms().iter().position(|offered| platforms::compare(offered, platform).is_some_and(Ordering::is_ge));
         let ranked = builders.filter_map(|(owner, builder)| Some((rank(builder).or(self.definition.cross.then_some(usize::MAX))?, (owner, builder))));
-        let nearest = ranked.min_by_key(|(rank, _)| *rank);
+        let nearest = ranked.min_by_key(|(position, _)| *position);
         nearest.map(|(_, nearest)| nearest).ok_or_else(|| BuildError::Unoffered { platform: platforms::display(platform).to_string() })
     }
 
@@ -118,7 +118,7 @@ impl Capture {
         let Some(image) = registry.find(&part(&target, CAPTURE)).await? else { return Ok(None) };
         let capture = Self::unpack(registry, &image).await?;
         let found = capture.definition.digest();
-        if found == *digest { Ok(Some(Artifact::Capture(capture))) } else { Err(RegistryError::Content { expected: digest.clone(), found }.into()) }
+        if found == *digest { Ok(Some(Artifact::Capture(Box::new(capture)))) } else { Err(RegistryError::Content { expected: digest.clone(), found }.into()) }
     }
 
     pub async fn publish(&self, registry: &Client, repository: &Reference) -> Result<PinnedImage, BuildError> {

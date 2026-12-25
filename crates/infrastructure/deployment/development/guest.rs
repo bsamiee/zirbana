@@ -53,10 +53,10 @@ impl Needed {
 
 pub fn endpoint(home: EngineHome<'_>) -> Result<Option<PathBuf>, DockerError> {
     match (configured()?, SYSTEM, home) {
-        (Some(socket), _, _) => Ok(Some(socket)),
+        (Some(socket), ..) => Ok(Some(socket)),
         (None, Os::Macos, EngineHome::User(path)) if !fs_err::exists(home.path(Location::Guest))? => desktop(path),
         (None, Os::Linux, EngineHome::User(_)) => rootless(),
-        (None, _, _) => Ok(None),
+        (None, ..) => Ok(None),
     }
 }
 
@@ -157,11 +157,11 @@ pub fn provision(installer: String) -> Vec<Provision> {
          *) apt-get update && exec env DEBIAN_FRONTEND=noninteractive apt-get install --yes --allow-downgrades \"docker-ce=$version*\" \"docker-ce-cli=$version*\" ;;\n\
          esac\n"
     );
-    vec![
-        Provision::Data { path: INSTALL.to_owned(), content: installer, permissions: "755".to_owned() },
-        Provision::System { script: update },
-        Provision::Yq { path: "/etc/systemd/system/docker.socket.d/override.conf".to_owned(), format: "ini".to_owned(), expression: ".Socket.SocketUser=\"{{.User}}\"".to_owned() },
-    ]
+    vec![Provision::Data { path: INSTALL.to_owned(), content: installer, permissions: "755".to_owned() }, Provision::System { script: update }, Provision::Yq {
+        path: "/etc/systemd/system/docker.socket.d/override.conf".to_owned(),
+        format: "ini".to_owned(),
+        expression: ".Socket.SocketUser=\"{{.User}}\"".to_owned(),
+    }]
 }
 
 async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {

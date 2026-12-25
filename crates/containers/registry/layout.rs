@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -148,7 +149,7 @@ impl Blobs {
         let mut listed = Archive::new(fs_err::File::open(archive.to_path_buf())?);
         let files = listed.entries_with_seek()?.map(|entry| {
             let entry = entry?;
-            let name = entry.path()?.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = entry.path()?.file_name().and_then(OsStr::to_str).unwrap_or_default().to_owned();
             Ok((name, Blob::File { archive: Arc::clone(&archive), offset: entry.raw_file_position(), size: entry.size() }))
         });
         files.collect::<io::Result<_>>().map(Self)
@@ -178,14 +179,14 @@ impl Content for Blobs {
 
 // --- [ARCHIVE]
 
-async fn member(path: String, expected: Digest, blob: Blob) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send, RegistryError> {
+async fn member(path: String, digest: Digest, blob: Blob) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send, RegistryError> {
     let (mut header, size) = (Header::new_gnu(), blob.size());
     header.set_path(path)?;
     header.set_size(size);
     header.set_mode(0o644);
     header.set_cksum();
     let padding = vec![0; usize::try_from(size.next_multiple_of(512) - size).map_err(io::Error::other)?];
-    let verified = stream::try_unfold((blob.chunks().await?, Sha256::default(), expected), async |(mut chunks, hash, expected)| match chunks.try_next().await? {
+    let verified = stream::try_unfold((blob.chunks().await?, Sha256::default(), digest), async |(mut chunks, hash, expected)| match chunks.try_next().await? {
         Some(bytes) => Ok(Some((bytes.clone(), (chunks, hash.chain(&bytes), expected)))),
         None => match encoded(hash) {
             found if found == expected => Ok(None),
@@ -200,11 +201,11 @@ async fn member(path: String, expected: Digest, blob: Blob) -> Result<impl Strea
 
 fn package(kind: Kind, write: impl FnOnce(&mut Layer<'_>) -> io::Result<()>) -> Result<Layout, RegistryError> {
     let mut content = HashWriter::<Sha256, _>::new(GzEncoder::new(HashWriter::<Sha256, _>::new(NamedTempFile::new()?), Compression::default()));
-    let mut layer = Builder::new(&mut content as &mut dyn Write);
-    layer.mode(HeaderMode::Deterministic);
-    write(&mut layer)?;
-    layer.finish()?;
-    drop(layer);
+    let mut files = Builder::new(&mut content as &mut dyn Write);
+    files.mode(HeaderMode::Deterministic);
+    write(&mut files)?;
+    files.finish()?;
+    drop(files);
     let (unpacked, encoder) = content.into_parts();
     let (hash, mut compressed) = encoder.finish()?.into_parts();
     let packed = Descriptor::new(MediaType::ImageLayerGzip, compressed.stream_position()?, encoded(hash));

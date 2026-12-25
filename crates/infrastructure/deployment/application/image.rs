@@ -22,15 +22,15 @@ use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, WorkingTree};
 use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
 use zirbana_docker::images::Image;
-use zirbana_docker::{Daemon, Docker, DockerError, Project};
+use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{Client, PinnedImage, platforms};
 
 use crate::DeploymentError;
 use crate::containers::resolve_images;
 use crate::development::guest;
-use crate::host::{Host, processors};
 use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::{Host, processors};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
 use crate::release::Contents;
 
@@ -99,11 +99,11 @@ impl Sources {
         Ok(SourceTree { root: &self.host.root, .. }.write(files).await?)
     }
 
-    pub(crate) async fn capture(&self, project: &Project, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
+    pub(crate) async fn capture(&self, backend: &Name, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
         let content = match &app.source {
             Source::Image(source) => return Err(missing(source.reference()).into()),
-            Source::Base(base) => Content::Application(application(project, base)?),
-            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)).transpose()? },
+            Source::Base(base) => Content::Application(application(backend, base)?),
+            Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(backend, base)).transpose()? },
         };
         let request = zirbana_build::Image {
             content,
@@ -157,7 +157,6 @@ pub(crate) struct Builds<'definition> {
     pub registry: Client,
     pub repository: Option<&'definition Reference>,
     pub backend: &'definition Name,
-    pub project: Project,
     pub sources: Option<Sources>,
     pub planned: BTreeMap<Name, Option<Planned>>,
     pub restored: BTreeMap<Name, (Contents, BTreeMap<Name, PinnedImage>)>,
@@ -205,19 +204,19 @@ impl Builds<'_> {
 
     async fn captured(&self, app: &App, platforms: Option<NEVec<Platform>>, engine: Option<(&Docker, &Platform)>, saves: bool) -> Result<Option<Planned>, DeploymentError> {
         let sources = self.sources.as_ref().ok_or_else(|| missing(&app.id))?;
-        let source = match OptionFuture::from(platforms.map(|platforms| sources.capture(&self.project, app, platforms, engine))).await.transpose() {
+        let source = match OptionFuture::from(platforms.map(|platforms| sources.capture(self.backend, app, platforms, engine))).await.transpose() {
             Ok(Some(source)) => source,
             Ok(None) => return sources.generated(app).await.map(|_| None),
             Err(DeploymentError::Foreign(failure)) if matches!(failure.downcast_ref(), Some(DockerError::Stopped { .. })) => return Ok(None),
             Err(error) => return Err(error),
         };
         let capture = source.definition().digest();
-        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(source) })) };
+        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(Box::new(source)) })) };
         let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
             Some(image) => Artifact::Image(image),
             None => {
                 OptionFuture::from(saves.then(|| source.publish(&self.registry, repository))).await.transpose()?;
-                Artifact::Capture(source)
+                Artifact::Capture(Box::new(source))
             }
         };
         Ok(Some(Planned { capture, artifact }))
@@ -270,7 +269,7 @@ impl Builds<'_> {
         let capture = match self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact) {
             Some(Artifact::Image(image)) => return Ok(image.clone()),
             Some(Artifact::Capture(capture)) => capture.on(platforms),
-            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.project, app, platforms, Some((first.docker, first.platform))).await?,
+            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(self.backend, app, platforms, Some((first.docker, first.platform))).await?,
         };
         let builders = engines.iter().unique_by(|engine| platforms::display(engine.platform).to_string());
         let _building = stream::iter(builders.clone()).then(|engine| engine.builds.acquire()).try_collect::<Vec<_>>().await.map_err(io::Error::other)?;
@@ -307,10 +306,10 @@ fn ecosystem(base: &Base) -> Ecosystem {
     }
 }
 
-fn application(project: &Project, base: &Base) -> Result<Application, EcosystemError> {
+fn application(backend: &Name, base: &Base) -> Result<Application, EcosystemError> {
     let Package { build, cache, env, .. } = base.package();
     Ok(Application {
-        project: project.name.clone(),
+        project: backend.to_string(),
         ecosystem: ecosystem(base),
         command: build.clone(),
         cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),

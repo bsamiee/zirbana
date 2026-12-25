@@ -10,6 +10,7 @@ use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TY
 use oci_spec::image::{Descriptor, Digest, ImageIndex, ImageManifest, MediaType, Platform, Sha256Digest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_path_to_error::Track;
 use sha2::Sha256;
 use sha2::digest::{FixedOutput, Update};
 
@@ -67,7 +68,7 @@ pub(crate) trait Content: Sync {
 
     fn blob(&self, descriptor: &Descriptor) -> impl Future<Output = Result<Chunks, RegistryError>> + Send;
 
-    fn referrers(&self, _subject: &Digest, _artifact_type: Option<&str>) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send { future::ok(Vec::new()) }
+    fn referrers(&self, _subject: &Digest, _artifact_type: Option<&str>) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send { async { Ok(Vec::new()) } }
 
     fn json<T: DeserializeOwned>(&self, descriptor: &Descriptor) -> impl Future<Output = Result<T, RegistryError>> + Send {
         async {
@@ -137,7 +138,10 @@ pub(crate) fn select<'held>(variants: &'held [Variant], machine: &Platform) -> R
 }
 
 pub fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json)?;
+    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
+    Ok(value)
 }
 
 pub(crate) fn decode_document<T: DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, RegistryError> {

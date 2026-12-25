@@ -57,11 +57,11 @@ async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_
     let image = &image.map_err(shown)?;
     assert_eq!(&other.map_err(shown)?, image);
     let registry = client();
-    let inspected = registry.inspect(&capture.definition().published_in(&repository)).await?;
-    assert_eq!(inspected.variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect::<BTreeSet<_>>(), ["linux/amd64", "linux/arm64"].map(str::to_owned).into());
+    let (_, built) = registry.resolve(&capture.definition().published_in(&repository)).await?;
+    assert_eq!(built.iter().map(|platform| platforms::display(platform).to_string()).collect::<BTreeSet<_>>(), ["linux/amd64", "linux/arm64"].map(str::to_owned).into());
     let platform = &docker.daemon().await?.platform;
-    assert!(!registry.attestations(&inspected.image, inspected.variant(platform)?).await?.is_empty(), "{image} states its provenance");
-    assert_eq!(Capture::fetch(&registry, image).await?.definition(), capture.definition(), "the capture {image} refers to");
+    assert!(command(&["manifest", "inspect", "--insecure", &image.reference], "")?.contains("attestation-manifest"), "{image} states its provenance");
+    assert_eq!(Capture::fetch(&registry, image).await?.as_ref().map(Capture::definition), Some(capture.definition()), "the capture {image} refers to");
     assert!(docker.acquire(image, Some(platform)).await?.has_digest(&image.digest));
     assert_eq!(run_image(&docker, &image.reference, &["--version"]).await?.1, 0, "{image} runs");
     Ok(())
@@ -84,7 +84,7 @@ async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_chec
         };
         let found = Capture::find(&registry, &repository, &digest).await?;
         assert!(matches!(&found, Some(Artifact::Image(image)) if image.digest == finished.digest), "{found:?} after {line}");
-        assert_eq!(Capture::fetch(&registry, &finished).await?.definition().digest(), digest, "the capture after {line}");
+        assert_eq!(Capture::fetch(&registry, &finished).await?.map(|held| held.definition().digest()), Some(digest), "the capture after {line}");
         registry.copy(&finished, &named(&host, &format!("{apps}-copied")).clone_with_digest(finished.digest.to_string())).await?;
         Outcome::Ok(())
     };
@@ -97,16 +97,16 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
     let script = format!(r#"test "$TOKEN" = "$(printf %s '{}' | rev)" && mkdir dist && echo "$VISIBLE" > dist/server.js"#, secret.chars().rev().collect::<String>());
     let stated = Application {
         command: Some(nev!["sh".to_owned(), "-c".to_owned(), script]),
-        arguments: BTreeMap::from([("VISIBLE".to_owned(), argument.clone())]),
-        secrets: ["TOKEN".to_owned()].into(),
+        arguments: BTreeMap::from([("VISIBLE".parse()?, argument.clone())]),
+        secrets: ["TOKEN".parse()?].into(),
         ..application(Ecosystem::Node { folder: "./".into() })
     };
     let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;
     let (repository, registry, builders) = (named(&host, "apps"), client(), [Builder::docker(&docker).await?]);
     let build = |secrets| Build { registry: &registry, repository: &repository, destination: Destination::Registry(&builders), secrets, .. };
     let refused = capture.build(&build(BTreeMap::new())).await;
-    assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name == "TOKEN"), "{refused:?}");
-    capture.build(&build(BTreeMap::from([("TOKEN".to_owned(), secret.clone().into())]))).await.map_err(shown)?;
+    assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name.to_string() == "TOKEN"), "{refused:?}");
+    capture.build(&build(BTreeMap::from([("TOKEN".parse()?, secret.clone().into())]))).await.map_err(shown)?;
     let server = command(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
     let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
     let mut found = BTreeSet::new();

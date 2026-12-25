@@ -107,7 +107,7 @@ impl Recipe {
         let mounts = stores.chain(secrets).collect::<Vec<_>>();
         let run = |step: &str, kept: &[String]| iter::once("RUN").chain(mounts.iter().chain(kept).map(String::as_str)).chain([step]).join(" ");
 
-        let stated = application.cache.iter().map(|folder| Ok(in_repository(&join_within("", folder)?)));
+        let stated = application.cache.iter().map(|path| Ok(in_repository(&join_within("", path)?)));
         let kept = stated.chain(steps.outputs.iter().map(|&target| Ok(target.to_owned()))).collect::<Result<BTreeSet<_>, EcosystemError>>()?;
         let scope = |target: &String| identity(&(&application.project, &root, &toolchain, &steps.build, &application.arguments, target));
         let targets = kept.iter().enumerate().map(|(index, target)| format!("ARG KEPT_{index}={}", escaped(target)));

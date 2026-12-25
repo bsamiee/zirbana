@@ -66,9 +66,7 @@ pub(super) async fn read(
         let settings = (instance.placed.engine() == Some(ServiceEngine::Postgres)).then_some(&named.postgres);
         Some((instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings })))
     });
-    let containers = resources.containers.iter().map(|container| {
-        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": sealed(key, &container.env)? })))
-    });
+    let containers = resources.containers.iter().map(|container| Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": sealed(key, &container.env)? }))));
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,

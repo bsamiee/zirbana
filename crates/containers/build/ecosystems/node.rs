@@ -19,7 +19,7 @@ use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IM
 
 const MANIFEST: &str = "package.json";
 pub(super) const LOCKS: [&str; 4] = [pnpm::LOCK, bun::LOCK, yarn::LOCK, npm::LOCK];
-const CONFIGURATION: [&str; 7] = [MANIFEST, "pnpm-workspace.yaml", ".pnpmfile.", ".npmrc", ".yarnrc.yml", "bunfig.toml", "tsconfig"];
+const CONFIGURATION: [&str; 8] = [MANIFEST, "pnpm-workspace.yaml", ".pnpmfile.", ".npm-extension.", ".npmrc", ".yarnrc.yml", "bunfig.toml", "tsconfig"];
 const WITHOUT_SCRIPTS: &str = "{ npm pkg delete scripts --include-workspace-root --workspaces 2>/dev/null || npm pkg delete scripts; }";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -76,7 +76,6 @@ struct Engine {
 }
 
 struct Project<'read> {
-    application: &'read Application,
     workspace: &'read Workspace<'read>,
     images: BaseImages,
     members: BTreeMap<String, Manifest>,
@@ -84,7 +83,7 @@ struct Project<'read> {
 }
 
 impl<'read> Project<'read> {
-    fn new(application: &'read Application, workspace: &'read Workspace<'read>, locked: impl IntoIterator<Item: AsRef<Path>>) -> Result<Self, EcosystemError> {
+    fn new(application: &Application, workspace: &'read Workspace<'read>, locked: impl IntoIterator<Item: AsRef<Path>>) -> Result<Self, EcosystemError> {
         let member = |at: &Path| {
             let at = join_within(&workspace.root, at)?;
             let path = join(&at, MANIFEST);
@@ -103,7 +102,7 @@ impl<'read> Project<'read> {
                 EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) }
             })
         })?;
-        Ok(Self { application, workspace, images, members, named })
+        Ok(Self { workspace, images, members, named })
     }
 
     fn release(&self, manager: &'static str, recorded: Option<&str>) -> Result<Version, EcosystemError> {
@@ -165,7 +164,8 @@ impl<'read> Project<'read> {
         let is_early = |path: &Path| is_vendored(path) || is_input(path) && path.parent() == Some(Path::new(""));
         let early = held.keys().filter(|path| Path::new(path).strip_prefix(root).is_ok_and(is_early)).cloned();
         let stated = self.members.iter().flat_map(|(at, manifest)| manifest.stated(false).map(move |(_, stated)| (at, stated)));
-        let local = stated.filter_map(|(at, stated)| Some(join_within(at, stated.strip_prefix("file:").or_else(|| stated.starts_with('.').then_some(stated))?)));
+        let local =
+            stated.filter_map(|(at, stated)| Some(join_within(at, stated.strip_prefix("file:").or_else(|| stated.strip_prefix("portal:")).or_else(|| stated.starts_with('.').then_some(stated))?)));
         let local = local.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|path| !self.members.contains_key(path));
         let (files, sources) = (iter::chain(early, local).collect(), self.reached(false)?);
         let manifests = self.members.into_keys().filter(|at| at != root).map(|at| join(&at, MANIFEST)).collect();

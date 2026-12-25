@@ -242,9 +242,7 @@ impl Snapshot {
 
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
-    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?)
-    }
+    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> { Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?) }
 
     // --- [RELEASES]
 

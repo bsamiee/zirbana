@@ -263,14 +263,7 @@ impl<'deployment> Ingress<'deployment> {
 
     // --- [NAMES]
 
-    pub(crate) async fn announce(
-        &self,
-        host: &Domain,
-        connected: &str,
-        accounts: &Accounts,
-        step: &mut Step<'_, Address, DeploymentError>,
-        state: &Snapshot,
-    ) -> Result<Outputs, DeploymentError> {
+    pub(crate) async fn announce(&self, host: &Domain, connected: &str, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
         let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(Outputs::default()) };
         let bound = accounts.zone_client(zone).await?;
@@ -298,7 +291,7 @@ impl<'deployment> Ingress<'deployment> {
 fn configured(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Result<Routes, DeploymentError> {
     let routes = upstreams.iter().map(|Upstreams { route: Addressed { route, address }, endpoints, .. }| {
         let listener = match (route.visibility, route.edge.as_ref(), certificates) {
-            (Visibility::Private, _, _) => Listener::Http { entry_point: Entry::Private.into() },
+            (Visibility::Private, ..) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },
             (Visibility::Public, None, None) => Listener::Http { entry_point: Entry::Public.into() },
             (Visibility::Public, None, Some(_)) => Listener::Https { entry_point: Entry::Tls.into() },

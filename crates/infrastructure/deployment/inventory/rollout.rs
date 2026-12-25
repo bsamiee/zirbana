@@ -8,11 +8,11 @@ use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use zirbana::names::Name;
-use zirbana::reference::Address;
 use zirbana::quantities::Size;
+use zirbana::reference::Address;
 use zirbana::resource::postgres::Setting;
-use zirbana_docker::projects::Observation;
 use zirbana_docker::containers::{is_running, name_of};
+use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
@@ -93,9 +93,7 @@ struct Machine<'host> {
 }
 
 impl Machine<'_> {
-    fn running(&self, unit: &str) -> Option<&bollard::models::ContainerInspectResponse> {
-        self.observed.containers.iter().find(|held| name_of(held) == Some(unit) && is_running(held))
-    }
+    fn running(&self, unit: &str) -> Option<&bollard::models::ContainerInspectResponse> { self.observed.containers.iter().find(|held| name_of(held) == Some(unit) && is_running(held)) }
 
     async fn service(&self, instance: &Instance<InstancePlacement>, engine: ServiceEngine) -> Result<(Service, BTreeMap<Address, Live>, Vec<DeploymentError>), DeploymentError> {
         let target = instance.name();

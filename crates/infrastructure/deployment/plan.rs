@@ -311,8 +311,8 @@ impl<'project> Planner<'project> {
         let unavailable = self.unavailable(candidates).into_iter().map(DeploymentError::from);
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
-        let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let repository = document.registry(self.named).map(AsRef::as_ref);
+        let builds = Builds { registry, repository, backend: &document.backend, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         (inventory, Artifacts { builds, images, schemas }, access)
     }
 

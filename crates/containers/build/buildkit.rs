@@ -119,16 +119,14 @@ impl Builder {
         missing.map_or(Ok(()), |secret| Err(BuildError::Secret { name: secret.clone() }))?;
         let (session, platform) = (identifier(), definition.platforms.iter().map(platforms::display).join(","));
         let received = tagged(build.repository, sha256(definition.dockerfile.as_bytes()).digest()).whole();
-        let exporter = |kind: &str, attributes: &[(&'static str, &str)]| Exporter {
-            r#type: kind.to_owned(),
-            attrs: pairs(attributes.iter().copied().chain([("name", exported), ("rewrite-timestamp", "true")])),
-        };
-        let (exporter, provenance) = match build.destination {
-            Destination::Registry(_) => (exporter("image", &[("push", "true"), ("push-by-digest", "true"), ("store", "false")]), Some(("attest:provenance".to_owned(), String::new()))),
-            Destination::Engines(_) => (exporter("moby", &[("compression", "zstd")]), None),
+        let output =
+            |kind: &str, attributes: &[(&'static str, &str)]| Exporter { r#type: kind.to_owned(), attrs: pairs(attributes.iter().copied().chain([("name", exported), ("rewrite-timestamp", "true")])) };
+        let (exporting, provenance) = match build.destination {
+            Destination::Registry(_) => (output("image", &[("push", "true"), ("push-by-digest", "true"), ("store", "false")]), Some(("attest:provenance".to_owned(), String::new()))),
+            Destination::Engines(_) => (output("moby", &[("compression", "zstd")]), None),
         };
         let cache = build.cache.map(|cache| part(cache, &platform).to_string());
-        let export = |located: &String| CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs([("ref", &**located), ("mode", "max"), ("ignore-error", "true")]) };
+        let kept = |located: &String| CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs([("ref", &**located), ("mode", "max"), ("ignore-error", "true")]) };
         let arguments = definition.arguments.iter().map(|(argument, value)| (format!("build-arg:{argument}"), value.clone()));
         let labels = definition.labels.iter().map(|(label, value)| (format!("label:{label}"), value.clone()));
         let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform)];
@@ -138,10 +136,10 @@ impl Builder {
         let request = SolveRequest {
             session: session.clone(),
             frontend: "dockerfile.v0".to_owned(),
-            cache: Some(CacheOptions { exports: cache.iter().map(export).collect(), ..CacheOptions::default() }),
+            cache: Some(CacheOptions { exports: cache.iter().map(kept).collect(), ..CacheOptions::default() }),
             frontend_attrs: frontend.into_iter().chain(provenance).chain(cache.map(|located| ("cache-from".to_owned(), located))).chain(arguments).chain(labels).collect(),
             frontend_inputs: HashMap::from([("dockerfile".to_owned(), input(dockerfile)), (CONTEXT.to_owned(), input(context))]),
-            exporters: vec![exporter],
+            exporters: vec![exporting],
             ..SolveRequest::default()
         };
         let served = Session { credentials: build.registry.credentials().clone(), secrets: Arc::new(build.secrets.clone()) };

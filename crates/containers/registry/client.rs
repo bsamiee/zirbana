@@ -164,12 +164,7 @@ impl Client {
         Ok((source, root))
     }
 
-    async fn read<'client, T>(
-        &'client self,
-        reference: &Reference,
-        held: Option<&Credential>,
-        operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
-    ) -> Result<T, RegistryError> {
+    async fn read<'client, T>(&'client self, reference: &Reference, held: Option<&Credential>, operation: impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>) -> Result<T, RegistryError> {
         match (self.signed_in(Access::Reading, reference, held.cloned(), &operation).await, mirrored(reference)) {
             (Err(failed), Some(mirror)) if failed.is_transient() => operation(self.repository(Access::Reading, &mirror, None, true).await?).await.map_err(|_| failed),
             (answered, _) => answered,

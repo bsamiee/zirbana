@@ -248,14 +248,8 @@ impl DeploymentError {
             Self::Postgres(error) => class::postgres(error),
             Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
-            Self::IncompleteBackup
-            | Self::PartialPlan(_)
-            | Self::Regroup
-            | Self::Reported(_)
-            | Self::Repository(_)
-            | Self::Session { .. }
-            | Self::Unreleased { .. }
-            | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Regroup | Self::Reported(_) | Self::Repository(_) | Self::Session { .. } | Self::Unreleased { .. } | Self::Unresolved(_) =>
+                FailureClass::Unavailable,
             _ => FailureClass::Refused,
         }
     }

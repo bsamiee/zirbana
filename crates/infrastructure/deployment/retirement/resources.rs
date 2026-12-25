@@ -166,13 +166,7 @@ impl Inputs<'_> {
         })
     }
 
-    pub(super) async fn unnamed(
-        &self,
-        state: &Snapshot,
-        target: &Address,
-        data: &BTreeSet<String>,
-        bound: NonZero<usize>,
-    ) -> Result<Option<String>, DeploymentError> {
+    pub(super) async fn unnamed(&self, state: &Snapshot, target: &Address, data: &BTreeSet<String>, bound: NonZero<usize>) -> Result<Option<String>, DeploymentError> {
         let ownership = |instance: &Address| state.services.instances.iter().find(|(name, held)| held.address(name) == *instance).and_then(|(_, held)| held.ownership.as_deref());
         let answered = match target.segments() {
             [instance @ Segment::Instance(_), Segment::Runtime] => {

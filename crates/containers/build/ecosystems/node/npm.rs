@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use itertools::Itertools;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde_json::{Map, Value};
 
 use crate::definition::Steps;
 use crate::ecosystems::node::{Project, WITHOUT_SCRIPTS};
@@ -17,7 +16,7 @@ pub(super) const LOCK: &str = "package-lock.json";
 
 #[derive(Deserialize)]
 struct Lock {
-    packages: BTreeMap<String, IgnoredAny>,
+    packages: Map<String, Value>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -140,11 +140,7 @@ impl Machine {
             Some(FailureDomain { provider: provider.to_string(), location: location? })
         });
         let prices = offer.into_iter().flat_map(|offer| &offer.prices);
-        Limits {
-            failure_domain: domain,
-            cost: prices.filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok(),
-            ..capacity
-        }
+        Limits { failure_domain: domain, cost: prices.filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok(), ..capacity }
     }
 
     pub(crate) fn architectures(&self) -> &[Arch] {

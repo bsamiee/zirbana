@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ pub(super) struct Checkout {
 
 impl Checkout {
     pub(super) fn capture(self, folder: &Path) -> Result<WorkingTree, SourceError> {
-        let Self { mut repository, storage, index, tree, mut refused } = self;
+        let Self { mut repository, storage, index, tree: committed, refused } = self;
         let root = repository.workdir().map(fs_err::canonicalize).transpose()?.unwrap_or_default();
         let prefix = folder.strip_prefix(&root).unwrap_or_else(|_| Path::new(""));
         let mut config = repository.config_snapshot_mut();
@@ -54,28 +54,27 @@ impl Checkout {
         index.remove_entries(|_, path, _| removed.contains(path));
 
         let (nested, dirty) = nested(&repository, &storage, &index, &changed)?;
-        refused.extend(dirty);
         let git = ThreadSafeRepository::open_opts(storage.path(), options())?;
         repository.objects = git.to_thread_local().objects;
-        let whole = edited(&repository, tree, removed, written(&repository, &index, &changed)?.into_iter().chain(nested))?;
-        let tree = if prefix.as_os_str().is_empty() {
+        let whole = edited(&repository, committed, removed, written(&repository, &index, &changed)?.into_iter().chain(nested))?;
+        let own = if prefix.as_os_str().is_empty() {
             whole
         } else {
             let held = repository.find_tree(whole)?.lookup_entry_by_path(prefix)?.filter(|entry| entry.mode().is_tree());
             held.map_or_else(|| Ok(repository.write_object(Tree::empty())?.detach()), |entry| Ok::<_, SourceError>(entry.object_id()))?
         };
-        let files = repository.index_from_tree(&tree)?;
+        let files = repository.index_from_tree(&own)?;
         let (fetched, pointers): (Vec<_>, Vec<_>) = large_files(&repository, &index, &files, prefix)?.into_iter().partition_result();
         let (tree, files) = if fetched.is_empty() {
-            (tree, files)
+            (own, files)
         } else {
-            let tree = edited(&repository, tree, [], fetched)?;
-            (tree, repository.index_from_tree(&tree)?)
+            let content = edited(&repository, own, [], fetched)?;
+            (content, repository.index_from_tree(&content)?)
         };
         let unread = files.entries().iter().filter(|entry| entry.mode.is_submodule()).map(|entry| (entry.path(&files).to_owned(), Refusal::Uninitialized));
-        let within = refused.into_iter().filter_map(|(path, reason)| Some((named(located(&path).strip_prefix(prefix).ok()?), reason)));
-        let refused = within.chain(pointers).chain(unread).collect();
-        Ok(WorkingTree { source: Snapshot { tree, git, storage: Arc::new(storage) }, files: Arc::new(files), refused, manifests: OnceCell::new() })
+        let within = refused.into_iter().chain(dirty).filter_map(|(path, reason)| Some((named(located(&path).strip_prefix(prefix).ok()?), reason)));
+        let refusals = within.chain(pointers).chain(unread).collect();
+        Ok(WorkingTree { source: Snapshot { tree, git, storage: Arc::new(storage) }, files: Arc::new(files), refused: refusals, manifests: OnceCell::new() })
     }
 }
 
@@ -100,7 +99,8 @@ pub(super) fn checkout(folder: &Path) -> Result<Checkout, SourceError> {
     let index = IndexPersistedOrInMemory::from(repository.index_or_empty()?);
     let unmerged = index.entries().iter().filter(|entry| entry.stage() != Stage::Unconflicted).map(|entry| (entry.path(&index).to_owned(), Refusal::Unmerged));
     let refused = unmerged.dedup().collect();
-    Ok(Checkout { tree: indexed(&repository, &index)?, repository, storage, index, refused })
+    let tree = indexed(&repository, &index)?;
+    Ok(Checkout { repository, storage, index, tree, refused })
 }
 
 pub(super) fn overlaid(mut repository: Repository) -> Result<(Repository, TempDir), SourceError> {
@@ -191,14 +191,14 @@ fn nested(repository: &Repository, storage: &TempDir, index: &State, changed: &[
     let (mut pending, mut placed, mut refused) = (recorded.chain(added).collect::<Vec<_>>(), Vec::new(), Vec::new());
     while let Some((path, kept)) = pending.pop() {
         let checkout = repository.workdir_path(&path).unwrap_or_default();
-        if !checkout.join(".git").exists() {
+        if !fs_err::exists(checkout.join(".git"))? {
             continue;
         }
         let inner = gix::open(checkout)?.with_object_memory();
         let tree_of = |commit: ObjectId| Ok::<_, SourceError>(inner.find_object(commit)?.peel_to_tree()?.id);
         let head = inner.head()?.try_peel_to_id()?.map(|commit| tree_of(commit.detach())).transpose()?;
-        let mut changes = inner.status(Discard)?.untracked_files(UntrackedFiles::Collapsed).into_index_worktree_iter(None)?.filter_ok(|item| item.summary().is_some());
-        if head != Some(indexed(&inner, &*inner.index_or_empty()?)?) || changes.next().transpose()?.is_some() {
+        let mut edits = inner.status(Discard)?.untracked_files(UntrackedFiles::Collapsed).into_index_worktree_iter(None)?.filter_ok(|item| item.summary().is_some());
+        if head != Some(indexed(&inner, &*inner.index_or_empty()?)?) || edits.next().transpose()?.is_some() {
             refused.push((path.clone(), Refusal::DirtySubmodule));
         }
         if let Some(tree) = kept.map(tree_of).transpose()?.or(head) {
@@ -220,8 +220,8 @@ fn large_files(repository: &Repository, index: &State, files: &State, prefix: &P
         let mut found = Vec::new();
         for entry in entries.iter().filter(|entry| matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)) {
             let path = prefix.join(located(entry.path(files)));
-            let is_marked = attributes.at_path(&path, None)?.matching_attributes(&mut filter)
-                && filter.iter_selected().any(|matched| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()));
+            let is_marked =
+                attributes.at_path(&path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(|matched| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()));
             if is_marked && repository.try_find_object(entry.id)?.is_some_and(|held| is_pointer(&held.data)) {
                 let filename = entry.path(files).to_owned();
                 let bytes = repository.workdir().map_or(Ok(None), |root| existing(fs_err::read(root.join(path))))?;

@@ -1,9 +1,7 @@
-use std::collections::BTreeMap;
-
 use itertools::Itertools;
 use jsonc_parser::ParseOptions;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde_json::{Map, Value};
 
 use crate::definition::{Steps, copy};
 use crate::ecosystems::node::{Project, WITHOUT_SCRIPTS};
@@ -17,7 +15,7 @@ pub(super) const LOCK: &str = "bun.lock";
 
 #[derive(Deserialize)]
 struct Lock {
-    workspaces: BTreeMap<String, IgnoredAny>,
+    workspaces: Map<String, Value>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

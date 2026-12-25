@@ -155,14 +155,8 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let (address, origin) = (&step.change.address.clone(), &configuration.origin);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let name = &configuration.resource;
-        let wanted = servers::Request {
-            name,
-            engine: Engine::Postgres,
-            origin: servers::Origin::Empty { version: Some(&version), administrator: None },
-            capacity: &capacity,
-            network: None,
-            sources: None,
-        };
+        let wanted =
+            servers::Request { name, engine: Engine::Postgres, origin: servers::Origin::Empty { version: Some(&version), administrator: None }, capacity: &capacity, network: None, sources: None };
         Ok(ordering.create(servers, wanted).await?)
     };
     let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;

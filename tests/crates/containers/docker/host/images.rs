@@ -62,7 +62,8 @@ async fn a_private_image_is_written_and_pulled_only_with_the_credential_of_its_r
     let signed = Client::new(AuthConfig { hosts: BTreeMap::from([(host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() });
     let anonymous = PinnedImage { credential: None, ..signed.publish(&layout, &target).await? };
     assert_matches!(engine.acquire(&anonymous, None).await, Err(DockerError::Operation { operation: "pull", .. }));
-    assert_eq!(&engine.acquire(&signed.authorize(anonymous).await?, None).await?.id, layout.digest());
+    let held = signed.find(&target).await?.ok_or("the image that was published")?;
+    assert_eq!(&engine.acquire(&held, None).await?.id, layout.digest());
     Ok(())
 }
 
@@ -75,18 +76,19 @@ async fn an_image_whose_content_is_gone_is_not_held_and_is_acquired_again() -> O
         variants.push(packed(&repository, platforms::new("linux".into(), architecture.into(), None), &[]).await?);
     }
     let target = Reference::with_tag(host, "apps".to_owned(), "current".to_owned());
-    let whole = Layout::join(variants, &target).await?;
+    let whole = Layout::join(variants, Some(&target))?;
     let image = Client::new(AuthConfig::default()).publish(&whole, &target).await?;
     let root = format!("blobs/sha256/{}", whole.digest().digest());
     let mut bare = tar::Builder::new(Vec::new());
-    for entry in tar::Archive::new(whole.archive()?).entries()? {
+    let archive = whole.archive()?.try_collect::<Vec<_>>().await?.concat();
+    for entry in tar::Archive::new(archive.as_slice()).entries()? {
         let entry = entry?;
         if ["oci-layout", "index.json", &root].contains(&entry.path()?.to_str().unwrap_or_default()) {
             bare.append(&entry.header().clone(), entry)?;
         }
     }
-    let archive = body_full(bare.into_inner()?.into());
-    engine.api().import_image(ImportImageOptions { quiet: true, platform: None }, archive, None).try_for_each(async |_| Ok(())).await?;
+    let imported = body_full(bare.into_inner()?.into());
+    engine.api().import_image(ImportImageOptions { quiet: true, platform: None }, imported, None).try_for_each(async |_| Ok(())).await?;
     assert_eq!(engine.image(&image.reference, None).await?, None);
     let acquired = engine.acquire(&image, None).await?;
     assert_eq!((&acquired.id, acquired.label(&repository)), (&image.digest, Some("")), "{acquired:?}");
