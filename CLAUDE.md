@@ -22,6 +22,6 @@ Teams define their backend once in code. One Rust engine resolves that definitio
 
 ## [03]-[GUIDES]
 
-[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md)
+[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md) · [Testing](docs/quality/Testing.md)
 
 Keep the current contract in the subject's document. Update remaining work when the consumer can rely on the new behavior. Keep session reports, inventories and research notes outside the repository. Run the `writing:prose` script on edited Markdown and source with `uv run --frozen --script`.

@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::fmt;
+use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
 use core::str::FromStr;
@@ -13,6 +14,7 @@ use http::{Method, StatusCode};
 use jiff::civil::Date;
 use jiff::fmt::friendly::SpanPrinter;
 use jiff::{SignedDuration, Timestamp};
+use rust_decimal::Decimal;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, DisplayFromStr, serde_as};
@@ -23,7 +25,7 @@ use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
 use zirbana_monitoring::alerts::BurnRateRule;
 use zirbana_monitoring::probes::{Check, HttpRequest, ProbeIdentity, Target};
-use zirbana_monitoring::storage::{Webhook, WebhookError};
+use zirbana_monitoring::storage::{Definition, Webhook, WebhookError};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
@@ -224,7 +226,8 @@ pub struct Objective {
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
-    pub target: f64,
+    #[schemars(with = "f64")]
+    pub target: Decimal,
     #[arg(long, default_value_t = Objective::week())]
     #[serde(default = "Objective::week")]
     pub window: Duration,
@@ -364,12 +367,14 @@ pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: 
         let report = store.evaluate(identity.identity(), &objective, until.map_or(now, |moment| moment.0), now).await?;
         let sent = reply.send(&report);
         let notifying = receiver.as_ref().map(async |held| {
-            store.record_alerts(&definition, &report.rules().collect::<Vec<_>>(), report.alerts(), &[&definition], report.through).await?;
+            let rules = report.rules().collect::<Vec<_>>();
+            let stated = Definition { name: &definition, rules: &rules, destinations: &[&definition] };
+            store.record_alerts(&stated, report.alerts(), report.through).await?;
             store.deliver(&definition, held).await
         });
-        let undelivered = OptionFuture::from(notifying).await.transpose()?.map_or_default(|deliveries| deliveries.failures);
+        let undelivered = OptionFuture::from(notifying).await.transpose()?.map_or_default(|held| iter::chain(held.refused, held.failures).collect::<Vec<_>>());
         let undelivered = undelivered.into_iter().map(|(alert, source)| {
-            let class = if let WebhookError::Status(status) = source { Some(status).into() } else { FailureClass::Unavailable };
+            let class = if let WebhookError::Status { status, .. } = source { Some(status).into() } else { FailureClass::Unavailable };
             DeploymentError::foreign(class, source).during(format!("deliver the {} alert", alert.rule))
         });
         DeploymentError::all(sent.err().into_iter().chain(undelivered))
