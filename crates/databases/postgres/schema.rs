@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use hmac_sha256::Hash;
 use secrecy::SecretString;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
-use self::changes::{Catalog, Changes, HazardKind, Lock};
-use crate::connection::LOCK_TIMEOUT;
+use self::changes::{Catalog, Changes, HazardKind, Lock, Online};
+use crate::connection::{LOCK_TIMEOUT, execute, milliseconds};
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
@@ -100,9 +100,12 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
 
+    pub(crate) const SETTINGS: &str =
+        "SET LOCAL search_path = ''; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL intervalstyle = 'postgres'; SET LOCAL bytea_output = 'hex'; SET LOCAL extra_float_digits = 1";
+
     pub(crate) async fn read(connection: &mut PgConnection, reserved_schemas: &[&str], schema: Option<&str>) -> Result<Self, sqlx::Error> {
         let mut transaction = connection.begin().await?;
-        sqlx::raw_sql("SET LOCAL search_path = ''").execute(&mut *transaction).await?;
+        sqlx::raw_sql(Self::SETTINGS).execute(&mut *transaction).await?;
         let Json(catalog) = sqlx::query_scalar(Self::QUERY).bind(reserved_schemas).bind(schema).fetch_one(&mut *transaction).await?;
         transaction.rollback().await?;
         Ok(catalog)
@@ -111,24 +114,26 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
-    fn compare(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)], _: &[ExtensionChange], _: &BTreeSet<HazardKind>) -> core::future::Ready<Result<Comparison, PostgresError>> {
-        core::future::ready(Err(PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone")))
+    fn compare(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)], _: &[ExtensionChange], _: &BTreeSet<HazardKind>, _: Option<&str>) -> core::future::Ready<Result<Option<Comparison>, PostgresError>> {
+        core::future::ready(Err(self.incomparable(database)))
     }
+
+    fn remaining(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> core::future::Ready<Result<(Changes, String), PostgresError>> { core::future::ready(Err(self.incomparable(database))) }
+
+    #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
+    fn incomparable(&self, database: &str) -> PostgresError { PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone") }
 }
 
 impl Server<'_> {
-    pub(crate) async fn catalog(&self, database: &str) -> Result<Catalog, PostgresError> {
-        self.endpoints.with_session(database, async |connection| Ok(Catalog::read(connection, self.reserved_schemas, None).await?)).await
-    }
-
     pub(crate) async fn compared(&self, change: DatabaseChange, held: Option<&Database>, extensions: &[ExtensionChange], is_changing: bool) -> Result<Option<DatabaseChange>, PostgresError> {
         match (change, held) {
             (DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: None }, Some(held)) => {
-                let compared = match self.compare((&database, &roles.owner), &files, extensions, &allowed_hazards).await {
-                    Ok(found) if found.changes.is_empty() && held.schema.digest() == Some(&digest) => return Ok(None),
+                let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(&digest));
+                let compared = match self.compare((&database, &roles.owner), &files, extensions, &allowed_hazards, known).await {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(found)) => Ok(Box::new(found)),
                     Err(failure) if is_changing && !matches!(failure, PostgresError::Hazards { .. }) => Err(Report::new(failure).to_string()),
-                    compared => Ok(Box::new(compared?)),
+                    Err(failure) => return Err(failure),
                 };
                 Ok(Some(DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: Some(compared) }))
             }
@@ -144,33 +149,42 @@ impl Server<'_> {
         let wanted = match compared {
             Some(Ok(compared)) => &compared.desired,
             Some(Err(_)) | None => {
-                read = Box::pin(self.compare((database, owner), files, &[], allowed_hazards)).await?;
-                &read.desired
+                read = Box::pin(self.compare((database, owner), files, &[], allowed_hazards, None)).await?;
+                &read.as_ref().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "was not compared with its declared schema"))?.desired
             }
         };
-        let Changes { before, together, online, .. } = self.catalog(database).await?.changes(wanted, database, allowed_hazards)?;
-        let options = self.endpoints.maintaining(owner, password, (database, *lock_timeout))?.options([("check_function_bodies", "off")]);
-        let applied = self.endpoints.opened(options, async |connection| {
-            let run = async |held: &mut PgConnection, statement: &String| {
-                let ran = sqlx::raw_sql(AssertSqlSafe(statement.as_str())).execute(held).await;
-                ran.map(drop).map_err(|source| PostgresError::SchemaApply { database: database.clone(), statement: statement.clone(), source: Box::new(source.into()) })
+        let (changes, _) = self.remaining(database, wanted, allowed_hazards).await?;
+        self.change_schema((owner, password), database, &changes, *lock_timeout).await?;
+        let (remaining, basis) = self.remaining(database, wanted, allowed_hazards).await?;
+        remaining.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))?;
+        self.record_schema(database, roles, (digest, basis)).await
+    }
+
+    async fn change_schema(&self, (owner, password): (&str, &SecretString), database: &str, changes: &Changes, lock_timeout: Duration) -> Result<(), PostgresError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let bounded = format!("SET LOCAL lock_timeout = {}; ", milliseconds(lock_timeout));
+        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]);
+        let changing = self.endpoints.opened(options, async |connection| {
+            let run = async |held: &mut PgConnection, bound: &str, statement: &String| {
+                let ran = execute(held, format!("{bound}{statement}")).await;
+                ran.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement: statement.clone(), source: Box::new(source.into()) })
             };
-            for statement in &before {
-                run(connection, statement).await?;
+            for statement in &changes.before {
+                run(connection, "", statement).await?;
             }
             let mut transaction = connection.begin().await?;
-            for statement in &together {
-                run(&mut transaction, statement).await?;
+            for statement in &changes.together {
+                run(&mut transaction, &bounded, statement).await?;
             }
             transaction.commit().await?;
-            for statement in &online {
-                run(connection, statement).await?;
+            for Online { statement, blocks } in &changes.online {
+                run(connection, if *blocks { &bounded } else { "" }, statement).await?;
             }
             Ok(())
         });
-        applied.await?;
-        let remaining = self.catalog(database).await?.changes(wanted, database, allowed_hazards)?;
-        remaining.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))?;
-        self.record_schema_digest(database, roles, digest).await
+        changing.await?;
+        self.endpoints.reconnect_pooler(Some(database), Duration::ZERO).await.map(drop)
     }
 }

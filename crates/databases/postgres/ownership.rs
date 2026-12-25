@@ -22,6 +22,8 @@ pub(crate) struct Mark {
     pub(crate) owner: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) schema: Option<SchemaState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) schema_basis: Option<String>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub(crate) settings_pending: bool,
 }
@@ -39,7 +41,7 @@ impl Mark {
         let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1");
         let (claim, held) = Self::decode(comment.bind(database).fetch_optional(&mut *connection).await?.flatten().as_deref(), owner);
         (claim != Claim::Another).ok_or_else(|| unowned("database", database))?;
-        let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, settings_pending: false }));
+        let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, schema_basis: None, settings_pending: false }));
         if held.as_ref() != Some(&changed) {
             let written = serde_json::to_string(&changed).map_err(|source| sqlx::Error::Encode(source.into()))?;
             execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&written))).await?;

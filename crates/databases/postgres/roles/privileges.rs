@@ -80,10 +80,10 @@ impl Server<'_> {
         claimed(connection).await
     }
 
-    pub(crate) async fn record_schema_digest(&self, database: &str, roles: &RoleNames, digest: &str) -> Result<(), PostgresError> {
+    pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, (digest, basis): (&str, String)) -> Result<(), PostgresError> {
         self.endpoints
             .with_session(database, async |connection| {
-                Mark::update(connection, (database, self.owner), |mark| Mark { schema: Some(SchemaState::Applied(digest.to_owned())), ..mark }).await?;
+                Mark::update(connection, (database, self.owner), |mark| Mark { schema: Some(SchemaState::Applied(digest.to_owned())), schema_basis: Some(basis), ..mark }).await?;
                 self.reconcile_privileges(connection, roles, Reach::Managed).await
             })
             .await

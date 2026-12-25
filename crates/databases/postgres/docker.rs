@@ -22,6 +22,7 @@ use crate::statistics::Sample;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod backup;
+mod comparison;
 mod containers;
 mod fixtures;
 mod helpers;
