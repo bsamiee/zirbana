@@ -1,0 +1,8 @@
+{
+    "instances": {"architecture": "x86_64", "config": {"volatile.uuid": "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da"}, "created_at": "2021-03-23T20:00:00-04:00", "description": "My test instance", "devices": {}, "ephemeral": false, "expanded_config": {}, "expanded_devices": {"root": {"path": "/", "pool": "default", "type": "disk"}}, "location": "none", "name": "foo", "profiles": ["default"], "stateful": false, "status": "Stopped", "status_code": 102, "type": "virtual-machine"},
+    "custom": {"config": {}, "content_type": "block", "created_at": "2021-03-23T20:00:00-04:00", "description": "My custom volume", "location": "none", "name": "foo", "project": "default", "type": "custom", "used_by": []},
+    "snapshots": {"config": {"volatile.uuid": "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da"}, "content_type": "block", "created_at": "2021-03-23T20:00:00-04:00", "description": "My snapshot", "expires_at": "0001-01-01T00:00:00Z", "name": "snap0", "stateful": false},
+    "images": {"aliases": [], "architecture": "x86_64", "created_at": "2021-03-23T20:00:00-04:00", "fingerprint": "06b86454720d36b20f94e31c6812e05ec51c1b568cf3a8abd273769d213394bb", "profiles": ["default"], "properties": {"os": "Ubuntu"}, "public": false, "type": "virtual-machine"},
+    "operations": {"class": "task", "created_at": "2021-03-23T17:38:37.753398689-04:00", "description": "Creating instance", "err": "", "id": "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da", "status": "Success", "status_code": 200},
+    "profiles": {"name": "default", "config": {}, "devices": {"root": {"path": "/", "pool": "default", "type": "disk"}}}
+}

@@ -1,0 +1,124 @@
+use http::StatusCode;
+use itertools::Itertools;
+use serde_json::{Map, Value, json};
+
+use super::{Call, Objects, at, json as answered, merged};
+use crate::internet::{Reply, reply};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const UNIQUE: [(&str, &str); 6] = [("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+    let (method, path) = call.route();
+    let path = path.get(1..).unwrap_or_default();
+    let place = path.iter().join("/");
+    match (method, path) {
+        ("GET", ["account"]) => answered(StatusCode::OK, &json!({ "account": { "status": "active", "team": { "uuid": "5df3e3004a17e242b7c20ca6c9fc25b701a47ece" } } })),
+        ("POST", ["tags"]) => answered(StatusCode::CREATED, &json!({ "tag": call.body })),
+        ("POST", ["tags", tag, "resources"]) => {
+            at(&call.body, "/resources").as_array().into_iter().flatten().for_each(|named| tagged(objects, named, tag));
+            reply(StatusCode::NO_CONTENT, "")
+        }
+        ("POST", ["droplets", id, "actions"]) if at(&call.body, "/type") == "snapshot" => {
+            let taken = json!({ "name": at(&call.body, "/name"), "resource_id": id, "resource_type": "droplet", "regions": ["fra1"], "tags": [] });
+            created(objects, "snapshots", &taken);
+            answered(StatusCode::CREATED, &json!({ "action": { "id": 36_804_636, "status": "completed", "type": "snapshot" } }))
+        }
+        ("POST", ["volumes", id, "snapshots"]) => {
+            let taken = merged(json!({ "resource_id": id, "resource_type": "volume", "regions": ["fra1"] }), &call.body);
+            answered(StatusCode::CREATED, &json!({ "snapshot": created(objects, "snapshots", &taken) }))
+        }
+        ("POST" | "DELETE", ["firewalls", id, "rules"]) => {
+            let held = objects.held.get_mut(&format!("firewalls/{id}")).and_then(|firewall| firewall["inbound_rules"].as_array_mut());
+            let changed = at(&call.body, "/inbound_rules").as_array().cloned().unwrap_or_default();
+            held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { withdraw(rules, &changed) });
+            reply(StatusCode::NO_CONTENT, "")
+        }
+        ("PUT" | "PATCH", _) => objects.edit(&place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND, "not found"), |held| answered(StatusCode::OK, &json!({ "changed": held }))),
+        ("POST", [.., collection]) => {
+            let mut unique = UNIQUE.into_iter().filter(|(kind, _)| kind == collection);
+            if unique.any(|(_, field)| objects.within(&place).any(|held| Some(&held[field]) == call.body.get(field))) {
+                return failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use");
+            }
+            let made = created(objects, &place, &call.body);
+            answered(StatusCode::CREATED, &json!({ (singular(collection)): made }))
+        }
+        ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects.held.get(&place).map_or_else(
+            || failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
+            |held| answered(StatusCode::OK, &json!({ (singular(collection)): held })),
+        ),
+        ("GET", [.., collection]) => {
+            let is_asked = |held: &&Value| match *collection {
+                "droplets" => call.asks("type") != Some("gpus"),
+                "snapshots" => call.asks("resource_type").is_none_or(|kind| held["resource_type"] == kind),
+                "records" => {
+                    let zone = path.get(1).copied().unwrap_or_default();
+                    let full = held["name"].as_str().filter(|name| *name != "@").map_or_else(|| zone.to_owned(), |name| format!("{name}.{zone}"));
+                    call.asks("type").is_none_or(|kind| held["type"] == kind) && call.asks("name").is_none_or(|name| name == full)
+                }
+                _ => true,
+            };
+            let listed = objects.within(&place).filter(is_asked).collect_vec();
+            answered(StatusCode::OK, &json!({ (*collection): listed, "links": {}, "meta": { "total": listed.len() } }))
+        }
+        ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
+        _ => failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
+    }
+}
+
+fn withdraw(rules: &mut Vec<Value>, closed: &[Value]) {
+    for rule in &mut *rules {
+        let matching = closed.iter().filter(|other| other["protocol"] == rule["protocol"] && other["ports"] == rule["ports"]);
+        let sources = matching.filter_map(|other| at(other, "/sources/addresses").as_array()).flatten().cloned().collect_vec();
+        rule.pointer_mut("/sources/addresses").and_then(Value::as_array_mut).into_iter().for_each(|held| held.retain(|source| !sources.contains(source)));
+    }
+    rules.retain(|rule| *at(rule, "/sources/addresses") != json!([]));
+}
+
+fn singular(collection: &str) -> &str { collection.strip_suffix('s').unwrap_or(collection) }
+
+fn failed(status: StatusCode, message: &str) -> Reply { answered(status, &json!({ "id": status.canonical_reason(), "message": message })) }
+
+fn created(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
+    let kind = collection.rsplit('/').next().unwrap_or_default().to_owned();
+    let (number, published) = (objects.number(), objects.published(&kind));
+    let named = |(field, value): (&String, &Value)| {
+        let is_slug = at(&published, &format!("/{field}/slug")).is_string() && value.is_string();
+        (field.clone(), if is_slug { json!({ "slug": value }) } else { value.clone() })
+    };
+    let stated = stated.as_object().into_iter().flatten().map(named).collect::<Map<_, _>>();
+    let (field, id) = match kind.as_str() {
+        "droplets" | "records" => ("id", json!(number)),
+        "domains" => ("name", stated.get("name").cloned().unwrap_or_default()),
+        "reserved_ips" => ("ip", json!(format!("203.0.113.{number}"))),
+        "reserved_ipv6" => ("ip", json!(format!("2001:db8::{number}"))),
+        _ => ("id", json!(number.to_string())),
+    };
+    let fixed = match kind.as_str() {
+        "firewalls" => json!({ (field): id, "droplet_ids": [] }),
+        "routes" => json!({ (field): id, "modifiable": true }),
+        _ => json!({ (field): id }),
+    };
+    let object = merged(merged(published, &stated.into()), &fixed);
+    let place = format!("{collection}/{}", id.as_str().map_or_else(|| id.to_string(), str::to_owned));
+    objects.hold(&place, object.clone());
+    match kind.as_str() {
+        "domains" => drop(created(objects, &format!("{place}/records"), &json!({}))),
+        "vpcs" => drop(created(objects, &format!("{place}/subnets"), &json!({ "name": "default", "ip_range": at(&object, "/ip_range"), "region": at(&object, "/region"), "default": true }))),
+        _ => (),
+    }
+    object
+}
+
+fn tagged(objects: &mut Objects, named: &Value, tag: &str) {
+    let collection = match named["resource_type"].as_str() {
+        Some("droplet") => "droplets",
+        Some("volume") => "volumes",
+        _ => "snapshots",
+    };
+    let held = objects.held.get_mut(&format!("{collection}/{}", named["resource_id"].as_str().unwrap_or_default()));
+    held.and_then(|held| held["tags"].as_array_mut()).into_iter().for_each(|tags| tags.push(tag.into()));
+}

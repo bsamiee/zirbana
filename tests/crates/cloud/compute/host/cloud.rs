@@ -6,7 +6,7 @@ use aws_sdk_ec2::types::Placement;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_accounts::{Location, Lookup, Observation, Recorded, Resource, Supplier};
-use zirbana_compute::disks::{Disk, Snapshot};
+use zirbana_compute::disks::Disk;
 use zirbana_compute::machines::Machine;
 use zirbana_docker_tests::cloud;
 
@@ -14,8 +14,8 @@ use zirbana_docker_tests::cloud;
 
 pub(crate) type Outcome<T> = Result<T, Box<dyn Error>>;
 
-const REGION: &str = "us-west-2";
-const ZONE: &str = "us-west-2a";
+pub(crate) const REGION: &str = "us-west-2";
+pub(crate) const ZONE: &str = "us-west-2a";
 const PAUSE: Duration = Duration::from_millis(100);
 const ATTEMPTS: usize = 300;
 
@@ -41,8 +41,6 @@ impl Cloud {
     pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { &self.account }
 
     pub(crate) fn disks(&self) -> &dyn Supplier<Disk> { &self.account }
-
-    pub(crate) fn snapshots(&self) -> &dyn Supplier<Snapshot> { &self.account }
 
     pub(crate) async fn launched(&self) -> Outcome<Observation<Machine>> {
         let launch = self.client.run_instances().image_id(&self.image).instance_type(SIZE.into()).placement(Placement::builder().availability_zone(ZONE).build()).min_count(1).max_count(1);
