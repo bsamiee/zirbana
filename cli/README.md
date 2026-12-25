@@ -1,104 +1,295 @@
 # [CLI]
 
-`zirbana` plans, deploys and operates a backend from the definition in the current folder.
+`zirbana` runs, deploys and repairs the backend that `backend.ts` or `backend.py` in the current folder defines. This page says what to type, what it changes and [what to do](#04-situations) when something went wrong. `zirbana <command> --help` lists every option.
 
 ```sh
 zirbana up
 zirbana plan production
 zirbana apply production
-zirbana plan production app:shop
 zirbana apply production app:shop
-zirbana logs app:api/process:web production --tail 20
-zirbana daemon status daemon:sync
-zirbana daemon restart daemon:sync production --machine machine:worker-1
-zirbana rollback production --out rollback.json
-zirbana apply --plan rollback.json
-zirbana backup list production --instance postgres --database app
-zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
+zirbana logs app:shop/process:web production --tail 20
+zirbana rollback production
 ```
 
-Name a declaration by its address (`app:api/process:web`, `app:api/database:db`, `container:proxy`). For `connect` and `logs`, put `machine:<name>/` before it to select a host. `logs app:api` reads every replica of every process and starts each line with its address.
+`production` is an environment of the definition. Commands without an environment work on this computer, for the current checkout alone. Parts of the backend are named by their [address](../docs/design/definition.md#02-identity), such as `app:shop/process:web`, `app:shop/database:db` or `container:proxy`.
 
-Name one or more apps after the environment to change those alone. Their processes, routes, databases, queues and other dependencies come with them. Everything else keeps running as it is, on shared servers too. The plan lists who else is affected and why, such as apps on the same database server and senders of a queue. Local plans always cover the services of every app.
+`plan` and `apply` take apps after the environment and change those alone, with what they need. Everything else keeps running as it is. Under `Outside this change`, the plan lists others that feel it, such as apps on the same database server.
 
-`plan` prints the changes `apply` runs. Each states its reason, settings, interruption, effect on data, cost and the changes it waits for. Unknown effects and missing prices are reported as unknown. A database change lists its [statements, hazards and locks](../docs/design/postgresql.md#03-declarative_schema), and a daemon change [what its host runs](../docs/design/processes.md#05-host_supervisors). Without an environment, `plan` covers this computer.
+## [01]-[COMMANDS]
 
-`destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go. Each goes whatever else its server holds, and a volume goes with the last of them. A server that no longer runs is started alone on its volume to say what is on it. Data nobody recorded keeps the volume, and the report names both. `--delete instance:rows/runtime` deletes such a volume with everything on it. A managed server, network or zone goes only after it says what it holds, and anything there that you did not name keeps it. Repeat the command after an interruption, or run the saved plan again. What is already gone is reported as absent. A machine that left the definition leaves the removal unresolved only while it still holds something, which the report names.
+### [01.1]-[THIS_COMPUTER]
 
-`cost production` prints catalog prices for the machines and hosted databases this environment declares or still runs. It lists what has no known price, what does not exist yet, and what exists but is managed elsewhere. `--billed-from` and `--billed-until` add the charges of the accounts that hold the machines.
+| [INDEX] | [COMMAND]                    | [CHANGES]                                                              | [KEEPS]                       |
+| :-----: | :--------------------------- | :--------------------------------------------------------------------- | :---------------------------- |
+|  [01]   | `up`                         | Runs all apps and their services until Ctrl+C                          | Databases with their data     |
+|  [02]   | `exec app:shop -- <command>` | Starts services of that app for one command of yours                   | Apps, which it does not start |
+|  [03]   | `generate`                   | Writes the typed connection file of each app                           | Services                      |
+|  [04]   | `plan`                       | Nothing                                                                |                               |
+|  [05]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
+|  [06]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
 
-Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
+[Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
-To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a [store](../docs/design/definition.md#05-stores) of its own, and set `ZIRBANA_ROOT_KEY` to an identity from `age-keygen -pq`. Supply credentials on each runner. Claims left by a stopped runner expire a minute after their last renewal. `state unlock production app:shop` ends those on one app at once, and `state unlock production` ends all of them.
+### [01.2]-[RELEASES]
 
-Runs for different apps of one environment can proceed at the same time. A run that needs an address another one holds stops with status 75 and names the address and its holder. `rollback` claims the apps it moves, `destroy` what it removes and `backup create` the databases it captures. `apply` without apps needs the whole environment. `state inspect` lists the holders, and each release with the apps it covers.
+| [INDEX] | [COMMAND]             | [CHANGES]                                                         | [KEEPS]                                |
+| :-----: | :-------------------- | :---------------------------------------------------------------- | :------------------------------------- |
+|  [01]   | `plan production`     | Nothing                                                           |                                        |
+|  [02]   | `apply production`    | Makes the environment match the definition                        | Data and servers you stopped declaring |
+|  [03]   | `rollback production` | Nothing until `--apply`, which returns apps to an earlier release | Data, schemas, effects of tasks        |
+|  [04]   | `destroy production`  | Nothing until `--apply`, which removes what is not declared       | Data that no `--delete` names          |
+|  [05]   | `delivery`            | Applies a GitHub branch, or the preview of a pull request         | Data                                   |
+
+`plan` prints each change with its reason, interruption, effect on data and cost. `apply` makes a new plan and runs it. To run exactly what somebody reviewed, save the plan and apply the file, here or on another computer:
 
 ```sh
 zirbana plan production --out release.json
 zirbana apply --plan release.json
 ```
 
-Every change of a named environment can be saved, including machines, networks, disks, services, queues, routes and daemons that do not exist yet. The file holds the changes with the digest of each image, captured source, schema and host program, what was read of the live databases and daemons, and the state they were decided on. An app is bound to its own [captured source](../docs/design/builds.md#02-capture), also for a machine that does not exist yet. A plan with unresolved parts cannot be saved.
+- Both computers need the same definition, schema files, state and engine release. Development builds (`0.0.0`) must be the identical program
+- With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
+- Plans of chosen apps stay valid when other apps are released
+- After an interruption, the same file continues. After its completion, it changes nothing and prints the release
+- `rollback --out` and `destroy --out` save such a file too. Repeat a removal that was cut from its file, and plan a rollback again
 
-`apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment, which continues when everything left of a change was reviewed. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
+`delivery` chooses by the GitHub event it runs in. `delivery promote`, `delivery preview <number>` and `delivery drift` do one part by hand, and `delivery pipeline` prints the workflow. [Delivery](../docs/design/releases.md#06-delivery)
 
-- Reports print as text, or as JSON with `--json`
-- `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect` or `exec` session outlives it
-- Failures print causes and recovery commands on standard error and return the exit status below
-- `zirbana mcp` serves the same operations to an agent over standard input and output
-- `zirbana prune` removes what ended sessions, expired containers and unused engines left in this home, and on a machine with `--system`
-- `zirbana prune` also removes the build inputs no existing checkout needs
-- `zirbana internal` holds the commands a service or library starts
+### [01.3]-[RUNNING_SYSTEM]
 
-| [INDEX] | [STATUS] | [FAILURE]                                                                       |
-| :-----: | :------: | :------------------------------------------------------------------------------ |
-|  [01]   |    64    | Invalid command line                                                            |
-|  [02]   |    65    | Refused definition, argument or recorded state, which the caller corrects       |
-|  [03]   |    69    | Unavailable provider, machine or service, or a result with unresolved parts     |
-|  [04]   |    70    | Defect of the engine                                                            |
-|  [05]   |    75    | Cancellation, timeout or a claim another run holds, which a later run can clear |
-|  [06]   |    77    | Missing permission or login                                                     |
+| [INDEX] | [COMMAND]                                 | [EFFECT]                                                          |
+| :-----: | :---------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | `logs app:shop production`                | Prints every copy of every process, and the last run of each task |
+|  [02]   | `connect machine:web production`          | Opens an SSH shell                                                |
+|  [03]   | `connect app:shop/process:web production` | Opens a shell in the container                                    |
+|  [04]   | `connect app:shop/database:db production` | Opens `psql` with the login of the app                            |
+|  [05]   | `connect instance:main production`        | Opens `psql` as administrator of the server                       |
+|  [06]   | `daemon status daemon:sync production`    | Prints what the supervisor of each host reports                   |
+|  [07]   | `daemon restart daemon:sync production`   | Restarts the installed daemon, and does not update it             |
 
-CLI and MCP operations share requests and failure classes from `zirbana-deployment::requests`.
+- Put `machine:web/` before an address to choose the host. When more than one container matches, `connect` lists them
+- `connect <address> production -- <command>` runs one command there. It gets no database login
+- Databases and buckets at a provider are out of reach of `connect`
+- `logs` prints the whole log. Limit it with `--tail`, `--since` and `--until`, or stay on it with `--follow`
+- `daemon restart` needs `--machine machine:worker-1` when more than one host runs the daemon
 
-## [01]-[STATE]
+### [01.4]-[STATE]
 
-State starts in the files of this computer. Move it to a [store](../docs/design/definition.md#05-stores) that the team shares, then name that store in the definition.
+State records what the engine made, which releases an environment had and who changes it at this moment. It lies in `~/.zirbana/store` on the computer that deploys, until the definition names a [store](../docs/design/definition.md#05-stores).
+
+| [INDEX] | [COMMAND]                            | [EFFECT]                                                                   |
+| :-----: | :----------------------------------- | :------------------------------------------------------------------------- |
+|  [01]   | `state inspect production`           | Prints claims, releases, objects and open requests                         |
+|  [02]   | `state history production`           | Prints the ID of each release, the newest first                            |
+|  [03]   | `state repair production`            | Completes requests and container changes that were cut off, orders nothing |
+|  [04]   | `state settle production <id>`       | Records what became of a request without an answer                         |
+|  [05]   | `state unlock production [address]`  | Ends claims, so that their holders can no longer write                     |
+|  [06]   | `state adopt production machine:web` | Records a declared machine or its new host key, and changes nothing there  |
+|  [07]   | `state move --to <store>`            | Moves the state of all environments and closes the old store               |
+|  [08]   | `state share <file>`                 | Replaces the list of keys that open the state                              |
+
+Only `state repair` touches containers. None of these commands touches your data.
+
+### [01.5]-[BACKUPS]
+
+| [INDEX] | [COMMAND]                                            | [EFFECT]                                                         |
+| :-----: | :--------------------------------------------------- | :--------------------------------------------------------------- |
+|  [01]   | `backup create production`                           | Archives each PostgreSQL database on your machines               |
+|  [02]   | `backup list production`                             | Prints archives, also of databases you stopped declaring         |
+|  [03]   | `backup test production main shop_db`                | Restores the newest archive into a temporary server and compares |
+|  [04]   | `backup test production --live app:shop/database:db` | Does the same with a fresh copy of the live database             |
+
+Take `main` and `shop_db` from `backup list`, and select one database for `create` or `list` with `--instance main --database shop_db`. If `backups` declares a `schedule`, `backup create` also deletes the oldest archives beyond its `keep`. No command puts an archive back into service, which [recovery](../docs/design/backup-and-movement.md#05-recovery) describes.
+
+### [01.6]-[MEASUREMENTS]
+
+| [INDEX] | [COMMAND]                                  | [EFFECT]                                                                     |
+| :-----: | :----------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | `cost production`                          | Prints prices, and bills with `--billed-from` and `--billed-until`           |
+|  [02]   | `metrics production`                       | Prints one sample. `--retain` stores it, `--otlp` sends it to your collector |
+|  [03]   | `telemetry serve`                          | Receives OpenTelemetry data and shows it at `127.0.0.1:4318`                 |
+|  [04]   | `telemetry query errors`                   | Prints stored `errors`, `series`, `services` or `batches` of the last hour   |
+|  [05]   | `telemetry probe https://shop.example.com` | Checks an endpoint and stores the result. `--watch` repeats it every minute  |
+|  [06]   | `telemetry slo --target 0.999`             | Evaluates those checks. `--webhook` sends alerts                             |
+|  [07]   | `telemetry releases production`            | Copies the releases of an environment into the history                       |
+|  [08]   | `telemetry retention logs --age 30d`       | Deletes older logs from the history. Without arguments it prints the limits  |
+
+`probe` and `slo` also need `--namespace`, `--environment`, `--name` and `--location`. All of these commands share one history file on this computer. [Observability](../docs/design/observability.md) explains what they measure.
+
+### [01.7]-[PROGRAMS_AND_AGENTS]
+
+`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `prune` and `telemetry serve`. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
+
+## [02]-[OPTIONS]
+
+| [INDEX] | [OPTION]               | [DEFAULT]              | [EFFECT]                                                          |
+| :-----: | :--------------------- | :--------------------- | :---------------------------------------------------------------- |
+|  [01]   | `-C <folder>`          | Current folder         | Selects another project, as `ZIRBANA_DIR` does                    |
+|  [02]   | `--timeout <duration>` | `timeout` you declared | Stops the command as Ctrl+C does. Shorter of both counts          |
+|  [03]   | `-v`, `-q`             | Warnings               | `-v` prints each change as it starts and ends, `-q` errors alone  |
+|  [04]   | `--json`               | Text                   | Prints the report as one line of JSON                             |
+|  [05]   | `--parallel <number>`  | Your processors        | Limits how many changes of an `apply` run at once on each machine |
+
+`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. Open `connect` and `exec` sessions outlast both, as a limit bounds their start.
+
+Commands read credentials from their environment, and `plan` names each one that is missing.
+
+| [INDEX] | [VARIABLE]                     | [HOLDS]                                                                 |
+| :-----: | :----------------------------- | :---------------------------------------------------------------------- |
+|  [01]   | `ZIRBANA_MACHINE_WEB_KEY`      | Private SSH key for `machine:web`, unless its login uses an SSH agent   |
+|  [02]   | `ZIRBANA_APP_SHOP__STRIPE_KEY` | Value of the `secret()` that `app:shop` calls `stripeKey`               |
+|  [03]   | `ZIRBANA_ROOT_KEY`             | Your key to a shared state                                              |
+|  [04]   | `DOCKER_AUTH_CONFIG`           | Registry logins, in place of those that `docker login` saved            |
+|  [05]   | `DOPPLER_TOKEN`                | Access to Doppler, where the definition selects it for the other values |
+|  [06]   | `GITHUB_TOKEN`                 | Access of `delivery` to the repository                                  |
+
+[Providers](../docs/design/providers.md#01-accounts) and [stores](../docs/design/definition.md#05-stores) list the names for accounts and buckets.
+
+## [03]-[RESULTS]
+
+Reports go to standard output, errors and progress to standard error. Commands that fail halfway still print their report. After `error:` with the causes, a line with `next:` can name the command that helps. Read the situation below before you run it.
+
+| [INDEX] | [STATUS] | [MEANING]                                                                         |
+| :-----: | :------: | :-------------------------------------------------------------------------------- |
+|  [01]   |   `0`    | Done, or nothing to do                                                            |
+|  [02]   |   `64`   | Wrong command line                                                                |
+|  [03]   |   `65`   | Refused, and refused again until you correct a definition, value or record        |
+|  [04]   |   `69`   | No answer from a provider, machine or service, or a report with unresolved parts  |
+|  [05]   |   `70`   | Defect of the engine                                                              |
+|  [06]   |   `75`   | Stopped, out of time or in conflict with another run. Repeating it later can help |
+|  [07]   |   `77`   | Login or permission missing, or a machine shows another host key                  |
+
+When parts fail for different reasons, the status is the first of 70, 77, 65, 75 and 69 that applies. `connect` and `exec` return the status of your command, or 128 plus the number of the signal that ended it.
+
+## [04]-[SITUATIONS]
+
+### [04.1]-[APPLY_STOPPED]
+
+Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It continues with what is missing. Finished apps, databases, schema statements and tasks are not repeated. Its report shows what was left: `waits for` names what a change needed, and `pending` a change that never started.
+
+- One app failed -> it serves its former version, and the others are released. Correct it and apply again
+- `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
+- You want to go back -> `rollback production --apply` returns to the last release that completed
+
+`release` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. Look at what it did to your data. To run it again without a change to the app, find its request with `state inspect production` and declare it undone:
 
 ```sh
-export ZIRBANA_ROOT_KEY="$(age-keygen -pq)"
-zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
+zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
+zirbana apply production
 ```
 
-Run `state move` with the definition that names the old store, and supply the credentials of both. It moves every environment in that store, declared or not, and prints the value for `state`. `--to local` moves state back into plain files on this computer.
+For a failed `seed` task, the same command releases the app without its rows. [Tasks](../docs/design/processes.md#04-tasks) and [interruption](../docs/design/releases.md#03-interruption) explain both.
 
-- Environments held by another run stay in the old store, and the others move. The answer names them
-- Keep the definition and run the command again until no environment remains
-- The same command also continues after an interruption. A move that was killed holds its claim for up to a minute
-- Later commands with the old definition fail and name the new store
+### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
-To let another person or a runner read the state, collect the public key of each one with `age-keygen -y` in one file.
-
-```sh
-zirbana state share readers.txt
+```text
+error: app:shop in `production` is claimed since 2026-12-24T10:12:07Z by 1000 on runner-7, running `apply production app:shop` in zirbana-deployment 0.0.0
+next: zirbana state unlock production app:shop
 ```
 
-`state share` seals every environment to those keys alone and refuses a file without your own. A removed reader can still read copies it already made. New environments and plans saved with `--out` take the same readers, and `apply --plan` opens such a plan with `ZIRBANA_ROOT_KEY`. Without a shared store, saved plans stay plain JSON.
+Another run works on that address. Your command changed nothing and does not wait. `next:` appears also when that run is healthy, so look at the named host first.
 
-Killed runs can leave requests that nothing confirmed. `state repair` reads each at its supplier and records what happened. It finishes container replacements, orders nothing, and names the command that continues the rest. `--machine` limits it to one machine.
+- It works -> wait for its end and repeat your command
+- It was killed, and state lies in a store -> its claim ends within a minute. Repeat your command then
+- It was killed, and state lies on this computer -> its claim ended with it. Repeat your command
+- You cannot wait -> make sure that the program has ended, then run `state unlock production app:shop`
 
-```sh
-zirbana state repair production
-zirbana state adopt production machine:db
-```
+Never unlock a run that still works. It learns of the loss at its next write, and until then both change the same containers. Without an address, `state unlock` ends all claims of the environment.
 
-`state adopt` records a server the definition declares with `adopt` or `existing`, and the SSH host key of its first login. On a server already recorded it reads the key alone and changes nothing at the supplier.
+Runs for different apps go on side by side. `apply` without apps, `state move` and `state share` need the whole environment for themselves. Commands that only read never need a claim.
 
-When a supplier never answered an order, `apply` waits for a decision where the order cannot be repeated safely. `state inspect` lists the open request. Look for its object at the supplier, then record what you found.
+### [04.3]-[ORDER_WITHOUT_ANSWER]
+
+`apply` stops with `has an unknown outcome` when a provider never answered an order and a second one could buy a second object. That error holds the ID of the request, as `state inspect production` does. Look for the object in the console of the provider, record what you found and apply again.
 
 ```sh
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123456789abcdef0
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 ```
 
-`--id` continues with that object. `--absent` lets the next `apply` order again. When a request consists of more than one order, the decision concerns the last one.
+- `--id` continues with that object and manages it from then on, removal included. Compare the ID before you press Enter
+- `--absent` lets the next `apply` order again. Objects you overlooked stay and are billed
+- When a request consists of more than one order, your answer concerns the last one
+
+### [04.4]-[PLAN_REFUSED]
+
+- `written at backend.ts:12` -> correct the definition at that line. Nothing was changed
+- `missing:` -> set the variable it names
+- `unresolved:` -> something could not be read or placed. `apply` runs what does not depend on it, and the plan cannot be saved
+- `is protected` -> declare `protect: false` and apply that first. [Protection](../docs/design/definition.md#022-protection)
+- `requires a volume transfer`, `is stored on` -> undo the edit, as [no command moves data](../docs/design/backup-and-movement.md#06-moves)
+- `the saved plan ... no longer applies` -> the named address, definition or engine changed after the review. Plan and review again
+
+### [04.5]-[BAD_RELEASE]
+
+```sh
+zirbana rollback production
+zirbana rollback production --apply
+```
+
+Without `--apply`, the command shows which app returns to which release. Then revert the definition as well, or the next `apply` deploys the bad version again. Data, schemas and what tasks did stay as they are.
+
+- Another `rollback` goes forward to the release you left
+- `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
+- Interrupted rollback -> repeat it with `--to` and the same release. Without `--to` it returns to the bad one
+
+It is refused when a release task ran since, a database had another schema, a request was renamed or nobody holds the image. [Rollback](../docs/design/releases.md#05-rollback) says what to do then.
+
+### [04.6]-[RUNNER_DIED]
+
+With state in a store, repeat the command on any computer that has the definition and the credentials, or `apply --plan` with the saved file. Claims of the dead run end within a minute. Both versions of an app can run until that `apply` finishes or removes the new one.
+
+State on the disk of that runner is gone with it, and so are the generated passwords of the databases. Zirbana then refuses to start a server on a volume it finds. Move the state to a store before a second computer deploys.
+
+### [04.7]-[TEAMMATE_NEEDS_ACCESS]
+
+Each person and each runner needs a key of their own, made with [age](https://age-encryption.org) 1.3 or later. Make yours, then move the state with the definition that still names the old place and with the credentials of both stores.
+
+```sh
+age-keygen -pq > root-key.txt
+export ZIRBANA_ROOT_KEY="$(cat root-key.txt)"
+zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
+```
+
+`state move` prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. Environments that another run holds stay behind, and the answer names them. Keep the old definition and repeat the command until none is left, also after an interruption. `--to local` moves the state back into plain files on this computer.
+
+Teammates and runners make a key the same way and send you the line that `age-keygen -y root-key.txt` prints. Put all lines into one file, yours included, and run `share`.
+
+```sh
+zirbana state share readers.txt
+```
+
+- This file replaces the list. Missing keys open nothing written from then on, and a file without your key is refused
+- New environments and plans saved with `--out` use the same list
+- When somebody leaves, also change what they could copy. [Departures](../docs/design/security.md#06-departures)
+- If every key is lost, nobody can open the state. [State keys](../docs/design/security.md#03-state_keys)
+
+Teammates also need the [variables](#02-options) of the environment.
+
+### [04.8]-[REMOVE_SOMETHING]
+
+Take it out of the definition and run `apply production`, which stops what ran for it. Plans then list as `undeclared:` what stayed, such as data, addresses and DNS names. `destroy` removes those, and data only when you name it.
+
+```sh
+zirbana destroy production --delete app:shop/database:db
+zirbana destroy production --delete app:shop/database:db --apply
+```
+
+Read the first report before you run the second command. `destroy` removes everything on its list, not only what you named, and makes no copy of data. Volumes of a database server go with the last database on it.
+
+- Data that nobody recorded, such as a database made by hand, keeps the volume. `--delete instance:rows/runtime` deletes all of it
+- Managed servers, networks and zones stay while they hold something you did not name, and the status is 69
+- Ordered servers run on and cost money until [`retireMachine`](../docs/design/machines.md#08-retirement) names them
+- While a release is unfinished, `destroy` refuses. Complete it with `apply` first
+- After an interruption, repeat the command. What is already gone counts as done
+
+`destroy production --workloads --apply` stops the whole environment: all containers, daemons and public DNS names, declared or not. Volumes, machines and managed servers stay, and the next `apply` starts everything on the same data. [Removal](../docs/design/releases.md#07-removal) lists each kind of object, and the order for closing an environment.
+
+### [04.9]-[MACHINE_GONE]
+
+While a machine does not answer, `plan` lists it as `unresolved:` and `apply` runs what does not need it. Processes can start on another machine their `place` allows. Services wait for the machine that holds their data.
+
+- Reinstalled at the same address -> the new host key is refused. Make sure that it is yours, state it as `connection.host` and apply
+- No longer at its provider -> name it in `retireMachine` and run `destroy production --apply`. Then declare it again under the same name
+
+Services that lost their volume do not start empty, and the error says `retained volume ... is missing`. [Loss](../docs/design/machines.md#07-loss) shows how to give the data up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive.

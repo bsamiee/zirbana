@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use futures::future::join_all;
@@ -9,7 +10,7 @@ use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
 use google_cloud_compute_v1::model::{self, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, described, last, region_of, resource_path};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, last, region_of, resource_path};
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
@@ -32,17 +33,12 @@ impl Networks for Project {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let made = || spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create);
         let unfit = made().map(|(range, _)| range).find(|range| !range.addr().is_ipv4() || !(4..=29).contains(&range.prefix_len()));
+        let unfit = unfit.map(|range| PROVIDER.refuse(range, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29")));
         let mut routes = spec.subnets.values().flat_map(|subnet| &subnet.routes);
         let shadowed = routes.find(|(destination, via)| via.is_some() && spec.subnets.keys().any(|range| range.contains(*destination)));
-        match (unfit, shadowed) {
-            (Some(range), _) => Err(PROVIDER.refuse(range, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29"))),
-            (None, Some((destination, _))) => Err(PROVIDER.refuse(destination, Refusal::Invalid("a static route cannot lead into a subnet of its network"))),
-            (None, None)
-                if made().any(|(_, subnet)| subnet.location.is_none())
-                    && let Err(error) = region_of(self, &self.location) =>
-                Err(error),
-            (None, None) => looped(PROVIDER, spec).map_or(Ok(()), Err),
-        }
+        let shadowed = shadowed.map(|(destination, _)| PROVIDER.refuse(destination, Refusal::Invalid("a static route cannot lead into a subnet of its network")));
+        let unplaced = made().find(|(_, subnet)| subnet.location.is_none()).and_then(|_| region_of(self, &self.location).err());
+        unfit.or(shadowed).or(unplaced).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
     }
 
     fn admits(&self) -> Reach { Reach::Nothing }
@@ -71,16 +67,20 @@ async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<O
     }
 }
 
-fn unless_made(answer: Result<Operation, ProviderError>) -> Result<Option<Operation>, ProviderError> {
-    match answer {
+async fn insert<N: Native + Clone + Sync>(project: &Project, name: &str, body: &N) -> Result<Option<Operation>, ProviderError> {
+    match uncontended(is_contended, async || body.clone().insert(Path { place: "", name }).submit(project).await).await {
         Err(error) if error.status().is_some_and(|status| status.as_u16() == 409) => Ok(None),
         made => made.map(Some),
     }
 }
 
+async fn remove<N: Native>(project: &Project, name: &str) -> Result<Option<Operation>, ProviderError> {
+    present(uncontended(is_contended, async || N::delete(Path { place: "", name }).submit(project).await).await)
+}
+
 fn is_contended(error: &ProviderError) -> bool {
     match error.status().map(|status| status.as_u16()) {
-        Some(400) => ["There is a peering operation in progress", "is not ready"].into_iter().any(|reason| error.to_string().contains(reason)),
+        Some(400) => ["There is a peering operation in progress", "is not ready"].into_iter().any(|reason| Report::new(error).to_string().contains(reason)),
         status => status == Some(412),
     }
 }
