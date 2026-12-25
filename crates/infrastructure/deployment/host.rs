@@ -58,12 +58,7 @@ impl Engine {
     }
 
     pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> {
-        self.digest
-            .get_or_try_init(async || {
-                let path = self.path.clone();
-                task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&path)).await??.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, self.path.display().to_string()))
-            })
-            .await
+        self.digest.get_or_try_init(async || digest(self.path.clone()).await).await
     }
 }
 
@@ -81,7 +76,11 @@ pub struct Host {
 impl Host {
     pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
 
-    pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
+    pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> {
+    task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&file)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, file.display().to_string()))).await?
+}
+
+pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
 
 #[derive(Debug, Clone)]
