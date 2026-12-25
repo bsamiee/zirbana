@@ -15,7 +15,7 @@ use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
-use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, ServerPlan, ServerSpec};
+use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
@@ -272,10 +272,21 @@ impl DatabaseRequest<'_> {
                 (interruption, data, json!({ "statements": planned.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks }))
             }
         };
+        let is_first = self.acquisition == Acquisition::Create
+            && match (observed.databases.get(self.native_name).map(|held| &held.schema), compared) {
+                (Some(SchemaState::Empty), _) => true,
+                (Some(SchemaState::Pending), Some(Ok(compared))) => compared.changes.hazards.is_empty(),
+                _ => false,
+            };
         Live {
             standing: Standing::Differs(differs.map(str::to_owned).collect()),
             effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data),
-            shown: if compared.is_some_and(|compared| compared.as_ref().is_ok_and(|compared| compared.changes.is_empty())) || schema.is_null() { Value::Null } else { json!({ "schema": schema }) },
+            shown: match compared {
+                None => Value::Null,
+                Some(Ok(compared)) if compared.changes.is_empty() => Value::Null,
+                Some(_) if is_first => self.schema.map_or(Value::Null, SchemaInput::first),
+                Some(_) => json!({ "schema": schema }),
+            },
         }
     }
 }

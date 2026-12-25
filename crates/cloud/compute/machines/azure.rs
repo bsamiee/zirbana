@@ -163,7 +163,7 @@ impl Kind<Subscription> for Machine {
         let attached = attached.collect::<Vec<_>>();
         let region = native.location.as_deref().unwrap_or_default();
         let (view, addresses, sku) =
-            join3(instance_view(subscription, native.path()?), addresses(subscription, &attached), offers::azure::sku(&subscription.client, &subscription.id, region, &size)).await;
+            join3(instance_view(subscription, native.path()?), addresses(subscription, &attached), offers::azure::sku(subscription, region, &size)).await;
         let ((public, private), view) = (addresses?, view?);
         let state = view.iter().flat_map(InstanceView::codes).find_map(|code| code.strip_prefix("PowerState/")).unwrap_or_default().to_owned();
         let power = match state.as_str() {
@@ -277,7 +277,7 @@ async fn addresses(subscription: &Subscription, attached: &[super::NetworkInterf
     let configurations = interfaces.into_iter().filter_map(|interface| interface.properties).flat_map(|settings| settings.ip_configurations).filter_map(|held| held.properties);
     let configurations = configurations.sorted_by_key(|held| held.primary != Some(true)).collect::<Vec<_>>();
     let public = join_all(configurations.iter().filter_map(|held| held.public_ip_address.as_ref()?.id.as_deref()).map(async |address| {
-        let found = subscription.client.get::<Resource<PublicIp>>(subscription.url(PUBLIC_ADDRESSES, address)?).await?;
+        let found = subscription.client.get::<Resource<PublicIp>>(&subscription.url(PUBLIC_ADDRESSES, address)?).await?;
         Ok::<_, ProviderError>(found.properties.and_then(|properties| properties.ip_address))
     }));
     let private = configurations.iter().filter_map(|held| held.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);
@@ -285,7 +285,7 @@ async fn addresses(subscription: &Subscription, attached: &[super::NetworkInterf
     Ok((public.await.into_iter().filter_map(Result::transpose).collect::<Result<_, _>>()?, private))
 }
 
-async fn native_interface(subscription: &Subscription, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { subscription.client.get(subscription.url(NETWORK_INTERFACES, id)?).await }
+async fn native_interface(subscription: &Subscription, id: &str) -> Result<Resource<NetworkInterface>, ProviderError> { subscription.client.get(&subscription.url(NETWORK_INTERFACES, id)?).await }
 
 async fn interfaces(subscription: &Subscription, launch: &Launch, request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {
     match (&launch.network_interface, request.network) {

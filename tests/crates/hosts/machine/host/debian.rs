@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use futures::StreamExt;
-use hmac_sha256::Hash;
 use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::docker::{Installation, Membership};
+use zirbana_machine::docker::{Daemon, Installation, Membership};
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::BlockDevice;
 use zirbana_machine::{Machine, sysctl};
@@ -41,7 +41,7 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
     const EARLIER: &str = "printf later >/srv/program; printf earlier >/usr/local/bin/program; chmod 700 /usr/local/bin/program";
     let (_container, client) = Container::start().await?;
     let (machine, patience) = (Machine::from(client), Duration::from_mins(2));
-    assert_eq!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
+    assert_eq!(Installation::observe(&machine, "docker").await?, Installation { release: None, cli: false, daemon: Daemon::Stopped, membership: Membership::Absent });
 
     machine.ensure_program("curl", "curl", patience).await?;
     machine.exec(shell(EARLIER, [""; 0]), &[], Privilege::Root).await?;
@@ -53,7 +53,7 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
         ("file:///srv/program", b"later", "755\nlaterprogram\n"),
         ("file:///srv/never", b"later", "755\nlaterprogram\n"),
     ] {
-        let installed = machine.install(&Download { url, sha256: Hash::hash(body) }, path, Privilege::Root).await;
+        let installed = machine.install(&Download { url, sha256: Sha256::digest(body).0 }, path, Privilege::Root).await;
         assert_eq!((String::from_utf8(held().await?)?.as_str(), installed.is_ok()), (want, want.starts_with("755")), "`{url}`: {installed:?}");
     }
 
@@ -66,8 +66,8 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
 
     let settings = BTreeMap::from([("net.ipv4.ip_forward", "1".to_owned()), ("net.ipv4.ping_group_range", "0 100".to_owned())]);
     for (wanted, is_changed) in [(&settings, true), (&settings, false), (&BTreeMap::new(), true), (&BTreeMap::new(), false)] {
-        assert_eq!(sysctl::reconcile(&machine, "example", wanted).await?, is_changed, "{wanted:?}");
-        assert_eq!((sysctl::matches(&machine, wanted).await?, machine.read(Path::new("/etc/sysctl.d/example.conf"), Privilege::Root).await?.is_some()), (true, !wanted.is_empty()));
+        let changed = sysctl::reconcile(&machine, "example", wanted).await?;
+        assert_eq!((changed, machine.read(Path::new("/etc/sysctl.d/example.conf"), Privilege::Root).await?.is_some()), (is_changed, !wanted.is_empty()), "{wanted:?}");
     }
     Ok(())
 }
