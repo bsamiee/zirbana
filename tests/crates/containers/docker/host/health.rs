@@ -30,9 +30,9 @@ async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_
     let hourly = json!({ "Healthcheck": { "Interval": 3_600_000_000_000_i64 } });
     let spec = stated(ContainerSpec { probe: checked(ENDING), ..echoing(&project, "web") }, &hourly)?;
     let id = engine.converge(&spec).await.map_err(shown)?;
-    engine.wait_ready(&spec, &id).await.map_err(shown)?;
+    engine.wait_ready(&spec, &id).await?;
     engine.output(&id, shell("touch /tmp/broken")).await?;
-    let refused = refusal(engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await)?;
-    assert_matches!(refused, DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. });
+    let refused = engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await;
+    assert_matches!(refused, Err(DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. }));
     Ok(())
 }

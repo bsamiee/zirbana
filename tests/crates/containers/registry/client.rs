@@ -198,7 +198,7 @@ async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_rea
 #[tokio::test]
 async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_are_refused() -> Outcome<()> {
     assert_eq!(image(&["linux/amd64", "linux/arm64"]).await?.0, image(&["linux/arm64", "linux/amd64"]).await?.0);
-    let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(|refused| refused.downcast::<RegistryError>());
+    let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(<dyn Error>::downcast::<RegistryError>);
     assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Repeated { .. })), "{repeated:?}");
     Ok(())
 }

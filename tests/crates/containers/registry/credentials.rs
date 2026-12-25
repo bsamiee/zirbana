@@ -59,5 +59,5 @@ async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[cas
 #[case::port_with_a_leading_zero("ghcr.io:0443", None)]
 #[case::port_past_the_last("ghcr.io:65536", None)]
 fn a_registry_host_is_a_name_with_a_port_that_can_be_reached(#[case] text: &str, #[case] host: Option<&str>) {
-    assert_eq!(text.parse::<Host>().ok().map(|host| host.to_string()).as_deref(), host, "{text}");
+    assert_eq!(text.parse::<Host>().ok().map(|read| read.to_string()).as_deref(), host, "{text}");
 }

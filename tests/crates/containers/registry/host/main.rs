@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::Arc;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use hyper::Method;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, MediaType};
@@ -114,8 +114,8 @@ async fn a_copy_keeps_the_digest_the_content_and_what_refers_to_each_part_of_the
 async fn writers_that_claim_one_tag_together_agree_on_the_image_it_names() -> Outcome<()> {
     let (host, writers) = (registry(None)?, (0..8).map(|writer| writer.to_string()).collect::<Vec<_>>());
     let shared = named(&host, "apps", "shared");
-    let written = try_join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await)).await?;
-    let claimed = try_join_all(written.iter().map(async |image| client().claim(image, &shared).await)).await?;
+    let written = join_all(writers.iter().map(async |writer| client().publish(&packed(images(&["linux/arm64"]), writer).await?, &named(&host, "apps", writer)).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let claimed = join_all(written.iter().map(async |image| client().claim(image, &shared).await)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let held = client().find(&shared).await?;
     assert_eq!(claimed.iter().map(|image| &image.digest).collect::<HashSet<_>>(), held.iter().map(|image| &image.digest).collect(), "what each writer was told and what {shared} names");
     Ok(())

@@ -32,8 +32,8 @@ async fn names_that_belong_to_someone_else_are_refused_together_and_left_alone()
     };
     let after = foreign().await?;
     assert_eq!(after, before);
-    let (joined, _, held) = after;
-    let owners = [(network, ConflictOwner::Network(joined.and_then(|held| held.id))), (data, ConflictOwner::Volume), (web, ConflictOwner::Container(held.and_then(|held| held.id)))];
+    let (joined, _, taken) = after;
+    let owners = [(network, ConflictOwner::Network(joined.and_then(|held| held.id))), (data, ConflictOwner::Volume), (web, ConflictOwner::Container(taken.and_then(|held| held.id)))];
     assert_eq!(conflicts, owners);
     Ok(())
 }
