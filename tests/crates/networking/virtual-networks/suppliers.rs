@@ -24,14 +24,14 @@ use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Su
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
-use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, NatGateway, Network, Peering, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, NatGateway, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const SETTLES: Duration = Duration::from_mins(5);
-const DENIED: [(&str, &[&str]); 2] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"])];
+const DENIED: [(&str, &[&str]); 4] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"]), ("8000-8050", &["0.0.0.0/0"]), ("8051-8100", &["0.0.0.0/0"])];
 
 fn spec(range: &str) -> Outcome<NetworkSpec> {
     Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
@@ -151,13 +151,18 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
 
 async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
     let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
+    let [range, longer] = [8100, 8101].map(|last| IngressRule { protocol: Protocol::Tcp(Ports { first: 8000, last }), ..web });
     let declared = shop(networks, &["10.20.0.0/20"])?;
-    let (both, narrowed) = (declared(Some(&[ssh, web]))?, declared(Some(&[web]))?);
+    let (both, narrowed) = (declared(Some(&[ssh, web, range, longer]))?, declared(Some(&[web, longer]))?);
     let settled = both.reconcile(None, SETTLES).await?;
     deny(&settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id).await?;
     let observed = both.observe(both.keys()).await?;
     let held = firewall(&observed)?;
-    assert_eq!((held.admits(&ssh), held.admits(&web)), (false, true), "SSH is denied to both halves of the internet, and the web to one address: {held:?}");
+    assert_eq!(
+        [ssh, web, range, longer].map(|rule| held.admits(&rule)),
+        [false, true, false, true],
+        "a rule is shut out by denials that cover it together, and not by those that leave a part: {held:?}"
+    );
     refuses(internet, &both, "by-hand").await?;
     narrowed.reconcile(Some(&both), SETTLES).await?;
     refuses(internet, &both, "by-hand").await

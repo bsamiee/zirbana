@@ -115,7 +115,8 @@ impl Rollback {
         let chosen = apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
         let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
-        let promotion = Some(Promotion { source, expected: None });
+        let restores = release.map(|release| release.id).or_else(|| apps.values().find(|app| app.from != app.to)?.to);
+        let promotion = Some(Promotion { source, restores, expected: None });
         if let Some(saved) = reviewed {
             return saved.resume(run, &document, host, Some(&contents), promotion).await;
         }
@@ -142,7 +143,7 @@ async fn recorded(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>, BTreeMap<Name, Uuid>), RestoreError> {
     let current = state.history().next().ok_or(RestoreError::Unapplied)?;
-    let committed = match requested {
+    let committed = match requested.or_else(|| state.pending()?.restores) {
         None if state.pending().is_some() => current,
         None => state.earlier().ok_or(RestoreError::NoHistory)?,
         Some(wanted) => match state.history().find(|committed| committed.release.revision.id == wanted) {

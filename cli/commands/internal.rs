@@ -6,7 +6,6 @@ use tokio::signal::unix::SignalKind;
 use zirbana_deployment::development::sessions;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::daemons::wait_ready;
-use zirbana_deployment::requests::Reply;
 use zirbana_deployment::{DeploymentError, Exchange, worker};
 use zirbana_jobs::bindings::serve;
 use zirbana_leases::LeaseKey;
@@ -53,9 +52,7 @@ pub(super) fn execute(project: &Project, command: Internal) -> Result<ExitCode, 
         Internal::Ready { name, ready } => blocked(Runtime::Current, async { Ok(wait_ready(&name, &ready).await?) }),
         Internal::Maintain { encoded } => blocked(Runtime::Current, async {
             let run = Run::new("maintain", project.started).with_signals()?.within(project.within);
-            let Some(backups) = worker::maintain(&run, &encoded).await? else { return Ok(()) };
-            Output::default().send(&backups)?;
-            backups.failure().map_or(Ok(()), |failure| Err(failure.into()))
+            Ok(worker::maintain(&run, &encoded, &mut Output::default()).await?)
         }),
     }
     .map(|()| ExitCode::SUCCESS)

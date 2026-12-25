@@ -69,7 +69,7 @@ State holds the generated passwords of databases, the owner of each object and e
 
 ## [05]-[ROLLBACK]
 
-`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. Rollbacks make a release of their own, so a second one goes forward again.
+`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. After an interrupted rollback, it plans the same return again. Rollbacks make a release of their own, so a second one goes forward again.
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |
