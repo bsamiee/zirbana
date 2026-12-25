@@ -21,10 +21,10 @@ use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
+use self::data::Cleared;
 use self::discovery::{Discovery, Inputs};
 use self::observation::Runtime;
 use self::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
-use self::resources::Cleared;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::apply::execute;
@@ -38,6 +38,7 @@ use crate::suppliers::Suppliers;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod data;
 mod discovery;
 mod observation;
 pub mod report;

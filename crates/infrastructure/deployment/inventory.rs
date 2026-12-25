@@ -32,7 +32,7 @@ use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
 use crate::plan::Planner;
 use crate::report::ErrorReport;
-use crate::retirement::resources::holds_data;
+use crate::retirement::data::holds_data;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted, storage};
 
