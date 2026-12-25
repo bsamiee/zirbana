@@ -13,9 +13,11 @@ Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'dep
 |  [01]   | `aws.ec2`              | `ami`         | `subnet`, or a `vpc` of the environment                | Any, stated            | Can stay    |
 |  [02]   | `azure.virtualMachine` | `image`       | `resourceGroup`, with `networkInterface` or a `vpc`    | Any but `root`, stated | Can stay    |
 |  [03]   | `google.compute`       | `image`       | `network`, `subnetwork`, or a `vpc` of the environment | Any but `root`, stated | Can stay    |
-|  [04]   | `digitalocean.droplet` | `image`       | `region`                                               | `root`                 | Deleted     |
+|  [04]   | `digitalocean.droplet` | `image`       | `region`                                               | Any but `root`, stated | Deleted     |
 |  [05]   | `hostinger.vps`        | `order`       | `dataCenter`                                           | `root`                 | Deleted     |
 |  [06]   | `incus.machine`        | `image`       | Nothing                                                | Any, or `root`         | Deleted     |
+
+New Droplets start `root` with an expired password, so state another login. Hostinger puts your key on `root`. Another login there needs a `postInstallScript` in the order that creates it.
 
 `[BOOT_DISK]` says what becomes of the boot disk when the server is retired. New servers get the disk size of their image or plan, as the definition has no option for it.
 
@@ -23,8 +25,7 @@ State a server that already exists by its native ID, as [`existing` or `adopt`](
 
 - Private keys come from `ZIRBANA_MACHINE_WEB_KEY` for `machine:web`, in upper case and with `_` for `-`. New servers get the public half
 - `connection.identity` selects an SSH agent or adds a user certificate, and `connection.jump` names another machine to connect through
-- `connection.host` pins the host key. Otherwise the first key a server presents is recorded, after a look in `known_hosts` for a server you own
-- An `@cert-authority` line in `known_hosts` does not protect the first connection. State the authority in `connection.host`
+- `connection.host` pins the host key. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides the first connection. Otherwise the first key a server presents is recorded
 - Servers that later present another key are refused until `connection.host` states the new one
 
 ## [02]-[ORDER]
@@ -140,7 +141,7 @@ import { digitalocean } from 'zirbana/digitalocean';
 
 const size = { region: 'fra1', size: 's-1vcpu-1gb' };
 const former = machine('web', digitalocean.droplet(size));
-const web = machine('web-2', digitalocean.droplet({ ...size, image: 'debian-13-x64' }));
+const web = machine('web-2', digitalocean.droplet({ ...size, image: 'debian-13-x64' }), { connection: { user: 'deploy' } });
 
 export const production = environment('production', web, retireMachine(former, digitalocean.droplet(size), '481516234', { storage: 'delete' }));
 ```

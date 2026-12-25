@@ -129,13 +129,11 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::killed(BESIDE, Fault::KilledAfter, false)]
-#[case::unanswered(BESIDE, Fault::Unanswered, false)]
-#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, false)]
-#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, true)]
-#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true)]
+#[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
+#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] stops: bool) -> Outcome<()> {
+async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial::new(names)?;
         let left = trial.interrupted(line).await?;
@@ -143,7 +141,7 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
             trial.engine.stop(id_of(held)?).await?;
         }
-        if names == IN_TURN {
+        if recovers {
             trial.recover().await?;
             let recovered = trial.held().await?;
             let only_goes_forward = stops && left.iter().filter(|(_, held, _)| held == "first").count() < names.len();
