@@ -492,9 +492,9 @@ impl Inventory {
         match peers {
             Ok(peers) => {
                 self.peers = peers.into_iter().filter(|peer| peer.name.as_deref().is_some_and(|name| self.machines.contains_key(name))).collect();
-                let counts = self.peers.iter().filter_map(|peer| peer.name.as_deref()).counts();
+                let counts = self.peers.iter().filter(|peer| peer.ready).filter_map(|peer| peer.name.as_deref()).counts();
                 let counted = reached.map(|name| (name, counts.get(name.as_ref()).copied().unwrap_or_default())).filter(|(_, count)| *count != 1);
-                self.notes.extend(counted.map(|(name, count)| format!("{count} peers of {mesh} are named {name}, where one identifies the machine. No private path uses the mesh there")));
+                self.notes.extend(counted.map(|(name, count)| format!("{count} connected and approved peers of {mesh} are named {name}, where one identifies the machine. No private path uses the mesh there")));
             }
             Err(error) if self.explains(&Subject::Backend, &error) => (),
             Err(error) => self.notes.push(format!("the peers of {mesh} were not read, so no private path uses it: {}", Report::new(&error))),
