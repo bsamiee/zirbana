@@ -75,7 +75,7 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
             }
         })
         .map_err(|error| match error {
-            CliError::Deployment(DeploymentError::Regroup) => CliError::during("restart under the Docker group")(regroup(started)),
+            CliError::Deployment(failure) if failure.needs_group() => CliError::during("restart under the Docker group")(regroup(started)),
             error => error,
         })
         .map_err(|error| Failed { error: Box::new(error), directory })

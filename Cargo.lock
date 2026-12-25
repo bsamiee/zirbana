@@ -9917,6 +9917,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-build",
  "zirbana-code-hosts",

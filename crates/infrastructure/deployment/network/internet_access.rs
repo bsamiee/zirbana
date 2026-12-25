@@ -45,7 +45,7 @@ impl fmt::Display for InternetAccess {
         desired.iter().try_for_each(|rule| writeln!(out, "  {} {rule}", if self.ready && observed.admits(rule) { "keep" } else { "open" }))?;
         observed.ingress.difference(desired).try_for_each(|rule| writeln!(out, "  close {rule}"))?;
         observed.unmanaged.difference(desired).try_for_each(|rule| writeln!(out, "  keep {rule}, opened by another owner"))?;
-        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}`, opened by another owner. It may reach SSH"))
+        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}` of another owner. It can change who reaches SSH"))
     }
 }
 

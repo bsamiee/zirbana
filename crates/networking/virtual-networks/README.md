@@ -115,8 +115,11 @@ With `Some`, machines of a network and of its `peers` reach each other. The libr
 Rules somebody else made are never changed or closed. `Firewall` reports them beside yours, which are in `ingress`:
 - `unmanaged` holds those that apply to the whole network
 - `undecoded` describes those the library cannot compare: for single machines, for other security groups, and all that deny
+- `blocked` holds those of your rules that a denial of somebody else shuts out as a whole, each with that denial. `admits` answers false for them
 
-If an unmanaged rule covers one of yours, yours is not written. When its owner deletes it, that traffic is shut out until your next run. Read `undecoded` before you rely on the rest, since rules there can open more, and a denial can shut out what `ingress` lists.
+`reconcile` refuses a stated rule that is blocked and names the denial. One that shuts out a part, such as single addresses of a wider range, stops no run. Neither does one for single machines, so read `undecoded` before you rely on the rest.
+
+If an unmanaged rule covers one of yours, yours is not written. When its owner deletes it, that traffic is shut out until your next run.
 
 ## [05]-[ROUTES_AND_PEERINGS]
 
@@ -144,11 +147,12 @@ At AWS, Azure and Google Cloud the run allows the machine to forward. Its operat
 |  [03]   | DigitalOcean | Private IPv4, `/16` to `/28`               | Same                             | IPv6 routes, NAT gateway without `size`   |
 |  [04]   | Google Cloud | Not compared, as subnets alone hold ranges | IPv4, `/4` to `/29`, in a region | NAT gateway, route into a declared subnet |
 
-`reconcile` stops before the first change when a resource has another owner, is outside the selected region, or would lose a range or move. Networks can gain ranges at AWS and Azure.
+`reconcile` stops before the first change when a resource has another owner, is outside the selected region, or would lose a range or move. Networks can gain ranges at AWS and Azure. With `ingress`, it also stops for these subnets:
+- Azure subnet with a security group of somebody else
+- AWS subnet with a default route that leads elsewhere than to the internet gateway, or with a route table of somebody else that has none
 
 Some conflicts show only during the run, when other changes are already made:
-- Azure subnet with a security group or route table of somebody else
-- AWS subnet with a default route that leads elsewhere than to the internet gateway, or with a route table of somebody else that has none
+- Azure subnet with a route table of somebody else
 - AWS subnet that needs its own route table, while the main one holds routes you do not state
 
 Resolve the conflict at the supplier or change the declaration, and run again.
@@ -157,7 +161,7 @@ Resolve the conflict at the supplier or change the declaration, and run again.
 
 Remove the machines first. Suppliers refuse to delete a network in use, and the DigitalOcean firewall stays while a Droplet would be left without any. Forwarding stays on while a route leads to the machine.
 
-`reconcile` does not look for things of others inside a network. Before you drop one, call `contents` on `dyn Networks`, which lists all its subnets, peerings and NAT gateways. Azure deletes a virtual network together with every subnet no machine uses.
+`reconcile` refuses to drop a network that holds a subnet, peering or NAT gateway of somebody else. It names them and changes nothing. `contents` on `dyn Networks` lists everything inside a network, also yours. Azure would delete unused subnets with their network, so removing one through its `Supplier` is refused there until the network is empty.
 
 DigitalOcean's default networks are never deleted. On AWS, the internet gateway the run made goes with the network.
 

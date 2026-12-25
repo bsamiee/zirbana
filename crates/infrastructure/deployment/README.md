@@ -99,7 +99,7 @@ Sessions run a `release` task again when one of these differs from its last succ
 
 Tasks that failed or were cut off run again in any case.
 
-On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet and gets `DeploymentError::Regroup` inside an `At`. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
 
 ## [03]-[ORDER_AND_TIME]
 
