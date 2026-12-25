@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
+use serde::Deserialize;
 use zirbana_machine::files::Entry;
 
 use crate::errors::{ServiceError, duration};
@@ -28,7 +29,7 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         _ if schedule.is_some() => "Type=oneshot".to_owned(),
         Some(Readiness::Notify { within: ready }) => format!("Type=notify\nTimeoutStartSec={}", span(*ready)),
         Some(Readiness::Check { within: ready, runner, .. }) if let [checker, options @ ..] = runner.as_slice() =>
-            format!("Type=exec\nExecStartPost={}\nTimeoutStartSec={}", line(manager, id, checker, options)?, span(ready.saturating_add(*within))),
+            format!("Type=exec\nExecStartPost={}\nTimeoutStartSec={}", line(manager, id, checker, options)?, span(ready.saturating_add(<Stop>::GRACE))),
         Some(Readiness::Check { .. }) | None => "Type=exec".to_owned(),
     };
     let network = (id.scope == Scope::System).then(|| "network-online.target".to_owned());
@@ -69,6 +70,7 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
 }
 
 fn timer(manager: &ServiceManager, id: &ServiceId, schedule: &Schedule) -> Result<String, ServiceError> {
+    const SETTLED: Duration = Duration::from_mins(15);
     let zone = match schedule {
         Schedule::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
         Schedule::Interval(_) => Some("UTC"),
@@ -78,7 +80,7 @@ fn timer(manager: &ServiceManager, id: &ServiceId, schedule: &Schedule) -> Resul
             let accuracy = if recurrences.iter().all(|recurrence| recurrence.seconds == [0]) { "" } else { "AccuracySec=1us\n" };
             format!("{}{accuracy}Persistent=true\n", recurrences.iter().format_with("", |recurrence, write| write(&format_args!("OnCalendar={}\n", event(recurrence, zone)))))
         }
-        Either::Right(every) => format!("OnActiveSec={0}\nOnUnitActiveSec={0}\nAccuracySec=1us\n", span(every)),
+        Either::Right(every) => format!("OnActiveSec={}\nOnUnitActiveSec={}\nAccuracySec=1us\n", span(every.min(SETTLED)), span(every)),
     })
 }
 
@@ -106,7 +108,7 @@ fn event(Recurrence { years, months, days, from_end, weekdays, hours, minutes, s
     iter::chain(weekdays.as_deref(), [clock.as_str()]).chain(zone).join(" ")
 }
 
-fn span(within: Duration) -> String { duration(within.clamp(Duration::from_micros(1), Duration::from_micros(u64::MAX >> 1))) }
+fn span(within: Duration) -> String { duration(Duration::from_micros(u64::try_from(within.as_micros()).unwrap_or(u64::MAX).clamp(1, u64::MAX >> 1))) }
 
 // --- [QUOTING]
 
@@ -136,8 +138,9 @@ pub(crate) fn command(unit: &[u8]) -> Option<BTreeSet<String>> {
     let lines = str::from_utf8(unit).ok()?.lines().map(str::trim_ascii).filter(|line| line.starts_with("Exec"));
     let stated = lines.map(|line| {
         let (_, value) = line.split_once('=')?;
-        let listed = format!("[{}]", value.strip_prefix(':')?.replace("\" \"", "\",\"")).parse::<serde_json::Value>().ok()?;
-        let words = listed.as_array()?.iter().map(|word| Some(word.as_str()?.replace("%%", "%"))).collect::<Option<Vec<_>>>()?;
+        let mut reader = serde_json::Deserializer::from_str(value.strip_prefix(':')?);
+        let words = iter::from_fn(|| reader.end().is_err().then(|| String::deserialize(&mut reader)));
+        let words = words.map(|word| Some(word.ok()?.replace("%%", "%"))).collect::<Option<Vec<_>>>()?;
         (command_line(&words) == value).then_some(words)
     });
     let words = stated.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();

@@ -11,7 +11,7 @@ const printed = ({ database, user, port, url, poolUrl, readUrl }: RelationalData
 await using kept = await fixture(fixtures.db, { engine });
 try {
     await using scoped = await fixture(fixtures.db, { engine, instance: instance === 'own' ? 'own' : 'shared' });
-    console.log(JSON.stringify([scoped, kept].map(printed)));
+    console.log(JSON.stringify([printed(scoped), printed(kept)]));
     await lines.next();
     throw new RangeError('left early');
 } catch (cause) {
