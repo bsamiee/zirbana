@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -64,9 +65,9 @@ pub enum Routing {
 
 #[derive(Debug)]
 pub struct Interface {
-    pub instance: Option<(ServiceKind, ServiceEngine)>,
-    pub limit: Option<usize> = None,
-    pub dot: char = '_',
+    pub engine: Option<ServiceEngine>,
+    pub lengths: RangeInclusive<usize> = 1..=usize::MAX,
+    pub separator: char = '_',
     pub routing: Routing = Routing::Direct,
 }
 
@@ -88,15 +89,14 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
-    let relational = Some((category.server(), ServiceEngine::Postgres));
     match category {
-        ServiceKind::RelationalDatabase => Interface { instance: relational, limit: Some(longest_name()), .. },
-        ServiceKind::ObjectStorage => Interface { instance: Some((category, ServiceEngine::Seaweedfs)), limit: Some(63), dot: '-', routing: Routing::Proxied },
-        ServiceKind::Cache | ServiceKind::KeyValue => Interface { instance: Some((category, ServiceEngine::Valkey)), .. },
-        ServiceKind::Queue | ServiceKind::Stream => Interface { instance: relational, .. },
-        ServiceKind::Identity => Interface { instance: Some((category, ServiceEngine::Zitadel)), .. },
-        ServiceKind::ReverseProxy => Interface { instance: Some((category, ServiceEngine::Traefik)), .. },
-        ServiceKind::Process | ServiceKind::SecretStore => Interface { instance: None, .. },
+        ServiceKind::RelationalDatabase => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
+        ServiceKind::Cache | ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), .. },
+        ServiceKind::Identity => Interface { engine: Some(ServiceEngine::Zitadel), .. },
+        ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
+        ServiceKind::Process | ServiceKind::SecretStore => Interface { engine: None, .. },
     }
 }
 
