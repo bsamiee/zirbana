@@ -29,7 +29,7 @@ use crate::placement::{Candidates, Intent, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
-use crate::services::{Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
+use crate::services::{DeliveryMode, Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -140,6 +140,10 @@ impl Schedule {
         };
         let instances = candidates.resources.instances.iter().filter(|instance| kept(&instance.address())).cloned().map(|mut instance| {
             instance.shares.retain(|share| kept(&share.owner));
+            for share in instance.shares.iter_mut().filter(|share| !brings(&share.owner)) {
+                let held = evidence.messages.get(&share.owner);
+                share.kind.retain_messages(|message| matches!(message.delivery, DeliveryMode::Stored { .. }) && brings(&message.name) || held.is_none_or(|held| held.contains(&message.native_name)));
+            }
             instance
         });
         let instances = instances.collect_vec();

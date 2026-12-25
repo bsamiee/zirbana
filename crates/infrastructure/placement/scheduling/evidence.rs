@@ -26,6 +26,7 @@ pub struct Evidence {
     pub present: BTreeSet<Address>,
     pub retained: BTreeMap<Address, Name>,
     pub servers: BTreeMap<Address, (ServiceKind, ServiceEngine)>,
+    pub messages: BTreeMap<Address, BTreeSet<String>>,
     pub installed: BTreeMap<Name, Installation>,
     pub compute: BTreeMap<Address, Compute>,
     pub addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
