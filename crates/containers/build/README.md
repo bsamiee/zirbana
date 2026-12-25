@@ -39,7 +39,7 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 
 `WorkingTree::read` takes the files as they are at that moment, uncommitted and untracked ones included, and leaves files and index alone. It reads Git, Jujutsu through the `jj` program, and folders outside version control. Later edits do not reach the build. Committed content is read from the object store of the checkout, so keep the checkout until the capture is built or published.
 
-.NET and Rust projects are read by MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
+.NET and Rust projects are read by MSBuild and Cargo in a container that the `Evaluator` starts. It has no network, except for .NET. Answers are kept in the `Cache` until the files they depend on change. `Evaluator::retain` lets go of the answers that none of the named applications asks for. `Cache::prune` removes outdated ones and those of checkouts that no longer exist.
 
 ### [01.1]-[DIGEST]
 

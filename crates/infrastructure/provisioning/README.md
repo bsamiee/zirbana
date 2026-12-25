@@ -196,8 +196,6 @@ Cancel `Run::stop` to end a run. No further change starts, waiting ends, and cal
 
 With `Run::settles`, a run asks suppliers about recorded orders and sends nothing. Use it to find out what became of them after a crash.
 
-Await `execute` where you called it, or in a `LocalSet`, because its future can borrow what `tokio::spawn` would have to own.
-
 ## [04]-[SUPPLIERS]
 
 `create`, `adopt`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.

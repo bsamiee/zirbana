@@ -19,7 +19,6 @@ Each company stands at the phase that closes its last gap, and phases without on
 Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
 
 Existing operations still lack these points, which precede phase 1:
-- Apps keep the volumes of their image under a new name
 - No command, plan or log prints a secret
 
 ## [01]-[ONE_MACHINE]

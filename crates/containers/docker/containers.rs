@@ -132,14 +132,14 @@ impl ContainerSpec {
 
     pub(crate) fn request(&self) -> ContainerCreateBody { ContainerCreateBody { healthcheck: Some(self.probe.health(self.body.healthcheck.as_ref())), ..self.body.clone() } }
 
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> { [Some(&self.name), self.replaces.as_ref()].into_iter().flatten() }
+
     pub(crate) fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
 
-    pub(crate) fn volumes(&self) -> impl Iterator<Item = &str> {
+    pub fn volumes(&self) -> impl Iterator<Item = &str> {
         let mounts = self.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
-
-    pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -175,7 +175,7 @@ impl Docker {
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) if spec.owns_volume(&held.labels) => Ok(()),
+            Some(held) if spec.project.shares(Some(&held.labels)) => Ok(()),
             Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });

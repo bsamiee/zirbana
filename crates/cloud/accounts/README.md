@@ -180,7 +180,6 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `Observation::identity` needs an `immutable` value that no later object gets, such as a UUID or the creation time
 - `ready` must be false while the provider still works, or a caller builds on a half made object
 - `Kind::id` returns the ID of an order before it is sent, where you choose the name. `made` then reads that ID
-- `Resource::removal` refuses a removal by what was read, and `Kind::check_removal` by what it has to ask first
 - Send orders with `Team::post` or the like. End any other call that writes with `map_err(ProviderError::mutation)`
 
 `mutation` is what makes `rejected` true or false. An error without it counts as rejected, also after a lost reply.
@@ -193,6 +192,4 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 
 - `get`, `find` and `ask` are repeated up to 3 times after a broken connection, a 408, a 429 or a 5xx
 - `write`, `submit` and `delete` are repeated only after a 429, or when no connection was opened
-- `Retry-After` is followed up to one minute. After a longer one, the error holds it in `retry_after`
 - `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
-- Requests end after one minute. Redirects are followed for reads, and only on the same host

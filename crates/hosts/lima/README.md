@@ -57,12 +57,8 @@ Neither Lima nor `apply` takes a lock, and concurrent first starts can replace t
 
 Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine is a process of its own and goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
 
-| [INDEX] | [OBSERVED]                | [CAUSE]                                          | [NEXT_STEP]                                       |
-| :-----: | :------------------------ | :----------------------------------------------- | :------------------------------------------------ |
-|  [01]   | `LimaError::Busy`         | Machine starts, stops or does not answer         | Observe again. `limactl stop --force` if it hangs |
-|  [02]   | `LimaError::Command`      | Reason from Lima, such as a refused setting      | Correct the cause and call `apply`                |
-|  [03]   | `LimaError::Decode`       | Damaged `lima.yaml`                              | Correct the file. `remove` also deletes the data  |
-|  [04]   | `LimaError::NotInstalled` | Program of Lima is gone                          | Call `Lima::install`                              |
-|  [05]   | `Status::Outdated`        | Settings changed after the start                 | Call `apply`, which restarts the machine          |
-|  [06]   | `Status::Stopped`         | Machine is off, or its process was killed        | Call `apply`                                      |
-|  [07]   | `Status::Uninitialized`   | Creation stopped before the machine had an image | Call `apply`                                      |
+| [INDEX] | [OBSERVED]          | [CAUSE]                                  | [NEXT_STEP]                                       |
+| :-----: | :------------------ | :--------------------------------------- | :------------------------------------------------ |
+|  [01]   | `LimaError::Busy`   | Machine starts, stops or does not answer | Observe again. `limactl stop --force` if it hangs |
+|  [02]   | `LimaError::Decode` | Damaged `lima.yaml`                      | Correct the file. `remove` also deletes the data  |
+|  [03]   | `Status::Outdated`  | Settings changed after the start         | Call `apply`, which restarts the machine          |

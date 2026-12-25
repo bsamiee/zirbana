@@ -10,6 +10,7 @@ use tar::{Archive, Builder, Header};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
+use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::client::{Docker, within};
 use crate::containers::exec::Limits;
@@ -154,7 +155,7 @@ impl Docker {
         let words = |root: &str| command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect::<Vec<_>>();
         let own = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(words("")), ..ExecConfig::default() };
         match self.output(container, own).await {
-            Err(DockerError::Exited { status: 126 | 127, .. }) => {
+            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
                 self.run_beside(namespace, container, host, words("/proc/1/root")).await
             }
@@ -167,9 +168,9 @@ impl Docker {
     }
 
     async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>) -> Result<(), DockerError> {
-        let invocation = command.join(" ");
+        let invocation = line(&command);
         let started = HelperContainer::with_curl(self, namespace, host).await?;
-        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(container, invocation).map(drop)).await
+        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(|| invocation).map(drop).map_err(DockerError::exited(container))).await
     }
 }
 
