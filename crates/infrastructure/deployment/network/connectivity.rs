@@ -4,8 +4,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use bollard::models::PortBinding;
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
@@ -18,6 +16,8 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_compute::machines::NetworkAttachment;
+use zirbana_docker::containers::name_of;
+use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Docker, Project};
 use zirbana_machine::MachineError;
@@ -141,7 +141,6 @@ impl Connectivity {
         (document, placement, app): (&Document, &Placement, &App),
         (record, hosted): (&Record, &BTreeMap<&Name, &HostedEndpoint>),
         secrets: &BTreeMap<String, SecretString>,
-        bound: NonZero<usize>,
     ) -> Result<(Vec<(VariableName, SecretString)>, BTreeMap<String, String>), DeploymentError> {
         let instances = &placement.resources.instances;
         let is_local = |instance: &&Instance<InstancePlacement>| instance.placed.machine() == Some(machine);
@@ -158,11 +157,10 @@ impl Connectivity {
         });
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let endpoints = services.values().flat_map(|(_, addresses)| addresses).flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
-        let probing = (!endpoints.is_empty()).then(|| docker.reachable(project, &endpoints, bound, Ready::within().into()));
-        let reached = OptionFuture::from(probing).await.transpose().map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
-        let reached = reached.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        let probing = docker.unreachable(project, &endpoints, Ready::within().into()).await;
+        let unreached = probing.map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
         let hosts = services.into_iter().map(|(service, (target, addresses))| {
-            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| Some((*endpoint, reached.get(endpoint)?.as_ref().err()?)));
+            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| unreached.get_key_value(endpoint));
             let refused = || {
                 addresses
                     .iter()
@@ -216,23 +214,16 @@ impl Publications {
         );
         for ((name, category), group) in owners.into_iter().zip(parts) {
             for row in group {
-                let prior = observed
-                    .containers
-                    .iter()
-                    .find(|held| held.name.as_deref().is_some_and(|held| held.trim_start_matches('/') == row.name))
-                    .and_then(|held| held.host_config.as_ref()?.port_bindings.as_ref());
-                let published = row.body.host_config.iter_mut().filter_map(|host| host.port_bindings.as_mut()).flatten().filter_map(|(port, bindings)| Some((port, bindings.as_mut()?)));
-                for (container, bindings) in published {
-                    let held = prior.and_then(|prior| prior.get(container)).into_iter().flatten().flatten().collect::<Vec<_>>();
-                    let additional = bindings.iter().filter_map(|binding| Some((binding, binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?))).flat_map(|(binding, port)| {
-                        let addresses = if category == ServiceKind::ReverseProxy { proxied.get(&port) } else { self.bindings.get(name) };
-                        let retained = held.iter().filter(|held| held.host_port == binding.host_port).filter_map(|held| held.host_ip.as_deref()?.parse().ok()).filter(|&ip| self.is_active(ip));
-                        addresses.into_iter().flatten().copied().chain(retained).map(move |ip| (ip, port)).collect::<Vec<_>>()
-                    });
-                    let additional = additional.collect::<BTreeSet<_>>().into_iter().map(|(ip, port)| PortBinding { host_ip: Some(ip.to_string()), host_port: Some(port.to_string()) });
-                    let additional = additional.filter(|binding| !bindings.contains(binding)).collect::<Vec<_>>();
-                    bindings.extend(additional);
-                }
+                let Some(host) = row.body.host_config.as_mut().filter(|host| host.port_bindings.is_some()) else { continue };
+                let prior = observed.containers.iter().find(|held| name_of(held) == Some(&row.name));
+                let held = requested(prior.and_then(|held| held.host_config.as_ref())).collect::<BTreeSet<_>>();
+                let stated = requested(Some(host)).collect::<BTreeSet<_>>();
+                let additional = stated.iter().filter_map(|published| Some((published, published.port?))).flat_map(|(&published, port)| {
+                    let addresses = if category == ServiceKind::ReverseProxy { proxied.get(&port) } else { self.bindings.get(name) };
+                    let retained = held.iter().filter(move |held| (held.container, held.port) == (published.container, published.port)).filter_map(|held| held.address).filter(|&ip| self.is_active(ip));
+                    addresses.into_iter().flatten().copied().chain(retained).map(move |ip| PublishedPort { address: Some(ip), ..published })
+                });
+                host.port_bindings = Some(publish(&stated | &additional.collect()));
             }
         }
     }

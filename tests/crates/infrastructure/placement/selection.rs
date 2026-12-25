@@ -1,13 +1,14 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::{NEBTreeSet, nebts};
+use nonempty_collections::nebts;
+use proptest::collection::vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert_eq};
 use proptest::property_test;
-use proptest::sample::{select, subsequence};
+use proptest::sample::select;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ServiceKind, Workload};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
@@ -15,10 +16,10 @@ use zirbana::resource::queue::Role as QueueRole;
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::placement::Placement;
+use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::{Change, Role};
-use zirbana_placement::services::Instance;
+use zirbana_placement::services::{Instance, NativeNames};
 use zirbana_placement_tests::{Backend, backends, changed, deployed, observed, solved};
 
 use crate::Failure;
@@ -28,9 +29,16 @@ use crate::Failure;
 #[derive(Debug, Clone)]
 struct Release {
     backend: Backend,
-    earlier: Vec<Address>,
+    earlier: Vec<(Address, usize)>,
     chosen: Address,
     lists_resources: bool,
+}
+
+struct Standing {
+    running: BTreeSet<Address>,
+    existing: BTreeSet<Address>,
+    changing: BTreeSet<Address>,
+    evidence: Evidence,
 }
 
 struct Outcome {
@@ -42,22 +50,78 @@ struct Outcome {
 }
 
 impl Release {
-    fn applied(&self) -> Result<Outcome, TestCaseError> {
+    fn deployed(&self) -> Result<Standing, Failure> {
         let Backend { document, environment } = &self.backend;
-        let earlier = NEBTreeSet::try_from_set(self.earlier.iter().cloned().collect());
-        let before = earlier.map(|chosen| reachable(changed(document, environment, Change { chosen: Some(chosen), .. }, observed(environment)))).transpose()?;
-        let running = before.iter().flat_map(|before| &before.processes).map(|run| Address::from(&run.process.app)).collect::<BTreeSet<_>>();
-        let mut evidence = before.map_or_else(|| observed(environment), |before| deployed(&before, observed(environment)));
+        let (mut evidence, mut running) = (observed(environment), BTreeSet::new());
+        let servers = placed(document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.resources.instances;
+        let processes = document.apps.iter().flat_map(|app| app.processes().map(move |(name, _)| Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() })));
+        let free = processes.chain(servers.iter().map(Instance::address)).filter(|workload| self.row(workload).is_none()).collect::<BTreeSet<_>>();
+        for (app, machine) in &self.earlier {
+            let mut steered = evidence.clone();
+            let others = steered.machines.values_mut().enumerate().filter(|(index, _)| index != machine);
+            others.for_each(|(_, limits)| limits.incompatible.clone_from(&free));
+            match changed(document, environment, Change { chosen: Some(nebts![app.clone()]), .. }, steered) {
+                Err(PlanError::Conflicts(_)) => (),
+                placement => {
+                    let placement = placement?;
+                    running = placement.processes.iter().map(|run| Address::from(&run.process.app)).collect();
+                    evidence = deployed(&placement, observed(environment));
+                }
+            }
+        }
         let existing = evidence.present.iter().chain(evidence.running.keys()).cloned().collect();
         let is_implied = |address: &Address| self.apps(&running).any(|app| Address::from(&app.id).contains(address) || holds(app).any(|held| held == *address));
         evidence.present.retain(|address| self.lists_resources || !is_implied(address));
-        let after = reachable(changed(document, environment, Change { chosen: Some(nebts![self.chosen.clone()]), .. }, evidence.clone()))?;
         let mut changing = BTreeSet::from([self.chosen.clone()]);
         let absent = |joined: &BTreeSet<Address>| self.apps(joined).flat_map(calls).find(|called| !running.contains(called) && !joined.contains(called));
         while let Some(called) = absent(&changing) {
             changing.insert(called);
         }
+        Ok(Standing { running, existing, changing, evidence })
+    }
+
+    fn apply(&self, standing: &Standing) -> Result<Placement, PlanError> {
+        changed(&self.backend.document, &self.backend.environment, Change { chosen: Some(nebts![self.chosen.clone()]), .. }, standing.evidence.clone())
+    }
+
+    fn applied(&self) -> Result<Outcome, TestCaseError> {
+        let standing = self.deployed()?;
+        if !self.fits(&standing)? {
+            return Err(TestCaseError::reject("what the change needs on one machine already runs on several"));
+        }
+        let after = self.apply(&standing)?;
+        let Standing { running, existing, changing, evidence } = standing;
         Ok(Outcome { running, existing, changing, evidence, after })
+    }
+
+    fn fits(&self, Standing { running, changing, evidence, .. }: &Standing) -> Result<bool, Failure> {
+        let called = self.apps(changing).flat_map(calls).filter(|called| running.contains(called));
+        let called = called.map(|app| Ok(evidence.running.get(&format!("{app}/process:web").parse()?).into_iter().flat_map(BTreeMap::keys).collect::<BTreeSet<_>>()));
+        let called = called.collect::<Result<Vec<_>, Failure>>()?;
+        let share_a_machine = called.iter().cloned().reduce(|shared, on| &shared & &on).is_none_or(|shared| !shared.is_empty());
+
+        let servers = placed(&self.backend.document, &self.backend.environment, &NativeNames::default()).map_err(PlanError::Refused)?.resources.instances;
+        let bindings = Bindings::new(&servers);
+        let joined = running | changing;
+        let is_joined = |address: &Address| joined.iter().any(|app| app.contains(address));
+        let sent = servers.iter().flat_map(|server| server.shares.iter().map(move |share| (server, share))).filter(|(_, share)| is_joined(&share.owner));
+        let sent = sent.flat_map(|(server, share)| share.kind.messages().filter_map(|message| Some([server.address(), bindings.work_database(&message.name)?.0.address()])));
+        let sent = sent.collect::<Vec<_>>();
+        let fixed = |server: &Address| evidence.retained.get(server).or_else(|| self.row(server));
+        let beside = |server: &Address| {
+            let mut group = BTreeSet::from([server.clone()]);
+            while let Some(other) = sent.iter().find(|pair| pair.iter().any(|end| group.contains(end)) && !pair.iter().all(|end| group.contains(end))) {
+                group.extend(other.iter().cloned());
+            }
+            group
+        };
+        let is_apart = |server: &Address| beside(server).iter().filter_map(fixed).collect::<BTreeSet<_>>().len() > 1;
+        Ok(share_a_machine && !sent.iter().flatten().any(is_apart))
+    }
+
+    fn row(&self, workload: &Address) -> Option<&Name> {
+        let row = self.backend.environment.place.iter().find(|row| row.workload == Workload::Declared(workload.clone()));
+        row.and_then(|row| Some(row.on.as_ref()?.first().name()))
     }
 
     fn removed(&self) -> Result<(Placement, Result<Placement, PlanError>), Failure> {
@@ -79,8 +143,8 @@ impl Outcome {
 fn releases() -> impl Strategy<Value = Release> {
     backends().prop_flat_map(|drawn| {
         let apps = drawn.document.apps.iter().map(|app| Address::from(&app.id)).collect::<Vec<_>>();
-        let release = (Just(drawn), subsequence(apps.clone(), 0..=apps.len()), select(apps), any::<bool>());
-        release.prop_map(|(backend, earlier, chosen, lists_resources)| Release { backend, earlier, chosen, lists_resources })
+        let earlier = vec((select(apps.clone()), 0..drawn.environment.machines.len()), 0..=apps.len());
+        (Just(drawn), earlier, select(apps), any::<bool>()).prop_map(|(backend, earlier, chosen, lists_resources)| Release { backend, earlier, chosen, lists_resources })
     })
 }
 
@@ -93,17 +157,6 @@ fn departures() -> impl Strategy<Value = Release> {
         }
         release
     })
-}
-
-fn reachable(placement: Result<Placement, PlanError>) -> Result<Placement, TestCaseError> {
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { destination, .. } if destination.parse::<Address>().is_ok());
-    let follows = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Count { .. } | PlacementConflict::Joint(_));
-    match placement {
-        Err(PlanError::Conflicts(conflicts)) if conflicts.iter().any(is_apart) && conflicts.iter().all(|conflict| is_apart(conflict) || follows(conflict)) => {
-            Err(TestCaseError::reject("what the changed app needs beside it already runs on different machines"))
-        }
-        placement => Ok(placement?),
-    }
 }
 
 fn requests(app: &App) -> impl Iterator<Item = (Address, &Request)> { app.resources.iter().map(move |(key, request)| (request.address(&app.id, key), request)) }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zirbana_filesystem::existing;
 
 use crate::client::Docker;
-use crate::errors::DockerError;
+use crate::errors::{ConnectionError, DockerError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,12 +35,13 @@ impl Host {
         }
     }
 
-    pub async fn answer(self) -> Result<Option<Docker>, DockerError> {
+    pub async fn answer(self) -> Result<Docker, DockerError> {
         let docker = Docker::connect(self)?;
-        match docker.open_stream().await {
-            Ok(_) => Ok(Some(docker)),
-            Err(DockerError::Unreachable { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(refused) => Err(refused),
+        match docker.api().ping().await.map_err(DockerError::from) {
+            Err(DockerError::Unreachable(ConnectionError::Socket { socket, source })) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) =>
+                Err(DockerError::Stopped { socket, source }),
+            Err(failure) if failure.status().is_none() => Err(failure),
+            Ok(_) | Err(_) => Ok(docker),
         }
     }
 }
@@ -58,7 +59,7 @@ pub fn configured() -> Result<Option<PathBuf>, DockerError> {
         ("unix", "") => Ok(None),
         ("unix", socket) if Path::new(socket).is_absolute() => Ok(Some(socket.into())),
         ("tcp" | "http" | "https" | "ssh", _) => {
-            tracing::info!(%host, "Docker's configured engine is on another machine, so this computer's own is used");
+            tracing::info!(%host, "Docker's configured endpoint is no local socket, so this computer's own engine is used");
             Ok(None)
         }
         _ => Err(DockerError::UnsupportedHost { host }),

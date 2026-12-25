@@ -7,12 +7,13 @@ use std::path::PathBuf;
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::OptionFuture;
-use hmac_sha256::Hash;
+use sha2::{Digest, Sha256};
 use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
-use zirbana_docker::{Daemon, Docker, DockerError, Host};
+use zirbana_docker::containers::names;
+use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
@@ -66,13 +67,7 @@ pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
     })
 }
 
-pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> {
-    let host = host(home)?;
-    host.clone().answer().await?.ok_or_else(|| match host {
-        Host::Socket(socket) | Host::VirtualMachine(socket) => DockerError::Stopped { socket: socket.to_path_buf() },
-        _ => DockerError::Missing { subject: "a local socket".to_owned() },
-    })
-}
+pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host(home)?.answer().await }
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
@@ -113,7 +108,7 @@ async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
     }
 }
 
-fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied) }
+fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied) }
 
 // --- [VIRTUAL_MACHINE]
 
@@ -170,7 +165,7 @@ pub fn provision(installer: String) -> Vec<Provision> {
 
 async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
     let steps = held.and_then(|held| held.template.get("provision")?.as_array()).into_iter().flatten();
-    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
+    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Sha256::digest(content.as_bytes()).0 == INSTALLER.sha256);
     let installer = match kept {
         Some(content) => content.to_owned(),
         None => String::from_utf8_lossy_owned(INSTALLER.read().await?),
@@ -224,7 +219,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
     let Some((docker, _)) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
-    Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
+    Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
 }
 
 pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
