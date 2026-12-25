@@ -186,6 +186,7 @@ impl Task<'_> {
         let exit = match state.status {
             Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
             Some(ContainerStateStatusEnum::CREATED) => {
+                docker.upload(&id, &spec.uploads).await?;
                 docker.launch(&id).await?;
                 finished(docker, &id, limit).await?
             }
