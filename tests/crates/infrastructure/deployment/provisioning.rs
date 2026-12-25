@@ -31,6 +31,7 @@ use zirbana_deployment::inspection::{Decision, decide, repair};
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::rollout::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
+use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::Files;
@@ -270,8 +271,16 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
 
     studio.peer().volume = disk.visible(CREATED);
     let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
-    unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
+    let applied = studio.apply(&studio.project).await?;
+    assert!(applied.plan.to_string().contains("  disk:data: `object` of disk:data\n"), "the plan says what the snapshot takes: {}", applied.plan);
+    unconfirmed(Ok(applied), &snapshot)?;
     assert_matches!(studio.peer().writes.as_slice(), [_, _, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
+    let Some(Ok(Outputs { values, .. })) = recovered.outcome else { return Err("the recovered disk has no outputs".into()) };
+    let ordered = studio.state().await?.record(&snapshot).and_then(|record| record.latest.clone()).ok_or("missing snapshot request")?;
+    assert_eq!(ordered.inputs.values.get(&studio.disk.to_string()), values.get("object"), "the snapshot takes the identity its disk handed over");
+
+    unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
+    assert_matches!(studio.peer().writes.as_slice(), [_, _, sent, again] if sent == again, "the order resumes with the identity it was sent with");
     Ok(())
 }
 
