@@ -1,3 +1,4 @@
+mod backups;
 mod builds;
 mod daemons;
 mod disposal;

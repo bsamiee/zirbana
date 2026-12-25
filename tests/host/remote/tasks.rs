@@ -2,11 +2,14 @@ use core::error::Error;
 use core::pin::pin;
 use std::sync::Arc;
 
-use serde_json::json;
+use hyper::Method;
+use rstest::rstest;
+use serde_json::{Value, json};
 use zirbana_faults::{Fault, Line};
 use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::machine::{Machine, answering, app, routed};
+use crate::support::{Report, succeeded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -89,4 +92,62 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     let migration = machine.running().await?.into_values().find(|id| released.values().all(|held| held != id)).ok_or("no migration runs")?;
     machine.docker.remove(&migration).await?;
     repeats("a migration whose container was removed before its exit was read").await
+}
+
+#[rstest]
+#[case::seed(json!({ "seed": "db" }))]
+#[case::release(json!("release"))]
+#[tokio::test]
+async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_again(#[case] run: Value) -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("settled").await?;
+    let define = |script: &str| machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "work": { "entry": ["sh", "-c", script], "run": run } }))]), &json!({}));
+    let applied = async || -> Result<(bool, usize, bool), Box<dyn Error>> {
+        let (report, changes) = machine.changes(machine.apply()).await?;
+        let started = changes.iter().filter(|change| change.starts_with("start ") && change.contains(".app.web.work.")).count();
+        Ok((report.released.contains("web"), started, report.failures.iter().any(|failure| failure.contains("refused"))))
+    };
+    let settled = async || -> Result<(), Box<dyn Error>> {
+        let state = machine.state().await?;
+        let open = state.record(&"app:web/process:work".parse()?).and_then(|record| record.open()).ok_or("the failed task left no open request")?;
+        succeeded(machine.engine(&["state", "settle", "production", &open.id.to_string(), "--absent"]).output().await?).map(drop)
+    };
+    define("echo refused; exit 3")?;
+    assert_eq!([applied().await?, applied().await?], [(false, 1, true), (false, 0, true)], "a failed task is reported again and does not run again");
+    settled().await?;
+    assert_eq!(applied().await?, (false, 1, true), "once settled, it runs from its beginning");
+    settled().await?;
+    define("true")?;
+    assert_eq!([applied().await?, applied().await?], [(true, 1, false), (true, 0, false)], "the corrected task runs once, and its app is released");
+    Ok(())
+}
+
+#[rstest]
+#[case::failed("exit 3")]
+#[case::running("sleep 8")]
+#[tokio::test]
+async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_release_runs_its_own(#[case] script: &str) -> Result<(), Box<dyn Error>> {
+    let (web, edge) = tokio::try_join!(Machine::start("leaving"), Machine::start("entering"))?;
+    edge.exec(&["sh", "-ec", "cat /proc/sys/kernel/random/uuid > /etc/boot && mount --bind /etc/boot /proc/sys/kernel/random/boot_id"])?;
+    let define = |command: &str, on: &str| {
+        let environment = json!({ "machines": [web.named("machine:web"), edge.named("machine:edge")], "place": [{ "workload": "app:web/process:work", "on": on }] });
+        web.define(&json!([app("web", &json!({}), &json!({ "work": { "entry": ["sh", "-c", command], "run": "release" } }))]), &environment)
+    };
+    let applying = || {
+        let mut command = web.engine(&["apply", "--json", "production"]);
+        command.env("ZIRBANA_MACHINE_EDGE_KEY", &edge.key);
+        command
+    };
+    define(script, "machine:web")?;
+    drop(until_awaited(&web)?.until_killed(applying().output()).await);
+    web.reconnect()?;
+
+    let entered = Arc::new(Line::intact());
+    edge.through(&entered, |method, uri| *method == Method::POST && ["/containers/create", "/wait"].iter().any(|call| uri.path().ends_with(call)))?;
+    define("true", "machine:edge")?;
+    let (report, changes) = web.changes(async { Report::read(&applying().output().await?) }).await?;
+    assert_eq!((report.released.contains("web"), report.failures), (true, Vec::new()));
+    assert_eq!(entered.met(), 2, "the machine it moved to creates and awaits its own task alone: {changes:?}");
+    let left = web.docker.project_containers(&web.project).await?.into_iter().filter_map(|held| held.names).collect::<Vec<_>>();
+    assert_eq!(left, Vec::<Vec<String>>::new(), "nothing of either task is left");
+    Ok(())
 }
