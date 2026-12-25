@@ -19,7 +19,6 @@ Each company stands at the phase that closes its last gap, and phases without on
 Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
 
 Existing operations still lack these points, which precede phase 1:
-- Apps keep the volumes of their image under a new name
 - No command, plan or log prints a secret
 
 ## [01]-[ONE_MACHINE]
@@ -58,7 +57,6 @@ Missing:
 - Secrets shared by apps, under the name their store uses. Each app needs its own copy
 - Secrets and connection fields in containers and daemons, which start after what they refer to
 - References to a public URL, bucket address or machine address, and text that joins them and stays secret if a part is
-- Build variables that take a plain setting. `deployment/application/image.rs` passes the key as text
 - Plain settings with another value on the developer's computer
 
 Done when an unmodified third-party image runs against a declared database under the variable names of its own documentation, and a plan shows where each value comes from without printing a secret.
@@ -85,7 +83,7 @@ Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies 
 
 Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs.
 
-Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition, although errors advise to state `images`. `Builder::solve` accepts any Dockerfile.
+Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition. `Builder::solve` accepts any Dockerfile.
 
 Missing:
 - Build secrets, taken from the [secret sources](#013-secret_sources)
@@ -121,8 +119,6 @@ Works: releases start their copies beside the old ones, prove that the proxy rea
 Missing:
 - Backend addresses that hold through a restart of container, Docker or machine
 - Health checks at the proxy that take a copy out of service and let it return, and a restart for a process that hangs
-- Readiness of a process that states a port. Without `keep.ready`, one that crashes in a loop counts as ready
-- Interruptions stated as they happen. Plans announce one for updates of a routed process and none for a replaced proxy
 - Updates of a routed container with a volume, which are refused
 
 Done when a killed process, a restarted Docker and a rebooted machine each serve again without an `apply`, and a hung copy receives no request.
@@ -186,14 +182,14 @@ Done when a laptop closes during an `apply` and the release completes, and when 
 
 Ledger and tenant SaaS have to show that production is what was reviewed. Every team wants to know who changed the DNS record.
 
-Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` succeeds when it finds a difference, and fails after any `apply` from a laptop (`deployment/delivery.rs`).
+Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
 
 Within reach: `ZoneClient::plan` in `networking/dns`, `Bucket::changes` in `storage/object-storage`, `Proxy::loaded` in `networking/reverse-proxy` and the container comparison in `containers/docker` each name what differs.
 
 Missing:
 - Differences by field for every kind, with the declared, recorded and observed value
 - Objects in an account that nothing declares
-- Results that a person receives, and an exit status that says so
+- Results that a person receives
 
 Done when a DNS record and a container limit are changed by hand, and the next scheduled look reports both with their old and new values.
 
@@ -208,7 +204,7 @@ Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a p
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
 - One record per due time with exit status and output, readable after its container is gone
-- Processes that run on request with the same record, a failed `release` or seed task among them
+- Processes and containers that run on request with the same record, a failed `release` or seed task among them
 
 Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
 
@@ -243,7 +239,7 @@ Missing:
 - Objectives, rules and receivers in the definition, evaluated on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
-- PagerDuty, Slack and mail beside the webhook, by severity. Separate commands for one probe end each other's alerts
+- PagerDuty, Slack and mail beside the webhook, by severity
 - Silence, acknowledgement, a list of what fires and fired, and a heartbeat to an outside receiver
 - Rehearsed restores on a schedule, with an alert when the last good one is too old
 
@@ -357,15 +353,15 @@ Done when an edit in a Node, Python, .NET and Rust app answers without a new ima
 
 ### [03.2]-[SESSIONS]
 
-Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs. One `identity()` in any app refuses the session of all apps. Apps get no telemetry variables in a session (`deployment/application/container.rs`).
+Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs.
 
 Within reach: `Dependencies::needed` selects what one app uses, as `exec` does. `Build.observer` reports each build step. `OtlpReceiver`, its store and its viewer in `observability/telemetry` form a local dashboard that `up` never starts. `Client::status` in `hosts/leases` lists every session and its holders.
 
 Missing:
-- `up app:shop` with what it depends on, and a refusal that stops its own app alone
+- `up app:shop` with what it depends on
 - Builds, pulls and starts as they happen, then the logs of all apps, crashes and restarts
 - Traces, logs and errors of each app in the dashboard, with checkout, session and process
-- Containers of `local(...)` reachable from the browser
+- Containers of `local(...)` reachable from the browser, and some that end with the session
 
 Done when a new developer sees at every moment what `up` waits for, and finds the exception of a failed request in the dashboard.
 
@@ -373,14 +369,14 @@ Done when a new developer sees at every moment what `up` waits for, and finds th
 
 Agents and people work on one backend from many checkouts at once.
 
-Works: each checkout has its own services, volumes and credentials. Processes publish their declared `port` on the computer, so a second checkout cannot serve beside the first, and apps that state the same port are refused (`infrastructure/placement/resources.rs`). No command resets local data.
+Works: each checkout has its own services, volumes and credentials. Processes publish their declared `port` on the computer, so a second checkout cannot serve beside the first, and apps that state the same port are refused (`infrastructure/placement/resources.rs`).
 
 Within reach: `Server::dump`, `Server::recover` and `copy_dataset` copy a live database and a `kv()` server.
 
 Missing:
 - Addresses per checkout and app, apart from the port a program listens on
-- Data of one checkout in another, and a reset to an empty or seeded state
-- Removal of images that no checkout needs, as every edit leaves one, and of generated files of an app that is gone
+- Data of one checkout in another
+- Removal of generated files of an app that is gone
 
 Done when a second checkout of the example serves beside the first in one browser, with a copy of its data.
 
@@ -661,7 +657,7 @@ Done when a process dies after the supplier accepted a payment, one charge and o
 
 Tenant SaaS cannot sell without SSO and SCIM. Mobile backend signs in native clients.
 
-Works: `identity()` compiles and generates readers with issuer, audience and client. Then it refuses the whole environment (`infrastructure/placement/services/assignment.rs`). Zitadel is pinned as an image and never started.
+Works: `identity()` compiles and generates readers with issuer, audience and client. Then an app that requests it is held back (`deployment/hosted.rs`). Zitadel is pinned as an image and never started.
 
 Missing:
 - Provider on the team's machines with its own database, key, route and mail sender, whose users are durable data

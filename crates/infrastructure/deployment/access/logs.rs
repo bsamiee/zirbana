@@ -1,5 +1,6 @@
 use core::future::ready;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::error::Report;
 
 use async_trait::async_trait;
@@ -83,8 +84,18 @@ impl Container {
     fn lines<'read>(&'read self, options: &'read LogsOptions, is_named: bool) -> impl Stream<Item = Result<LogOutput, DeploymentError>> + 'read {
         let source = if is_named { format!("{} ", self.address) } else { String::new() };
         let first = Reading { lines: self.asked(options.clone()), seen: Timestamp::MIN, latest: Timestamp::MIN };
-        let lines = stream::try_unfold(first, move |reading| self.next(options, reading));
-        lines.try_filter_map(move |line| ready(Ok(line.map(|line| attributed(&source, options.timestamps, &line))))).map_err(move |error| error.at(self.address.clone()))
+        let parts = stream::try_unfold(first, move |reading| self.next(options, reading)).try_filter_map(|part| ready(Ok(part)));
+        let mut unfinished = BTreeMap::<bool, Vec<u8>>::new();
+        let lines = parts.map_ok(Some).chain(stream::once(ready(Ok(None)))).map_ok(move |part| {
+            if let Some(part) = &part {
+                let whole: &[u8] = part.as_ref();
+                let line = unfinished.entry(matches!(part, LogOutput::StdErr { .. })).or_default();
+                line.extend_from_slice(stamped(whole).filter(|_| !line.is_empty()).map_or(whole, |(_, text)| text));
+            }
+            let ended = unfinished.extract_if(.., |_, line| part.is_none() || line.ends_with(b"\n"));
+            stream::iter(ended.map(|(is_error, line)| Ok::<_, DeploymentError>(attributed(&source, options.timestamps, is_error, &line))).collect::<Vec<_>>())
+        });
+        lines.try_flatten().map_err(move |error| error.at(self.address.clone()))
     }
 
     fn asked(&self, options: LogsOptions) -> LocalBoxStream<'_, Result<LogOutput, Error>> { self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..options })).boxed_local() }
@@ -115,13 +126,9 @@ fn stamped(line: &[u8]) -> Option<(Timestamp, &[u8])> {
     Some((str::from_utf8(at).ok()?.parse().ok()?, text.get(1..)?))
 }
 
-fn attributed(source: &str, is_stamped: bool, line: &LogOutput) -> LogOutput {
-    let whole = line.as_ref();
-    let text = stamped(whole).filter(|_| !is_stamped).map_or(whole, |(_, text)| text);
+fn attributed(source: &str, is_stamped: bool, is_error: bool, line: &[u8]) -> LogOutput {
+    let text = stamped(line).filter(|_| !is_stamped).map_or(line, |(_, text)| text);
     let ending: &[u8] = if source.is_empty() || text.ends_with(b"\n") { b"" } else { b"\n" };
     let message = [source.as_bytes(), text, ending].concat().into();
-    match line {
-        LogOutput::StdErr { .. } => LogOutput::StdErr { message },
-        LogOutput::StdIn { .. } | LogOutput::StdOut { .. } | LogOutput::Console { .. } => LogOutput::StdOut { message },
-    }
+    if is_error { LogOutput::StdErr { message } } else { LogOutput::StdOut { message } }
 }

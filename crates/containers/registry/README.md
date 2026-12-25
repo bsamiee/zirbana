@@ -37,14 +37,14 @@ Registries answer 404 for a repository they hide as well, so `None` from `find` 
 
 - `copy` writes an image under another tag or into another repository, there with what refers to it. `publish` writes a layout
 - `join` makes one index of images the repository holds, one for each platform, and returns its digest. `copy` gives it a tag
-- `claim` writes an image under a tag unless the tag exists, and returns the image the tag names
+- `claim` returns the image a tag names. If the tag is free, it asks you for the digest of an image the repository holds, and writes the tag
 - `attach` refers an artifact, such as a signature, to an image
 
 `copy` and `publish` move an existing tag without a question. The image it named before stays reachable by digest until the registry cleans up. This library deletes nothing from a registry.
 
 Every write sends what the repository lacks and sets the tag last, so a tag never names an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived. Without a repetition, the content stays there without a tag.
 
-Registries have no conditional write, so `claim` is a convention among its callers. It writes the tag if it is free, waits 2 seconds in either case and returns what the tag names then. All callers get one image, unless one of them needs longer than that between its last look and its write. Then the later write moves the tag.
+Registries offer no condition on a write, so `claim` is a convention among its callers. It looks again right before it writes, waits 2 seconds in either case and returns what the tag names then. All callers get one image, unless the write of one takes effect more than 2 seconds after its look, as when the registry refuses it with 503 twice and accepts the third. That write moves the tag, and earlier callers keep another answer. A repository with immutable tags refuses it, so every caller gets the first image.
 
 Where a registry has no referrers API, a list under a tag replaces it. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
 
@@ -52,7 +52,7 @@ Where a registry has no referrers API, a list under a tag replaces it. Writers t
 
 Reads ask without a credential first, and sign in when the registry refuses or limits requests. Writes sign in at once. Reading needs the right to pull, writing to push and pull.
 
-`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
+`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. In one source, a login of the registry itself comes before the general credential helper, also after it expired. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
 
 `RegistryError::Unauthorized` means that no credential was found. If one was refused, the `status` of the error is 401 or 403.
 

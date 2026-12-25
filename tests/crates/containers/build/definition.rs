@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Platform;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -69,7 +69,7 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
 
 #[tokio::test]
 async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<(), Box<dyn Error>> {
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 10] = [
         ("nothing", image),
         ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
         ("label", |application| Image { labels: one("team", "maps"), ..image(application) }),
@@ -79,6 +79,7 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
         ("value of an argument", |application| image(Application { arguments: one("URL", "two"), ..application })),
         ("secret", |application| image(Application { secrets: "TOKEN".parse().into_iter().collect(), ..application })),
         ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
+        ("project of a cache", |application| image(Application { project: "other".to_owned(), cache: vec!["dist".into()], ..application })),
     ];
     let home = TempDir::new()?;
     source(home.path(), "").await?;
@@ -97,6 +98,27 @@ async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change:
     let home = TempDir::new()?;
     source(home.path(), "").await?;
     assert_matches!(captured(home.path(), change).await, Err(BuildError::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../x"));
+    Ok(())
+}
+
+#[rstest]
+#[case::its_own_command(Some(nev!["make".to_owned()]), "make")]
+#[case::the_build_of_uv(None, "uv sync --project . --locked")]
+#[tokio::test]
+async fn a_python_project_keeps_its_folders_for_the_step_that_builds_it(
+    #[case] command: Option<NEVec<String>>,
+    #[case] step: &str,
+    #[values(Content::Application, |from| Content::Files { folder: "site".into(), from: Some(from) })] content: fn(Application) -> Content,
+) -> Result<(), Box<dyn Error>> {
+    const PROJECT: &str = r#"echo '[project]' > pyproject.toml; echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock; echo 'serve()' > main.py"#;
+    let home = TempDir::new()?;
+    shell(home.path(), PROJECT, &[]).await?;
+    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command, cache: vec!["target".into()], .. };
+    let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
+    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
+    let dockerfile = &capture.definition().dockerfile;
+    let kept = dockerfile.lines().filter(|line| line.contains("target=$KEPT_0")).collect::<Vec<_>>();
+    assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
     Ok(())
 }
 

@@ -1,12 +1,14 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::assert_matches;
+use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
 
+use aws_credential_types::provider::error::CredentialsError;
 use bollard::models::Volume;
 use jiff::Timestamp;
 use proptest::array::{uniform2, uniform4};
@@ -18,22 +20,30 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Value, json};
 use zirbana::decoding::read;
 use zirbana::errors::InvalidValue;
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana_deployment::continuity::{Database, Recovery};
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_docker::containers::ports;
 use zirbana_placement::catalog::Generated;
+use zirbana_postgres::backup::{InventoryDifference, Snapshot, VerifiedRestore};
 use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
 use zirbana_state::StateFailure;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod accounts;
 mod environments;
 mod incus;
+mod operators;
+mod ownership;
 mod peering;
 mod provisioning;
 mod releases;
@@ -108,6 +118,24 @@ fn formed(secret: Generated, text: &SecretString) -> bool {
 fn volume(created: Option<Timestamp>) -> Volume { Volume { created_at: created.map(|created| created.to_string()), ..Volume::default() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RECOVERY]
+
+#[test]
+fn a_tested_backup_names_each_object_that_came_back_different() {
+    let difference = |object: &str, expected: Value, actual: Value| InventoryDifference { object: object.to_owned(), expected, actual };
+    let changed = vec![difference("extension postgis", json!(["3.5", null]), json!(["3.6", null])), difference("subscription orders", json!("orders"), Value::Null)];
+    let recovery = Recovery {
+        database: Database { instance: literal!(Name, "main"), name: "shop_db".to_owned() },
+        source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
+        archive: None,
+        machine: None,
+        restored: VerifiedRestore { relations: 1, rows: 2, large_objects: 0, changed },
+    };
+    let printed = recovery.to_string();
+    let named = printed.lines().skip(1).collect::<Vec<_>>();
+    assert_eq!(named, [r#"restored extension postgis holds ["3.6",null], and its source ["3.5",null]"#, r#"restored subscription orders holds nothing, and its source "orders""#]);
+}
 
 // --- [SECRETS]
 
@@ -270,4 +298,14 @@ fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Re
 fn a_server_starts_on_the_volume_it_wrote(#[case] created: Option<Timestamp>, #[case] cluster: Option<u64>, #[case] found: Option<Volume>, #[case] is_refused: bool) {
     let instance = Instance { volume_created_at: created, system_identifier: cluster, ..Instance::default() };
     assert_eq!(instance.volume_conflict("studio.postgres", found.as_ref()).is_some(), is_refused, "recorded {created:?} and {cluster:?}, found {found:?}");
+}
+
+// --- [FAILURES]
+
+#[rstest]
+#[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
+#[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
+fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<dyn Error + Send + Sync>, #[case] class: FailureClass) {
+    let failure = DeploymentError::from(StateFailure::from(object_store::Error::Generic { store: "account", source }));
+    assert_eq!(failure.class(), class, "{failure}");
 }

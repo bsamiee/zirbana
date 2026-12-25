@@ -76,8 +76,8 @@ impl Recorded {
     pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
-            let revision = Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(number + 1) };
-            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
+            let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
+            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None, restores: None })
         };
         match step {
             Step::Apply { chosen, changed, unfinished } => {
@@ -177,7 +177,7 @@ impl Checkout {
     }
 }
 
-pub(crate) fn running() -> Value { json!({ "images": {}, "containers": {}, "routes": null, "last_runs": {} }) }
+pub(crate) fn running() -> Value { json!({ "images": {}, "containers": [], "routes": null, "last_runs": {}, "volumes": [] }) }
 
 pub(crate) fn holder() -> Holder {
     Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }

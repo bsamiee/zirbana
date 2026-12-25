@@ -54,9 +54,13 @@ pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publicatio
 
 `owner` is a UUID you create once and keep. An empty `desired` deletes the records. Call `next` on a finished publication alone, as it forgets which records an unfinished one replaces.
 
+If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` the plan first, and call `next` on what it returns.
+
 ## [02]-[OWN_RECORDS]
 
 `plan` reads the zone and accepts a record as yours if `previous` states its value and TTL. Cloudflare holds your `owner` in the comment of a record, and Azure in its metadata. A record that names another owner there is refused, whatever `previous` says.
+
+Cloudflare and DigitalOcean can hold values of one name and type with different TTLs. State a set for each TTL in `previous`, as `changes` of a plan does. `desired` takes one set for a name and type.
 
 - Records at other names or of other types are never changed
 - Foreign values at your name and type end `plan` with `DnsError::Refused`, even if they are what you want
@@ -89,7 +93,7 @@ After an error the library reads the records again, so a change whose reply was 
 
 ## [04]-[PROOF]
 
-Route 53 and Cloud DNS report when a change is done, and `settle` waits for that. It then asks the parent zone for the name servers and puts the question to each address of each server, past every cache. Values and TTL have to match, and deleted records have to be gone. Behind Cloudflare's proxy, addresses other than your own prove the record.
+Route 53 and Cloud DNS report when a change is done, and `settle` waits for that. It then asks the parent zone for the name servers and puts the question to each address of each server, past every cache. Values and TTL have to match, and deleted records have to be gone. Behind Cloudflare's proxy, addresses other than your own prove the record. Cloudflare can also answer a `CNAME` with addresses, and then any address proves it, also the one of an earlier record.
 
 - Your program needs a Tokio runtime and outgoing port 53 over UDP and TCP
 - Servers that do not answer hold the proof back. `Unconfirmed` names each server that is not right and what it said

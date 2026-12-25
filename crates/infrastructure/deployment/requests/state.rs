@@ -148,7 +148,7 @@ pub(super) async fn transfer(Move { to }: Move, lifetime: &Run, host: &Host, rep
 }
 
 pub(super) async fn share(Share { readers }: Share, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let readers = fs_err::tokio::read_to_string(host.root.join(readers)).await?.parse::<Readers>()?;
+    let readers = lifetime.bounded(async || fs_err::tokio::read_to_string(host.root.join(readers)).await.map_err(DeploymentError::from)).await?.parse::<Readers>()?;
     declared(lifetime, host, None, async |run, document| {
         let (shared, failure) = Box::pin(inspection::share(run, document, host, readers)).await?;
         reply.send_partial(shared, |_| failure)

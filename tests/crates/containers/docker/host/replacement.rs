@@ -1,11 +1,12 @@
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use core::pin::pin;
+use core::slice::from_ref;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bollard::models::ContainerInspectResponse;
+use bollard::models::{ContainerInspectResponse, Mount, MountType};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -16,6 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::Observation;
@@ -24,12 +26,15 @@ use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated, until_killed};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, stated, until_killed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const BESIDE: &[&str] = &["web"];
 const IN_TURN: &[&str] = &["web", "store"];
+const ALONE: &[&str] = &["store"];
+const REVISION: &str = "/settings/revision";
+const SCRATCH: &str = "/scratch/orders";
 
 type Held = Vec<(Option<&'static str>, String, bool)>;
 
@@ -40,6 +45,7 @@ struct Trial {
     names: &'static [&'static str],
     drain: Duration = Duration::ZERO,
     retention: Retention = Retention::Remove,
+    removes_itself: bool = false,
 }
 
 impl Trial {
@@ -48,17 +54,21 @@ impl Trial {
     fn specs(&self, revision: &str) -> Outcome<Vec<ContainerSpec>> {
         let (network, volume) = (self.project.network().name, self.project.container_name("data"));
         let spec = |name: &str| {
+            let stored = (name == "store").then(|| json!({ "Type": "volume", "Source": volume, "Target": "/data" }));
+            let mounts = stored.into_iter().chain(self.removes_itself.then(|| json!({ "Type": "volume", "Target": "/scratch/" }))).collect::<Vec<_>>();
             let body = json!({
                 "Env": [format!("REVISION={revision}")],
                 "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): { "Aliases": [name] } } },
                 "HostConfig": {
-                    "Mounts": (name == "store").then(|| json!([{ "Type": "volume", "Source": volume, "Target": "/data" }])),
+                    "Mounts": mounts,
                     "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
-                    "RestartPolicy": { "Name": "unless-stopped" }
+                    "AutoRemove": self.removes_itself,
+                    "RestartPolicy": { "Name": if self.removes_itself { "no" } else { "unless-stopped" } }
                 }
             });
-            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING };
-            Outcome::Ok(ContainerSpec { probe, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
+            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING, .. };
+            let uploads = self.removes_itself.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
+            Outcome::Ok(ContainerSpec { probe, uploads, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
         };
         self.names.iter().map(|name| spec(name)).collect()
     }
@@ -105,7 +115,7 @@ impl Trial {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
         if self.names == IN_TURN {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+            assert_eq!(self.engine.read_file(&self.project.namespace, &self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
@@ -134,6 +144,7 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 #[rstest]
 #[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
 #[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, false, true)]
 #[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
 async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
@@ -156,6 +167,71 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         if stops { Ok(()) } else { trial.stays(line).await }
     };
     at_each_write(fault, trial).await
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_container_that_removes_itself_never_goes_without_a_successor(
+    #[values(BESIDE, ALONE)] names: &'static [&'static str],
+    #[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault,
+) -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial { removes_itself: true, ..Trial::new(names)? };
+        let left = trial.interrupted(line).await?;
+        trial.recover().await?;
+        let recovered = trial.held().await?;
+        assert!(["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered), "recovery after {line} turned {left:?} into {recovered:?}");
+        trial.settles(line).await
+    };
+    at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_container_that_removes_itself_comes_back_with_the_file_it_mounts_where_its_successor_uploads_one() -> Outcome<()> {
+    let trial = Trial { removes_itself: true, ..Trial::new(ALONE)? };
+    let (mut first, mut second) = (trial.specs("first")?, trial.specs("second")?);
+    let stated = trial.home.path().join("revision");
+    fs_err::write(&stated, "stated")?;
+    for spec in &mut first {
+        spec.uploads.clear();
+        let mount = Mount { typ: Some(MountType::BIND), source: stated.to_str().map(str::to_owned), target: Some(REVISION.to_owned()), ..Mount::default() };
+        spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
+    }
+    for spec in &mut second {
+        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    }
+    trial.apply(&trial.engine, &first, BTreeSet::new()).await.map_err(shown)?;
+    assert_matches!(refusal(trial.apply(&trial.engine, &second, BTreeSet::new()).await)?, DockerError::NotReady { .. });
+    assert_eq!(trial.held().await?, trial.serving("first", &[]));
+    assert_eq!(fs_err::read_to_string(&stated)?, "stated");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_successor_stays_though_its_predecessor_ends_while_it_starts() -> Outcome<()> {
+    let trial = Trial { removes_itself: true, ..Trial::new(BESIDE)? };
+    trial.converge(&trial.engine, "first").await?;
+    let web = trial.project.container_name("web");
+    let mut specs = trial.specs("second")?;
+    for spec in &mut specs {
+        spec.probe.check = Some(check("test -e /tmp/ready"));
+    }
+    let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
+    let ending = async {
+        let successor = loop {
+            let (_, started) = starts.try_next().await?.ok_or("Docker ended its events")?;
+            if trial.engine.container(&started).await?.is_some_and(|held| revision(&held) == "second") {
+                break started;
+            }
+        };
+        trial.engine.stop(&web).await?;
+        Outcome::Ok(trial.engine.output(&successor, shell("touch /tmp/ready")).await?)
+    };
+    let (replaced, ended) = tokio::join!(trial.apply(&trial.engine, &specs, BTreeSet::new()), ending);
+    ended?;
+    replaced.map_err(shown)?;
+    assert_eq!(trial.held().await?, trial.serving("second", &[]));
+    Ok(())
 }
 
 #[tokio::test]
@@ -184,14 +260,14 @@ async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Ou
 async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
-        let ([first, second], web) = (trial.kept().await?, trial.project.container_name("web"));
+        let [first, second] = trial.kept().await?;
         trial.recover().await?;
-        assert_eq!(trial.engine.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
+        assert_eq!(trial.engine.predecessors(&trial.project, &second).await?, from_ref(&first), "recovery leaves a kept predecessor");
         let listed = trial.engine.project_containers(&trial.project).await?;
-        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
+        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), from_ref(&second), "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
-        drop(until_killed(line, docker.settle(&trial.project, &web, handover)).await?);
-        trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
+        drop(until_killed(line, docker.settle(&trial.project, &second, handover)).await?);
+        trial.engine.settle(&trial.project, &second, handover).await.map_err(shown)?;
         if handover == Handover::Archive {
             trial.engine.launch(&first).await?;
         }
@@ -202,17 +278,33 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
 }
 
 #[rstest]
+#[case::beside(BESIDE, false)]
+#[case::in_turn(IN_TURN, false)]
+#[case::beside_one_that_removes_itself(BESIDE, true)]
+#[case::after_one_that_removes_itself(ALONE, true)]
 #[tokio::test]
-async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[values(BESIDE, IN_TURN)] names: &'static [&'static str]) -> Outcome<()> {
-    let trial = Trial::new(names)?;
+async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[case] names: &'static [&'static str], #[case] removes_itself: bool) -> Outcome<()> {
+    let trial = Trial { removes_itself, ..Trial::new(names)? };
     trial.converge(&trial.engine, "first").await?;
     let mut specs = trial.specs("second")?;
     let last = specs.last_mut().ok_or("a trial has a container")?;
-    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     let unready = last.name.clone();
+    if removes_itself {
+        trial.engine.upload(&unready, &[Upload { path: SCRATCH.to_owned(), ..orders() }]).await?;
+    }
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
+    if removes_itself {
+        for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS)] {
+            assert_eq!(trial.engine.read_file(&trial.project.namespace, &unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
+        }
+    }
+    let (refusing, _wire) = cut(trial.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+    trial.converge(&refusing, "first").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
+    trial.converge(&trial.engine, "second").await?;
+    assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
 }
 
@@ -265,4 +357,34 @@ async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duratio
     drop(used?);
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
+}
+
+#[rstest]
+#[case::keeping(BESIDE, Retention::Keep)]
+#[case::in_turn(IN_TURN, Retention::Remove)]
+#[tokio::test]
+async fn a_replacement_held_at_any_write_touches_nothing_another_one_installed_meanwhile(#[case] names: &'static [&'static str], #[case] retention: Retention) -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial { retention, ..Trial::new(names)? };
+        trial.converge(&trial.engine, "first").await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        let mut replacing = pin!(trial.converge(&docker, "second"));
+        if line.until_killed(&mut replacing).await.is_some() {
+            return Ok(());
+        }
+        let overtaking = async || trial.converge(&trial.engine, "third").await;
+        if overtaking().await.is_err() {
+            overtaking().await.map_err(|failure| format!("two runs beside {line}: {failure}"))?;
+        }
+        line.release();
+        let ended = replacing.await;
+        docker.finished().await;
+        let standing = trial.held().await?;
+        assert!(trial.serving("third", &[]).iter().all(|made| standing.contains(made)), "the replacement {line} ended with {ended:?} and left {standing:?}");
+        trial.converge(&trial.engine, "fourth").await.map_err(|failure| format!("the next run after {line}: {failure}"))?;
+        let settled = trial.held().await?;
+        assert!(trial.serving("fourth", &[]).iter().all(|made| settled.contains(made)), "the next run after {line} leaves {settled:?}");
+        Ok(())
+    };
+    at_each_write(Fault::Held, trial).await
 }

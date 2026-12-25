@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
+use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -98,6 +98,7 @@ impl Kind<Team> for Machine {
             interfaces: Vec::new(),
             public: addresses("public"),
             private: addresses("private"),
+            is_removed_running: false,
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };
@@ -123,7 +124,7 @@ impl Kind<Team> for Machine {
             "image": launch.image.parse::<u64>().map_or_else(|_| json!(launch.image), |id| json!(id)),
             "tags": iter::once(owner_tag(owner)).chain(vpc.map(network_tag)).collect::<Vec<_>>(),
             "ipv6": launch.ipv6,
-            "user_data": user_data(&launch.user, request.public_key),
+            "user_data": request.user_data(&launch.user),
             "vpc_uuid": vpc,
             "subnet_uuid": subnet,
         });

@@ -13,7 +13,7 @@ use zirbana::project::Document;
 use zirbana_terminal::process::ExitStatus;
 
 use self::access::{Connect, Exec, Logs};
-use self::backups::{BackupCreate, BackupList, BackupTest};
+use self::backups::{BackupCreate, BackupList, BackupRemove, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
 use self::development::{Config, Generate, Prune, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
@@ -21,7 +21,7 @@ use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock
 use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
-use crate::{Cancel, Definition, DeploymentError, Recovery};
+use crate::{Cancel, Definition, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -53,6 +53,17 @@ pub trait Command: Operation {
     async fn attach(self, run: &Run, host: &Host) -> Result<ExitStatus, DeploymentError>;
 
     async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{command} {environment}")]
+pub struct Advice {
+    pub command: &'static str,
+    pub environment: Name,
+}
+
+impl Advice {
+    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,19 +141,6 @@ async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, wo
     answered.map_err(|error| error.within(environment.cloned()))
 }
 
-impl Recovery {
-    #[must_use]
-    pub const fn request(self) -> &'static str {
-        match self {
-            Self::Replan => Plan::NAME,
-            Self::VerifyBackup => BackupList::NAME,
-            Self::InspectState => Inspect::NAME,
-            Self::RepairState => Repair::NAME,
-            Self::SettleRequest(_) => Settle::NAME,
-        }
-    }
-}
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 macro_rules! operations {
@@ -201,6 +199,7 @@ operations! {
         "backup create" Run BackupCreate => backups::create, "Capture PostgreSQL databases, publish them to the declared backup bucket and delete the archives its schedule no longer keeps";
         "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
         "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
+        "backup remove" Change BackupRemove => backups::remove, "Plan the removal of one archive by its ID, such as one nobody can read, or remove it";
         "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", Answers::Each;
         "metrics" Create Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
         "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";

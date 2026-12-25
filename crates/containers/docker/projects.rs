@@ -13,11 +13,12 @@ use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use serde::Serialize;
 use validated::Validated;
 
 use crate::client::Docker;
-use crate::containers::{names, summary_id};
-use crate::errors::DockerError;
+use crate::containers::{mounted_volumes, names, summary_id};
+use crate::errors::{ConflictOwner, DockerError};
 use crate::networks::members;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,13 +48,18 @@ impl Namespace {
         Owner::LABELS.map(|label| self.value(labels, label))
     }
 
-    pub(crate) fn accepts(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
-        let is_unowned = self.owner(held) == [None; 3];
-        let owner = Owner::LABELS.map(|label| self.key(label));
-        let mut others = requested.into_iter().flatten().filter(|(key, _)| !owner.contains(key));
-        (is_unowned || self.owner(held) == self.owner(requested))
-            && self.value(held, Label::Project) == self.value(requested, Label::Project)
-            && others.all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value))
+    pub(crate) fn conflict(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> Option<ConflictOwner> {
+        let ([asking, holding], owner) = ([requested, held].map(|labels| self.owner(labels)), Owner::LABELS.map(|label| self.key(label)));
+        let is_ours = self.value(held, Label::Project) == self.value(requested, Label::Project);
+        let agrees = requested.into_iter().flatten().filter(|(key, _)| !owner.contains(key)).all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value));
+        match holding {
+            [Some(home), Some(session), Some(engine)] if is_ours && holding != asking => {
+                let [home, session, engine] = [home, session, engine].map(str::to_owned);
+                Some(ConflictOwner::Session(Owner { home, session, engine }))
+            }
+            _ if is_ours && agrees && (holding == [None; 3] || holding == asking) => None,
+            _ => Some(foreign),
+        }
     }
 }
 
@@ -123,6 +129,8 @@ impl Project {
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
 
+    pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
+
     #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
@@ -141,7 +149,7 @@ impl Project {
         self.namespace.value(labels, Label::Project) == Some(&self.name)
     }
 
-    pub(crate) fn shares(&self, labels: Option<&HashMap<String, String>>) -> bool { self.namespace.accepts(Some(&self.labels()), labels) }
+    pub(crate) fn conflict(&self, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> Option<ConflictOwner> { self.namespace.conflict(Some(&self.labels()), held, foreign) }
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
@@ -168,7 +176,26 @@ pub struct Observation {
     pub retain_others: bool,
 }
 
+impl Observation {
+    #[must_use]
+    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Storage<'held> {
+    pub kept: BTreeSet<&'held str>,
+    pub removed: BTreeSet<&'held str>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Observation {
+    #[must_use]
+    pub fn storage<'held>(&self, container: &'held ContainerInspectResponse) -> Storage<'held> {
+        let (kept, removed) = mounted_volumes(container).partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
+        Storage { kept, removed }
+    }
+}
 
 impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }

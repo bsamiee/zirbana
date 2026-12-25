@@ -20,21 +20,35 @@ use reqwest::{Method, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path};
-use zirbana_accounts::{Location, Observation, Provider, Scope, Supplier, azure, digitalocean, google, http};
+use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
-use zirbana_virtual_networks::resources::{Connection, IngressRule, NatGateway, Network, Peering, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
-use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
+use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, NatGateway, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const SETTLES: Duration = Duration::from_mins(5);
+const DENIED: [(&str, &[&str]); 4] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"]), ("8000-8050", &["0.0.0.0/0"]), ("8051-8100", &["0.0.0.0/0"])];
 
 fn spec(range: &str) -> Outcome<NetworkSpec> {
     Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
 }
+
+fn rule(port: u16, source: &str) -> Outcome<IngressRule> { Ok(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? }) }
+
+fn shop(networks: Arc<dyn Networks>, subnets: &[&str]) -> Outcome<impl Fn(Option<&[IngressRule]>) -> Result<Topology, ProviderError> + use<>> {
+    let subnets = subnets.iter().map(|range| Ok::<_, Box<dyn Error>>((range.parse::<IpNet>()?, SubnetSpec::default()))).collect::<Result<_, _>>()?;
+    let shop = NetworkSpec { subnets, ..spec("10.20.0.0/16")? };
+    Ok(move |ingress: Option<&[IngressRule]>| {
+        let ingress = ingress.map(|rules| rules.iter().copied().collect());
+        Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress, ..shop.clone() })], BTreeMap::new())
+    })
+}
+
+fn firewall(observed: &Observed) -> Outcome<&Firewall> { Ok(observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?) }
 
 fn team() -> Outcome<digitalocean::Team> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()))) }
 
@@ -59,7 +73,6 @@ async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outc
 }
 
 async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let rule = |port: u16, source: &str| Ok::<_, Box<dyn Error>>(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? });
     let nat = networks.nat_gateways().map(|_| NatSpec { size: NonZero::new(1), ..NatSpec::default() });
     let place = |range: &str, outward: Option<NatSpec>, ingress| {
         Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? })
@@ -96,7 +109,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     settle(&declared, Some(&bare)).await?;
     let observed = declared.observe(declared.keys()).await?;
     let inside = ["10.20.0.0/16", "10.30.0.0/16"].map(|range| range.parse().map(|source| IngressRule { protocol: Protocol::Any, source }));
-    let firewall = observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
+    let firewall = firewall(&observed)?;
     for (traffic, reach) in inside.into_iter().zip([Reach::Network, Reach::Peers]) {
         assert!(networks.admits() >= reach || firewall.admits(&traffic?), "machines of a network and of its peers reach each other: {firewall:?}");
     }
@@ -136,22 +149,23 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await
 }
 
-const DENIED: [(&str, &str); 2] = [("22", "0.0.0.0/0"), ("443", "198.51.100.9/32")];
-
 async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
-    let rule = |port: u16, source: &str| Ok::<_, ipnet::AddrParseError>(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? });
     let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
-    let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.0.0/20".parse()?, SubnetSpec::default())]), ..spec("10.20.0.0/16")? };
-    let declared = |ingress: BTreeSet<IngressRule>| Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress: Some(ingress), ..shop.clone() })], BTreeMap::new());
-    let (both, narrowed) = (declared(BTreeSet::from([ssh, web]))?, declared(BTreeSet::from([web]))?);
+    let [range, longer] = [8100, 8101].map(|last| IngressRule { protocol: Protocol::Tcp(Ports { first: 8000, last }), ..web });
+    let declared = shop(networks, &["10.20.0.0/20"])?;
+    let (both, narrowed) = (declared(Some(&[ssh, web, range, longer]))?, declared(Some(&[web, longer]))?);
     let settled = both.reconcile(None, SETTLES).await?;
     deny(&settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id).await?;
     let observed = both.observe(both.keys()).await?;
-    let firewall = observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
-    assert_eq!((firewall.admits(&ssh), firewall.admits(&web)), (false, true), "SSH is denied to all, and the web to one address: {firewall:?}");
+    let held = firewall(&observed)?;
+    assert_eq!(
+        [ssh, web, range, longer].map(|rule| held.admits(&rule)),
+        [false, true, false, true],
+        "a rule is shut out by denials that cover it together, and not by those that leave a part: {held:?}"
+    );
     refuses(internet, &both, "by-hand").await?;
     narrowed.reconcile(Some(&both), SETTLES).await?;
-    Ok(())
+    refuses(internet, &both, "by-hand").await
 }
 
 async fn refuses(internet: &Internet, declared: &Topology, reason: &str) -> Outcome {
@@ -170,6 +184,23 @@ async fn by_hand(id: &str, field: &str, change: impl FnOnce(Value) -> Value) -> 
     let held = properties.remove(field).unwrap_or_default();
     properties.insert(field.to_owned(), change(held));
     Ok(account.client.change(azure_core::http::Method::Put, &url, None, Uuid::new_v4(), Some(&native)).await.map(drop)?)
+}
+
+async fn deny_at_azure(first: u64, denied: &[(&str, &[&str])]) -> Outcome {
+    let groups = subscription()?.resources::<Value>(azure::ResourceType { namespace: "Microsoft.Network", name: "networkSecurityGroups", version: azure::NETWORK_API }).try_collect::<Vec<_>>().await?;
+    let group = groups.iter().find_map(|group| group.id.as_deref()).ok_or("no group stands in front of the network")?;
+    let denials = (first..).zip(denied).map(|(priority, (port, sources))| {
+        json!({ "name": format!("by-hand-{port}"), "properties": {
+            "priority": priority, "direction": "Inbound", "access": "Deny", "protocol": "Tcp", "sourceAddressPrefixes": sources, "sourcePortRange": "*",
+            "destinationAddressPrefix": "*", "destinationPortRange": port
+        } })
+    });
+    let behind = |mut rules: Value| {
+        let priorities = rules.as_array_mut().into_iter().flatten().filter_map(|rule| rule.pointer_mut("/properties/priority"));
+        priorities.filter(|priority| priority.as_u64() >= Some(first)).for_each(|priority| *priority = json!(priority.as_u64().map(|held| held + 100)));
+        rules.as_array().into_iter().flatten().cloned().chain(denials).collect()
+    };
+    by_hand(group, "securityRules", behind).await
 }
 
 #[derive(Debug)]
@@ -231,17 +262,17 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
         for (id, size) in [(8, "s-1vcpu-1gb"), (9, "gpu-h100x1-80gb")] {
             objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "vpc_uuid": Uuid::from_u128(1), "size_slug": size, "tags": [] }));
         }
-        let by_hand = json!({ "id": "by-hand", "name": "by-hand", "droplet_ids": [8], "inbound_rules": [{ "protocol": "tcp", "ports": "5432", "sources": { "addresses": ["0.0.0.0/0"] } }] });
-        objects.stock("firewalls", "firewalls/by-hand", &by_hand);
+        let stated = |action: &str, port: &str| json!({ "action": action, "protocol": "tcp", "ports": port, "sources": { "addresses": ["0.0.0.0/0"] } });
+        let one = json!({ "id": "one", "name": "one", "droplet_ids": [8], "inbound_rules": [stated("allow", "5432")] });
+        let every = json!({ "id": "every", "name": "every", "tags": [format!("vpc:{}", Uuid::from_u128(1))], "inbound_rules": [stated("allow", "8080"), stated("deny", "25")] });
+        [("firewalls/one", one), ("firewalls/every", every)].into_iter().for_each(|(place, held)| objects.stock("firewalls", place, &held));
     });
     online(shelf, async |_| {
         let team = team()?;
-        let rule = IngressRule { protocol: Protocol::Tcp(22.into()), source: "203.0.113.7/32".parse()? };
-        let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.0.0/16".parse()?, SubnetSpec::default())]), ingress: Some(BTreeSet::from([rule])), ..spec("10.20.0.0/16")? };
-        let declared = Topology::new([("shop".to_owned(), Arc::new(team.clone()) as Arc<dyn Networks>, shop)], BTreeMap::new())?;
-        let observed = declared.reconcile(None, SETTLES).await?;
-        let firewall = observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
-        assert_eq!((&firewall.unmanaged, firewall.undecoded.len()), (&BTreeSet::new(), 1), "a rule for one Droplet is no rule of the network: {firewall:?}");
+        let observed = shop(Arc::new(team.clone()), &["10.20.0.0/16"])?(Some(&[rule(22, "203.0.113.7/32")?]))?.reconcile(None, SETTLES).await?;
+        let held = firewall(&observed)?;
+        let told = (&held.unmanaged, held.undecoded.len());
+        assert_eq!(told, (&BTreeSet::from([rule(8080, "0.0.0.0/0")?]), 2), "a rule for one Droplet is none of the network, and a denial of one port hides no other: {held:?}");
         for (query, kind) in [([].as_slice(), "a Droplet"), ([("type", "gpus")].as_slice(), "a GPU Droplet")] {
             let droplets = team.client.list::<Value>(["droplets"], query.iter().copied()).await?;
             let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!(format!("vpc:{}", Uuid::from_u128(1)))))).count();
@@ -285,7 +316,7 @@ fn digitalocean_tells_a_rule_that_somebody_else_denies() -> Outcome {
     let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
     online(shelf, async |internet| {
         let deny = async |network: &str| {
-            let rules = DENIED.map(|(port, source)| json!({ "action": "deny", "protocol": "tcp", "ports": port, "sources": { "addresses": [source] } }));
+            let rules = DENIED.map(|(port, sources)| json!({ "action": "deny", "protocol": "tcp", "ports": port, "sources": { "addresses": sources } }));
             Ok(team()?.client.submit(Method::POST, ["firewalls"], Some(&json!({ "name": "by-hand", "tags": [format!("vpc:{network}")], "inbound_rules": rules }))).await?)
         };
         tells_a_denial(internet, Arc::new(team()?), deny).await
@@ -294,25 +325,22 @@ fn digitalocean_tells_a_rule_that_somebody_else_denies() -> Outcome {
 
 #[test]
 fn azure_tells_a_rule_that_somebody_else_denies() -> Outcome {
-    online(Shelf::azure(|objects| objects.publish("networkSecurityGroups", &json!({}))), async |internet| {
-        let deny = async |network: &str| {
-            let groups =
-                subscription()?.resources::<Value>(azure::ResourceType { namespace: "Microsoft.Network", name: "networkSecurityGroups", version: azure::NETWORK_API }).try_collect::<Vec<_>>().await?;
-            let group = groups.iter().find_map(|group| group.id.as_deref()).ok_or_else(|| format!("no group stands in front of {network}"))?;
-            let denials = (100..).zip(DENIED).map(|(priority, (port, source))| {
-                json!({ "name": format!("by-hand-{port}"), "properties": {
-                    "priority": priority, "direction": "Inbound", "access": "Deny", "protocol": "Tcp", "sourceAddressPrefix": source, "sourcePortRange": "*",
-                    "destinationAddressPrefix": "*", "destinationPortRange": port
-                } })
-            });
-            let behind = |mut rules: Value| {
-                let priorities = rules.as_array_mut().into_iter().flatten().filter_map(|rule| rule.pointer_mut("/properties/priority"));
-                priorities.for_each(|priority| *priority = json!(priority.as_u64().unwrap_or_default() + 100));
-                rules.as_array().into_iter().flatten().cloned().chain(denials).collect()
-            };
-            by_hand(group, "securityRules", behind).await
-        };
-        tells_a_denial(internet, Arc::new(subscription()?), deny).await
+    online(Shelf::azure(|_| ()), async |internet| tells_a_denial(internet, Arc::new(subscription()?), async |_| deny_at_azure(100, &DENIED).await).await)
+}
+
+#[test]
+fn a_rule_azure_admits_stays_before_a_denial_when_another_opens() -> Outcome {
+    online(Shelf::azure(|_| ()), async |internet| {
+        let declared = shop(Arc::new(subscription()?), &["10.20.0.0/20"])?;
+        let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
+        for (held, port, added) in [(ssh, "22", web), (web, "443", ssh)] {
+            internet.reset().await?;
+            declared(Some(&[held]))?.reconcile(None, SETTLES).await?;
+            deny_at_azure(101, &[(port, &["0.0.0.0/0"])]).await?;
+            let observed = declared(Some(&[held, added]))?.reconcile(None, SETTLES).await?;
+            assert!(firewall(&observed)?.admits(&held), "{held} went behind a denial that stood after it: {observed:?}");
+        }
+        Ok(())
     })
 }
 
@@ -320,9 +348,9 @@ fn azure_tells_a_rule_that_somebody_else_denies() -> Outcome {
 fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
     online(Shelf::google(|_| ()), async |internet| {
         let deny = async |network: &str| {
-            for (port, source) in DENIED {
+            for (port, sources) in DENIED {
                 let denied = Denied::new().set_ip_protocol("tcp").set_ports([port]);
-                let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges([source]).set_denied([denied]);
+                let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges(sources.iter().copied()).set_denied([denied]);
                 native.insert(Path { place: "", name: &format!("by-hand-{port}") }).submit(&project()?).await?;
             }
             Ok(())
@@ -334,15 +362,13 @@ fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
 #[test]
 fn an_azure_subnet_behind_another_group_is_refused_before_any_is_covered() -> Outcome {
     online(Shelf::azure(|_| ()), async |internet| {
-        let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.1.0/24".parse()?, SubnetSpec::default()), ("10.20.2.0/24".parse()?, SubnetSpec::default())]), ..spec("10.20.0.0/16")? };
-        let networks = Arc::new(subscription()?) as Arc<dyn Networks>;
-        let declared = |ingress| Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress, ..shop.clone() })], BTreeMap::new());
+        let declared = shop(Arc::new(subscription()?), &["10.20.1.0/24", "10.20.2.0/24"])?;
         let open = declared(None)?.reconcile(None, SETTLES).await?;
         let last = open.values().rfind(|found| found.observed.try_as_subnet_ref().is_some()).ok_or("the network has no subnet")?;
         let group = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkSecurityGroups/by-hand";
         by_hand(group, "securityRules", |_| json!([])).await?;
         by_hand(&last.identity.id, "networkSecurityGroup", |_| json!({ "id": group })).await?;
-        refuses(internet, &declared(Some(BTreeSet::new()))?, "by-hand").await
+        refuses(internet, &declared(Some(&[]))?, "by-hand").await
     })
 }
 

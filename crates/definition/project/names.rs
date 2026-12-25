@@ -1,4 +1,3 @@
-use core::fmt;
 use core::net::IpAddr;
 use core::ops::Deref;
 use core::str::FromStr;
@@ -106,21 +105,8 @@ impl Default for UserName {
 impl Key {
     #[must_use]
     pub fn is_dotnet_member(&self) -> bool {
-        const MEMBERS: &[&str] = &[
-            "Clone",
-            "Deconstruct",
-            "EqualityContract",
-            "Equals",
-            "GetHashCode",
-            "GetType",
-            "Load",
-            "MemberwiseClone",
-            "PrintMembers",
-            "ReferenceEquals",
-            "ResourceValues",
-            "Resources",
-            "ToString",
-        ];
+        const MEMBERS: &[&str] =
+            &["Clone", "Deconstruct", "EqualityContract", "Equals", "GetHashCode", "GetType", "Load", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ResourceValues", "Resources", "ToString"];
         let name = AsUpperCamelCase(&self.0).to_string();
         MEMBERS.contains(&name.as_str()) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
     }
@@ -173,6 +159,11 @@ macro_rules! endpoint {
         #[debug("{self}")]
         pub struct $name(Url);
 
+        impl $name {
+            #[must_use]
+            pub fn disclosed(&self) -> Self { Self(public(&self.0)) }
+        }
+
         impl FromStr for $name {
             type Err = InvalidValue;
 
@@ -201,9 +192,11 @@ pub fn python_identifier(word: &str) -> String {
     if RESERVED.contains(&name.as_str()) { format!("{name}_") } else { name }
 }
 
-pub(crate) fn public(url: &Url) -> impl fmt::Display {
-    let [origin, path] = [&url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]];
-    fmt::from_fn(move |out| write!(out, "{origin}{path}{}", if url.query().is_some() { "?…" } else { "" }))
+#[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
+pub(crate) fn public(url: &Url) -> Url {
+    let stated = format!("{}{}", &url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]);
+    let names = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| (name, "withheld")).collect::<Vec<_>>();
+    if names.is_empty() { stated.parse() } else { Url::parse_with_params(&stated, names) }.expect("an address")
 }
 
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]

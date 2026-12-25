@@ -11,8 +11,8 @@ use crate::store::Store;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateFailure {
-    #[error("{address} in `{environment}` is claimed {holder}")]
-    Held { environment: String, address: String, holder: Box<Holder> },
+    #[error("{}`{environment}` is claimed {holder}", address.as_ref().map_or_default(|address| format!("{address} in ")))]
+    Held { environment: String, address: Option<String>, holder: Box<Holder> },
     #[error("the claim on `{environment}` ended. It was released, or another holder took over")]
     Ended { environment: String },
     #[error("{address} in `{environment}` changed after the plan was made")]
@@ -25,7 +25,7 @@ pub enum StateFailure {
     Arriving { environment: String, from: String, holder: Box<Holder> },
     #[error("{store} cannot refuse a stale write, so it cannot keep state. Choose a store with conditional writes")]
     Unconditional { store: String },
-    #[error("{at} was written in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or start from an empty store and adopt what exists")]
+    #[error("{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this environment from one copy")]
     Unread { at: String, source: Box<dyn Error + Send + Sync> },
     #[error("{at} was changed or removed outside this program. Restore it from a copy")]
     Altered { at: String, source: Option<Box<dyn Error + Send + Sync>> },

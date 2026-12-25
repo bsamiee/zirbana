@@ -114,7 +114,7 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
 
     async fn generated(&self, app: &str) -> Result<BTreeMap<String, Resource>, Box<dyn Error>> {
         let script = format!(
-            "import {{ resources }} from './{app}/zirbana/resources.ts';
+            "import {{ resources }} from './zirbana/resources.ts';
 const entries = Object.entries(resources()).map(([key, {{ url, poolUrl, readUrl }}]) => ['{app}.' + key, {{ url, pool_url: poolUrl, read_url: readUrl }}]);
 process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );

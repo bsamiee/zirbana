@@ -34,7 +34,7 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
         install: Some(format!("{WITHOUT_SCRIPTS} && {install}")),
         prepare: Some(install),
         stores: &["/root/.bun/install/cache"],
-        build: application.custom().or(Some(build)),
+        build: application.custom().unwrap_or(build),
         package: Some("mkdir -p node_modules && bun prune --production".to_owned()),
         output: in_repository(&workspace.folder),
         runtime: format!("{}\n{}", copy("build", program, program), project.in_place()?),

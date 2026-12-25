@@ -12,9 +12,11 @@ use oci_spec::image::Digest;
 use zirbana_registry::RegistryError;
 #[cfg(feature = "ssh")]
 use zirbana_ssh::SshError;
+use zirbana_terminal::process::CommandError;
 
 use crate::containers::health::NotReady;
 use crate::containers::ports;
+use crate::projects::Owner;
 use crate::projects::plan::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,6 +32,7 @@ pub enum ConflictOwner {
     Container(Option<String>),
     Network(Option<String>),
     NetworkSettings(NEVec<String>),
+    Session(Owner),
     ForeignEndpoint(String),
     ForeignNetwork { container: String },
     Volume,
@@ -48,6 +51,7 @@ impl fmt::Display for Conflict {
             ConflictOwner::Container(id) => outside("container", id.as_ref()),
             ConflictOwner::Network(id) => outside("network", id.as_ref()),
             ConflictOwner::Volume => outside("volume", None),
+            ConflictOwner::Session(Owner { session, engine, .. }) => write!(out, "`{name}` belongs to the session `{session}` of version {engine}. End that session, then repeat this"),
             ConflictOwner::NetworkSettings(settings) => write!(out, "network `{name}` differs in {}", settings.iter().format(", ")),
             ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
             ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),
@@ -89,6 +93,8 @@ pub enum DockerError {
     UnsupportedHost { host: String },
     #[error(transparent)]
     Unreachable(#[from] ConnectionError),
+    #[error("Docker was asked to change nothing more")]
+    Fenced(#[source] Box<dyn core::error::Error + Send + Sync>),
     #[error("Docker operation on `{subject}` timed out")]
     TimedOut { subject: String, source: tokio::time::error::Elapsed },
     #[error("Docker reported no `{subject}`")]
@@ -105,11 +111,8 @@ pub enum DockerError {
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]
     NotReady { name: String, reason: NotReady },
-    #[error("`{command}` in container `{container}` exited {status}{}", fmt::from_fn(|out| match stderr.trim_end() {
-        "" => Ok(()),
-        written => write!(out, ": {written}"),
-    }))]
-    Exited { container: String, command: String, status: i64, stderr: String },
+    #[error("a command in container `{container}` failed")]
+    Exited { container: String, source: CommandError },
     #[error("Docker could not {operation} `{subject}`")]
     Operation { operation: &'static str, subject: String, source: Error },
     #[error("output of container `{container}` exceeded {limit} bytes")]
@@ -148,6 +151,8 @@ impl DockerError {
 
     #[must_use]
     pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
+
+    pub fn exited(container: &str) -> impl Fn(CommandError) -> Self { move |source| Self::Exited { container: container.to_owned(), source } }
 
     pub(crate) fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
 

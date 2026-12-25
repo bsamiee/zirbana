@@ -5,9 +5,10 @@ use std::ffi::OsString;
 use std::process::Output;
 
 use bollard::models::ContainerSummaryStateEnum;
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions};
+use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListNetworksOptions};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
+use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -85,6 +86,12 @@ impl Delivery<'_> {
 
     async fn pages(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> { Ok(self.served().await?.into_iter().filter(|(unit, _)| unit.starts_with(environment)).filter_map(|(_, (_, page))| page).collect()) }
 
+    async fn images(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        let named = format!("zirbana/{}.{environment}*/*", self.backend);
+        let chosen = ListImagesOptions { filters: Some([("reference".to_owned(), vec![named])].into()), ..ListImagesOptions::default() };
+        Ok(self.trial.docker.api().list_images(Some(chosen)).await?.into_iter().map(|image| image.id).collect())
+    }
+
     async fn served(&self) -> Result<Served, Box<dyn Error>> {
         let (key, prefix, mut served) = (NAMESPACE.key(Label::Project), format!("{}.", self.backend), BTreeMap::new());
         for held in self.trial.docker.api().list_containers(Some(ListContainersOptions { all: true, ..ListContainersOptions::default() })).await? {
@@ -93,7 +100,7 @@ impl Delivery<'_> {
             let unit = format!("{environment}{}", held.names.and_then(|names| names.into_iter().next()).unwrap_or_default());
             let container = held.id.ok_or("a container has an ID")?;
             let page = match held.state {
-                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&container, "/public/index.html", Limits { .. }).await?.map(String::from_utf8).transpose()?,
+                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&NAMESPACE, &container, "/public/index.html", Limits { .. }).await?.map(String::from_utf8).transpose()?,
                 _ => None,
             };
             served.insert(unit, (container, page));
@@ -152,6 +159,9 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
         delivery.delivered(PULL, Some(7)).await?;
         let moved = delivery.served().await?;
         assert_eq!((delivery.pages("pr-7-").await?, others(moved.clone(), 7)), (vec!["seven again".to_owned(); 2], others(before, 7)), "the preview at the new head, and everything beside it");
+        let (built, kept) = (delivery.images("pr-7-").await?.into_iter().next().ok_or("a preview has an image")?, format!("{}:kept", delivery.backend));
+        own(&delivery.trial.docker, &[Object::Image(&kept)])?;
+        delivery.trial.docker.tag_image(&built, &kept).await?;
         delivery.trial.machine.written();
         delivery.delivered(PULL, Some(7)).await?;
         let written = delivery.trial.machine.written().into_iter().filter(|write| !(write.starts_with("DELETE ") && write.contains("-build "))).collect::<Vec<_>>();
@@ -164,8 +174,51 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
         delivery.states(8, [(&merge, None, json!({ "state": "closed" }))]);
         delivery.delivered(PULL, Some(7)).await?;
         assert_eq!(pages(delivery).await?, [vec!["seven again".to_owned(); 2], Vec::new(), vec!["eight".to_owned(); 2]], "a merge that also takes the template out of the definition");
+        let left = (delivery.images("pr-7-").await?, delivery.images("pr-8-").await?.len(), delivery.trial.docker.image(&kept, None).await?.is_some());
+        assert_eq!(left, (Vec::new(), 1, true), "the images of the closed preview, of the open one and under the name somebody gave");
         delivery.delivered("schedule", None).await?;
         assert_eq!(delivery.pages("pr-8-").await?, Vec::<String>::new(), "the schedule retires a preview whose close was never delivered");
+        Ok(())
+    })
+}
+
+#[test]
+fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothing() -> Result<(), Box<dyn Error>> {
+    delivering("previews-drift", async |delivery| {
+        let differs = format!("production differs from commit {} in ", git(&delivery.hosts.repository("acme/shop"), &["rev-parse", "main"])?);
+        let refused = async |held: &mut Delivery<'_>, change: &str, withheld: Option<&str>| {
+            let served = held.served().await?;
+            held.trial.machine.written();
+            let mut looking = held.command("schedule", None)?;
+            withheld.into_iter().for_each(|variable| _ = looking.env_remove(variable));
+            let Output { status, stderr, .. } = timeout(WITHIN, looking.output()).await??;
+            let told = String::from_utf8(stderr)?;
+            let status = ExitCode::try_from(status).map_err(|status| format!("{change}: {status}\n{told}"))?;
+            let is_named = told.split_once(&differs).is_some_and(|(_, changes)| changes.contains("app:web/process:serve"));
+            let want = if withheld.is_some() { (ExitCode::Unavailable, false) } else { (ExitCode::DataErr, true) };
+            assert_eq!(((status, is_named), held.trial.machine.written(), held.served().await?), (want, Vec::new(), served), "{change}: {told}");
+            Ok::<_, Box<dyn Error>>(())
+        };
+        delivery.delivered("push", None).await?;
+        delivery.delivered("schedule", None).await?;
+        refused(delivery, "a machine that cannot be read", Some("ZIRBANA_MACHINE_WEB_KEY")).await?;
+        let (serving, _) = delivery.served().await?.into_values().next().ok_or("production serves")?;
+        delivery.trial.docker.remove(&serving).await?;
+        refused(delivery, "a container that is gone", None).await?;
+
+        let (author, shop) = (delivery.trial.author.path(), delivery.hosts.repository("acme/shop"));
+        git(author, &["init", "--quiet"])?;
+        fs_err::create_dir(author.join("public"))?;
+        fs_err::copy(shop.join("backend.ts"), author.join("backend.ts"))?;
+        for page in ["from a laptop", "main"] {
+            fs_err::write(delivery.trial.author.path().join("public/index.html"), page)?;
+            let applying = delivery.trial.command(&delivery.trial.author, &["apply", "--json", "production"]).output();
+            succeeded(timeout(WITHIN, applying).await??)?;
+            match page {
+                "main" => delivery.delivered("schedule", None).await?,
+                _ => refused(delivery, "another page", None).await?,
+            }
+        }
         Ok(())
     })
 }

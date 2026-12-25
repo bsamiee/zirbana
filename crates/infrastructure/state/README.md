@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the address and the holder. If it is killed inside the script, `Deploying` stays. The next run finds it there and runs the script again, so the script must bear a second run. That is why you write what you are about to do before you do it.
+While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when both claim the whole environment. If it is killed inside the script, `Deploying` stays. The next run finds it there and runs the script again, so the script must bear a second run. That is why you write what you are about to do before you do it.
 
 Addresses can be any ordered type that prints and serializes, and values any type that serializes. An address contains those that continue it after a `/`, so a claim on `web` covers `web/port` and not `website`.
 
@@ -67,7 +67,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 - `state` shows the claimed addresses, as they were at the claim, with your own writes. `found` shows the whole environment at that moment
 - `inspect` reads everything without a claim. It also lists claims of crashed programs, until another claim needs their addresses
 
-Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect.
+Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect. `fence` returns the same question as a closure for clients that ask before each request, such as `Docker::fenced` of [zirbana-docker](../../containers/docker/README.md#01-plans). It lets the request pass when the store does not answer.
 
 ### [02.1]-[END]
 
@@ -88,6 +88,8 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 ### [02.2]-[WRITES]
 
 `set` returns once the value is stored and the claim still stands. `update` stores all changes of its closure or none of them. Equal values are not written again.
+
+An `update` that changes nothing asks the store nothing, so it succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
 
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 
@@ -143,7 +145,7 @@ Values, their addresses and releases are encrypted. Everybody who can read the s
 - Public keys of the readers, and the store that the state moved to
 
 Rules for keys:
-- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key
+- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key. `readers` names those who will read it. Backups and old versions in the bucket keep the plain text, so change the passwords in it
 - `share(&readers, &holder)` replaces the list of public keys and writes the state again under a new data key. No other claim can stand meanwhile
 - Lists without your own key are refused, so that you cannot lock yourself out
 - Removed readers can open nothing written from then on. Old versions in the bucket stay open to them, so change the passwords in it

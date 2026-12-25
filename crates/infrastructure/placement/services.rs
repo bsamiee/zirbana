@@ -82,8 +82,8 @@ impl<Machine> InstancePlacement<Machine> {
     #[must_use]
     pub const fn machine(&self) -> Option<&Machine> {
         match &self.hosting {
-            Hosting::Machine { on, .. } => Some(on),
-            Hosting::Provider(_) => None,
+            Hosting::Machine { engine, on } if engine.is_runnable() => Some(on),
+            Hosting::Machine { .. } | Hosting::Provider(_) => None,
         }
     }
 }

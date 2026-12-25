@@ -152,13 +152,13 @@ pub(crate) fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibib
 #[cfg(any(feature = "azure", feature = "google"))]
 async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
     let Some(source) = source else { return Ok(()) };
-    let found = snapshots.require(&Recorded { identity: source.clone(), owner: None }).await?;
+    let found = snapshots.require(&Recorded { identity: source.clone(), owner: None, account: None }).await?;
     let reason = if is_busy(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
     found.ready.ok_or_else(|| snapshots.provider().refuse(&source.id, Refusal::State(reason)))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
-pub(crate) async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
+pub async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
     let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
     let is_exclusive = |disk: &Observation<Disk>, boot: bool| {
         (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(disks.provider(), &held.machine, &machine.identity.id))

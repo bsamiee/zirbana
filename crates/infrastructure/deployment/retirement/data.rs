@@ -9,7 +9,9 @@ use zirbana_provisioning::execution::Outputs;
 
 use super::discovery::Inputs;
 use super::observation::Runtime;
+use super::report::Effect;
 use super::{RemovalError, in_use};
+use crate::changes;
 use crate::DeploymentError;
 use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
@@ -21,6 +23,7 @@ pub(super) struct Server<'held> {
     pub(super) address: Address,
     name: &'held Name,
     machine: Option<&'held Name>,
+    is_abandoned: bool,
     stored: &'held Instance,
     is_leaving: bool,
     inputs: &'held Inputs<'held>,
@@ -31,11 +34,6 @@ pub(super) struct Server<'held> {
 pub(super) struct Cleared {
     pub(super) settled: Vec<(Address, Result<Outputs, DeploymentError>)>,
     pub(super) unnamed: BTreeSet<String>,
-}
-
-enum Extent {
-    Volume,
-    Shares(Cleared),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -51,14 +49,21 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     }
 }
 
+fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name)) }
+
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
+    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
+        server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
+    }
+
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
-        let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name))?;
+        let name = server_of(state, owner)?;
         let (address, machine) = (state.services.address(name), state.volumes.get(name));
         let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
-        Some(Server { address, name, machine, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
+        let is_abandoned = machine.is_some_and(|on| self.has_left(on));
+        Some(Server { address, name, machine, is_abandoned, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
     }
 }
 
@@ -70,22 +75,28 @@ impl Server<'_> {
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
 
     fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
-        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached")))).transpose()
+        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))).transpose()
     }
 
-    pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Option<String>, RemovalError> {
+    pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
+        if let Some(machine) = self.machine.filter(|_| self.is_abandoned) {
+            return Ok(Effect::Abandoned(changes::machine(machine, None)));
+        }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
-        let is_missing = leaving.is_some_and(|runtime| runtime.view.volumes_complete && runtime.view.volumes.iter().all(|held| held.name != volume));
+        let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume));
         let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
-        Ok((!is_missing).then(|| match held {
+        Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
             Some(held) => held,
             None => format!("volume {volume} with everything on it"),
-        }))
+        })))
     }
 
     pub(super) async fn clear(&self, named: &BTreeSet<&Address>, machines: &BTreeMap<Name, Runtime>, is_blocked: bool, bound: NonZero<usize>) -> Result<Cleared, DeploymentError> {
+        if self.is_abandoned {
+            return self.given_up(named);
+        }
         let project = &self.inputs.operator.project;
         let target = self.runtime(machines)?.map(|Runtime { docker, .. }| ServiceTarget { docker, project, stored: InstanceRecord { name: self.name, instance: self.stored }, bound });
         match target {
@@ -93,6 +104,14 @@ impl Server<'_> {
             Some(target) if self.is_leaving => Box::pin(self.leave(target, named, is_blocked)).await,
             Some(target) => Ok(self.disposed(named, bound, async |share| target.dispose(share).await).await),
         }
+    }
+
+    fn given_up(&self, named: &BTreeSet<&Address>) -> Result<Cleared, DeploymentError> {
+        let (whole, is_protected) = (self.whole(), self.inputs.protection(self.state, &self.address).is_some());
+        let is_whole = !is_protected && self.shares().all(|(share, _)| named.contains(share));
+        let outputs = if is_whole { Outputs::default().with(VOLUME, self.name)? } else { Outputs::default() };
+        let settled = named.iter().filter(|owner| is_whole || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
+        Ok(Cleared { settled: settled.collect(), ..Cleared::default() })
     }
 
     async fn leave(&self, target: ServiceTarget<'_>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
@@ -103,22 +122,22 @@ impl Server<'_> {
         let conflict = volume.as_ref().and_then(|volume| self.stored.volume_conflict(&name, Some(volume)));
         conflict.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
-        let extent = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {
-            None => Extent::Volume,
+        let kept = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {
+            None => None,
             Some(_) => {
                 let clearing = target.reached(&occupants, async |reached| {
                     let unnamed = OptionFuture::from(is_last.then(|| reached.unrecorded())).await.transpose()?;
                     Ok(match unnamed {
-                        Some(unnamed) if unnamed.is_empty() => Extent::Volume,
-                        unnamed => Extent::Shares(Cleared { unnamed: unnamed.unwrap_or_default(), ..self.disposed(named, target.bound, async |share| reached.dispose(share).await).await }),
+                        Some(unnamed) if unnamed.is_empty() => None,
+                        unnamed => Some(Cleared { unnamed: unnamed.unwrap_or_default(), ..self.disposed(named, target.bound, async |share| reached.dispose(share).await).await }),
                     })
                 });
                 Box::pin(clearing).await?
             }
         };
-        match extent {
-            Extent::Shares(cleared) => Ok(cleared),
-            Extent::Volume => {
+        match kept {
+            Some(cleared) => Ok(cleared),
+            None => {
                 target.erase(&occupants).await?;
                 let gone = Outputs::default().with(VOLUME, self.name)?;
                 Ok(Cleared { settled: named.iter().map(|&owner| (owner.clone(), Ok(gone.clone()))).collect(), ..Cleared::default() })

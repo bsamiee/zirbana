@@ -5,6 +5,7 @@ use std::env;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
@@ -13,20 +14,21 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana_docker::Project;
+use zirbana_docker::Docker;
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Draft, Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
-use super::Snapshot;
+use super::{Snapshot, differing};
 use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::requirements::unheld;
 use crate::accounts::{AccountError, Accounts, Secrets};
-use crate::application::task::Attempt;
+use crate::application::task::{Purpose, TaskRun};
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Host, released};
+use crate::host::{Host, Run, released};
+use crate::ownership::checkout;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,6 +64,8 @@ impl ClaimStore {
         let store = Arc::new(Files::new(EngineHome::User(home).path(Location::Checkout { project })));
         Self { environments: Environment { store, root, .. }, renames: Arc::default() }
     }
+
+    pub(crate) fn local(document: &Document, host: &Host) -> Self { Self::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document) }
 
     pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;
@@ -105,8 +109,8 @@ impl ClaimStore {
         Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() })
     }
 
-    pub(crate) async fn claimed<T>(&self, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let claim = self.open(environment, scope, holder).await?;
+    pub(crate) async fn claimed<T>(&self, run: &Run, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let claim = run.bounded(async || self.open(environment, scope, holder).await.map_err(DeploymentError::from)).await?;
         let worked = Box::pin(work(&claim)).await;
         released(claim, worked).await
     }
@@ -189,13 +193,12 @@ impl Claim {
     }
 
     pub(crate) async fn record<T>(&self, address: &Address, change: impl FnOnce(&mut Record<Address>) -> T) -> Result<T, StateFailure> {
-        self.held
-            .update(|state| {
+         self.held.update(|state| {
                 let mut part = state.get(address).cloned().unwrap_or_default();
                 let held = part.records.entry(address.clone()).or_default();
                 let output = change(held);
-                let run = Attempt::release_run(held);
-                part.last_runs.extend(run.map(|run| (address.clone(), run)));
+                let run = TaskRun::latest(held);
+                part.last_runs.extend(run.filter(|run| matches!(run.purpose, Purpose::Release { .. })).map(|run| (address.clone(), run)));
                 replace(state, address.clone(), Some(part))?;
                 Ok(output)
             })
@@ -203,6 +206,13 @@ impl Claim {
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
+
+    pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
+
+    pub(crate) fn fenced(&self, docker: Docker) -> Docker {
+        let fence = self.held.fence();
+        docker.fenced(move || Box::pin(fence().map_err(Into::into)))
+    }
 
     pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {
         self.require_current().await?;
@@ -212,8 +222,7 @@ impl Claim {
     pub(crate) async fn require_parts(&self, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.require_current().await?;
         let current = self.state().parts(&self.scope)?;
-        let changed = current.keys().chain(expected.keys()).find(|part| current.get(*part) != expected.get(*part));
-        changed.map_or(Ok(()), |part| Err(self.changed(part)))
+        differing(&current, expected, PartialEq::eq).next().map_or(Ok(()), |part| Err(self.changed(part)))
     }
 
     fn changed(&self, address: &Address) -> StateFailure { StateFailure::Changed { environment: self.environment.to_string(), address: address.to_string() } }
@@ -258,7 +267,3 @@ pub(crate) fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey,
 }
 
 fn named(held: &Secrets, name: &str) -> Option<SecretString> { held.names.get(name).cloned().or_else(|| env::var(name).ok().filter(|value| !value.trim().is_empty()).map(SecretString::from)) }
-
-pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> {
-    ClaimStore::checkout(&host.home, &project.name).renaming(document).read(&literal!(Name, LOCAL)).await
-}

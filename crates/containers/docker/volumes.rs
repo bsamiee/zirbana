@@ -19,10 +19,10 @@ impl Docker {
             Err(refused) => self.volume(name).await.ok().flatten().ok_or_else(|| DockerError::from(refused))?,
         };
         let matches = observed.name == name
-            && namespace.accepts(request.labels.as_ref(), Some(&observed.labels))
             && request.driver.as_deref().filter(|driver| !driver.is_empty()).is_none_or(|driver| observed.driver == driver)
             && request.driver_opts.iter().flatten().all(|(key, value)| observed.options.get(key) == Some(value));
-        matches.then_some(observed).ok_or_else(|| Conflict { name: name.to_owned(), owner: ConflictOwner::Volume }.into())
+        let owner = namespace.conflict(request.labels.as_ref(), Some(&observed.labels), ConflictOwner::Volume).or_else(|| (!matches).then_some(ConflictOwner::Volume));
+        owner.map_or(Ok(observed), |owner| Err(Conflict { name: name.to_owned(), owner }.into()))
     }
 
     pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { found(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }

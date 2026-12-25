@@ -15,7 +15,7 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Checkouts that declare the same process `port` cannot serve at once
 - Containers reach a program on this computer as `host.docker.internal`
 - Agents use the `up` tool of `zirbana mcp`. Its session lasts until `down`, the next `up` there or the end of that server
-- `up` shows no logs, which `zirbana logs app:api --follow` does, and gives processes no `OTEL_` variables
+- `up` shows no logs, which `zirbana logs app:api --follow` does. The collector in `telemetry` of the backend gets the signals of processes and tasks
 
 `up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. A schema change that loses data needs [`structure.allow`](postgresql.md#03-declarative_schema), as in a deployment.
 
@@ -32,7 +32,9 @@ Both terminals share the containers, which follow the definition that was read l
 
 Databases, key-value stores and buckets keep their data in Docker volumes. No end of a session deletes them, and the next `up` opens them with the same passwords. Cache entries go with the session, and so do files an app wrote in its container. Services of `apply`, daemons and containers with the default lifetime `stable` keep running. Finished `release` tasks do not run again until [something they use changes](../../crates/infrastructure/deployment/README.md#02-local_apply).
 
-`up` uses the services `apply` started and leaves them running. In the other order, `apply` is refused while a session runs the same services. End the session, wait 10 seconds and repeat `apply`. An updated engine is refused in the same way until the session of the old one has ended.
+Images of an app go when a newer one replaces them, and the last one with the session. After a killed session process, `zirbana prune` removes it. The next `up` builds the image again from the build cache of Docker.
+
+`up` uses the services `apply` started and leaves them running. In the other order, `apply` is refused with status 75 while a session runs the same services, and the error names that session and the version of its engine. End the session, wait 10 seconds and repeat `apply`. An updated engine is refused in the same way until the session of the old one has ended.
 
 ### [02.1]-[DELETE_DATA]
 
@@ -43,23 +45,20 @@ zirbana connect instance:main-app-api-db -- psql -U postgres -c 'DROP DATABASE a
 zirbana up
 ```
 
-Deleting only the volume does not work. The record remembers it, and `up` refuses to put an empty server in place of missing data.
-
-To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
-
-To empty a checkout and keep the folder, end its sessions and delete containers, volumes and record together. The record holds the passwords, without which a volume left behind cannot be opened.
+To start over with a whole server, end the session and delete its volume. The next `up` or `apply` warns that the data is gone and starts an empty server on the same port, with new passwords. Docker keeps a volume while a container uses it, so remove a server that `apply` started first. These commands empty all servers of the current folder:
 
 ```sh
 docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker rm --force
 docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker volume rm
-rm -r ~/.zirbana/checkouts/<backend>.local-<folder>-<digest>
 ```
+
+To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
 
 ## [03]-[CHECKOUTS]
 
 Checkouts are told apart by the path of their folder. Clones and Git worktrees start with empty databases. So does a folder you moved or renamed, and `prune` stops what ran for the old path. Move the folder back to get its data again.
 
-Each record names the Docker engine that holds the data, and commands refuse another one. If that engine lost its data, delete the record.
+Each record names the Docker engine that holds the data, and commands that need Docker refuse another one. If that engine lost its data, delete the record.
 
 ## [04]-[COMMANDS]
 
@@ -67,9 +66,10 @@ Each record names the Docker engine that holds the data, and commands refuse ano
 zirbana exec app:api -- pnpm test
 ```
 
-`exec` runs a program of this computer in the project folder. The program finds the connections, settings and secrets of the app under the names the app reads, with addresses that work outside the containers.
+`exec` runs a program of this computer in the folder of the app, or in the project folder for an app made from an image. The program finds the connections, settings and secrets of the app under the names the app reads, with addresses that work outside the containers.
 
 - `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
+- When one process of the app serves, the program gets its port as `PORT`, so the server of the app runs under `exec` while no `up` holds that port
 - It starts no app. A command that calls another app needs `up` beside it, and a declared `port` on the called process
 - `OTEL_EXPORTER_OTLP_` variables come from the definition and not from your shell
 

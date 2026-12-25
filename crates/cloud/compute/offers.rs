@@ -57,7 +57,8 @@ pub struct Offer {
     pub storage: Option<Storage>,
     pub locations: BTreeSet<Location>,
     pub prices: Vec<Price> = Vec::new(),
-    pub warnings: Vec<String> = Vec::new(),
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub price_warnings: Vec<String> = Vec::new(),
 }
@@ -74,7 +75,7 @@ impl fmt::Display for Offer {
             formatter.write_str(", eligible SKU for the free tier")?;
         }
         self.host_resources.iter().try_for_each(|host| write!(formatter, ", {host}"))?;
-        self.warnings.iter().try_for_each(|reason| write!(formatter, ", unknown: {reason}"))?;
+        self.notes.iter().try_for_each(|note| write!(formatter, ", note: {note}"))?;
         match self.storage {
             Some(storage) => write!(formatter, ", {storage}"),
             None => formatter.write_str(", storage unreported"),

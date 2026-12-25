@@ -26,7 +26,7 @@ async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refu
     #[case] target: &str,
     #[case] within: &str,
     #[case] script: &str,
-    #[case] refusal: Option<(&str, i64)>,
+    #[case] refusal: Option<(&str, u32)>,
 ) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("ready").await?;
     let ready = format!(r#"{{"{probe}":{target},"within":"{within}"}}"#).parse::<serde_json::Value>()?;
@@ -44,5 +44,16 @@ async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refu
     let listed = case.docker.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(helpers), ..ListContainersOptions::default() })).await?;
     let left = listed.into_iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_ref()) == Some(&namespace)).count();
     assert_eq!((refused, running, left), (refusal.map(|(program, status)| (program.to_owned(), status)), Some(refusal.is_none()), 0), "refusal, running and probes left behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_container_that_states_a_port_counts_as_started_once_the_port_accepts() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("listening").await?;
+    let script = "mkdir /tmp/ran && exit 37; sleep 2; touch /tmp/listening; exec httpd -f -p 9000";
+    let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "port": 9000 });
+    case.apply(json!({}), json!({ "containers": [container] })).await?;
+    let listening = case.docker.file_status(&case.project.container_name("web"), "/tmp/listening").await?;
+    assert!(listening.is_some(), "its first run ended, and its second one had yet to listen");
     Ok(())
 }

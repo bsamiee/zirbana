@@ -1,13 +1,10 @@
 use core::fmt;
-use core::str::FromStr;
 use std::collections::BTreeMap;
 
 use secrecy::zeroize::Zeroize;
 use secrecy::{SecretBox, SecretString};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
-use url::form_urlencoded::Serializer;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
@@ -59,8 +56,8 @@ pub trait Disclose {
     fn disclosed(self) -> Self;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Deref, derive_more::Display)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display)]
+#[serde(from = "T", bound(deserialize = "T: Disclose + Deserialize<'de>"))]
 pub struct Withheld<T>(T);
 
 impl<T> Printable for Withheld<T> {}
@@ -103,30 +100,22 @@ impl Disclose for String {
 }
 
 impl Disclose for Endpoint {
-    fn disclosed(self) -> Self { address(&self) }
+    fn disclosed(self) -> Self { Self::disclosed(&self) }
 }
 
 impl Disclose for HttpsEndpoint {
-    fn disclosed(self) -> Self { address(&self) }
+    fn disclosed(self) -> Self { Self::disclosed(&self) }
 }
 
 impl Disclose for Value {
     fn disclosed(self) -> Self {
         match self {
-            Self::String(text) => Self::String(text.parse::<Endpoint>().map_or(text, |stated| address(&stated).to_string())),
+            Self::String(text) => Self::String(text.parse::<Endpoint>().map_or(text, |stated| stated.to_string())),
             Self::Array(items) => Self::Array(items.disclosed()),
             Self::Object(fields) => fields.into_iter().map(|(name, held)| (name, held.disclosed())).collect(),
             plain => plain,
         }
     }
-}
-
-#[expect(clippy::expect_used, reason = "The origin, path and names of an HTTP address are an HTTP address")]
-fn address<Stated: AsRef<Url> + FromStr<Err: fmt::Debug>>(stated: &Stated) -> Stated {
-    let url = stated.as_ref();
-    let withheld = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| name).collect::<Vec<_>>();
-    let query = if withheld.is_empty() { String::new() } else { format!("?{}", Serializer::new(String::new()).extend_pairs(withheld.iter().map(|name| (name, "withheld"))).finish()) };
-    format!("{}{}{query}", url.origin().ascii_serialization(), url.path()).parse().expect("an HTTP address")
 }
 
 // --- [RECORDS]
@@ -154,7 +143,8 @@ disclosing! {
     Retirement => capacity;
     Scrape => endpoint;
     Telemetry => endpoint, metrics, logs, traces;
-    incus::Machine => endpoint;
+    incus::Launch => remote;
+    incus::Machine => endpoint, launch;
 }
 
 impl Disclose for Record<Address> {

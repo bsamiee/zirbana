@@ -61,8 +61,9 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 |  [06]   | `retirement::plan`, then `Retirement::apply` | Apply the same plan again                   |
 |  [07]   | `development::Session::start`, then `hold`   | Start again                                 |
 |  [08]   | `continuity::backup`                         | Repeat it. An uploaded archive is completed |
-|  [09]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
-|  [10]   | `inspection::repair`                         | Repeat it                                   |
+|  [09]   | `continuity::removal::plan`, then `apply`    | Apply the same plan again                   |
+|  [10]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
+|  [11]   | `inspection::repair`                         | Repeat it                                   |
 
 [Releases](../../../docs/design/releases.md) describes what these operations do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers. `continuity::recover` restores a fresh copy of a live database into a temporary server. No operation here puts an archive back into service.
 
@@ -99,7 +100,7 @@ Sessions run a `release` task again when one of these differs from its last succ
 
 Tasks that failed or were cut off run again in any case.
 
-On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. A plan does neither and names both as changes. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
 
 ## [03]-[ORDER_AND_TIME]
 
@@ -123,6 +124,6 @@ Plans hold one [graph](../provisioning/README.md) with a change for each address
 |  [04]   | `Forbidden`   | Credential is missing or rejected, or a machine shows another host key             | Correct the access            |
 |  [05]   | `Defect`      | Fault of the engine                                                                | Report it                     |
 
-`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For an address that another run holds it is `InspectState`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
+`advice` returns the request that helps and its environment, and prints as the command. For an address that another run holds it is `state inspect`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. It is the same request when an order got no reply, as somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
 
 `At` and `During` wrap an error with its address or operation, and `Failed` holds more than one. Errors of other packages are in `Foreign`, where `downcast_ref` finds the original, such as `rollback::RestoreError`.

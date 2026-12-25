@@ -36,9 +36,10 @@ pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal
 #[record(Default)]
 #[schemars(description = "Application process or one-time task. Continuous processes restart after exit.")]
 pub struct Process {
-    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.", with = "Option<Vec<String>>", length(min = 1))]
+    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.")]
+    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub entry: Option<NEVec<String>> = None,
-    #[schemars(description = "Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port.")]
+    #[schemars(description = "Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Memory requested and limited per replica. Omit for no limit.")]
     pub memory: Option<Size> = None,
@@ -111,12 +112,29 @@ impl Trigger {
 }
 
 #[record(Default)]
-#[schemars(description = "Readiness and shutdown settings for an application process.")]
-pub struct Lifecycle {
-    #[schemars(description = "Readiness probe. A running process is ready by default unless its source supplies a probe.")]
-    pub ready: Option<Ready> = None,
+#[schemars(description = "Readiness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "P: Default, Ready<P>: JsonSchema")]
+#[serde(bound(deserialize = "Lifecycle<P>: Default, Ready<P>: Deserialize<'de>", serialize = "Ready<P>: Serialize"))]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct Lifecycle<P = Option<NonZero<u16>>> {
+    #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs.")]
+    pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
+}
+
+impl Lifecycle {
+    #[must_use]
+    pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: self.ready.and_then(|ready| ready.at(port)), stop: self.stop } }
+}
+
+impl<P> fmt::Display for Lifecycle<P>
+where Ready<P>: fmt::Display
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { ready, stop: Stop { signal, within } } = self;
+        let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
+        write!(f, "{ready}{}, stop within {within}", led(", stop with ", *signal))
+    }
 }
 
 // --- [SCHEDULES]
@@ -141,7 +159,9 @@ impl FromStr for CronExpression {
         let schedule = GRAMMAR.is_match(&written).then(|| written.to_ascii_uppercase().replace("SUN", "0"));
         let parsed = schedule.and_then(|stated| CronParser::builder().sloppy_ranges(true).build().parse(&stated).ok());
         let occurs = parsed.is_some_and(|cron| cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok());
-        occurs.then_some(Self(written)).ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
+        occurs
+            .then_some(Self(written))
+            .ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
     }
 }
 
@@ -292,19 +312,18 @@ text! {
 // --- [SUPERVISION]
 
 #[record(Default)]
-#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon or container.", rename = "Supervision")]
+#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon.", rename = "Supervision")]
 #[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
-    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request.")]
+    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons.")]
     pub start: S,
-    #[schemars(description = "Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run \
-        once by default.")]
+    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
     pub restart: R,
     #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
     pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "Readiness probe. A daemon or container is ready at startup by default.")]
+    #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
@@ -322,7 +341,7 @@ where Ready<P>: fmt::Display
 }
 
 #[words]
-#[schemars(description = "When a daemon or container starts.")]
+#[schemars(description = "When a daemon starts.")]
 pub enum Start {
     #[schemars(description = "Start at system boot.")]
     Boot,
@@ -333,7 +352,7 @@ pub enum Start {
 }
 
 #[words]
-#[schemars(description = "Restart policy after a daemon or container exits.")]
+#[schemars(description = "Restart policy after a daemon exits.")]
 pub enum Restart {
     #[schemars(description = "Leave it stopped after exit.")]
     Never,

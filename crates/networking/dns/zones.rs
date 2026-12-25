@@ -153,7 +153,7 @@ impl ZoneClient {
             }
         };
         match found {
-            Some(zone) if zone.observed.serves(domain) => Ok(Self { zone, provider: Some(provider) }),
+            Some(zone) if zone.observed.serves(domain) => Ok(Self { zone: zone.without_released_mark(), provider: Some(provider) }),
             Some(zone) => Err(DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain")),
             None => Err(supplier.refuse(id.unwrap_or(domain), id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent)).into()),
         }
@@ -168,6 +168,13 @@ impl ZoneClient {
 
     #[must_use]
     pub const fn zone(&self) -> &Observation<Zone> { &self.zone }
+
+    pub async fn account(&self) -> Result<Option<String>, DnsError> {
+        match (&self.zone.observed.account, &self.provider) {
+            (None, Some(provider)) => Ok(provider.account().await?),
+            (stated, _) => Ok(stated.clone()),
+        }
+    }
 
     #[must_use]
     pub fn is(&self, zone: &Observation<Zone>) -> bool {

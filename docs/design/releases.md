@@ -12,7 +12,7 @@ Named environments change by these rules, also when a change stops halfway. The 
 - Recorded state of an address that the plan touches
 - Live databases, daemons and containers, as planning saw them
 
-Saved deployments and removals that stopped halfway can be applied again, as they accept their own progress. Saved rollbacks do not.
+Saved deployments, rollbacks and removals that stopped halfway can be applied again, as they accept their own progress. Applying a finished deployment or rollback again changes nothing. It is refused with the address once somebody changed a live object or a record since.
 
 | [INDEX] | [NOT_KNOWN]                                                   | [PLAN_SHOWS]                           |
 | :-----: | :------------------------------------------------------------ | :------------------------------------- |
@@ -22,7 +22,7 @@ Saved deployments and removals that stopped halfway can be applied again, as the
 |  [04]   | Charges of what already runs                                  | Nothing, `cost` reports them           |
 |  [05]   | Machine, account or price that does not answer                | `unresolved`, and it cannot be saved   |
 
-When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
+Each command looks once at a supplier while it plans. If nobody can reach it, every address that needs it says so once. `apply` asks again when a change starts. When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
 
 ## [02]-[APPLY]
 
@@ -63,13 +63,13 @@ Commands that change an environment first claim the addresses they write. If ano
 
 With state in local files, a claim ends with its process. In a shared store, a run keeps renewing its claim, which ends a minute after the last renewal. The next run then takes over by itself. A laptop that slept longer than that can record nothing more, and its command stops.
 
-[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, but a request that it already sent to a machine or supplier takes effect.
+[`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
 State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and `adopt` refuses an object that carries the mark of a lost order. Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
 
 ## [05]-[ROLLBACK]
 
-`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. Rollbacks make a release of their own, so a second one goes forward again.
+`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. After an interrupted rollback, it plans the same return again. Rollbacks make a release of their own, so a second one goes forward again.
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |
@@ -115,7 +115,9 @@ export default backend('shop', app('site', files('./public')), production, stagi
 |  [03]   | Pull request closed                               | Removes its preview. After a merge, applies the head of the branch |
 |  [04]   | `drift` schedule, or every 5 minutes for previews | Compares production with its last delivery, removes ended previews |
 
-Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again. Its scheduled job succeeds when it finds differences, so read the plan it prints. It fails when the last release was applied by hand, as that names no commit.
+Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again.
+
+Scheduled runs compare production with the commit of its last release, or with the head of the branch when that release names none, as after an `apply` by hand. They print the plan and change nothing in production. When the plan has changes, the job fails with status 65, the commit and the addresses that differ. When the plan is incomplete, for example because a machine does not answer, the job fails with status 69 and names no difference, as such a plan also has changes for what it could not read.
 
 ### [06.1]-[PREVIEWS]
 
@@ -126,8 +128,9 @@ Definitions come from the production branch, and the app files and schemas from 
 - Templates hold existing `ssh` machines and self-hosted services. Networks, disks, backups and daemons are refused
 - Template with a public route serves one pull request at a time. Another is refused with the number of the first
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
+- A run killed while it publishes the public address of a preview leaves one that a closed pull request cannot remove. Reopen the pull request within `lifetime`, let its delivery finish, and close it again. A merged one cannot be reopened, so its containers and DNS records are removed by hand
 - Its database volumes stay on the machine, where a reopened pull request finds them. `docker volume ls --filter name=.pr-` lists them
-- Images built for it stay too, and fill the disk until you delete them. `docker image ls 'zirbana/*.pr-*/*'` lists them
+- Its images go with it, apart from names you gave them yourself
 
 ## [07]-[REMOVAL]
 
@@ -148,7 +151,7 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 
 Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
 
-`destroy --workloads` stops an environment and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
+`destroy --workloads` stops an environment, removes the images of its releases and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
 
 Keep a machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
 

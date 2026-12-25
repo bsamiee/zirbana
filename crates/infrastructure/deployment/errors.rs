@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use uuid::Uuid;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -20,7 +19,7 @@ use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
-use zirbana_backup::RepositoryError;
+use zirbana_backup::{RepositoryError, Unread};
 use zirbana_build::{BuildError, EcosystemError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
@@ -54,7 +53,12 @@ use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::{Plan, Scope};
+use crate::requests::Advice;
+use crate::requests::backups::BackupList;
+use crate::requests::releases::{self, Destroy};
+use crate::requests::state::{Inspect, Repair, Revisions};
 use crate::retirement::RemovalError;
+use crate::rollback::RestoreError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -177,21 +181,14 @@ pub enum DeploymentError {
     Ssh(#[from] SshError),
     #[error(transparent)]
     Account(#[from] AccountError),
+    #[error("{_0}. `backup remove` plans its removal")]
+    Unread(Box<Unread>),
     #[error(transparent)]
-    Repository(#[from] RepositoryError),
+    Repository(RepositoryError),
     #[error(transparent)]
     Retirement(Box<RemovalError>),
     #[error(transparent)]
     Postgres(#[from] PostgresError),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery {
-    Replan,
-    VerifyBackup,
-    InspectState,
-    RepairState,
-    SettleRequest(Uuid),
 }
 
 impl DeploymentError {
@@ -206,39 +203,40 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
+    pub fn advice(&self) -> Option<Advice> { self.advice_within(None) }
+
+    fn advice_within(&self, outer: Option<&Name>) -> Option<Advice> {
+        let named = |text: &str| text.parse::<Name>().ok();
+        let advised = |advice: fn(Name) -> Advice| outer.cloned().map(advice);
         match self {
-            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
-                source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
-            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
-            Self::Shared(source) => source.recovery(),
-            Self::Failed(failures) => failures.iter().find_map(Self::recovery),
-            Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
-            Self::PartialPlan(plan) => {
-                let (recovery, environment) = plan.inventory()?.failures.iter().find_map(Self::recovery)?;
-                Some((recovery, environment.or(Some(plan.environment.as_ref()))))
-            }
-            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::InspectState, Some(environment.as_str()))),
-            Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
-            Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
-            Self::Change(ChangeError { fault: Fault::Stale, .. }) => Some((Recovery::Replan, None)),
-            Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => request.map(|request| (Recovery::SettleRequest(request), None)),
-            Self::Retirement(error) => match error.as_ref() {
-                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
-                RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
-                RemovalError::Refused(_) => None,
-            },
-            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.advice_within(Some(name)),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.advice_within(outer),
+            Self::Shared(source) => source.advice_within(outer),
+            Self::Failed(failures) => failures.iter().find_map(|failure| failure.advice_within(outer)),
+            Self::Cleanup { failure, cleanup } => failure.advice_within(outer).or_else(|| cleanup.advice_within(outer)),
+            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
+            Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Advice::of::<Inspect>),
+            Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(Advice::of::<releases::Plan>),
+            Self::Stale { environment, .. } => Some(Advice::of::<releases::Plan>(environment.clone())),
+            Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Revisions>(environment.clone())),
+            Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
+            Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
+            Self::Retirement(RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. }) => advised(Advice::of::<Destroy>),
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
+            | Self::Unread(_)
+            | Self::NoArchive(_)
+            | Self::IncompleteBackup =>
+                advised(Advice::of::<BackupList>),
             _ => None,
         }
     }
 
     pub(crate) fn is_superseded(&self) -> bool {
+        let is_ended = |cause: &(dyn Error + 'static)| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }));
         self.leaves().any(|leaf| match leaf {
-            Self::Store(StateFailure::Ended { .. }) => true,
-            Self::Change(ChangeError { fault: Fault::Unrecorded(source), .. }) => matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
-            _ => false,
+            Self::Store(failure) => is_ended(failure),
+            leaf => iter::successors(leaf.source(), |&cause| cause.source()).any(is_ended),
         })
     }
 
@@ -268,7 +266,7 @@ impl DeploymentError {
             Self::Ended { .. } => FailureClass::Retry,
             Self::Regroup => FailureClass::Forbidden,
             Self::Unplanned { .. } => FailureClass::Defect,
-            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unreleased { .. } | Self::Unresolved(_) => FailureClass::Unavailable,
+            Self::IncompleteBackup | Self::PartialPlan(_) | Self::Reported(_) | Self::Unread(_) | Self::Unreleased { .. } | Self::Unresolved(_) => FailureClass::Unavailable,
             Self::Definition(_)
             | Self::Destination { .. }
             | Self::NoArchive(_)
@@ -311,9 +309,9 @@ impl DeploymentError {
     pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
 
     pub(crate) fn within(self, environment: Option<Name>) -> Self {
-        match (self.recovery(), environment) {
-            (Some((_, None)), Some(name)) => self.at(Segment::Environment(name)),
-            _ => self,
+        match environment.filter(|name| self.advice() != self.advice_within(Some(name))) {
+            Some(name) => self.at(Segment::Environment(name)),
+            None => self,
         }
     }
 
@@ -394,6 +392,10 @@ converted! {
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
+    RepositoryError => |value| match value {
+        RepositoryError::Unread(unread) => Self::Unread(unread),
+        value => Self::Repository(value),
+    },
     SourceError => |value| BuildError::from(value).into(),
 }
 

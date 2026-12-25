@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use itertools::Itertools;
 use serde_json::json;
 use zirbana_docker::containers::helpers::IMAGES;
-use zirbana_docker::{ConflictOwner, DockerError};
+use zirbana_docker::{ConflictOwner, DockerError, Owner, Project};
 use zirbana_docker_tests::{Object, docker, own};
 
 use crate::{Outcome, echoing, engine, port, project, refusal, shown, stated};
@@ -35,6 +35,23 @@ async fn names_that_belong_to_someone_else_are_refused_together_and_left_alone()
     let (joined, _, taken) = after;
     let owners = [(network, ConflictOwner::Network(joined.and_then(|held| held.id))), (data, ConflictOwner::Volume), (web, ConflictOwner::Container(taken.and_then(|held| held.id)))];
     assert_eq!(conflicts, owners);
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_session_of_the_same_project_holds_names_that_session() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("held")?);
+    let owner = Owner { home: "ours".to_owned(), session: "shop".to_owned(), engine: "1.4.2".to_owned() };
+    let joining = json!({
+        "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } },
+        "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] }
+    });
+    let web = |owned: &Project| stated(echoing(owned, "web"), &joining);
+    engine.converge(&web(&project.clone().owned_by(owner.clone()))?).await.map_err(shown)?;
+    for next in [project.clone(), project.clone().owned_by(Owner { engine: "1.5.0".to_owned(), ..owner.clone() })] {
+        let refused = refusal(engine.converge(&web(&next)?).await)?;
+        assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 3, "{refused}");
+    }
     Ok(())
 }
 

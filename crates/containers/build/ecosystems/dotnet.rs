@@ -86,7 +86,7 @@ fn select(path: &str, Sdk { version, roll_forward }: &Sdk, sdks: &'static [Pinne
     let mut admitted = releases::<Version>(sdks).filter(|(held, _)| *held >= wanted && iter::zip(parts(held), parts(&wanted)).take(shared).all(|(held, wanted)| held == wanted));
     let found = if newest { admitted.next_back() } else { admitted.next() };
     let images = found.and_then(|(held, sdk)| Some([sdk, releases::<Version>(&IMAGES.dotnet_runtime).find(|(runtime, _)| runtime.major == held.major)?.1]));
-    images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
+    images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll, offered: releases(sdks).map(|(held, _)| held).collect() })
 }
 
 pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {
@@ -140,7 +140,7 @@ fn steps(application: &Application, workspace: &Workspace<'_>, aot: bool) -> Res
         prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
         install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true -p:Configuration=Release" })),
         stores: &["/root/.nuget"],
-        build: application.custom().or_else(|| Some(format!("dotnet publish {member} -a $TARGETARCH --self-contained -o {OUT}"))),
+        build: application.custom().unwrap_or_else(|| format!("dotnet publish {member} -a $TARGETARCH --self-contained -o {OUT}")),
         output,
         runtime,
         ..
