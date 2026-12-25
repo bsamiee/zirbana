@@ -10080,10 +10080,11 @@ dependencies = [
  "async-trait",
  "aws-sdk-route53",
  "azure_core",
- "backon",
+ "base64 0.23.1",
  "derive_more",
  "futures",
  "google-cloud-dns-v1",
+ "google-cloud-gax",
  "hickory-resolver",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10168,7 +10169,6 @@ name = "zirbana-edge"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "backon",
  "futures",
  "itertools 0.16.0",
  "proptest",

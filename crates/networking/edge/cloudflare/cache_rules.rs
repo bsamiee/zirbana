@@ -1,3 +1,4 @@
+use futures::TryFutureExt;
 use reqwest::Method;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -26,54 +27,55 @@ impl CacheRules {
 
     pub async fn respect_origin(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
         let host = hostname(host)?;
-        self.settle(|ruleset| published(ruleset, &host, owner)).await
+        self.publish(&host, owner).or_else(|_| self.publish(&host, owner)).await
     }
 
     pub async fn withdraw(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let host = hostname(host)?;
-        self.settle(|ruleset| withdrawn(ruleset?, &host, owner)).await
+        let reference = reference(&hostname(host)?, owner);
+        self.remove(&reference).or_else(|_| self.remove(&reference)).await
     }
 
-    async fn settle(&self, remaining: impl Fn(Option<Ruleset>) -> Option<Write>) -> Result<(), ProviderError> {
-        let write = self.ruleset().await.map(&remaining)?;
-        match self.send(write.as_ref()).await {
-            Ok(()) => Ok(()),
-            Err(source) => match self.ruleset().await.map(&remaining) {
-                Ok(next) if next != write => self.send(next.as_ref()).await,
-                Ok(_) | Err(_) => Err(source),
-            },
+    async fn publish(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
+        let ruleset = self.ruleset().await?;
+        let held = ruleset.as_ref().map_or_default(|ruleset| ruleset.onwards(&reference(host, owner)));
+        let rule = Rule::respecting_origin(host, owner, held.first().and_then(|held| held.rule.description.as_deref()));
+        let request = match (&ruleset, held) {
+            (_, [held, later @ ..]) if held.rule == rule && !later.iter().any(|later| rule.yields_to(&later.rule)) => None,
+            (Some(ruleset), [held, ..]) => Some((Method::PATCH, vec![ruleset.id.as_str(), "rules", &held.id], json!(Placed { rule, position: json!({ "after": "" }) }))),
+            (Some(ruleset), []) => Some((Method::POST, vec![ruleset.id.as_str(), "rules"], json!(rule))),
+            (None, _) => Some((Method::POST, Vec::new(), json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [rule] }))),
+        };
+        match request {
+            Some((method, path, body)) => {
+                let stated = self.client.request(method, ["zones", &self.zone, "rulesets"].into_iter().chain(path))?.json(&body);
+                self.client.write::<IgnoredAny>(stated).await.map(drop)
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn remove(&self, reference: &str) -> Result<(), ProviderError> {
+        let ruleset = self.ruleset().await?;
+        match ruleset.as_ref().map(|ruleset| (ruleset, ruleset.onwards(reference))) {
+            Some((ruleset, [held, ..])) => self.client.delete(["zones", &self.zone, "rulesets", &ruleset.id, "rules", &held.id]).await,
+            _ => Ok(()),
         }
     }
 
     async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> { self.client.find(["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"]).await }
-
-    async fn send(&self, write: Option<&Write>) -> Result<(), ProviderError> {
-        match write {
-            None => Ok(()),
-            Some(Write { method, path, body }) => {
-                let path = ["zones", &self.zone, "rulesets"].into_iter().chain(path.iter().map(String::as_str));
-                let request = self.client.request(method.clone(), path)?;
-                let stated = match body {
-                    Some(body) => request.json(body),
-                    None => request,
-                };
-                self.client.write::<IgnoredAny>(stated).await.map(drop)
-            }
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct Write {
-    method: Method,
-    path: Vec<String>,
-    body: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct Ruleset {
     id: String,
     rules: Option<Vec<Held>>,
+}
+
+impl Ruleset {
+    fn onwards(&self, reference: &str) -> &[Held] {
+        let rules = self.rules.as_deref().unwrap_or_default();
+        rules.iter().position(|held| held.rule.reference == reference).and_then(|at| rules.get(at..)).unwrap_or_default()
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,33 +125,5 @@ struct Placed {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn published(ruleset: Option<Ruleset>, host: &str, owner: Uuid) -> Option<Write> {
-    match ruleset {
-        None => {
-            let rule = Rule::respecting_origin(host, owner, None);
-            Some(Write { method: Method::POST, path: Vec::new(), body: Some(json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [rule] })) })
-        }
-        Some(Ruleset { id, rules }) => {
-            let (rules, reference) = (rules.unwrap_or_default(), reference(host, owner));
-            let onwards = rules.iter().position(|held| held.rule.reference == reference).and_then(|at| rules.get(at..)).unwrap_or_default();
-            let rule = Rule::respecting_origin(host, owner, onwards.first().and_then(|held| held.rule.description.as_deref()));
-            match onwards {
-                [] => Some(Write { method: Method::POST, path: vec![id, "rules".to_owned()], body: Some(json!(rule)) }),
-                [held, later @ ..] if held.rule == rule && !later.iter().any(|other| rule.yields_to(&other.rule)) => None,
-                [held, ..] => {
-                    let last = Placed { rule, position: json!({ "after": "" }) };
-                    Some(Write { method: Method::PATCH, path: vec![id, "rules".to_owned(), held.id.clone()], body: Some(json!(last)) })
-                }
-            }
-        }
-    }
-}
-
-fn withdrawn(Ruleset { id, rules }: Ruleset, host: &str, owner: Uuid) -> Option<Write> {
-    let reference = reference(host, owner);
-    let held = rules?.into_iter().find(|held| held.rule.reference == reference)?;
-    Some(Write { method: Method::DELETE, path: vec![id, "rules".to_owned(), held.id], body: None })
-}
 
 fn reference(host: &str, owner: Uuid) -> String { Uuid::new_v5(&owner, host.as_bytes()).to_string() }
