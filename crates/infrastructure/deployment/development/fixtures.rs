@@ -135,8 +135,7 @@ pub(crate) async fn describe(
         let produce = async || {
             let (docker, owner, _) = session.get_or_init(open).await.as_ref().map_err(|unopened| DeploymentError::Reported(Report::new(unopened).to_string()))?;
             let mut fixture = database(docker, home, owner, &postgres, schema.as_ref(), Isolation::Shared).await?;
-            let lock_timeout = declared.map_or_default(|declared| declared.lock_timeout);
-            let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
+            let described = fixture.describe(statements).await.map_err(DeploymentError::from);
             let described = DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))?;
             Ok::<_, DeploymentError>(serde_json::to_vec(&described)?)
         };

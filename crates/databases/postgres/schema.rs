@@ -8,8 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
-use hmac_sha256::Hash;
 use secrecy::SecretString;
+use sha2::{Digest, Sha256};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
@@ -95,11 +95,7 @@ pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresE
 fn is_sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
 
 pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String {
-    let digest = pieces.into_iter().fold(Hash::new(), |mut digest, piece| {
-        digest.update((piece.as_ref().len() as u64).to_be_bytes());
-        digest.update(piece);
-        digest
-    });
+    let digest = pieces.into_iter().fold(Sha256::new(), |digest, piece| digest.chain_update((piece.as_ref().len() as u64).to_be_bytes()).chain_update(piece));
     hex::encode(digest.finalize())
 }
 
