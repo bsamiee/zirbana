@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use jiff::Timestamp;
+use futures::{StreamExt, TryStreamExt, stream};
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,12 @@ use serde_json::Value;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use zirbana::environment::{BackupSchedule, Environment};
+use zirbana::environment::Environment;
 use zirbana::errors::Site;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
@@ -28,12 +27,13 @@ use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
 use zirbana_postgres::docker::rehearse;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_registry::{AuthConfig, Client};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
+use crate::errors::both;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::NAMESPACE;
@@ -41,6 +41,7 @@ use crate::plan::{Target, placement};
 use crate::requests::backups::ArchiveId;
 use crate::services::ServiceTarget;
 use crate::state::{Claim, claimed};
+use crate::storage::refused;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -132,6 +133,16 @@ pub struct Failure {
     pub reason: String,
 }
 
+impl Failure {
+    fn new(database: Database, source: DeploymentError) -> Self { Self { database, reason: std::error::Report::new(source).to_string() } }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Submission {
+    database: Database,
+    store: Store,
+}
+
 impl Backups {
     #[must_use]
     pub fn failure(&self) -> Option<DeploymentError> { (!self.failures.is_empty()).then_some(DeploymentError::IncompleteBackup) }
@@ -191,80 +202,102 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         .collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
-    let storage = run.bounded(async || storage(&operator, named).await).await?;
-    let schedule = named.backup.as_ref().and_then(|backups| backups.schedule);
+    let (store, storage) = run.bounded(async || storage(&operator, named).await).await?;
+    let keep = named.backup.as_ref().and_then(|backups| backups.schedule).map(|schedule| schedule.keep);
     let saving = operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
-        let save = async |database: &Database| Box::pin(recorded(run, &operator, &storage, database, owners.get(database).ok_or_else(|| database.unmanaged())?, claim)).await;
-        run.bounded(async || saved(requested, &storage, schedule, run.parallel, save).await).await
+        let save = async |database: &Database| {
+            let owner = owners.get(database).ok_or_else(|| database.unmanaged())?;
+            Box::pin(recorded(run, &operator, (store, &storage), database, owner, claim)).await
+        };
+        saved(run, requested, &storage, keep, save).await
     });
     saving.await
 }
 
 async fn saved(
+    run: &Run,
     Coverage { databases, excluded }: Coverage,
     storage: &Repository,
-    schedule: Option<BackupSchedule>,
-    bound: NonZero<usize>,
-    mut save: impl AsyncFnMut(&Database) -> Result<Archive, DeploymentError>,
+    keep: Option<NonZero<usize>>,
+    save: impl AsyncFn(&Database) -> Result<Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
-    let mut report = Backups { excluded, ..Backups::default() };
-    for database in databases {
-        let failures = match DeploymentError::contained(save(&database).await)? {
-            Ok(saved) => {
-                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep, .. }| {
-                    let retained = storage.retain(&saved.subject, keep, bound).await;
-                    let abandoned = Timestamp::now().saturating_sub(*Duration::from(every).as_ref()).unwrap_or(Timestamp::MIN);
-                    [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
-                }));
-                let left = swept.await.into_iter().flatten().flatten().map(DeploymentError::from).collect::<Vec<_>>();
-                report.archives.push(saved);
-                left
+    let save_one = async |database: &Database| {
+        let (archive, failure) = match DeploymentError::contained(run.bounded(async || save(database).await).await)? {
+            Ok(archive) => {
+                let expiring = OptionFuture::from(keep.map(|keep| expire(storage, &archive, keep, run.parallel)));
+                let expired = run.bounded(async || expiring.await.transpose()).await;
+                (Some(archive), expired.err())
             }
-            Err(source) => vec![source],
+            Err(source) => (None, Some(source)),
         };
-        report.failures.extend(failures.into_iter().map(|source| Failure { database: database.clone(), reason: std::error::Report::new(source).to_string() }));
-    }
-    Ok(report)
+        Ok::<_, DeploymentError>((archive, failure.map(|source| Failure::new(database.clone(), source))))
+    };
+    let databases = databases.into_iter().collect::<Vec<_>>();
+    let servers = stream::iter(databases.chunk_by(|one, other| one.instance == other.instance));
+    let archiving = servers.map(async |server| stream::iter(server).then(async |database| save_one(database).await).try_collect::<Vec<_>>().await);
+    let outcomes = run.unlimited().bounded(async || archiving.buffered(run.parallel.get()).try_collect::<Vec<_>>().await).await?;
+    let (archives, failures) = outcomes.into_iter().flatten().unzip::<_, _, Vec<_>, Vec<_>>();
+    Ok(Backups { archives: archives.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded, ..Backups::default() })
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
-    let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
-    let pending = state.record(address).and_then(Record::open).map(|request| request.id);
-    let archive = match OptionFuture::from(pending.map(|id| storage.find(&subject, id))).await.transpose()?.flatten() {
-        Some(archive) => archive,
-        None => {
-            let docker = operator.docker(operator.machine_of(&database.instance, &state)?, &state).await?;
-            let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel };
-            let (captured, file) = capture(service, &database.name).await?;
-            let id = match pending {
-                Some(id) => {
-                    claim.require_current().await?;
-                    storage.discard_unfinished(&subject, |upload, _| upload == id, run.parallel).await?;
-                    id
-                }
-                None => claim.record(address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
-            };
-            storage.save(Capture { subject: &subject, id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?
-        }
+async fn expire(storage: &Repository, archive: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let Archive { subject, id, captured, .. } = archive;
+    let (archives, _) = storage.list(Some(subject), bound).await?;
+    let is_kept = archives.iter().take(keep.get()).any(|held| held.id == *id);
+    let misdated = || {
+        let newer = format!("the {keep} newest archives of {subject} are dated after this one of {captured}, so none was removed");
+        DeploymentError::Reported(format!("{newer}. Check its server's clock and delete the archives with a wrong date"))
     };
-    let outputs = Outputs::default().with("archive", &storage.key(&subject, archive.id))?;
+    is_kept.ok_or_else(misdated)?;
+    storage.retain(subject, keep, bound).await?;
+    Ok(())
+}
+
+async fn recorded(run: &Run, operator: &Operator<'_>, (store, storage): (&Store, &Repository), database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
+    let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
+    let (backend, environment) = (&operator.document.backend, &operator.name());
+    let earlier = state.record(address).and_then(Record::open);
+    OptionFuture::from(earlier.map(|earlier| settle((backend, environment), &operator.accounts, claim, address, earlier))).await.transpose()?;
+    let docker = operator.docker(operator.machine_of(&database.instance, &state)?, &state).await?;
+    let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel };
+    let (captured, file) = capture(service, &database.name).await?;
+    let submission = serde_json::to_value(Submission { database: database.clone(), store: store.clone() })?;
+    let id = claim.record(address, |held| held.intend(Action::Run, Value::Null, submission)).await?;
+    let archive = storage.save(Capture { subject: &subject, id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?;
+    let outputs = stored(storage, &subject, id)?;
     claim.record(address, |held| held.complete(outputs)).await?;
     Ok(archive)
 }
+
+pub(crate) async fn settle((backend, environment): (&Name, &Name), accounts: &Accounts, claim: &Claim, address: &Address, request: &Request<Address>) -> Result<Option<Outputs>, DeploymentError> {
+    let submission = request.receipt.as_ref().ok_or_else(|| refused(address, "has no recorded destination"))?;
+    let Submission { database, store } = serde_path_to_error::deserialize(submission)?;
+    let (storage, subject) = (repository(backend, environment, &store, accounts).await?, database.subject());
+    storage.discard_unfinished(&subject, |upload, _| upload == request.id, NonZero::<usize>::MIN).await?;
+    let outputs = storage.find(&subject, request.id).await?.map(|archive| stored(&storage, &subject, archive.id)).transpose()?;
+    let settling = claim.record(address, |held| match &outputs {
+        Some(outputs) => held.complete(outputs.clone()),
+        None => held.reject(format!("{store} holds no archive of it")),
+    });
+    settling.await?;
+    Ok(outputs)
+}
+
+fn stored(storage: &Repository, subject: &Subject, id: Uuid) -> Result<Outputs, serde_json::Error> { Outputs::default().with("archive", &storage.key(subject, id)) }
 
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let (archives, unread) = storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        let (archives, unread) = storage(&operator, named).await?.1.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
         Ok(Backups { archives, unread, ..Backups::default() })
     })
     .await
 }
 
-async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
+async fn storage<'named>(operator: &Operator<'_>, named: &'named Environment) -> Result<(&'named Store, Repository), DeploymentError> {
     let backups = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
-    repository(&operator.document.backend, named.id.name(), &backups.store, &operator.accounts).await
+    Ok((&backups.store, repository(&operator.document.backend, named.id.name(), &backups.store, &operator.accounts).await?))
 }
 
 async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository, DeploymentError> {
@@ -278,18 +311,24 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     run.bounded(async || {
-        let (storage, subject) = (storage(&operator, named).await?, database.subject());
-        let archive = match archive {
-            ArchiveId::Exact(id) => storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?,
-            ArchiveId::Latest => storage.latest(&subject).await?.ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
+        let ((_, storage), subject) = (storage(&operator, named).await?, database.subject());
+        let finding = async {
+            match archive {
+                ArchiveId::Exact(id) => Ok(storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })?),
+                ArchiveId::Latest => storage.latest(&subject).await?.ok_or_else(|| DeploymentError::NoArchive(database.clone())),
+            }
         };
-        let source = archive.read_description::<Snapshot>()?;
-        let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();
-        let docker = operator.docker(machine, &state).await?;
+        let connecting = async {
+            let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();
+            operator.docker(machine, &state).await
+        };
+        let (found, connected) = tokio::join!(finding, connecting);
+        let (found, docker) = both(found, connected)?;
+        let source = found.read_description::<Snapshot>()?;
         let file = NamedTempFile::new()?;
-        storage.open(&archive, file.reopen()?).await?;
+        storage.open(&found, file.reopen()?).await?;
         let restored = restore(&docker, &source, &file, operator.registries()).await?;
-        Ok(Recovery { database: database.clone(), source, archive: Some(archive.id), machine: machine.cloned(), restored })
+        Ok(Recovery { database: database.clone(), source, archive: Some(found.id), machine: machine.cloned(), restored })
     })
     .await
 }
