@@ -27,13 +27,11 @@ async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
 
 ## [01]-[READ]
 
-- `find` returns the digest a tag names, or `None` where the registry answers that it does not exist
 - `resolve` also returns the platforms, and `resolve_all` does so for many images, each with its own answer
 - `platforms::compare` tells which machine runs which image: `linux/amd64/v3` runs `v2` and `v1`, and never `v4`
-- `referrers` lists what refers to an image, such as signatures
 - `unpack` reads configuration and files of an image with one layer, as `Layout::pack` makes it. It refuses layers compressed with zstd
 
-Registries answer 404 for a repository they hide as well, so `None` does not prove that a private image is absent.
+Registries answer 404 for a repository they hide as well, so `None` from `find` does not prove that a private image is absent.
 
 ## [02]-[WRITE]
 
@@ -86,11 +84,10 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 
 ## [05]-[LIMITS]
 
-- Requests that end with 408, 429, 5xx or a lost connection are repeated up to 3 times, after about 1, 2 and 4 seconds. 501 is final
+- Requests that end with 408, 429, 5xx or a lost connection are repeated up to 3 times, after about 1, 2 and 4 seconds
 - `Client::new` waits 30 seconds for a connection and ends a read after 2 minutes of silence. Uploads have no limit, so set a deadline
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request. A proxy in front of the registry has to accept its whole size
-- When Docker Hub limits requests, `Client::new` reads an image named by digest from Google's mirror
 - Registries on a loopback address are reached over HTTP, and all others over HTTPS
 
 | [INDEX] | [FEATURE] | [ADDS]                                            |

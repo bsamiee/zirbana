@@ -1,12 +1,14 @@
+use core::iter;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
 
 use crate::environment::Scope;
-use crate::errors::Refusal;
-use crate::machine::{AssetOption, ProviderLocation};
+use crate::errors::{Refusal, repeated};
+use crate::machine::{AssetOption, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
 use crate::project::cycles;
+use crate::provider::ProviderName;
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
@@ -21,55 +23,30 @@ pub enum Asset<'environment> {
     Image(&'environment Image),
 }
 
+struct Parts<'environment> {
+    origin: &'environment Origin,
+    credential: Option<&'environment VariableName> = None,
+    on: Option<(&'static str, &'environment Id<{ Kind::Machine }>)> = None,
+    source: Option<(&'static str, Address)> = None,
+    attached: bool = false,
+}
+
 impl<'environment> Asset<'environment> {
-    fn options(self) -> impl Iterator<Item = (&'static str, AssetOption)> {
-        let stated = match self {
-            Self::Disk(Disk { slot, placement, .. }) => [
-                slot.as_ref().map(|slot| ("slot", if matches!(slot, DiskSlot::Lun(_)) { AssetOption::Lun } else { AssetOption::Device })),
-                placement.as_ref().map(|placement| ("placement", if matches!(placement, DiskPlacement::ResourceGroup(_)) { AssetOption::ResourceGroup } else { AssetOption::StoragePool })),
-                None,
-            ],
-            Self::Address(ReservedAddress { resource_group, interface, family, origin, .. }) => [
-                resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup)),
-                interface.as_ref().map(|_| ("interface", AssetOption::Interface)),
-                (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6)),
-            ],
-            Self::Snapshot(_) | Self::Image(_) => [None; 3],
-        };
-        stated.into_iter().flatten()
-    }
-
-    const fn unstated(self) -> Option<(&'static str, &'static str)> {
+    fn parts(self) -> Parts<'environment> {
         match self {
-            Self::Disk(Disk { size: None, origin: Origin::Create, .. }) => Some(("size", "a new disk needs a size")),
-            Self::Disk(Disk { snapshot: Some(_), origin: Origin::Existing(_) | Origin::Adopt(_), .. }) => Some(("snapshot", "a disk that already exists holds its own data")),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Machine(_), origin: Origin::Create, .. }) => Some(("source", "a new snapshot captures a disk")),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn compatible_with(self, source: ProviderLocation<'_>, target: ProviderLocation<'_>) -> bool {
-        match (source, target) {
-            (ProviderLocation::Aws { region, zone }, ProviderLocation::Aws { region: owner, zone: other }) =>
-                region == owner && (!matches!(self, Self::Disk(_)) || zone.zip(other).is_none_or(|(left, right)| left == right || left.starts_with(region) != right.starts_with(region))),
-            (ProviderLocation::Azure { subscription, region, zone }, ProviderLocation::Azure { subscription: account, region: owner, zone: other }) =>
-                subscription.eq_ignore_ascii_case(account) && region.eq_ignore_ascii_case(owner) && (!matches!(self, Self::Disk(_)) || zone == other),
-            (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: owner }) => region.zip(owner).is_none_or(|(left, right)| left == right),
-            (ProviderLocation::Google { project, zone }, ProviderLocation::Google { project: account, zone: other }) =>
-                project == account && (matches!(self, Self::Snapshot(_) | Self::Image(_)) || zone == other),
-            (ProviderLocation::Incus { endpoint, project }, ProviderLocation::Incus { endpoint: owner, project: account }) => endpoint == owner && project == account,
-            _ => false,
-        }
-    }
-
-    #[must_use]
-    pub const fn credential_scope(self) -> Option<&'environment VariableName> {
-        match self {
-            Self::Disk(spec) => spec.credential.as_ref(),
-            Self::Snapshot(spec) => spec.credential.as_ref(),
-            Self::Address(spec) => spec.credential.as_ref(),
-            Self::Image(_) => None,
+            Self::Disk(Disk { on, snapshot, detached, credential, origin, .. }) => {
+                let source = snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot)));
+                Parts { origin, credential: credential.as_ref(), on: Some(("on", on)), source, attached: !detached }
+            }
+            Self::Snapshot(DiskSnapshot { source, credential, origin, .. }) => {
+                let (on, source) = match source {
+                    SnapshotSource::Disk(disk) => (None, Some(("source", Address::from(disk)))),
+                    SnapshotSource::Machine(machine) => (Some(("source", machine)), None),
+                };
+                Parts { origin, credential: credential.as_ref(), on, source, .. }
+            }
+            Self::Address(ReservedAddress { on, detached, credential, origin, .. }) => Parts { origin, credential: credential.as_ref(), on: Some(("on", on)), attached: !detached, .. },
+            Self::Image(Image { machine, origin, .. }) => Parts { origin, on: Some(("machine", machine)), .. },
         }
     }
 
@@ -84,45 +61,64 @@ impl<'environment> Asset<'environment> {
     }
 
     #[must_use]
-    pub const fn origin(self) -> &'environment Origin {
-        match self {
-            Self::Disk(Disk { origin, .. }) | Self::Snapshot(DiskSnapshot { origin, .. }) | Self::Address(ReservedAddress { origin, .. }) | Self::Image(Image { origin, .. }) => origin,
-        }
+    pub fn origin(self) -> &'environment Origin { self.parts().origin }
+
+    #[must_use]
+    pub fn credential_scope(self) -> Option<&'environment VariableName> { self.parts().credential }
+
+    #[must_use]
+    pub fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> { self.parts().on.map(|(_, machine)| machine) }
+
+    #[must_use]
+    pub fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
+        let Parts { on, attached, .. } = self.parts();
+        on.filter(|_| attached).map(|(_, machine)| machine)
     }
 
     #[must_use]
-    pub fn dependency(self) -> Option<Address> {
-        match self {
-            Self::Disk(Disk { snapshot: Some(snapshot), .. }) => Some(Address::from(snapshot)),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Disk(disk), .. }) => Some(Address::from(disk)),
-            Self::Disk(_) | Self::Snapshot(_) | Self::Address(_) | Self::Image(_) => None,
-        }
-    }
+    pub fn dependency(self) -> Option<Address> { self.parts().source.map(|(_, source)| source) }
 
     #[must_use]
-    pub const fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> {
+    pub fn compatible_with(self, source: ProviderScope<'_>, target: ProviderScope<'_>) -> bool {
+        let is_in_place = match (self, source.location, target.location.zone()) {
+            (Self::Disk(_), ProviderLocation::Aws { region, zone: Some(zone) }, Some(other)) => zone == other || zone.starts_with(region) != other.starts_with(region),
+            (Self::Disk(_), ProviderLocation::Aws { .. }, _) | (Self::Snapshot(_) | Self::Address(_) | Self::Image(_), ..) => true,
+            (Self::Disk(_), location, other) => location.zone() == other,
+        };
+        source.shares_region(target) && is_in_place
+    }
+
+    fn options(self) -> Vec<(&'static str, AssetOption)> {
         match self {
-            Self::Disk(Disk { on, .. })
-            | Self::Address(ReservedAddress { on, .. })
-            | Self::Snapshot(DiskSnapshot { source: SnapshotSource::Machine(on), .. })
-            | Self::Image(Image { machine: on, .. }) => Some(on),
-            Self::Snapshot(DiskSnapshot { source: SnapshotSource::Disk(_), .. }) => None,
+            Self::Disk(Disk { slot, placement, .. }) => {
+                let slot = slot.as_ref().map(|slot| match slot {
+                    DiskSlot::Device(_) => ("slot", AssetOption::Device),
+                    DiskSlot::Lun(_) => ("slot", AssetOption::Lun),
+                });
+                let placement = placement.as_ref().map(|placement| match placement {
+                    DiskPlacement::ResourceGroup(_) => ("placement", AssetOption::ResourceGroup),
+                    DiskPlacement::StoragePool(_) => ("placement", AssetOption::StoragePool),
+                });
+                iter::chain(slot, placement).collect()
+            }
+            Self::Address(ReservedAddress { resource_group, interface, family, origin, .. }) => {
+                let group = resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup));
+                let interface = interface.as_ref().map(|_| ("interface", AssetOption::Interface));
+                let family = (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6));
+                iter::chain(group, interface).chain(family).collect()
+            }
+            Self::Snapshot(_) | Self::Image(_) => Vec::new(),
         }
     }
 
-    #[must_use]
-    pub const fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
+    fn unstated(self) -> Option<(&'static str, String)> {
         match self {
-            Self::Disk(Disk { on, detached: false, .. }) | Self::Address(ReservedAddress { on, detached: false, .. }) => Some(on),
-            Self::Disk(_) | Self::Address(_) | Self::Snapshot(_) | Self::Image(_) => None,
-        }
-    }
-
-    const fn holder(self) -> &'static str {
-        match self {
-            Self::Disk(_) | Self::Address(_) => "on",
-            Self::Snapshot(_) => "source",
-            Self::Image(_) => "machine",
+            Self::Disk(Disk { id, size: None, origin: Origin::Create, .. }) => Some(("size", format!("`{id}` is a new disk. State its size, such as `50 GB`"))),
+            Self::Disk(Disk { id, snapshot: Some(_), origin: Origin::Existing(_) | Origin::Adopt(_), .. }) =>
+                Some(("snapshot", format!("`{id}` is a disk that exists and holds its own data. Drop `snapshot`"))),
+            Self::Snapshot(DiskSnapshot { id, source: SnapshotSource::Machine(_), origin: Origin::Create, .. }) =>
+                Some(("source", format!("`{id}` is a new snapshot, which captures a disk. State a declared disk"))),
+            _ => None,
         }
     }
 }
@@ -151,18 +147,18 @@ pub struct Disk {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[record]
+#[record(PartialOrd, Ord)]
 #[schemars(description = "Position at which the provider attaches the disk.")]
 pub enum DiskSlot {
-    Device(String),
+    Device(ProviderName),
     Lun(u32),
 }
 
 #[record]
 #[schemars(description = "Azure resource group or Incus storage pool that holds the disk.")]
 pub enum DiskPlacement {
-    ResourceGroup(String),
-    StoragePool(String),
+    ResourceGroup(ProviderName),
+    StoragePool(ProviderName),
 }
 
 #[record]
@@ -170,7 +166,7 @@ pub enum DiskPlacement {
 pub struct DiskSnapshot {
     pub id: Id<{ Kind::Snapshot }>,
     pub source: SnapshotSource,
-    #[schemars(description = "Credential variable prefix for the snapshot. Omit to use the account selected by `source`.")]
+    #[schemars(description = "Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -178,7 +174,7 @@ pub struct DiskSnapshot {
     pub options: ResourceOptions = ResourceOptions { .. },
 }
 
-#[record]
+#[record(derive_more::From)]
 #[serde(untagged, expecting = "expected a declared disk to capture, or the machine in whose account and location an existing snapshot is")]
 #[schemars(description = "Disk to capture. For a snapshot that already exists, a machine in its account and location also locates it.")]
 pub enum SnapshotSource {
@@ -199,9 +195,9 @@ pub struct ReservedAddress {
     #[schemars(description = "Reserve the address in the machine's location without assigning it.")]
     pub detached: bool = false,
     #[schemars(description = "Provider network interface ID. Specify it when the machine has no unique primary interface.")]
-    pub interface: Option<String> = None,
+    pub interface: Option<ProviderName> = None,
     #[schemars(description = "Azure resource group for the public address. Omit elsewhere.")]
-    pub resource_group: Option<String> = None,
+    pub resource_group: Option<ProviderName> = None,
     #[schemars(description = "Credential variable prefix for the address. Omit to use the account selected by `on`.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
@@ -235,34 +231,43 @@ pub struct Image {
 
 pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     let assets = &scope.environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
-    let offered = |asset: Asset<'_>| {
-        let offering = scope.machine(asset.machine()?)?.capacity.offering().filter(|offering| offering.assets.contains(&asset.address().kind()))?;
-        Some((asset.credential_scope().or(offering.scope.credential).cloned(), offering))
-    };
-    let looped = &cycles(assets.iter().filter_map(|(address, asset)| assets.get_key_value(&asset.dependency()?).map(|(target, _)| (address, target))));
+    let sources = assets.iter().filter_map(|(address, asset)| Some((address, assets.get_key_value(&asset.dependency()?)?.0)));
+    let looped = &cycles(sources);
     let refused = scope.environment.asset_sites().flat_map(|(at, asset)| {
-        let address = asset.address();
-        let held = offered(asset);
-        let unheld = asset.machine().and_then(|id| match scope.machine(id) {
-            None => scope.absent(id),
-            Some(machine) => held.is_none().then(|| format!("{} has no `{address}`", machine.capacity)),
+        let (address, offering) = (asset.address(), located(scope, assets, asset));
+        let Parts { credential, on, source, .. } = asset.parts();
+        let unheld = on.and_then(|(field, id)| {
+            let reason = match scope.machine(id) {
+                None => scope.absent(id)?,
+                Some(_) if offering.is_some() => return None,
+                Some(machine) => format!("`{id}` is {}, where the engine manages no {}", machine.capacity, address.kind()),
+            };
+            Some((field, reason))
         });
-        let source = asset.dependency().and_then(|dependency| {
-            let Some(&source) = assets.get(&dependency) else { return scope.absent(dependency) };
-            let place = source.dependency().map_or(Some(source), |target| assets.get(&target).copied());
-            let apart = held
-                .as_ref()
-                .zip(place.and_then(offered))
-                .is_some_and(|((credential, offering), (owner, from))| *credential != owner || !source.compatible_with(from.scope.location, offering.scope.location));
-            let circular = looped.contains(&address).then(|| format!("`{address}` is made from itself"));
-            circular.or_else(|| apart.then(|| format!("`{dependency}` is at another provider, account or location than `{address}`")))
+        let unmade = source.and_then(|(field, source)| {
+            let reason = match assets.get(&source) {
+                None => scope.absent(source)?,
+                Some(_) if looped.contains(&address) => format!("`{address}` is made from itself, through `{source}`"),
+                Some(&held) if held.compatible_with(located(scope, assets, held)?.scope, offering?.scope) => return None,
+                Some(_) => format!("`{source}` is at another provider, account or location than `{address}`"),
+            };
+            Some((field, reason))
         });
-        let options = held.iter().flat_map(|(_, offering)| asset.options().filter(|(_, option)| !offering.options.contains(option)));
-        let options = options.map(|(field, _)| (field, format!("`{address}` takes no such option at its provider"))).collect_vec();
-        let unstated = asset.unstated().map(|(field, reason)| (field, reason.to_owned()));
-        let origin = if matches!(asset, Asset::Disk(_)) { "snapshot" } else { "source" };
-        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (origin, reason)), unstated];
-        faults.into_iter().flatten().chain(options).map(move |(field, reason)| at.key(field).refuse(reason))
+        let strayed = offering.filter(|held| credential.is_some() && held.scope.credential != credential);
+        let strayed = strayed.map(|_| ("credential", format!("`{address}` is in the account of the disk it captures. Drop `credential`")));
+        let options = asset.options().into_iter().filter(|(_, option)| offering.is_some_and(|offering| !offering.options.contains(option)));
+        let options = options.map(|(field, option)| (field, format!("`{address}` states {option}, which its provider does not take")));
+        let faults = [unheld, unmade, strayed, asset.unstated()].into_iter().flatten().chain(options);
+        faults.map(|(field, reason)| at.key(field).refuse(reason)).collect_vec()
     });
-    refused.collect()
+    let slots = scope.site.rows("disks", &scope.environment.disks).filter(|(_, disk)| !disk.detached);
+    let slots = slots.filter_map(|(at, disk)| Some(((&disk.on, disk.slot.as_ref()?), at.key("slot"))));
+    refused.chain(repeated(slots, |(machine, _)| format!("another disk is attached to `{machine}` at this slot"))).collect()
+}
+
+fn located<'document>(scope: &Scope<'document>, assets: &BTreeMap<Address, Asset<'document>>, asset: Asset<'document>) -> Option<Offering<'document>> {
+    let holder = if asset.machine().is_some() { asset } else { *assets.get(&asset.dependency()?)? };
+    let offering = scope.machine(holder.machine()?)?.capacity.offering()?;
+    let credential = holder.credential_scope().or(offering.scope.credential);
+    offering.assets.contains(&holder.address().kind()).then_some(Offering { scope: ProviderScope { credential, ..offering.scope }, ..offering })
 }

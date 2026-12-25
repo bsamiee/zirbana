@@ -1,4 +1,4 @@
-import { backend, environment, instance, local, place, route } from 'zirbana';
+import { backend, environment, ingress, instance, local, place, route } from 'zirbana';
 import { aws } from 'zirbana/aws';
 import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
@@ -9,7 +9,7 @@ const server = instance('postgres', 'accounts', {
     serves: [accounts, letters],
 });
 
-const live = environment('production', route(store.processes.web), place(accounts, { on: host }), server, host, {
+const live = environment('production', route(store.processes.web), place(accounts, { on: host }), server, ingress(host), host, {
     apps: [accounts, store, post],
     zone: cloudflare.zone('example.com'),
 });

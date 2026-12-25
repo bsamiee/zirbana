@@ -165,7 +165,7 @@ impl Account {
         let [snapshots, disks] = [true, false].map(|is_snapshot| stated.iter().filter(|address| address.starts_with("snapshot:") == is_snapshot).map(row).collect::<Value>());
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
             "connection": {"identity": {"sshAgent": {"socket": self.checkout.host.home.join("agent.sock")}}},
         });
         let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
@@ -218,7 +218,7 @@ fn native(state: &Snapshot, address: &str) -> Outcome<String> {
 }
 
 fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
-    let production = Environment { retire_machines, ..Environment::new(Id::parse_name("production")?) };
+    let production = Environment { id: Id::parse_name("production")?, retire_machines, .. };
     Ok(Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) })
 }
 
