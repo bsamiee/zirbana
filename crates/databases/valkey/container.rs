@@ -21,9 +21,10 @@ pub const SNAPSHOT: &str = "/data/appendonly.aof";
 const USERS: &str = "/tmp/users.acl";
 const START: &str = r#"cd "$1"
 read -r _ administrator _ password _ < "$2"
-users=users.acl; [ -s "$users" ] || users=$2
-sed "/^user $administrator /{s/ $password//;s/ o[nf]*/ on $password/;}" "$users" > users.acl.next
-mv users.acl.next users.acl
+kept=${3%-server}.acl
+users=$kept; [ -s "$users" ] || users=$2
+sed "/^user $administrator /{s/ $password//;s/ o[nf]*/ on $password/;}" "$users" > "$kept.next"
+mv "$kept.next" "$kept"
 shift 2; chown -R "${1%-server}" .
 exec docker-entrypoint.sh "$@""#;
 
@@ -74,8 +75,9 @@ impl ServerConfig<'_> {
             Storage::Cache => ("maxmemory-policy", "allkeys-lru"),
             Storage::Durable => ("appendonly", "yes"),
         };
-        let fixed = [("aclfile", "/data/users.acl"), ("save", ""), ("databases", "1"), ("repl-diskless-sync-delay", "0"), ("shutdown-timeout", "0"), storage];
-        let settings = fixed.map(|(setting, value)| (setting, value.to_owned())).into_iter().chain(self.max_memory.map(|limit| ("maxmemory", limit.to_string())));
+        let fixed = [("save", ""), ("databases", "1"), ("repl-diskless-sync-delay", "0"), ("shutdown-timeout", "0"), storage];
+        let users = ("aclfile", format!("{DATA}/{}.acl", self.engine));
+        let settings = [users].into_iter().chain(fixed.map(|(setting, value)| (setting, value.to_owned()))).chain(self.max_memory.map(|limit| ("maxmemory", limit.to_string())));
         let shell = ["-ec", START, "sh", DATA, USERS].map(str::to_owned).into_iter().chain([format!("{}-server", self.engine)]);
         NEVec::from(("sh".to_owned(), shell.chain(settings.flat_map(|(setting, value)| [format!("--{setting}"), value])).collect()))
     }
