@@ -98,7 +98,7 @@ async fn requests_past_the_bound_wait_for_their_turn() -> Result<(), Failure> {
     let label = LeaseKey::try_new("catalog")?;
     let (transport, stream) = duplex(4096);
     let server = Exclusive { concurrency: NonZero::<usize>::MIN, max_pending: NonZero::<usize>::MIN, .. };
-    let drive = server.serve(stream, &label, pending(), decode, async |request, _| Ok::<_, io::Error>((request.request.clone(), request.request.clone())), async |_: &mut String| Ok(()));
+    let drive = server.serve(stream, &label, pending(), decode, async |request, _| Ok::<_, io::Error>((request.request.clone(), request.request)), async |_: &mut String| Ok(()));
     let consume = async {
         let (mut client, _) = Client::attach(transport, NonZero::<usize>::MIN.saturating_add(4095)).await?;
         let wanted = (0..45).map(|index| index.to_string()).collect::<Vec<_>>();
