@@ -33,7 +33,7 @@ use self::containers::{Definition, ServiceContainer, ServiceInstance, specs};
 use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
+use self::postgres::{DatabaseRequest, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
@@ -260,7 +260,7 @@ impl<'definition> Services<'definition> {
         record: &'run Record,
         docker: &Docker,
         observed: &Observation,
-    ) -> Result<(Option<(InstalledServer, Installation)>, ServiceInstance<'run>), DeploymentError> {
+    ) -> Result<(Option<(docker::Configuration, Installation)>, ServiceInstance<'run>), DeploymentError> {
         let (source, name) = (plan.source, plan.source.name());
         let stored = record.stored(name)?;
         let (image, containers, postgres) = match &plan.installation {
@@ -272,9 +272,9 @@ impl<'definition> Services<'definition> {
                 let unit = self.project.container_name(name);
                 let is_held = observed.volumes.iter().any(|volume| volume.name == unit);
                 let preserved = if is_held { requested.clone().preserving(stored.instance.postgres.as_deref()) } else { Ok(requested.clone()) };
-                let installed = preserved.and_then(|installation| Ok((InstalledServer::new(&installation, self.postgres, plan.memory)?, installation)));
+                let installed = preserved.and_then(|installation| Ok((postgres::configuration(&installation, self.postgres, plan.memory)?, installation)));
                 let (server, installation) = installed.map_err(postgres::invalid(name))?;
-                let containers = self.target(docker, stored).postgres()?.containers(&server.configuration())?;
+                let containers = self.target(docker, stored).postgres()?.containers(&server)?;
                 (server.image.clone(), Definition::Specified(containers), Some((server, installation)))
             }
         };
@@ -300,7 +300,7 @@ impl<'definition> Services<'definition> {
             let restarting = async {
                 let Some((server, _)) = postgres else { return Ok(None) };
                 let target = self.target(host.docker, record.stored(plan.source.name())?);
-                Ok::<_, DeploymentError>(target.postgres()?.needs_restart(set.first(), &server.configuration(), &observed).await?)
+                Ok::<_, DeploymentError>(target.postgres()?.needs_restart(set.first(), server, &observed).await?)
             };
             (plan.source.address(), restarting.await)
         });

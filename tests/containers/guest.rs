@@ -46,36 +46,32 @@ fn guest_size_is_stated_in_whole_mebibytes(#[case] stated: Docker, #[case] cpus:
 #[case::another_size(Status::Running, &[("cpus", json!(1))], edited(true, &[("cpus", json!(4))]))]
 #[case::another_script(Status::Running, &[("provision", json!([{ "mode": "system", "script": "true" }]))], edited(true, &[("provision", json!([]))]))]
 #[case::another_forward(Status::Stopped, &[("hostResolver", json!({}))], edited(false, &[("hostResolver", json!({ "hosts": { "host.docker.internal": "host.lima.internal" } }))]))]
-fn guest_is_started_or_edited_for_each_setting_its_template_lacks(#[case] status: Status, #[case] kept: &[(&str, Value)], #[case] want: Change) -> Result<(), Box<dyn core::error::Error>> {
+fn guest_is_started_or_edited_for_each_setting_its_template_lacks(#[case] status: Status, #[case] kept: &[(&str, Value)], #[case] want: Change) {
     let stated = docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() }));
-    let planned = configuration(&stated).change(LIMA_INSTANCE, Some(&held(status, &stated, kept)))?;
+    let planned = configuration(&stated).change(Some(&held(status, &stated, kept)));
     assert_eq!(planned, want, "kept {kept:?}");
-    Ok(())
 }
 
 #[test]
-fn a_size_that_left_the_definition_returns_to_the_default_of_lima() -> Result<(), Box<dyn core::error::Error>> {
+fn a_size_that_left_the_definition_returns_to_the_default_of_lima() {
     let kept = held(Status::Running, &docker(Some(const { NonZero::new(6).unwrap() }), None), &[]);
-    assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept))?, edited(true, &[("cpus", Value::Null)]));
-    assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, None)?, Change::Create);
-    Ok(())
+    assert_eq!(configuration(&Docker::default()).change(Some(&kept)), edited(true, &[("cpus", Value::Null)]));
+    assert_eq!(configuration(&Docker::default()).change(None), Change::Create);
 }
 
 #[test]
-fn a_busy_guest_is_refused_and_an_outdated_one_restarts_without_a_changed_setting() -> Result<(), LimaError> {
-    let change = |status| configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&held(status, &Docker::default(), &[])));
-    assert_matches!(change(Status::Busy), Err(LimaError::Busy { instance }) if instance == "zirbana");
-    assert_eq!(change(Status::Outdated)?, edited(true, &[]));
-    Ok(())
+fn an_outdated_guest_restarts_without_a_changed_setting() {
+    let outdated = held(Status::Outdated, &Docker::default(), &[]);
+    assert_eq!(configuration(&Docker::default()).change(Some(&outdated)), edited(true, &[]));
 }
 
-#[test]
-fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_acted_on() -> Result<(), LimaError> {
-    let room = |home: &str| {
+#[tokio::test]
+async fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_read() -> Result<(), LimaError> {
+    let read = async |home: &str| {
         let lima = EngineHome::User(home.as_ref()).path(Location::Directory(Directory::Lima));
-        Lima::new(PathBuf::from("/opt/lima/bin/limactl"), lima, OsStr::new("/usr/bin:/bin"))?.require_socket_room(LIMA_INSTANCE)
+        Lima::new(PathBuf::from("/opt/lima/bin/limactl"), lima, OsStr::new("/usr/bin:/bin"))?.instance(LIMA_INSTANCE).await
     };
-    room(&format!("/Users/{}", "é".repeat(24)))?;
-    assert_matches!(room(&format!("/Users/{}", "é".repeat(48))), Err(LimaError::SocketPath { instance, .. }) if instance == "zirbana");
+    assert_eq!(read(&format!("/Users/{}", "é".repeat(24))).await?, None);
+    assert_matches!(read(&format!("/Users/{}", "é".repeat(48))).await, Err(LimaError::SocketPath { instance, .. }) if instance == "zirbana");
     Ok(())
 }

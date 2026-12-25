@@ -1,8 +1,11 @@
+use std::error::Report;
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use google_cloud_compute_v1::{client, model};
 use google_cloud_gax::error::Error;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,7 +13,7 @@ use crate::errors::{ProviderError, Refusal, present};
 use crate::google::{Client, Mutation, Project, Service, items, mutations, optional, write_error};
 use crate::provider::{Operation, Provider, Submission};
 use crate::resource::{self, Lookup, Observation, Owner};
-use crate::supplier::Natives;
+use crate::supplier::{Kind, Natives};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -103,7 +106,9 @@ impl<N: Native> Natives<N> for Project {
 }
 
 impl Project {
-    pub async fn insert<N: Native>(&self, id: String, body: N) -> Result<Submission, ProviderError> {
+    pub async fn insert<T: Kind<Self>, N: Native>(&self, request: &T::Request<'_>, owner: Uuid, body: N) -> Result<Submission, ProviderError>
+    where Self: Natives<T::Native> {
+        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
         let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
         Ok(Submission::new(id, operation))
     }
@@ -113,7 +118,7 @@ impl Project {
 
 macro_rules! mutation {
     ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
-        mutations!(self, client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), $($call model::$module::$request),+);
+        mutations!(self, client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), is_unready, $($call model::$module::$request),+);
     };
 }
 
@@ -239,6 +244,11 @@ resources! {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_unready(error: &ProviderError) -> bool {
+    let is_told = |reason: &str| Report::new(error).to_string().contains(reason);
+    error.status() == Some(StatusCode::BAD_REQUEST) && ["There is a peering operation in progress", "is not ready"].into_iter().any(is_told)
+}
 
 pub(crate) async fn operation(client: &Client, project: String, location: Location, name: &str) -> Result<Result<model::Operation, Error>, ProviderError> {
     Ok(match location {

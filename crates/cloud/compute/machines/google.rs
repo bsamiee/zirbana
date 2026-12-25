@@ -85,7 +85,7 @@ impl Kind<Project> for Machine {
             .set_metadata(Metadata::new().set_items(login.into_iter().chain(once).map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
             .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
             .set_network_interfaces([interface]);
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), instance).await
+        project.insert::<Self, _>(&request, owner, instance).await
     }
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {

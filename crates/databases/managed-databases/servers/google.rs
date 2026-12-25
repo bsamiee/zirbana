@@ -23,10 +23,6 @@ use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owne
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Point, Request, Role, Server, Software, Source, State, admitted, check_engine};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Google;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -35,9 +31,9 @@ impl Supplier<Server> for Project {
         let rows = async move {
             let client = self.client.open(SqlInstancesService::builder()).await?;
             let pages = stream::unfold(client.list().set_project(&self.id).by_page(), async |mut pages| pages.next().await.map(|page| (page, pages)));
-            let rows = pages.map_err(ProviderError::sdk(PROVIDER, "list the Cloud SQL instances")).map_ok(|page| {
+            let rows = pages.map_err(ProviderError::sdk(Provider::Google, "list the Cloud SQL instances")).map_ok(|page| {
                 let unreachable = page.warnings.into_iter().filter(|warning| !warning.region.is_empty());
-                let unread = unreachable.map(|warning| Err(ProviderError::unread(warning.region)(ProviderError::sdk(PROVIDER, "reach the region")(warning.message))));
+                let unread = unreachable.map(|warning| Err(ProviderError::unread(warning.region)(ProviderError::sdk(Provider::Google, "reach the region")(warning.message))));
                 stream::iter(page.items.into_iter().map(describe).chain(unread))
             });
             Ok::<_, ProviderError>(rows.try_flatten())
@@ -47,16 +43,17 @@ impl Supplier<Server> for Project {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Server>>, ProviderError> {
         match lookup {
-            Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
+            Lookup::Owner(_) => lookup.select(Provider::Google, self.list()).await,
             Lookup::Id(id) => native(self, id).await?.map(describe).transpose(),
         }
     }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_engine(&request, PROVIDER)?;
+        check_engine(&request, Provider::Google)?;
         let operation = match request.origin {
-            Origin::Empty { version: None, .. } => Err(PROVIDER.refuse(request.name, "Cloud SQL creates MySQL unless the request states a PostgreSQL version")),
-            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != "postgres" => Err(PROVIDER.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
+            Origin::Empty { version: None, .. } => Err(Provider::Google.refuse(request.name, "Cloud SQL creates MySQL unless the request states a PostgreSQL version")),
+            Origin::Empty { administrator: Some(Login { user, .. }), .. } if user != "postgres" =>
+                Err(Provider::Google.refuse(user, Refusal::Unsupported("Cloud SQL sets the password of postgres alone"))),
             Origin::Empty { version: Some(version), administrator } => {
                 let access = IpConfiguration::new().set_ipv4_enabled(true).set_ssl_mode(SslMode::EncryptedOnly);
                 let backups = BackupConfiguration::new().set_enabled(true).set_point_in_time_recovery_enabled(true);
@@ -69,7 +66,7 @@ impl Supplier<Server> for Project {
                 SqlInstancesInsertRequest::new().set_body(body).submit(self).await.map(Some)
             }
             Origin::Restored { .. } if let Some(held) = Supplier::<Server>::find(self, Lookup::Id(request.name)).await? =>
-                held.is_owned_by(owner).then_some(None).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::State("it exists, and a restore would replace its data"))),
+                held.is_owned_by(owner).then_some(None).ok_or_else(|| Provider::Google.refuse(request.name, Refusal::State("it exists, and a restore would replace its data"))),
             Origin::Restored { server, point: Point::Backup(backup) } => Box::pin(restore(self, &request, owner, server, backup)).await.map(Some),
             Origin::Restored { server, point: Point::Time(at) } => Box::pin(rewind(self, &request, owner, server, *at)).await.map(Some),
         };
@@ -85,7 +82,7 @@ impl Supplier<Server> for Project {
         match change {
             Change::Resize(capacity) => patch(self, id, sized(capacity, found.observed.capacity.as_ref())?).await.map(Some),
             Change::Admit(sources) => {
-                let held = native(self, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+                let held = native(self, id).await?.ok_or_else(|| Provider::Google.refuse(id, Refusal::Absent))?;
                 let settings = held.settings.unwrap_or_default();
                 let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(sources)?);
                 let body = DatabaseInstance::new().set_database_version(held.database_version).set_settings(settings.set_ip_configuration(access));
@@ -107,7 +104,7 @@ impl Access for Project {
     async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
         let client = self.client.open(SqlConnectService::builder()).await?;
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
-        let settings = answer.map_err(ProviderError::sdk(PROVIDER, "read the certificate authorities of the Cloud SQL instance"))?;
+        let settings = answer.map_err(ProviderError::sdk(Provider::Google, "read the certificate authorities of the Cloud SQL instance"))?;
         Ok(Connection { authority: settings.server_ca_cert.map(|authority| authority.cert), ..connection })
     }
 
@@ -120,7 +117,7 @@ impl Access for Project {
             bytes: copy.max_chargeable_bytes.and_then(|bytes| bytes.try_into().ok()),
             ready: copy.state == SqlBackupState::Successful,
         });
-        copies.try_collect().await.map_err(ProviderError::sdk(PROVIDER, "list the Cloud SQL backups"))
+        copies.try_collect().await.map_err(ProviderError::sdk(Provider::Google, "list the Cloud SQL backups"))
     }
 }
 
@@ -137,7 +134,7 @@ async fn restore(project: &Project, request: &Request<'_>, owner: Uuid, server: 
     let backups = project.client.open(SqlBackupsService::builder()).await?;
     let copy = optional(backups.get_backup().set_name(backup).send().await, "read the Cloud SQL backup")?
         .filter(|copy| copy.instance == server && copy.database_version.name().is_some_and(|version| version.starts_with("POSTGRES_")))
-        .ok_or_else(|| PROVIDER.refuse(backup, Refusal::State("the stated server has no such PostgreSQL backup")))?;
+        .ok_or_else(|| Provider::Google.refuse(backup, Refusal::State("the stated server has no such PostgreSQL backup")))?;
     let access = copy.instance_settings.and_then(|source| source.settings?.ip_configuration).unwrap_or_default();
     let target = DatabaseInstance::new().set_name(request.name).set_region(project.region()?).set_settings(stated(project, request, owner, access)?);
     let body = InstancesRestoreBackupRequest::new().set_backup(copy.name).set_restore_instance_settings(target);
@@ -145,19 +142,19 @@ async fn restore(project: &Project, request: &Request<'_>, owner: Uuid, server: 
 }
 
 async fn rewind(project: &Project, request: &Request<'_>, owner: Uuid, server: &str, at: Timestamp) -> Result<Operation, ProviderError> {
-    let source = Supplier::<Server>::find(project, Lookup::Id(server)).await?.ok_or_else(|| PROVIDER.refuse(server, Refusal::Absent))?;
+    let source = Supplier::<Server>::find(project, Lookup::Id(server)).await?.ok_or_else(|| Provider::Google.refuse(server, Refusal::Absent))?;
     let Server { engine, capacity, sources, .. } = &source.observed;
     let is_alike = *engine == Software::Known(request.engine)
         && source.location.region.as_deref() == Some(project.region()?)
         && capacity.as_ref().is_some_and(|held| held.holds(request.capacity))
         && request.sources.is_none_or(|stated| sources.as_ref() == Some(stated));
     let differs = "a server restored to a time starts with the engine, region, size and sources of its source. Change size and sources once it is ready";
-    is_alike.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported(differs)))?;
+    is_alike.ok_or_else(|| Provider::Google.refuse(request.name, Refusal::Unsupported(differs)))?;
     let window = project.client.open(SqlInstancesService::builder()).await?.get_latest_recovery_time().set_project(&project.id).set_instance(server).send().await;
-    let window = window.map_err(ProviderError::sdk(PROVIDER, "read the times the Cloud SQL instance can return to"))?;
+    let window = window.map_err(ProviderError::sdk(Provider::Google, "read the times the Cloud SQL instance can return to"))?;
     let [earliest, latest] = [window.earliest_recovery_time, window.latest_recovery_time].map(|end| end.and_then(moment));
     let is_logged = earliest.is_none_or(|earliest| earliest <= at) && latest.is_some_and(|latest| at <= latest);
-    is_logged.ok_or_else(|| PROVIDER.refuse(format_args!("{server} at {at}"), Refusal::State("the server keeps no log that reaches that time")))?;
+    is_logged.ok_or_else(|| Provider::Google.refuse(format_args!("{server} at {at}"), Refusal::State("the server keeps no log that reaches that time")))?;
     let marking = patch(project, server, Settings::new().set_user_labels([(mark(request.name), owner.to_string())])).await?;
     let copy = CloneContext::new()
         .set_destination_instance_name(request.name)
@@ -188,17 +185,17 @@ fn stated(project: &Project, request: &Request<'_>, owner: Uuid, access: IpConfi
 
 fn sized(capacity: &Capacity, held: Option<&Capacity>) -> Result<Settings, ProviderError> {
     let edition = if matches!(capacity.size.split('-').nth(1), Some("custom" | "f1" | "g1" | "n1")) { Edition::Enterprise } else { Edition::EnterprisePlus };
-    let (standby, storage) = capacity.difference::<i64>(held, PROVIDER)?;
+    let (standby, storage) = capacity.difference::<i64>(held, Provider::Google)?;
     let availability = standby.map_or_default(|is_kept| if is_kept { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal });
     Ok(Settings::new().set_tier(&capacity.size).set_edition(edition).set_availability_type(availability).set_or_clear_data_disk_size_gb(storage))
 }
 
 fn networks(sources: &BTreeSet<Source>) -> Result<Vec<AclEntry>, ProviderError> {
-    admitted(sources, PROVIDER, "the provider admits networks alone", |source| if let Source::Network(network) = source { Some(AclEntry::new().set_value(network.to_string())) } else { None })
+    admitted(sources, Provider::Google, "the provider admits networks alone", |source| if let Source::Network(network) = source { Some(AclEntry::new().set_value(network.to_string())) } else { None })
 }
 
 fn describe(native: DatabaseInstance) -> Result<Observation<Server>, ProviderError> {
-    let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.name))?;
+    let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(Provider::Google, &native.name))?;
     let (engine, port) = match family {
         "POSTGRES" => (Engine::Postgres.into(), 5432),
         "MYSQL" => (Software::Other("mysql".to_owned()), 3306),

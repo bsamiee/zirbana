@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Submission, is_same};
 
 use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_source};
 use crate::machines::Machine;
@@ -114,7 +114,7 @@ impl Kind<Subscription> for Disk {
                 "diskMBpsReadWrite": kind.and_then(|kind| kind.throughput),
             }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&request, owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -168,7 +168,7 @@ impl Kind<Subscription> for Snapshot {
                 "publicNetworkAccess": "Disabled",
             }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&disk, owner, body).await
     }
 }
 
@@ -204,6 +204,6 @@ impl Kind<Subscription> for Image {
             "location": machine.location.region,
             "properties": { "sourceVirtualMachine": { "id": id }, "hyperVGeneration": view.hyper_v_generation }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&machine, owner, body).await
     }
 }

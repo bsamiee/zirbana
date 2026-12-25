@@ -7,8 +7,8 @@ use serde::{Serialize, Serializer};
 use strum::VariantArray;
 
 use super::{Queued, StoreError, TelemetryStore, content};
+use crate::Protocol;
 use crate::export::{Delivery, DeliveryError, Disposition, OtlpExporter};
-use crate::protocol::Protocol;
 use crate::signals::{Batch, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,39 +64,33 @@ impl TelemetryStore {
     }
 
     async fn deliver_signal(&self, exporter: &OtlpExporter, signal: Signal, owed: Vec<&Queued<(Signal, i64)>>, now: Timestamp) -> Export {
-        let mut export = Export::default();
-        for (left, queued) in (1..=owed.len() as u64).rev().zip(owed) {
-            if let Err(error) = self.deliver_batch(exporter, queued, &mut export).await {
-                export.pending = left;
-                export.failures.push(ExportFailure { signal, error });
-                break;
+        let mut export = Export { pending: owed.len() as u64, ..Export::default() };
+        let delivering = async {
+            for &Queued { sequence, item: (_, batch), .. } in owed {
+                let stored = sqlx::query("SELECT payload FROM telemetry_batch WHERE sequence = ?").bind(batch).fetch_optional(&self.database.reader().await?).await;
+                if let Some(payload) = stored.and_then(|row| row.as_ref().map(content).transpose()).map_err(StoreError::from)?.map(Bytes::from) {
+                    let refused = |records, reason| RefusedBatch { sequence: batch, signal, records, reason };
+                    match exporter.forward(signal, payload.clone()).await {
+                        Ok(Delivery::Accepted { warning }) => {
+                            export.accepted += 1;
+                            export.warnings.extend(warning);
+                        }
+                        Ok(Delivery::Rejected { records, reason }) => export.refused.push(refused(records, reason)),
+                        Err(error) if error.disposition() == Disposition::Refused => {
+                            let records = Batch::decode(signal, Protocol::HttpProtobuf, &payload).map_or(0, |held| held.record_count() as u64);
+                            export.refused.push(refused(records, Report::new(error).to_string()));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.database.settle(sequence).await?;
+                export.pending -= 1;
             }
-        }
-        export.failures.extend(self.expire(now).await.err().map(|error| ExportFailure { signal, error: error.into() }));
+            Ok(())
+        };
+        let ended = [delivering.await, self.expire(now).await.map_err(DeliveryError::from)];
+        export.failures.extend(ended.into_iter().filter_map(Result::err).map(|error| ExportFailure { signal, error }));
         export
-    }
-
-    async fn deliver_batch(&self, exporter: &OtlpExporter, &Queued { sequence, item: (signal, batch), .. }: &Queued<(Signal, i64)>, export: &mut Export) -> Result<(), DeliveryError> {
-        let Some(payload) = self.payload(batch).await? else { return Ok(()) };
-        let refused = |records, reason| RefusedBatch { sequence: batch, signal, records, reason };
-        match exporter.forward(signal, payload.clone()).await {
-            Ok(Delivery::Accepted { warning }) => {
-                export.accepted += 1;
-                export.warnings.extend(warning);
-            }
-            Ok(Delivery::Rejected { records, reason }) => export.refused.push(refused(records, reason)),
-            Err(error) if error.disposition() == Disposition::Refused => {
-                let records = Batch::decode(signal, Protocol::HttpProtobuf, &payload).map_or(0, |held| held.record_count() as u64);
-                export.refused.push(refused(records, Report::new(error).to_string()));
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(self.database.settle(sequence).await?)
-    }
-
-    async fn payload(&self, batch: i64) -> Result<Option<Bytes>, StoreError> {
-        let stored = sqlx::query("SELECT payload FROM telemetry_batch WHERE sequence = ?").bind(batch).fetch_optional(&self.database.reader().await?).await?;
-        Ok(stored.as_ref().map(content).transpose()?.map(Bytes::from))
     }
 }
 

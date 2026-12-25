@@ -10,19 +10,17 @@ use std::path::PathBuf;
 use backon::{ExponentialBuilder, Retryable};
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::{OptionFuture, join_all};
-use itertools::Either;
 use semver::Version;
 use sha2::{Digest, Sha256};
 use zirbana::app::process::Ready;
 use zirbana::local::DockerStart;
-use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
 use zirbana_docker::containers::names;
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host, Label};
+use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host, Label, Project};
 use zirbana_filesystem::locks::{Access, Lock};
-use zirbana_lima::configuration::{DEBIAN_13, DEFAULT_CPUS, DEFAULT_MEMORY, Provision, SocketForward};
+use zirbana_lima::configuration::{DEFAULT_CPUS, DEFAULT_MEMORY, Image, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
@@ -30,14 +28,16 @@ use zirbana_machine::docker::{self, GROUP, INSTALLER, Installation, Membership, 
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::{Restart, Scope};
-use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
+use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use super::checkouts;
 use crate::DeploymentError;
+use crate::errors::both;
 use crate::host::SYSTEM;
 use crate::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use crate::machines::daemons::{manager, service_name};
-use crate::ownership::{checkout, labelled};
+use crate::ownership::labelled;
+use crate::report::local::{self, Effect};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,6 +49,13 @@ const SOCKET: &str = "sock/docker.sock";
 pub struct Needed {
     pub needs_tools: bool,
     pub change: Option<Change>,
+}
+
+pub(super) struct Guest<'run> {
+    pub(super) asked: zirbana::local::Docker,
+    home: PathBuf,
+    path: &'run OsStr,
+    project: &'run Project,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -74,11 +81,11 @@ pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
 
 pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host(home)?.answer().await }
 
-pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Either<(Docker, Daemon), Vec<docker::Change>>, DeploymentError> {
+pub(crate) async fn observe(home: EngineHome<'_>) -> Result<(Option<(Docker, Daemon)>, Vec<docker::Change>), DeploymentError> {
     match reached(home).await? {
-        Ok(docker) => Ok(Either::Left(observed(docker).await?)),
+        Ok(docker) => Ok((Some(observed(docker).await?), Vec::new())),
         Err((refused, installation)) if refused.is_stopped() || installation.as_ref().is_some_and(|held| held.membership == Membership::Absent) =>
-            Ok(Either::Right(installation.map_or_default(|held| steps(&held).1))),
+            Ok((None, installation.map_or_default(|held| steps(&held).1))),
         Err((refused, _)) => Err(refused.into()),
     }
 }
@@ -141,28 +148,6 @@ fn waits() -> ExponentialBuilder {
 
 // --- [VIRTUAL_MACHINE]
 
-async fn lima(client: &crate::host::Host) -> Result<Lima, DeploymentError> {
-    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-    let home = EngineHome::User(&canonical);
-    Ok(Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), &client.path)?)
-}
-
-fn is_managed(home: EngineHome<'_>) -> Result<bool, DockerError> { Ok(SYSTEM == Os::Macos && endpoint(home)?.is_none()) }
-
-pub(crate) fn asked(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Option<zirbana::local::Docker>, DockerError> {
-    Ok((needs && is_managed(EngineHome::User(&client.home))?).then_some(document.local.docker))
-}
-
-async fn shared(document: &Document, client: &crate::host::Host) -> Result<zirbana::local::Docker, DeploymentError> {
-    let own = checkout(&document.backend, &client.root).name;
-    let others = checkouts::recorded(&client.home).await?.into_iter().filter(|(project, _)| *project != own);
-    let asked = others.map(async |(_, held)| {
-        let is_gone = held.is_gone().await.unwrap_or(false);
-        held.guest.filter(|_| !is_gone)
-    });
-    Ok(largest(&iter::chain([document.local.docker], join_all(asked).await.into_iter().flatten()).collect::<Vec<_>>()))
-}
-
 #[must_use]
 pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
     fn most<T: Copy + Ord>(asked: impl Iterator<Item = Option<T>>, default: Option<T>) -> Option<T> { asked.max_by_key(|size| (size.or(default), size.is_none())).flatten() }
@@ -177,7 +162,7 @@ pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
 pub fn configuration(settings: &zirbana::local::Docker) -> Configuration {
     let zirbana::local::Docker { cpus, memory, start: _ } = *settings;
     Configuration {
-        images: DEBIAN_13.to_vec(),
+        images: Image::debian_13(),
         cpus,
         memory: memory.map(|Size(bytes)| bytes),
         disk: None,
@@ -230,99 +215,111 @@ async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>)
     Ok(Configuration { provision: provision(installer), ..configuration(settings) })
 }
 
-pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Needed, DeploymentError> {
-    if !needs || !is_managed(EngineHome::User(&client.home))? {
-        return Ok(Needed::default());
-    }
-    missing(&shared(document, client).await?, client).await
-}
-
-async fn missing(settings: &zirbana::local::Docker, client: &crate::host::Host) -> Result<Needed, DeploymentError> {
-    let home = EngineHome::User(&client.home);
-    let lima = lima(client).await?;
-    lima.require_socket_room(LIMA_INSTANCE)?;
-    let reading = async || match lima.instance(LIMA_INSTANCE).await? {
-        None => Ok(Change::Create),
-        Some(held) => provisioned(settings, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held)),
-    };
-    let change = match reading.retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
-        Err(LimaError::NotInstalled { .. }) => None,
-        found => Some(found?).filter(|change| !matches!(change, Change::Unchanged)),
-    };
-    Ok(Needed { needs_tools: !fs_err::tokio::try_exists(home.path(Location::Limactl)).await?, change })
-}
-
-pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let home = EngineHome::User(&client.home);
-    if !needs || !is_managed(home)? {
-        return Ok(());
-    }
-    let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
-    let services = manager(Machine::Local, &client.home);
-    services.recover(&service_name("lima"), bound).await?;
-    let settings = shared(document, client).await?;
-    let found = missing(&settings, client).await?;
-    if found.needs_tools || found.change.is_some() {
-        services.apply(&login(&services, None).await?, bound).await?;
-        Lima::install(&home.path(Location::LimaRelease)).await?;
-    }
-    let change = match found {
-        Needed { needs_tools: true, change: None } => missing(&settings, client).await?.change,
-        Needed { change, .. } => change,
-    };
-    if let Some(change) = change {
-        let configuration = match change {
-            Change::Create => provisioned(&settings, None).await?,
-            _ => configuration(&settings),
-        };
-        match restarted(home, Some(&change)).await {
-            Ok(stopped) if stopped.is_empty() => (),
-            Ok(stopped) => tracing::warn!(containers = stopped.join(", "), "the Linux guest restarts, which stops its containers"),
-            Err(unread) => tracing::warn!(error = %Report::new(unread), "the Linux guest restarts, which stops its containers, and they could not be listed"),
+impl<'run> Guest<'run> {
+    pub(super) async fn managed(asked: zirbana::local::Docker, client: &'run crate::host::Host, project: &'run Project) -> Result<Option<Self>, DeploymentError> {
+        if SYSTEM != Os::Macos || endpoint(EngineHome::User(&client.home))?.is_some() {
+            return Ok(None);
         }
-        lima(client).await?.apply(LIMA_INSTANCE, &configuration, &change).await?;
+        Ok(Some(Self { asked, home: fs_err::tokio::canonicalize(&client.home).await?, path: &client.path, project }))
     }
-    Ok(services.apply(&login(&services, settings.start).await?, bound).await?)
-}
 
-pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
-    if !matches!(change, Some(Change::Restart(_))) {
-        return Ok(Vec::new());
+    fn lima(&self, path: &OsStr) -> Result<Lima, LimaError> {
+        let home = EngineHome::User(&self.home);
+        Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), path)
     }
-    let listed = match connect(home).await {
-        Err(refused) if refused.is_stopped() => Vec::new(),
-        reached => reached?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
-    };
-    let named = listed.iter().flat_map(|held| {
-        let folder = labelled(held.labels.as_ref(), Label::Folder);
-        names(held).map(move |name| folder.map_or_else(|| name.to_owned(), |folder| format!("{name} of {folder}")))
-    });
-    Ok(named.collect())
-}
 
-pub(crate) async fn agent(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Plan, DeploymentError> {
-    if !needs || !is_managed(EngineHome::User(&client.home))? {
-        return Ok(Plan::default());
+    async fn shared(&self) -> Result<zirbana::local::Docker, DeploymentError> {
+        let others = checkouts::recorded(EngineHome::User(&self.home)).await?.into_iter().filter(|(project, _)| *project != self.project.name);
+        let asked = others.map(async |(_, held)| {
+            let is_gone = held.is_gone().await.unwrap_or(false);
+            held.guest.filter(|_| !is_gone)
+        });
+        Ok(largest(&iter::chain([self.asked], join_all(asked).await.into_iter().flatten()).collect::<Vec<_>>()))
     }
-    login(&manager(Machine::Local, &client.home), shared(document, client).await?.start).await
-}
 
-async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
-    let canonical = fs_err::tokio::canonicalize(&services.home).await?;
-    let (home, name) = (EngineHome::User(&canonical), service_name("lima"));
-    let folders = home.path(Location::Directory(Directory::Lima));
-    let lima = Lima::new(home.path(Location::Limactl), folders.clone(), OsStr::new(Manager::Launchd.default_path()))?;
-    let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
-    let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
-    let agent = Service {
-        id: ServiceId::new(name.clone(), Scope::User),
-        program: "/usr/bin/lockf".to_owned(),
-        arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
-        environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
-        restart: Restart::OnFailure,
-        ..
-    };
-    let observed = services.observe(&name, &[]).await?;
-    let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-    Ok(services.plan(&name, wanted.as_slice(), &observed)?)
+    pub(super) async fn effects(&self) -> Result<Vec<Effect>, DeploymentError> {
+        let settings = self.shared().await?;
+        let changing = async {
+            let needed = self.needed(&settings).await?;
+            let stopped = OptionFuture::from(needed.change.as_ref().map(|change| self.stopped(change))).await.transpose()?;
+            Ok::<_, DeploymentError>(local::guest(&needed, &stopped.unwrap_or_default()))
+        };
+        let (changing, agent) = tokio::join!(changing, self.login(settings.start));
+        let (changing, agent) = both(changing, agent)?;
+        Ok(changing.into_iter().chain(local::supervised("daemon", &agent)).collect())
+    }
+
+    async fn needed(&self, settings: &zirbana::local::Docker) -> Result<Needed, DeploymentError> {
+        let lima = self.lima(self.path)?;
+        let change = match (|| lima.instance(LIMA_INSTANCE)).retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
+            Err(LimaError::NotInstalled { .. }) => None,
+            Ok(None) => Some(Change::Create),
+            Ok(held) => Some(provisioned(settings, held.as_ref()).await?.change(held.as_ref())).filter(|change| !matches!(change, Change::Unchanged)),
+            Err(unread) => return Err(unread.into()),
+        };
+        Ok(Needed { needs_tools: !fs_err::tokio::try_exists(EngineHome::User(&self.home).path(Location::Limactl)).await?, change })
+    }
+
+    pub(super) async fn converge(&self, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let (home, services) = (EngineHome::User(&self.home), manager(Machine::Local, &self.home));
+        let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
+        services.recover(&service_name("lima"), bound).await?;
+        let settings = self.shared().await?;
+        let found = self.needed(&settings).await?;
+        if found.needs_tools || found.change.is_some() {
+            services.apply(&self.login(None).await?, bound).await?;
+            Lima::install(&home.path(Location::LimaRelease)).await?;
+        }
+        let change = match found {
+            Needed { needs_tools: true, change: None } => self.needed(&settings).await?.change,
+            Needed { change, .. } => change,
+        };
+        if let Some(change) = change {
+            let configuration = match change {
+                Change::Create => provisioned(&settings, None).await?,
+                _ => configuration(&settings),
+            };
+            match self.stopped(&change).await {
+                Ok(stopped) if stopped.is_empty() => (),
+                Ok(stopped) => tracing::warn!(containers = stopped.join(", "), "the Linux guest restarts, which stops its containers"),
+                Err(unread) => tracing::warn!(error = %Report::new(unread), "the Linux guest restarts, which stops its containers, and they could not be listed"),
+            }
+            self.lima(self.path)?.apply(LIMA_INSTANCE, &configuration, &change).await?;
+        }
+        Ok(services.apply(&self.login(settings.start).await?, bound).await?)
+    }
+
+    async fn stopped(&self, change: &Change) -> Result<Vec<String>, DockerError> {
+        if !matches!(change, Change::Restart(_)) {
+            return Ok(Vec::new());
+        }
+        let listed = match connect(EngineHome::User(&self.home)).await {
+            Err(refused) if refused.is_stopped() => Vec::new(),
+            reached => reached?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
+        };
+        let named = listed.iter().flat_map(|held| {
+            let folder = labelled(held.labels.as_ref(), Label::Folder);
+            names(held).map(move |name| folder.map_or_else(|| name.to_owned(), |folder| format!("{name} of {folder}")))
+        });
+        Ok(named.collect())
+    }
+
+    async fn login(&self, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
+        let (home, services, name) = (EngineHome::User(&self.home), manager(Machine::Local, &self.home), service_name("lima"));
+        let lima = self.lima(OsStr::new(Manager::Launchd.default_path()))?;
+        let (command, lock) = (lima.command(&Lima::start_arguments(LIMA_INSTANCE)), home.path(Location::GuestLock));
+        let runner = command.as_std();
+        let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
+        let agent = Service {
+            id: ServiceId::new(name.clone(), Scope::User),
+            program: "/usr/bin/lockf".to_owned(),
+            arguments: iter::chain([OsStr::new("-k"), lock.as_os_str(), runner.get_program()], runner.get_args()).map(text).collect::<Result<_, _>>()?,
+            environment: runner.get_envs().map(|(key, value)| Ok((text(key)?, text(value.unwrap_or_default())?))).collect::<Result<_, DeploymentError>>()?,
+            restart: Restart::OnFailure,
+            ..
+        };
+        let observed = services.observe(&name, &[]).await?;
+        let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
+        Ok(services.plan(&name, wanted.as_slice(), &observed)?)
+    }
 }

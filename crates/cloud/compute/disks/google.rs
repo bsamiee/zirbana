@@ -12,7 +12,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_source, check_stopped};
 use crate::hardware::architecture;
@@ -74,7 +74,7 @@ impl Kind<Project> for Disk {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput)
             .set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), disk).await
+        project.insert::<Self, _>(&request, owner, disk).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -140,7 +140,7 @@ impl Kind<Project> for Snapshot {
 
     async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), snapshot).await
+        project.insert::<Self, _>(&disk, owner, snapshot).await
     }
 
     async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {
@@ -165,7 +165,7 @@ impl Kind<Project> for Image {
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
         let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), image).await
+        project.insert::<Self, _>(&machine, owner, image).await
     }
 
     async fn observe(_: &Project, native: model::Image) -> Result<Observation<Self>, ProviderError> {

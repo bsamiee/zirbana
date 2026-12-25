@@ -193,7 +193,7 @@ impl Inquiry<'_> {
 
 pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
     let apex = zone.apex()?;
-    expected.iter().try_for_each(|each| zone.holding(each.records().key()).map(drop))?;
+    expected.iter().try_for_each(|each| zone.check_holds(each.records().key()))?;
     zone.check_public()?;
     let servers = delegation(resolver, &apex).await;
     let concurrent = resolver.options().max_active_requests;
@@ -231,7 +231,7 @@ fn objections(server: &Name, answers: Result<Vec<(IpAddr, &Answer)>, &String>, e
 impl ZoneClient {
     pub async fn private_resolution(&self, server: SocketAddr, records: &RecordSet) -> Result<Answer, DnsError> {
         let (zone, key) = (&self.zone.observed, records.key());
-        zone.holding(key)?;
+        zone.check_holds(key)?;
         (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "a private resolver answers for a private zone"))?;
         let query = Query::query(key.name.clone(), key.kind);
         let reply = exchange(ResolverOpts::default().timeout, server, query.clone(), true).await.map_err(DnsError::protocol(format_args!("ask {server} for {key}")))?;

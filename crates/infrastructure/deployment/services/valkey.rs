@@ -9,7 +9,6 @@ use tokio::net::TcpStream;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::quantities::Size;
-use zirbana_docker::DockerError;
 use zirbana_placement::catalog::Generated;
 use zirbana_valkey::container::{DATA, Dataset, Engine, ServerConfig, Storage};
 use zirbana_valkey::{PORT, Server, copy_dataset};
@@ -36,16 +35,14 @@ pub(super) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOn
 }
 
 pub(crate) async fn copy(target: ServiceTarget<'_>, engine: Engine, output: &mut File) -> Result<Dataset, DeploymentError> {
-    let (docker, container, password) = (target.docker, target.container(), target.stored.secret(Generated::Password)?);
+    let password = target.stored.secret(Generated::Password)?;
     let copying = async |port: NonZero<u16>| {
         let captured = Server::connect(port, password, Ready::within().into()).await?.statistics().await?.time;
         copy_dataset(TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?, password, output).await?;
         Ok::<_, DeploymentError>(captured)
     };
-    let captured = docker.with_loopback(target.stored.port(PORT)?, copying).await?;
-    let id = docker.container(&container).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {container}") })?;
-    let digests = docker.image(&id, None).await?.map(|image| image.digests);
-    Ok(Dataset { engine, captured, image: digests.into_iter().flatten().next().unwrap_or(id) })
+    let captured = target.docker.with_loopback(target.stored.port(PORT)?, copying).await?;
+    Ok(Dataset { engine, captured, image: target.docker.image_of(&target.container()).await?.portable() })
 }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {

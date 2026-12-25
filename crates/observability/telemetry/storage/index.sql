@@ -51,7 +51,6 @@ WHERE NOT EXISTS (SELECT 1 FROM telemetry_record AS later WHERE (later.first, la
 CREATE TABLE IF NOT EXISTS telemetry_error (
     id INTEGER PRIMARY KEY,
     record INTEGER NOT NULL,
-    event INTEGER,
     at INTEGER NOT NULL,
     exception INTEGER,
     name TEXT,

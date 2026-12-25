@@ -11,28 +11,21 @@ use futures::future::join;
 use futures::stream::TryChunksError;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::Name;
-use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, items, read_error, submitted, write_error};
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier, present};
 
-use super::{Visibility, Zone, ZoneProvider, apex, made, owned, sought_rows, unused};
-use crate::changes::{Capabilities, Record, RecordChange, sequence};
+use super::{Visibility, Zone, ZoneProvider, create_once, owned, sought_names, sought_rows, unused};
+use crate::changes::{Capabilities, Record, RecordChange, sequence, set_batches};
 use crate::errors::DnsError;
-use crate::records::RecordKey;
-use crate::records::native::{NativeSet, native_batches, parse_native};
 use crate::records::presentation::TextForm;
+use crate::records::{RecordKey, RecordSet};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Aws;
-
-const REFERENCE: &str = "zone";
-
-const PAGE_SETS: usize = 300;
-const TAGGED_ZONES: usize = 10;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -42,7 +35,7 @@ const TAGGED_ZONES: usize = 10;
 impl Supplier<Zone> for Account {
     fn list(&self) -> Discovery<'_, Zone> {
         let zones = items(client(self).list_hosted_zones().into_paginator().items().send(), "list Route 53 hosted zones");
-        let batches = zones.try_chunks(TAGGED_ZONES).map_err(|TryChunksError(_, error)| error);
+        let batches = zones.try_chunks(10).map_err(|TryChunksError(_, error)| error);
         let observed = batches.and_then(async |batch: Vec<HostedZone>| match marks(self, batch.iter().map(|zone| identifier(zone.id()).to_owned()).collect()).await? {
             Some(marks) => batch.iter().map(|zone| observed(zone, &marks, None)).collect(),
             None => found(self, batch).try_collect().await,
@@ -68,13 +61,13 @@ impl Supplier<Zone> for Account {
     async fn recover(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { owned(self, domain, owner).await }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-        if let Some(made) = made(self, domain, owner).await? {
-            return Ok(made);
-        }
-        let request = writer(self).create_hosted_zone().name(TextForm::OCTAL.name(&apex(PROVIDER, domain)?)).caller_reference(Owner::name(REFERENCE, owner));
-        let answer = request.send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
-        let made = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
-        Ok(Submission::new(identifier(made.id()), answer.change_info().map(submitted)))
+        create_once(self, domain, owner, async |apex| {
+            let request = writer(self).create_hosted_zone().name(TextForm::OCTAL.name(&apex)).caller_reference(Owner::name("zone", owner));
+            let answer = request.send().await.map_err(write_error("create a public Route 53 hosted zone"))?;
+            let made = answer.hosted_zone().ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
+            Ok(Submission::new(identifier(made.id()), answer.change_info().map(submitted)))
+        })
+        .await
     }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -93,49 +86,47 @@ impl Supplier<Zone> for Account {
 impl ZoneProvider for Account {
     fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
+    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
         let named = async move {
-            let (client, apex) = (client(self), apex(PROVIDER, domain)?);
-            let serves = |name: &str| TextForm::OCTAL.parse_name(name, &Name::root()).is_ok_and(|name| name == apex);
-            let zones = pages(PROVIDER, (TextForm::OCTAL.name(&apex), None::<String>), async |(name, id)| {
+            let client = client(self);
+            let zones = pages(PROVIDER, (TextForm::OCTAL.name(apex), None::<String>), async |(name, id)| {
                 let page = client.list_hosted_zones_by_name().dns_name(name).set_hosted_zone_id(id).send().await.map_err(read_error("find a Route 53 hosted zone"))?;
-                let next = page.next_dns_name.filter(|next| serves(next)).map(|next| (next, page.next_hosted_zone_id));
+                let next = page.next_dns_name.filter(|next| is_name(apex, next)).map(|next| (next, page.next_hosted_zone_id));
                 Ok((page.hosted_zones, Ok(next)))
             });
-            zones.try_filter(|zone| ready(serves(zone.name()) && visibility(zone) != Some(Visibility::Private))).try_collect().await
+            zones.try_filter(|zone| ready(is_name(apex, zone.name()) && visibility(zone) != Some(Visibility::Private))).try_collect().await
         };
         stream::once(named).map_ok(|zones| found(self, zones)).try_flatten().boxed()
     }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (id, apex) = (zone.identity.id.as_str(), zone.observed.apex()?);
-        let names = keys.map(|keys| keys.iter().map(|key| &key.name).collect::<BTreeSet<_>>());
-        let rows = sought_rows(names, PAGE_SETS, rows(self, id, None), async |name| rows(self, id, Some(name)).try_collect::<Vec<_>>().await).await?;
+        let rows = sought_rows(keys.map(sought_names), 300, rows(self, id, None), async |name| rows(self, id, Some(name)).try_collect::<Vec<_>>().await).await?;
         let observe = |row: ResourceRecordSet| {
             let key = RecordKey::within(&apex, row.name(), row.r#type().as_str(), TextForm::OCTAL)?;
             let is_simple = row.set_identifier().is_none() && row.alias_target().is_none() && row.traffic_policy_instance_id().is_none() && row.health_check_id().is_none();
-            let data = row.resource_records().iter().map(ResourceRecord::value).collect::<Vec<_>>();
-            let value = is_simple.then(|| parse_native(PROVIDER, &key, row.ttl(), &data, TextForm::OCTAL));
-            Ok(Record::observe(key.clone(), row.set_identifier().map(|variant| format!("{key} {variant}")), value, json!(data)))
+            let texts = row.resource_records().iter().map(ResourceRecord::value);
+            let value = is_simple.then(|| RecordSet::held(&key, row.ttl(), texts.clone().map(|text| TextForm::OCTAL.parse(&key, text))));
+            Ok(Record::observe(key.clone(), row.set_identifier().map(|variant| format!("{key} {variant}")), value, texts.collect()))
         };
         rows.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let native = |action: ChangeAction, NativeSet { key, ttl, data }: NativeSet| {
-            let records = data.iter().map(|value| ResourceRecord::builder().value(value).build()).collect::<Result<Vec<_>, _>>()?;
-            let set = ResourceRecordSet::builder().name(TextForm::OCTAL.name(&key.name)).r#type(RrType::from(<&str>::from(key.kind))).ttl(ttl.into()).set_resource_records(Some(records)).build()?;
-            Change::builder().action(action).resource_record_set(set).build()
+        let native = |action: ChangeAction, (key, ttl, texts): (&RecordKey, u32, Vec<String>)| {
+            let records = texts.into_iter().map(|text| ResourceRecord::builder().value(text).build()).collect::<Result<Vec<_>, _>>()?;
+            let row = ResourceRecordSet::builder().name(TextForm::OCTAL.name(&key.name)).r#type(RrType::from(<&str>::from(key.kind))).ttl(ttl.into()).set_resource_records(Some(records));
+            Change::builder().action(action).resource_record_set(row.build()?).build()
         };
         let client = writer(self);
-        let requests = native_batches(changes, held, TextForm::OCTAL)?.map(async |(deleted, created)| {
+        let requests = set_batches(changes, held, TextForm::OCTAL)?.map(async |(deleted, created)| {
             let rows = deleted.into_iter().map(|set| native(ChangeAction::Delete, set)).chain(created.into_iter().map(|set| native(ChangeAction::Create, set)));
             let batch = rows.collect::<Result<Vec<_>, BuildError>>().and_then(|rows| ChangeBatch::builder().set_changes(Some(rows)).build());
             let request = client.change_resource_record_sets().hosted_zone_id(&zone.identity.id).change_batch(batch.map_err(ProviderError::sdk(PROVIDER, "build a Route 53 DNS change"))?);
             let answer = request.send().await.map_err(write_error("change Route 53 record sets"))?;
             Ok(Some(answer.change_info().map(submitted).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed())?))
         });
-        sequence(vec![requests.collect()]).await
+        sequence([requests]).await
     }
 }
 
@@ -147,12 +138,14 @@ fn observed(held: &HostedZone, marks: &BTreeMap<String, Owner>, delegation: Opti
     let id = identifier(held.id());
     let name = TextForm::OCTAL.parse_name(held.name(), &Name::root()).map_err(ProviderError::sdk(PROVIDER, "read the name of the hosted zone"))?;
     let service = held.linked_service().and_then(LinkedService::service_principal).map(|service| Owner::Other(service.to_owned()));
-    let owner = service.or_else(|| marks.get(id).cloned()).or_else(|| Owner::named(REFERENCE, held.caller_reference()));
+    let owner = service.or_else(|| marks.get(id).cloned()).or_else(|| Owner::named("zone", held.caller_reference()));
     let zone = Zone { visibility: visibility(held), ..Zone::new(&TextForm::ZONE.name(&name), Some(PROVIDER), delegation.into_iter().flat_map(DelegationSet::name_servers)) };
     Ok(Observation::new(id, id, owner, true, zone))
 }
 
 fn visibility(held: &HostedZone) -> Option<Visibility> { held.config().map(|config| if config.private_zone() { Visibility::Private } else { Visibility::Public }) }
+
+fn is_name(name: &Name, text: &str) -> bool { TextForm::OCTAL.parse_name(text, &Name::root()).is_ok_and(|read| read == *name) }
 
 fn identifier(id: &str) -> &str { id.strip_prefix("/hostedzone/").unwrap_or(id) }
 
@@ -179,7 +172,7 @@ async fn marks(account: &Account, ids: Vec<String>) -> Result<Option<BTreeMap<St
 
 fn rows<'read>(account: &'read Account, zone: &'read str, name: Option<&'read Name>) -> impl Stream<Item = Result<ResourceRecordSet, ProviderError>> {
     let client = client(account);
-    let serves = move |row: &str| name.is_none_or(|name| TextForm::OCTAL.parse_name(row, &Name::root()).is_ok_and(|found| found == *name));
+    let serves = move |row: &str| name.is_none_or(|name| is_name(name, row));
     let rows = pages(PROVIDER, (name.map(|name| TextForm::OCTAL.name(name)), None, None), move |(start, kind, identifier)| {
         let request = client.list_resource_record_sets().hosted_zone_id(zone).set_start_record_name(start).set_start_record_type(kind).set_start_record_identifier(identifier);
         async move {

@@ -16,7 +16,7 @@ use tokio::time::sleep;
 use zbus::connection::socket::{ReadHalf, Socket, Split, WriteHalf};
 use zbus::connection::{AuthMechanism, Builder};
 use zbus::message::{self, PrimaryHeader};
-use zbus::proxy::CacheProperties;
+use zbus::proxy::{CacheProperties, Defaults};
 use zbus::{DeserializeDict, MatchRule, Message, MessageStream, OwnedObjectPath, Type, fdo};
 use zbus_systemd::bus_label_escape;
 use zbus_systemd::systemd1::{JobRemoved, ManagerProxy};
@@ -55,15 +55,15 @@ impl Socket for Bridge {
 #[async_trait]
 impl ReadHalf for Reader {
     async fn receive_message(&mut self, _: u64, held: &mut Vec<u8>, descriptors: &mut Vec<OwnedFd>) -> zbus::Result<Message> {
-        const SENDER: &[u8] = c"org.freedesktop.systemd1".to_bytes_with_nul();
-        const PRIMARY: usize = 16;
-        self.fill(held, PRIMARY).await?;
+        self.fill(held, 16).await?;
         let (primary, length) = PrimaryHeader::parse_with_len(held)?;
         self.fill(held, length).await?;
         let mut frame = held.drain(..length).collect::<Vec<_>>();
         let (header, _) = frame.split_at_mut(length - primary.body_len() as usize);
-        let sender = header.windows(SENDER.len()).position(|bytes| bytes == SENDER);
-        if let Some(first) = sender.and_then(|start| header.get_mut(start)) {
+        if let Some(name) = ManagerProxy::DESTINATION
+            && let Some(start) = header.windows(name.len() + 1).position(|field| field.strip_suffix(b"\0") == Some(name.as_bytes()))
+            && let Some(first) = header.get_mut(start)
+        {
             *first = b':';
         }
         Message::from_parts(frame, descriptors)
@@ -122,26 +122,15 @@ struct Unit {
 
 impl Unit {
     fn process(&self) -> ProcessState {
-        const EXITED: i32 = 1;
-        const KILLED: i32 = 2;
-        const DUMPED: i32 = 3;
         match (self.main_pid.and_then(NonZero::new), self.exec_main_code, self.exec_main_status) {
             (Some(pid), ..) => ProcessState::Running { pid },
-            (None, Some(EXITED), Some(code)) => ProcessState::Ended(ExitStatus::Exited(code.cast_unsigned())),
-            (None, Some(KILLED | DUMPED), Some(signal)) => ProcessState::Ended(ExitStatus::Signalled(signal)),
+            (None, Some(libc::CLD_EXITED), Some(code)) => ProcessState::Ended(ExitStatus::Exited(code.cast_unsigned())),
+            (None, Some(libc::CLD_KILLED | libc::CLD_DUMPED), Some(signal)) => ProcessState::Ended(ExitStatus::Signalled(signal)),
             _ => ProcessState::NotLoaded,
         }
     }
 
     fn active(&self) -> ActiveState { self.active_state.parse().unwrap_or(ActiveState::Other) }
-
-    fn enabled(&self) -> Option<bool> {
-        match self.enrollment.as_str() {
-            "enabled" => Some(true),
-            "enabled-runtime" | "linked" | "linked-runtime" | "disabled" | "static" | "indirect" => Some(false),
-            _ => None,
-        }
-    }
 
     fn is_finished(&self) -> bool {
         let is_stopped = |ended| (self.inactive_exit_timestamp_monotonic..ended).contains(&self.active_exit_timestamp_monotonic);
@@ -156,7 +145,11 @@ impl From<Unit> for ServiceStatus {
             process: unit.process(),
             active: Some(unit.active()),
             since: instant(unit.inactive_exit_timestamp),
-            enabled: unit.enabled(),
+            enabled: match unit.enrollment.as_str() {
+                "enabled" => Some(true),
+                "enabled-runtime" | "linked" | "linked-runtime" | "disabled" | "static" | "indirect" => Some(false),
+                _ => None,
+            },
             restarts: unit.restarts,
             finished: unit.is_finished(),
             needs_reload: unit.need_daemon_reload,
@@ -178,8 +171,6 @@ pub(crate) struct Bus {
 
 impl Bus {
     pub(crate) async fn connect(machine: &Machine, scope: Scope, privilege: Privilege, folder: &Path) -> Result<Option<Self>, ServiceError> {
-        const OFFLINE: u8 = b'o';
-        const PRIVATE: u8 = b'p';
         const BRIDGE: &str = r#"
             case $1 in user) socket=/run/user/$(id -u)/systemd/private;; *) socket=/run/systemd/private;; esac
             test -S "$socket" || { printf o; exit; }
@@ -190,14 +181,13 @@ impl Bus {
             exec $elevation systemd-stdio-bridge --bus-path="unix:path=$socket""#;
         let mut bridge = machine.hold(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
         let route = bridge.read_u8().await?;
-        let connecting = async {
-            let builder = Builder::socket(Bridge(bridge));
-            let connection = if route == PRIVATE { builder.p2p() } else { builder }.build().await?;
-            ManagerProxy::builder(&connection).cache_properties(CacheProperties::No).build().await
+        let builder = Builder::socket(Bridge(bridge));
+        let routed = match route {
+            b'o' => return Ok(None),
+            b'p' => builder.p2p(),
+            _ => builder,
         };
-        if route == OFFLINE {
-            return Ok(None);
-        }
+        let connecting = async { ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await };
         let manager = connecting.await.map_err(failed("answer its message interface"))?;
         let searched = manager.unit_path().await.map_err(failed("name the folders it reads units from"))?;
         Ok(searched.iter().any(|read| Path::new(read) == folder).then_some(Self { manager, scope }))
@@ -206,7 +196,8 @@ impl Bus {
     async fn unit(&self, unit: &str) -> Result<Option<Unit>, ServiceError> {
         let read = async {
             let manager = self.manager.inner();
-            manager.connection().call_method(Some(manager.destination()), path(unit), Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize::<Unit>()
+            let path = format!("{}/unit/{}", manager.path(), bus_label_escape(unit));
+            manager.connection().call_method(Some(manager.destination()), path, Some("org.freedesktop.DBus.Properties"), "GetAll", &("",)).await?.body().deserialize::<Unit>()
         };
         match read.await {
             Err(zbus::Error::FDO(refused)) if matches!(refused.as_ref(), fdo::Error::InvalidArgs(_)) => Ok(None),
@@ -269,7 +260,11 @@ impl Bus {
         reset.and(started)
     }
 
-    async fn halt(&self, unit: &str) -> Result<(), ServiceError> { self.job("stop", unit, self.manager.stop_unit(unit.to_owned(), "replace".to_owned())).await }
+    async fn halt(&self, name: &str) -> Result<(), ServiceError> {
+        let [service, timer] = units(name).map(async |unit| self.job("stop", &unit, self.manager.stop_unit(unit.clone(), "replace".to_owned())).await);
+        let (scheduled, running) = future::join(timer, service).await;
+        unless_absent(scheduled).and(running)
+    }
 
     async fn reset(&self, unit: &str) -> Result<(), ServiceError> { unless_absent(self.manager.reset_failed_unit(unit.to_owned()).await.map_err(failed(format!("reset {unit}")))) }
 
@@ -313,22 +308,18 @@ impl Supervisor for Bus {
     async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> { self.activate(&self.activated(name).await?, restart).await }
 
     async fn stop(&self, name: &str, retired: bool) -> Result<(), ServiceError> {
+        unless_absent(self.halt(name).await)?;
         let [service, timer] = units(name);
-        let halted = future::join(self.halt(&timer), self.halt(&service)).await;
-        unless_absent(halted.0).and(unless_absent(halted.1))?;
         let retiring = retired.then(|| future::join3(self.reset(&timer), self.reset(&service), self.manager.clean_unit(timer.clone(), vec!["state".to_owned()])));
         OptionFuture::from(retiring).await.map_or(Ok(()), |(scheduled, running, cleaned)| scheduled.and(running).and(unless_absent(cleaned.map_err(failed(format!("clean {timer}"))))))
     }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
-        let [service, timer] = units(name);
+        let [service, _] = units(name);
         match action {
             Control::Start | Control::Restart => self.activate(&service, action == Control::Restart).await,
             Control::Signal(signal) => self.manager.kill_unit(service.clone(), "main".to_owned(), signal as i32).await.map_err(failed(format!("signal {service}"))),
-            Control::Stop => {
-                let (scheduled, running) = future::join(self.halt(&timer), self.halt(&service)).await;
-                unless_absent(scheduled).and(running)
-            }
+            Control::Stop => self.halt(name).await,
             Control::Enable | Control::Disable => {
                 let unit = self.activated(name).await?;
                 let enrolled = if action == Control::Enable { self.enroll(&unit).await } else { self.manager.disable_unit_files(vec![unit.clone()], false).await.map(drop) };
@@ -341,16 +332,14 @@ impl Supervisor for Bus {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn path(unit: &str) -> String { format!("/org/freedesktop/systemd1/unit/{}", bus_label_escape(unit)) }
-
 fn units(name: &str) -> [String; 2] { ["service", "timer"].map(|kind| format!("{name}.{kind}")) }
 
 fn failed(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |error| ServiceError::Bus { operation: operation.into(), error: Box::new(error) } }
 
 fn unless_absent(outcome: Result<(), ServiceError>) -> Result<(), ServiceError> {
-    const ABSENT: [&str; 2] = ["org.freedesktop.systemd1.NoSuchUnit", "org.freedesktop.systemd1.NothingToClean"];
     match outcome {
-        Err(ServiceError::Bus { error, .. }) if matches!(error.as_ref(), zbus::Error::MethodError(name, ..) if ABSENT.contains(&name.as_str())) => Ok(()),
+        Err(ServiceError::Bus { error, .. }) if matches!(error.as_ref(), zbus::Error::MethodError(name, ..) if matches!(name.as_str(), "org.freedesktop.systemd1.NoSuchUnit" | "org.freedesktop.systemd1.NothingToClean")) =>
+            Ok(()),
         outcome => outcome,
     }
 }

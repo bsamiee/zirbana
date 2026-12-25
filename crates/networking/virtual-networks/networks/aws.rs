@@ -15,11 +15,11 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, Regional, filter, made, owner_tags};
-use zirbana_accounts::{Identity, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Identity, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, Writes};
 
-use super::{Networks, Reach, each, looped, untranslatable};
-use crate::resources::{Connection, INTERNET, NatGateway, Network, Occupant, Peering, Segment, State, Subnet, TimeoutSeconds, overlap};
-use crate::topology::{NatSpec, NetworkSpec, Source};
+use super::{Capabilities, Claim, Networks, Reach};
+use crate::resources::{Connection, INTERNET, Network, Occupant, Peering, Segment, State, Subnet, TimeoutSeconds, overlap};
+use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -35,26 +35,23 @@ const PROVIDER: Provider = Provider::Aws;
 
 #[async_trait]
 impl Networks for Account {
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let ranges = &spec.prefixes;
-        let faults = [
-            (ranges.is_empty() || ranges.iter().any(|range| range.addr().is_ipv6())).then_some(Refusal::Unsupported("a VPC is made of IPv4 ranges alone")),
-            (!ranges.iter().all(is_block)).then_some(Refusal::Invalid("a VPC range is a /16 to a /28 and starts at its first address")),
-            (!ranges.iter().filter_map(private_block).all_equal()).then_some(Refusal::Unsupported("a VPC holds ranges of one private block, 10/8, 172.16/12 or 192.168/16")),
-        ];
-        let fault = faults.into_iter().flatten().next().filter(|_| spec.source == Source::Create).map(|refusal| PROVIDER.refuse(ranges.iter().format(", "), refusal));
-        let misfit = spec.subnets.iter().find(|(range, subnet)| subnet.source == Source::Create && !is_block(range));
-        let misfit = misfit.map(|(range, _)| PROVIDER.refuse(range, Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four")));
-        fault.or(misfit).or_else(|| looped(PROVIDER, spec)).or_else(|| untranslatable(PROVIDER, spec, |_, nat| gateway_fault(spec, nat))).map_or(Ok(()), Err)
+    fn capabilities(&self) -> Capabilities { Capabilities { routes_peerings: true, assigns_ipv6: true, admits: Reach::Network, .. } }
+
+    fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
+        let leads_out = |uplink: &IpNet| spec.subnets.get(uplink).is_some_and(|held| held.nat.is_none() && !matches!(held.routes.get(&INTERNET[0]), Some(Some(_))));
+        Some(match claim {
+            Claim::Network(ranges) if ranges.is_empty() || ranges.iter().any(|range| range.addr().is_ipv6()) => Refusal::Unsupported("a VPC is made of IPv4 ranges alone"),
+            Claim::Network(ranges) if !ranges.iter().all(is_block) => Refusal::Invalid("a VPC range is a /16 to a /28 and starts at its first address"),
+            Claim::Network(ranges) if !ranges.iter().filter_map(private_block).all_equal() => Refusal::Unsupported("a VPC holds ranges of one private block, 10/8, 172.16/12 or 192.168/16"),
+            Claim::Subnet(range, _) if !is_block(&range) => Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four"),
+            Claim::NatGateway(_, nat) if nat.size.is_some() || nat.timeouts != TimeoutSeconds::default() =>
+                Refusal::Unsupported("the provider scales a NAT gateway and ends its idle connections by its own rules"),
+            Claim::NatGateway(_, nat) if !nat.uplink.as_ref().is_some_and(leads_out) => Refusal::Invalid("a NAT gateway needs another subnet as its uplink, which leads to the internet by itself"),
+            Claim::NatGateway(..) if spec.source == Source::Create && spec.ingress.is_none() =>
+                Refusal::Invalid("a NAT gateway needs an internet gateway, which a new network gets with any `ingress`"),
+            _ => return None,
+        })
     }
-
-    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
-
-    fn routes_peerings(&self) -> bool { true }
-
-    fn assigns_ipv6(&self) -> bool { true }
-
-    fn admits(&self) -> Reach { Reach::Network }
 
     async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         let interfaces = types::NetworkInterface::list(&Client::new(self.config()), Some(vec![filter("subnet-id", subnet)]));
@@ -72,16 +69,6 @@ impl Networks for Account {
     }
 }
 
-fn gateway_fault(spec: &NetworkSpec, nat: &NatSpec) -> Option<Refusal> {
-    let leads_out = |uplink: &IpNet| spec.subnets.get(uplink).is_some_and(|held| held.nat.is_none() && !matches!(held.routes.get(&INTERNET[0]), Some(Some(_))));
-    let faults = [
-        (nat.size.is_some() || nat.timeouts != TimeoutSeconds::default()).then_some(Refusal::Unsupported("the provider scales a NAT gateway and ends its idle connections by its own rules")),
-        (!nat.uplink.as_ref().is_some_and(leads_out)).then_some(Refusal::Invalid("a NAT gateway needs another subnet as its uplink, which leads to the internet by itself")),
-        (spec.source == Source::Create && spec.ingress.is_none()).then_some(Refusal::Invalid("a NAT gateway needs an internet gateway, which a new network gets with any `ingress`")),
-    ];
-    faults.into_iter().flatten().next()
-}
-
 fn is_block(range: &IpNet) -> bool {
     let is_sized = match range {
         IpNet::V4(_) => (16..=28).contains(&range.prefix_len()),
@@ -97,16 +84,12 @@ fn private_block(range: &IpNet) -> Option<u8> {
     }
 }
 
-fn prefixes<'range>(ranges: impl IntoIterator<Item = &'range str>) -> Result<BTreeSet<IpNet>, ProviderError> {
-    ranges.into_iter().map(str::parse).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))
-}
-
-fn held_ranges(subnet: &types::Subnet) -> impl Iterator<Item = &str> {
+fn held_ranges(subnet: &types::Subnet) -> impl Iterator<Item = IpNet> {
     let held = subnet.ipv6_cidr_block_association_set().iter().filter(|held| {
         let code = held.ipv6_cidr_block_state().and_then(|state| state.state());
         matches!(code, Some(SubnetCidrBlockStateCode::Associated | SubnetCidrBlockStateCode::Associating))
     });
-    subnet.cidr_block().into_iter().chain(held.filter_map(|held| held.ipv6_cidr_block()))
+    subnet.cidr_block().into_iter().chain(held.filter_map(|held| held.ipv6_cidr_block())).filter_map(|range| range.parse().ok())
 }
 
 fn missing(resource: impl core::fmt::Display) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
@@ -123,12 +106,12 @@ impl Kind<Account> for Network {
     async fn observe(_: &Account, native: Regional<types::Vpc>) -> Result<Observation<Self>, ProviderError> {
         let ipv4 = native.cidr_block_association_set().iter().map(|held| (held.cidr_block(), held.cidr_block_state()));
         let ipv6 = native.ipv6_cidr_block_association_set().iter().map(|held| (held.ipv6_cidr_block(), held.ipv6_cidr_block_state()));
-        let ranges = ipv4.chain(ipv6).filter_map(|(range, state)| Some((range?, state?.state()?, state?))).collect_vec();
+        let ranges = ipv4.chain(ipv6).filter_map(|(range, state)| Some((range?.parse::<IpNet>().ok()?, state?.state()?, state?))).collect_vec();
         let associated = ranges.iter().filter(|(_, code, _)| **code == VpcCidrBlockStateCode::Associated).map(|(range, ..)| *range).collect::<BTreeSet<_>>();
         let is_changing = ranges.iter().any(|(_, code, _)| matches!(code, VpcCidrBlockStateCode::Associating | VpcCidrBlockStateCode::Disassociating | VpcCidrBlockStateCode::Failing));
         let failed = ranges.iter().find(|(range, code, _)| **code == VpcCidrBlockStateCode::Failed && !associated.contains(range));
         let failure = failed.map(|(range, code, state)| format!("{range}: {}", state.status_message().unwrap_or(code.as_str())));
-        let network = Self { prefixes: prefixes(associated)?, account: native.owner_id().map(str::to_owned), region: Some(native.region.clone()), default: false };
+        let network = Self { prefixes: associated, account: native.owner_id().map(str::to_owned), region: Some(native.region.clone()), default: false };
         Ok(Observation { failure, ..native.observation(native.state() == Some(&VpcState::Available) && !is_changing, network)? })
     }
 
@@ -145,9 +128,9 @@ impl Kind<Account> for Network {
         let is_unassigned = spec.ipv6 && !held.iter().any(|range| range.addr().is_ipv6());
         let additions = spec.prefixes.difference(held).map(Some).chain(is_unassigned.then_some(None)).map(async |range| {
             let addition = client.associate_vpc_cidr_block().vpc_id(&found.identity.id).set_cidr_block(range.map(ToString::to_string));
-            addition.set_amazon_provided_ipv6_cidr_block(range.is_none().then_some(true)).send().await.map(drop).map_err(write_error("add an address range to the VPC"))
+            addition.set_amazon_provided_ipv6_cidr_block(range.is_none().then_some(true)).send().await.map(|_| None).map_err(write_error("add an address range to the VPC"))
         });
-        each(false, additions).await.map(|_| None)
+        Writes::default().then(additions).await.map(|sent| sent.operation)
     }
 }
 
@@ -167,7 +150,7 @@ impl Kind<Account> for Subnet {
         let zone = account.zone(zones);
         let subnet = Self {
             network: native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned(),
-            prefixes: prefixes(held_ranges(&native).filter(|range| is_assigning || Some(*range) == native.cidr_block()))?,
+            prefixes: held_ranges(&native).filter(|range| is_assigning || range.addr().is_ipv4()).collect(),
             location: zones.into_iter().flatten().find(|name| zone.as_deref() != Some(*name)).map(str::to_owned),
             default: false,
         };
@@ -190,14 +173,14 @@ impl Kind<Account> for Subnet {
     async fn apply(account: &Account, found: &Observation<Self>, wanted: &Segment<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
         let beside = types::Subnet::list(&Client::new(&account.at(&found.location)), Some(vec![filter("vpc-id", wanted.network)])).try_collect::<Vec<_>>().await?;
-        let is_ranged = beside.iter().filter(|subnet| subnet.subnet_id() == Some(id.as_str())).any(|subnet| held_ranges(subnet).any(|range| Some(range) != subnet.cidr_block()));
+        let is_ranged = beside.iter().filter(|subnet| subnet.subnet_id() == Some(id.as_str())).flat_map(held_ranges).any(|range| range.addr().is_ipv6());
         if is_ranged {
             let assigned = AttributeBooleanValue::builder().value(true).build();
             let assignment = client.modify_subnet_attribute().subnet_id(id).assign_ipv6_address_on_creation(assigned);
             return assignment.send().await.map(|_| None).map_err(write_error("assign IPv6 addresses in the subnet"));
         }
         let network = Supplier::<Network>::find(account, Lookup::Id(wanted.network)).await?.ok_or_else(|| missing(wanted.network))?;
-        let range = free_range(&network.observed, wanted.prefix, &prefixes(beside.iter().flat_map(held_ranges))?);
+        let range = free_range(&network.observed, wanted.prefix, &beside.iter().flat_map(held_ranges).collect());
         let range = range.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its network has no free IPv6 range for a subnet")))?;
         match client.associate_subnet_cidr_block().subnet_id(id).ipv6_cidr_block(range.to_string()).send().await {
             Err(refused) if refused.code() == Some("InvalidSubnet.Conflict") => Ok(None),

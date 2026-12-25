@@ -81,7 +81,7 @@ impl Server<'_> {
     pub(super) async fn with_client<T>(&self, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let container = self.container()?;
         let host = HostConfig { network_mode: Some(format!("container:{}", container.unit())), ..HostConfig::default() };
-        let body = ContainerCreateBody { image: Some(container.image().await?), host_config: Some(host), ..ContainerCreateBody::default() };
+        let body = ContainerCreateBody { image: Some(container.docker.image_of(&container.unit()).await?.id.to_string()), host_config: Some(host), ..ContainerCreateBody::default() };
         with_container(container.docker, &container.project.namespace, body, self.endpoints.password, run).await
     }
 }

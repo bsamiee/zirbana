@@ -38,6 +38,7 @@ manager = [
     "dep:hyper",
     "dep:hyper-util",
     "dep:jiff",
+    "dep:libc",
     "dep:petgraph",
     "dep:plist",
     "dep:rustix",
@@ -71,6 +72,7 @@ hyper = { workspace = true, features = ["client", "http1"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"], optional = true }
+libc = { workspace = true, optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
 plist = { workspace = true, optional = true }

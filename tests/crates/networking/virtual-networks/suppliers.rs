@@ -25,7 +25,7 @@ use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, az
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
-use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, NatGateway, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -71,10 +71,7 @@ fn project() -> Outcome<google::Project> {
     Ok(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })
 }
 
-fn translated(networks: &dyn Networks) -> Option<NatSpec> {
-    let size = (Scope::provider(networks) == Provider::Digitalocean).then_some(NonZero::<u64>::MIN);
-    networks.nat_gateways().map(|_| NatSpec { size, ..NatSpec::default() })
-}
+fn translated(networks: &dyn Networks) -> NatSpec { NatSpec { size: (Scope::provider(networks) == Provider::Digitalocean).then_some(NonZero::<u64>::MIN), ..NatSpec::default() } }
 
 async fn network(networks: &dyn Networks, range: &str) -> Outcome<Observation<Network>> { bought::<Network>(networks, &spec(range)?, Uuid::new_v4()).await }
 
@@ -92,17 +89,25 @@ async fn gateways_keep_the_contract(internet: &Internet, networks: &dyn Networks
         let subnet = bought::<Subnet>(networks, Segment { network: &network.identity.id, prefix: "10.20.1.0/24".parse()?, ipv6: false, location: None }, Uuid::new_v4()).await?;
         Ok((network, subnet, addresses.clone()))
     };
-    let gateways = networks.nat_gateways().ok_or("the provider has no NAT gateways")?;
     let timeouts = TimeoutSeconds::default();
-    keeps_the_contract(internet, gateways, place, |(network, subnet, held)| Translation { network: &network.identity.id, subnet: &subnet.identity.id, size, addresses: held, timeouts }).await
+    keeps_the_contract::<NatGateway, _>(internet, networks, place, |(network, subnet, held)| Translation {
+        network: &network.identity.id,
+        subnet: &subnet.identity.id,
+        size,
+        addresses: held,
+        timeouts,
+    })
+    .await
 }
 
 async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let nat = translated(&*networks);
     let place = |range: &str, outward: Option<NatSpec>, ingress| {
         Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? })
     };
-    let shop = NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..place("10.20.0.0/16", nat, Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.7/32")?])))? };
+    let shop = NetworkSpec {
+        peers: BTreeSet::from(["warehouse".to_owned()]),
+        ..place("10.20.0.0/16", Some(translated(&*networks)), Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.7/32")?])))?
+    };
     let specs = [("shop", shop), ("warehouse", place("10.30.0.0/16", None, None)?)];
     let declared = Topology::new(specs.clone().map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
     let nothing = Topology::new([], BTreeMap::new())?;
@@ -136,7 +141,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let inside = ["10.20.0.0/16", "10.30.0.0/16"].map(|range| range.parse().map(|source| IngressRule { protocol: Protocol::Any, source }));
     let firewall = firewall(&observed)?;
     for (traffic, reach) in inside.into_iter().zip([Reach::Network, Reach::Peers]) {
-        assert!(networks.admits() >= reach || firewall.admits(&traffic?), "machines of a network and of its peers reach each other: {firewall:?}");
+        assert!(networks.capabilities().admits >= reach || firewall.admits(&traffic?), "machines of a network and of its peers reach each other: {firewall:?}");
     }
     let wide = NetworkSpec { ingress: Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.0/24")?])), ..specs[0].1.clone() };
     let wide = Topology::new([("shop".to_owned(), Arc::clone(&networks), wide), ("warehouse".to_owned(), Arc::clone(&networks), specs[1].1.clone())], BTreeMap::new())?;
@@ -176,7 +181,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
 }
 
 async fn moves_a_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let declared = placed(Arc::clone(&networks), SubnetSpec { nat: translated(&*networks), ..SubnetSpec::default() })?;
+    let declared = placed(Arc::clone(&networks), SubnetSpec { nat: Some(translated(&*networks)), ..SubnetSpec::default() })?;
     let (former, moved, ssh) = (declared("10.20.2.0/24")?, declared("10.20.2.0/23")?, rule(22, "203.0.113.7/32")?);
     let gives_way = async |line: &Arc<Line>| {
         internet.reset().await?;

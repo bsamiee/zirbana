@@ -74,10 +74,19 @@ impl Subscription {
         Ok(stated.flatten().collect())
     }
 
-    pub async fn put<T: Kind<Self, Native = Resource<Value>>>(&self, name: &str, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
-        let (url, body) = (self.url(T::ENDPOINT, name)?, if T::MARKS { self.tracked(owner, body)? } else { body });
-        let operation = self.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&stated(body))).await?;
+    pub async fn put<T: Kind<Self, Native = Resource<Value>>>(&self, request: &T::Request<'_>, owner: Uuid, body: Value) -> Result<Submission, ProviderError> {
+        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
+        self.place(T::ENDPOINT, &id, owner, if T::MARKS { self.tracked(owner, body)? } else { body }).await
+    }
+
+    pub async fn place(&self, kind: ResourceType, id: &str, request: Uuid, body: Value) -> Result<Submission, ProviderError> {
+        let url = self.url(kind, id)?;
+        let operation = self.client.change(Method::Put, &url, Some(Revision::New), request, Some(&stated(body))).await?;
         Ok(Submission::new(url.path(), operation))
+    }
+
+    pub async fn discard(&self, kind: ResourceType, id: &str, revision: Option<&str>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.change(Method::Delete, &self.url(kind, id)?, revision.map(Revision::Match), request, None::<&Value>).await
     }
 
     pub async fn patch<T: Kind<Self, Native = Resource<Value>>>(&self, found: &Observation<T>, request: Uuid, body: Value) -> Result<Option<Operation>, ProviderError> {
@@ -167,6 +176,6 @@ impl Natives<Resource<Value>> for Subscription {
     }
 
     async fn erase<T: Sync>(&self, endpoint: ResourceType, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.change(Method::Delete, &self.url(endpoint, &found.identity.id)?, found.revision.as_deref().map(Revision::Match), request, None::<&Value>).await
+        self.discard(endpoint, &found.identity.id, found.revision.as_deref(), request).await
     }
 }

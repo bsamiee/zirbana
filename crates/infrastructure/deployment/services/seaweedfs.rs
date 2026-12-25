@@ -15,7 +15,7 @@ use zirbana_placement::services::ShareKind;
 
 use super::containers::ServiceContainer;
 use super::{ServiceTarget, ShareRequest, bucket_spec};
-use crate::DeploymentError;
+use crate::{DeploymentError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,11 +46,14 @@ pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, Secr
     ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), volume: Some("/data"), port, ready, .. }
 }
 
+fn access_key<'stored>(read: impl Fn(Generated) -> Result<&'stored SecretString, RecordError>) -> Result<AccessKey<'stored>, RecordError> {
+    Ok(AccessKey { id: read(Generated::AccessKeyId)?.expose_secret(), secret: read(Generated::SecretAccessKey)?.expose_secret(), session_token: None })
+}
+
 async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    let stored = target.stored;
-    let administrator = AccessKey { id: stored.secret(Generated::AccessKeyId)?.expose_secret(), secret: stored.secret(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+    let administrator = access_key(|word| target.stored.secret(word))?;
     let connecting = async |port| work(Server::connect(&format!("http://{}:{port}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into())).await;
-    target.docker.with_loopback(stored.port(PORT)?, connecting).await
+    target.docker.with_loopback(target.stored.port(PORT)?, connecting).await
 }
 
 pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
@@ -74,17 +77,15 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
     connected(target, async |server| {
         let tenancies = target.shares(requests).into_iter().map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
         let planned = server.observe(tenancies, target.bound).await?.into_iter().map(|(tenancy, observed)| {
-            let (held, stated) = (observed?, wanted.get(tenancy.user));
-            let is_missing = held.bucket.is_none() && stated.is_some_and(|(share, _)| share.origin.id().is_some());
-            (!is_missing).ok_or_else(|| Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent))?;
-            let access = stated.map(|(share, spec)| {
-                let read = |word| target.stored.credential(tenancy.user, word).map(SecretString::expose_secret);
-                let key = AccessKey { id: read(Generated::AccessKeyId)?, secret: read(Generated::SecretAccessKey)?, session_token: None };
-                Ok::<_, DeploymentError>(Grant { key, spec, is_read: share.is_read(), .. })
-            });
-            Ok((tenancy, held.plan(tenancy, access.transpose()?)?))
+            let held = observed?;
+            let grant = match wanted.get(tenancy.user) {
+                Some((share, _)) if held.bucket.is_none() && share.origin.id().is_some() => return Err(Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent).into()),
+                Some((share, spec)) => Some(Grant { key: access_key(|word| target.stored.credential(tenancy.user, word))?, spec, is_read: share.is_read(), .. }),
+                None => None,
+            };
+            Ok::<_, DeploymentError>((tenancy, held.plan(tenancy, grant)?))
         });
-        let (changes, refused): (BTreeMap<_, _>, Vec<DeploymentError>) = planned.partition_result();
+        let (changes, refused): (BTreeMap<_, _>, Vec<_>) = planned.partition_result();
         let failed = server.apply(&changes, target.bound).await.into_iter().map(|(tenancy, (_, error))| DeploymentError::from(error).during(format!("change bucket {}", tenancy.bucket)));
         Ok(refused.into_iter().chain(failed).collect())
     })

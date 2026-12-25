@@ -48,14 +48,14 @@ pub struct Container<'server> {
     pub name: &'server str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Configuration<'server> {
-    pub image: &'server PinnedImage,
-    pub settings: &'server BTreeMap<String, String> = const { &BTreeMap::new() },
+#[derive(Debug, Clone)]
+pub struct Configuration {
+    pub image: PinnedImage,
+    pub settings: BTreeMap<String, String> = BTreeMap::new(),
     pub memory: Option<NonZero<u64>> = None,
 }
 
-impl Configuration<'_> {
+impl Configuration {
     fn planned(&self) -> Option<u64> {
         let bytes = self.memory?;
         let step = bytes.ilog2().saturating_sub(3);
@@ -108,11 +108,6 @@ impl Container<'_> {
         PostgresError::cleaned(self.docker.stop(&self.unit()).await.map_err(PostgresError::from), pooler.map_err(PostgresError::from))
     }
 
-    async fn image(&self) -> Result<String, DockerError> {
-        let unit = self.unit();
-        self.docker.container(&unit).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {unit}") })
-    }
-
     pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
         Ok(self.docker.replace_file(&self.project.namespace, &self.pooler(), upload(LIMITS, limits.to_string())).await?)
     }
@@ -140,11 +135,11 @@ impl<'server> Server<'server> {
         self.endpoints.container.ok_or_else(|| PostgresError::refused("server", "names no container to run its programs in"))
     }
 
-    pub fn containers(&self, configuration: &Configuration<'_>) -> Result<NEVec<ContainerSpec>, PostgresError> {
+    pub fn containers(&self, configuration: &Configuration) -> Result<NEVec<ContainerSpec>, PostgresError> {
         self.container()?.specs(self.endpoints.password, configuration, Some((self.endpoints.server, self.endpoints.pooler)), true)
     }
 
-    pub async fn run(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> {
+    pub async fn run(&self, configuration: &Configuration) -> Result<(), PostgresError> {
         let Container { docker, project, .. } = self.container()?;
         let containers = self.containers(configuration)?;
         docker.recover_replacements(project, |_| true).await?;
@@ -166,19 +161,19 @@ impl<'server> Server<'server> {
 // --- [SETTINGS]
 
 impl Server<'_> {
-    pub async fn setting_changes(&self, configuration: &Configuration<'_>) -> Result<SettingChanges, PostgresError> {
+    pub async fn setting_changes(&self, configuration: &Configuration) -> Result<SettingChanges, PostgresError> {
         let desired = configuration.parameters()?;
         self.endpoints.with_session(self.endpoints.database, async |connection| configuration::plan(connection, &desired, self.system).await).await
     }
 
-    pub async fn needs_restart(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<String>, PostgresError> {
+    pub async fn needs_restart(&self, spec: &ContainerSpec, configuration: &Configuration, observed: &Observation) -> Result<Option<String>, PostgresError> {
         let Some(Standing::Restarting { id }) = self.standing(spec, configuration, observed).await? else { return Ok(None) };
         Ok(Some(id))
     }
 
-    pub async fn reload(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> { self.settle(configuration, self.setting_changes(configuration).await?).await }
+    pub async fn reload(&self, configuration: &Configuration) -> Result<(), PostgresError> { self.settle(configuration, self.setting_changes(configuration).await?).await }
 
-    async fn standing(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<Standing>, PostgresError> {
+    async fn standing(&self, spec: &ContainerSpec, configuration: &Configuration, observed: &Observation) -> Result<Option<Standing>, PostgresError> {
         let is_ours = |held: &&ContainerInspectResponse| name_of(held) == Some(&spec.name) && spec.project.owns(labels(held));
         let Some(held) = observed.containers.iter().find(is_ours) else { return Ok(None) };
         let (container, id, wanted) = (self.container()?, id_of(held)?.to_owned(), configuration.file()?);
@@ -198,7 +193,7 @@ impl Server<'_> {
         }
     }
 
-    async fn settle(&self, configuration: &Configuration<'_>, changes: SettingChanges) -> Result<(), PostgresError> {
+    async fn settle(&self, configuration: &Configuration, changes: SettingChanges) -> Result<(), PostgresError> {
         let is_applied = changes.loaded && changes.reload.is_empty();
         let outdated = if is_applied { changes.outdated } else { self.install(&configuration.file()?).await? };
         match outdated.as_slice() {

@@ -233,14 +233,18 @@ pub trait Mutation: Sized + Send {
 
 #[cfg(any(feature = "google-compute", feature = "google-sql"))]
 macro_rules! mutations {
-    ($held:ident, $client:ty, $api:expr, $service:expr, $($call:ident $request:ty),+) => {$(
+    ($held:ident, $client:ty, $api:expr, $service:expr, $contended:expr, $($call:ident $request:ty),+) => {$(
         #[async_trait]
         impl Mutation for $request {
             async fn submit($held, project: &Project) -> Result<Operation, ProviderError> {
                 let service = $service;
-                let call = project.client.open(<$client>::builder()).await?.$call().with_request($held.set_project(&project.id));
-                let started = google_cloud_gax::options::RequestOptionsBuilder::with_idempotency(call, false).send().await;
-                project.submitted(&service, started.map_err(write_error(concat!("call ", $api, ".", stringify!($call))))?.name)
+                let (client, request) = (project.client.open(<$client>::builder()).await?, $held.set_project(&project.id));
+                let send = async || {
+                    let call = client.$call().with_request(request.clone());
+                    let sent = google_cloud_gax::options::RequestOptionsBuilder::with_idempotency(call, false).send().await;
+                    sent.map_err(write_error(concat!("call ", $api, ".", stringify!($call))))
+                };
+                project.submitted(&service, crate::provider::uncontended($contended, send).await?.name)
             }
         }
     )+};
@@ -255,6 +259,7 @@ mutations!(
     google_cloud_sql_v1::client::SqlInstancesService,
     "sqladmin.instances",
     Service::Sql,
+    |_| false,
     clone google_cloud_sql_v1::model::SqlInstancesCloneRequest,
     delete google_cloud_sql_v1::model::SqlInstancesDeleteRequest,
     insert google_cloud_sql_v1::model::SqlInstancesInsertRequest,

@@ -8,9 +8,11 @@ use aws_sdk_s3::config::{BehaviorVersion, Builder, Region, RequestChecksumCalcul
 use aws_sdk_s3::error::{ErrorMetadata, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
+use futures::{FutureExt, Stream};
 use http::StatusCode;
 use zirbana_accounts::aws_sdk::{self, AccessKey};
-use zirbana_accounts::{Location, Provider, ProviderError, Refusal};
+use zirbana_accounts::http::pages;
+use zirbana_accounts::{Location, Provider, ProviderError, Refusal, present};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -83,10 +85,10 @@ impl ObjectStorage {
         Self { location: self.location.clone(), ..storage }
     }
 
-    pub(crate) fn at(&self, location: &Location) -> Self {
-        match &location.region {
+    pub(crate) fn at(&self, region: Option<&str>) -> Self {
+        match region {
             Some(region) if self.s3.config().region().is_none_or(|held| held.as_ref() != region) =>
-                Self { location: location.clone(), ..self.configured(|config| config.region(Region::new(region.clone()))) },
+                Self::new(Client::from_conf(self.s3.config().to_builder().region(Region::new(region.to_owned())).build()), self.provider),
             _ => self.clone(),
         }
     }
@@ -103,34 +105,67 @@ impl ObjectStorage {
         aws_sdk::write_error(self.provider, operation)
     }
 
-    pub(crate) fn next<Cursor>(&self, operation: &'static str, is_truncated: Option<bool>, cursor: Option<Cursor>) -> Result<Option<Cursor>, ProviderError> {
-        match (is_truncated, cursor) {
-            (Some(true), None) => Err(ProviderError::sdk(self.provider, operation)("a truncated page names no next page")),
-            (Some(true), next) => Ok(next),
-            (Some(false) | None, _) => Ok(None),
-        }
-    }
-}
+    // --- [REQUESTS]
 
-pub(crate) async fn settled<T: PartialEq, Reading, Writing>(
-    read: impl Fn() -> Reading,
-    merged: impl Fn(&T) -> Result<Option<T>, ProviderError>,
-    write: impl Fn(T) -> Writing,
-) -> Result<bool, ProviderError>
-where
-    Reading: Future<Output = Result<T, ProviderError>>,
-    Writing: Future<Output = Result<(), ProviderError>>,
-{
-    let first = read().await?;
-    let Some(stated) = merged(&first)? else { return Ok(false) };
-    let written = write(stated).await;
-    let settled = match read().await.and_then(|held| Ok((merged(&held)?, held))) {
-        Ok((None, _)) => Ok(()),
-        Ok((Some(_), held)) if held == first => written,
-        Ok((Some(again), _)) => write(again).await,
-        Err(unread) => written.and(Err(unread.unconfirmed())),
-    };
-    settled.map(|()| true)
+    pub(crate) fn read<T, E>(&self, operation: &'static str, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<Option<T>, ProviderError>>
+    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+        let failed = self.read_error(operation);
+        Box::pin(answer).map(move |answered| present(answered.map_err(failed)))
+    }
+
+    pub(crate) fn written<T, E>(&self, operation: &'static str, answer: impl Future<Output = Result<T, SdkError<E>>>) -> impl Future<Output = Result<(), ProviderError>>
+    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
+        let failed = self.write_error(operation);
+        Box::pin(answer).map(move |answered| answered.map(drop).map_err(failed))
+    }
+
+    pub(crate) fn listing<'storage, Item, E, Answer>(
+        &'storage self,
+        operation: &'static str,
+        request: impl Fn([Option<String>; 2]) -> Answer + 'storage,
+    ) -> impl Stream<Item = Result<Item, ProviderError>>
+    where
+        Item: 'storage,
+        E: ProvideErrorMetadata + Error + Send + Sync + 'static,
+        Answer: Future<Output = Result<(Vec<Item>, Option<bool>, [Option<String>; 2]), SdkError<E>>> + 'storage,
+    {
+        pages(self.provider, [None, None], move |markers| {
+            let answer = request(markers);
+            async move {
+                let (items, is_truncated, next) = answer.await.map_err(self.read_error(operation))?;
+                let next = match (is_truncated, next.map(|marker| marker.filter(|marker| !marker.is_empty()))) {
+                    (Some(true), [None, _]) => Err(ProviderError::sdk(self.provider, operation)("a truncated page names no next page")),
+                    (Some(true), next) => Ok(Some(next)),
+                    (Some(false) | None, _) => Ok(None),
+                };
+                Ok((items, next))
+            }
+        })
+    }
+
+    pub(crate) async fn settled<T: PartialEq, Reading, Writing>(
+        &self,
+        bucket: &str,
+        read: impl Fn() -> Reading,
+        merged: impl Fn(&T) -> Result<Option<T>, Refusal>,
+        write: impl Fn(T) -> Writing,
+    ) -> Result<bool, ProviderError>
+    where
+        Reading: Future<Output = Result<T, ProviderError>>,
+        Writing: Future<Output = Result<(), ProviderError>>,
+    {
+        let merged = |held: &T| merged(held).map_err(|refusal| self.provider.refuse(bucket, refusal));
+        let first = read().await?;
+        let Some(stated) = merged(&first)? else { return Ok(false) };
+        let written = write(stated).await;
+        let settled = match read().await.and_then(|held| Ok((merged(&held)?, held))) {
+            Ok((None, _)) => Ok(()),
+            Ok((Some(_), held)) if held == first => written,
+            Ok((Some(again), _)) => write(again).await,
+            Err(unread) => written.and(Err(unread.unconfirmed())),
+        };
+        settled.map(|()| true)
+    }
 }
 
 pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aws_types::sdk_config::Builder {

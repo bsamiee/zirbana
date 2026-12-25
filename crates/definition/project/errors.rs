@@ -57,6 +57,11 @@ impl Site {
         rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
     }
 
+    pub(crate) fn faults<const N: usize>(&self, faults: [(&'static [&'static str], Option<String>); N]) -> impl Iterator<Item = Refusal> + use<N> {
+        let at = self.clone();
+        faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
+    }
+
     #[must_use]
     pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 

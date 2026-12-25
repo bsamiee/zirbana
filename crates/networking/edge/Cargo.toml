@@ -17,28 +17,22 @@ bench = false
 [[test]]
 name = "suppliers"
 path = "../../../tests/crates/networking/edge/suppliers.rs"
-required-features = ["cloudflare"]
-
-[features]
-cloudflare = ["dep:async-trait", "dep:futures", "dep:itertools", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:uuid", "zirbana-accounts/cloudflare"]
 
 [dependencies]
-async-trait = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc"], optional = true }
-itertools = { workspace = true, features = ["use_std"], optional = true }
-reqwest = { workspace = true, features = ["json", "query"], optional = true }
+async-trait.workspace = true
+futures = { workspace = true, features = ["alloc"] }
+itertools = { workspace = true, features = ["use_std"] }
+reqwest = { workspace = true, features = ["json", "query"] }
 secrecy.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["time"], optional = true }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
 url.workspace = true
-uuid = { workspace = true, features = ["serde", "v5"], optional = true }
+uuid = { workspace = true, features = ["serde", "v5"] }
 
-zirbana-accounts.workspace = true
+zirbana-accounts = { workspace = true, features = ["cloudflare"] }
 
 [dev-dependencies]
-async-trait.workspace = true
-futures = { workspace = true, features = ["async-await", "std"] }
 http.workspace = true
 proptest.workspace = true
 rstest.workspace = true

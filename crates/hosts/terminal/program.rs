@@ -10,7 +10,7 @@ use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
 
-use crate::errors::{Operation, TerminalError};
+use crate::raw_mode::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,7 +55,7 @@ pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: i
             drop(usage.print());
             ExitCode::Usage.report()
         }
-        Err(help) => ignore_broken_pipe(help.print()).map_or_else(|source| report(&Operation::WriteOutput.failure(source)), |()| process::ExitCode::SUCCESS),
+        Err(help) => ignore_broken_pipe(help.print()).map_err(during("write standard output")).map_or_else(|error| report(&error), |()| process::ExitCode::SUCCESS),
     }
 }
 

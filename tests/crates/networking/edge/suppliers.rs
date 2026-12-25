@@ -19,8 +19,7 @@ use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{ProviderError, Recorded, Refusal};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
-use zirbana_edge::Tunnel;
-use zirbana_edge::cloudflare::{CacheRules, Tunnels, check_certificate};
+use zirbana_edge::{CacheRules, Tunnel, Tunnels, check_certificate};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

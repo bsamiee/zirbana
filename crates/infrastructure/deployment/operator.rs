@@ -96,7 +96,7 @@ impl<'project> Operator<'project> {
     }
 
     pub(crate) const fn topology<'opened>(&'opened self, named: &'opened Environment) -> Topology<'opened> {
-        Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts }
+        Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts, .. }
     }
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {

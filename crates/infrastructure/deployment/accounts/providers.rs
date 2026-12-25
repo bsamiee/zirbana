@@ -16,7 +16,7 @@ use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::{Machine, hostinger};
 use zirbana_dns::zones::Zone;
 use zirbana_dns::{ZoneClient, ZoneProvider};
-use zirbana_edge::cloudflare::{CacheRules, Tunnels};
+use zirbana_edge::{CacheRules, Tunnels};
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
 use zirbana_managed_databases::servers::{self, Engine};
 use zirbana_mesh_networks::peers::Peer;
@@ -235,12 +235,10 @@ impl Accounts {
         })
     }
 
-    pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<(Tunnels, CacheRules), DeploymentError> {
+    pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<Tunnels, DeploymentError> {
         let bound = self.zone_client(zone).await?;
-        let unavailable = || AccountError::Unavailable { target: zone.id().to_string(), missing: "Cloudflare account for its tunnel" };
-        let rules = self.cache_rules(zone, bound.zone())?.ok_or_else(unavailable)?;
         let account = cloudflare::Account { client: self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?, id: bound.zone().observed.account.clone() };
-        Ok((Tunnels::open(account).await?, rules))
+        Ok(Tunnels::open(account).await?)
     }
 
     pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Observation<Zone>) -> Result<Option<CacheRules>, AccountError> {

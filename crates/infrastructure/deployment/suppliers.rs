@@ -15,7 +15,6 @@ use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::network::internet_access::rules;
 use crate::state::{Claim, OBJECT, Snapshot, earlier};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, continuity, hosted};
@@ -108,14 +107,14 @@ pub(crate) async fn obtain<T: Native>(
 impl Suppliers<'_> {
     pub(crate) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>, login: Option<&zirbana_ssh::Client>) -> Result<Outputs, DeploymentError> {
         let Connections { project, environment, accounts, .. } = *self.connections;
-        let topology = Topology { backend: self.backend, environment, accounts };
+        let topology = Topology { backend: self.backend, environment, accounts, ingress: self.ingress };
         let (address, action, state) = (&step.change.address, step.change.action, self.state);
         let leaving = || state.removable(address)?.ok_or_else(|| refused(address, "has no recorded native identity"));
         match (address.segments(), action) {
             (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
-            ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(topology.close(network, self.ingress, step, state)).await,
             ([Segment::Network(_), ..], Action::Remove) => Box::pin(topology.retire(step, state)).await,
-            ([Segment::Network(_), ..], _) => Box::pin(topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
+            ([Segment::Machine(name), Segment::Forwarding], _) if topology.gateways().all(|(gateway, _)| gateway != name) => Box::pin(topology.retire(step, state)).await,
+            ([Segment::Network(_), ..] | [Segment::Machine(_), Segment::Forwarding], _) => Box::pin(topology.converge(login, step, state)).await,
             ([asset @ (Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)), part @ ..], _) => {
                 let asset = AssetWork::open(&asset.clone().into(), environment, accounts, Identities::of(state, step)).await?;
                 match (part, action) {
@@ -133,7 +132,6 @@ impl Suppliers<'_> {
                 let machine = environment.machines.iter().find(|machine| machine.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?;
                 Box::pin(servers::converge(self.connections, machine, &topology, step, state)).await
             }
-            ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(topology.forward(&name.clone().try_into()?, login, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, &leaving()?, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(self, step)).await,
             ([Segment::Zone(_)], Action::Remove) => Box::pin(dns::release(accounts, step, state)).await,

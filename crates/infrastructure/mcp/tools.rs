@@ -237,7 +237,7 @@ async fn capture<C: Command>(command: C, session: Session, call: Call) -> Answer
     let (mut stdout, mut stderr) = (captured(), captured());
     let output = async {
         let (run, host) = session.open(C::NAME, call).await?;
-        command.capture(&run, &host, Streams { stdout: &mut stdout, stderr: &mut stderr }).await
+        command.execute(&run, &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr })).await
     }
     .await;
     Execution::captured(output, stdout, stderr)

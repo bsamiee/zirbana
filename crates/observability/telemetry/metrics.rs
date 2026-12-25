@@ -15,17 +15,6 @@ use serde::Serialize;
 
 use crate::signals::unix_nanos;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const POPULATION: [&str; 2] = ["_count", "_sum"];
-
-const SUMS: [(Instrument, AggregationTemporality, bool); 4] = [
-    (Instrument::Counter, AggregationTemporality::Cumulative, true),
-    (Instrument::UpDownCounter, AggregationTemporality::Cumulative, false),
-    (Instrument::Delta, AggregationTemporality::Delta, true),
-    (Instrument::UpDownDelta, AggregationTemporality::Delta, false),
-];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -37,6 +26,13 @@ pub enum Instrument {
     Delta,
     UpDownDelta,
 }
+
+const SUMS: [(Instrument, AggregationTemporality, bool); 4] = [
+    (Instrument::Counter, AggregationTemporality::Cumulative, true),
+    (Instrument::UpDownCounter, AggregationTemporality::Cumulative, false),
+    (Instrument::Delta, AggregationTemporality::Delta, true),
+    (Instrument::UpDownDelta, AggregationTemporality::Delta, false),
+];
 
 impl Instrument {
     fn sum(is_monotonic: bool, temporality: AggregationTemporality) -> Self {
@@ -104,6 +100,8 @@ pub struct Reading<'metric> {
     pub value: Option<f64>,
 }
 
+const POPULATION: [&str; 2] = ["_count", "_sum"];
+
 impl<'metric> Point<'metric> {
     fn nth(metric: &'metric Metric, index: usize) -> Option<Self> {
         macro_rules! read {
@@ -133,23 +131,21 @@ impl<'metric> Point<'metric> {
 
     #[expect(clippy::cast_precision_loss, reason = "A reading compares and averages as a double")]
     pub fn readings(self) -> impl Iterator<Item = Reading<'metric>> {
-        let (metric, whole_unit) = (self.metric.name.as_str(), self.metric.unit.as_str());
-        let reading = move |name, unit, instrument, quantile, value: Option<Value>| {
+        let (metric, unit, [counted, summed]) = (self.metric.name.as_str(), self.metric.unit.as_str(), POPULATION);
+        let whole = match self.count {
+            Some(count) => [Some((counted, "", Some(number(count)))), Some((summed, unit, self.total))],
+            None => [Some(("", unit, self.total)), None],
+        };
+        let whole = whole.into_iter().flatten().map(move |(suffix, measure, value)| (suffix, measure, self.instrument, None, value));
+        let quantiles = self.quantiles.iter().map(move |held| ("", unit, Instrument::Gauge, Some(held.quantile), Some(Value::AsDouble(held.value))));
+        whole.chain(quantiles).map(move |(suffix, measure, instrument, quantile, value)| {
+            let name = if suffix.is_empty() { metric.into() } else { format!("{metric}{suffix}").into() };
             let value = value.filter(|_| self.is_recorded).map(|value| match value {
                 Value::AsDouble(value) => value,
                 Value::AsInt(value) => value as f64,
             });
-            Reading { point: self, name, unit, instrument, quantile, value }
-        };
-        let whole = self.count.map_or_else(
-            || [Some(reading(Cow::Borrowed(metric), whole_unit, self.instrument, None, self.total)), None],
-            |count| {
-                let [counted, summed] = POPULATION.map(|suffix| Cow::<str>::Owned(format!("{metric}{suffix}")));
-                [(counted, "", Some(number(count))), (summed, whole_unit, self.total)].map(|(name, unit, value)| Some(reading(name, unit, self.instrument, None, value)))
-            },
-        );
-        let quantiles = self.quantiles.iter().map(move |held| reading(Cow::Borrowed(metric), whole_unit, Instrument::Gauge, Some(held.quantile), Some(Value::AsDouble(held.value))));
-        whole.into_iter().flatten().chain(quantiles)
+            Reading { point: self, name, unit: measure, instrument, quantile, value }
+        })
     }
 }
 
@@ -161,14 +157,9 @@ pub fn number(value: u64) -> Value { i64::try_from(value).map_or(Value::AsDouble
 
 #[must_use]
 pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> Vec<Metric> {
-    let mut grouped = Vec::<(Series, Vec<NumberDataPoint>)>::new();
-    for (series, point) in points {
-        match grouped.iter_mut().find(|(held, _)| (held.name, held.unit, held.instrument) == (series.name, series.unit, series.instrument)) {
-            Some((_, held)) => held.push(point),
-            None => grouped.push((series, vec![point])),
-        }
-    }
-    grouped.into_iter().map(|(Series { name, unit, instrument, .. }, held)| Metric { name: name.to_owned(), unit: unit.to_owned(), data: Some(instrument.data(held)), ..Metric::default() }).collect()
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    points.into_iter().for_each(|(Series { name, unit, instrument, .. }, point)| grouped.entry((name, unit, instrument)).or_default().push(point));
+    grouped.into_iter().map(|((name, unit, instrument), held)| Metric { name: name.to_owned(), unit: unit.to_owned(), data: Some(instrument.data(held)), ..Metric::default() }).collect()
 }
 
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }

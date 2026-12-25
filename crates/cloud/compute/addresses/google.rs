@@ -41,7 +41,7 @@ impl Kind<Project> for Address {
             }
             (AddressFamily::Ipv6(None), None) => return Err(PROVIDER.refuse("an external IPv6 range", Refusal::Invalid("it needs a subnet and an endpoint type, or the machine it is for"))),
         };
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), address).await
+        project.insert::<Self, _>(&request, owner, address).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

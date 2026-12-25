@@ -1,7 +1,7 @@
 use core::iter;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -10,11 +10,11 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use zirbana_filesystem::existing;
-use zirbana_terminal::process::{Process, line};
+use zirbana_filesystem::downloads::Artifact;
+use zirbana_filesystem::{Download, DownloadError, existing};
+use zirbana_terminal::process::{CommandError, Process, line};
 
 use crate::configuration::Configuration;
-use crate::errors::LimaError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,7 +22,6 @@ use crate::errors::LimaError;
 pub enum Status {
     Uninitialized,
     Stopped,
-    Busy,
     Running,
     Outdated,
 }
@@ -42,6 +41,29 @@ pub enum Change {
     Unchanged,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LimaError {
+    #[error("Lima virtual machines run on macOS alone")]
+    UnsupportedPlatform,
+    #[error("Lima is not installed at `{}`", program.display())]
+    NotInstalled { program: PathBuf },
+    #[error("Lima is starting or stopping instance `{instance}`, or its machine does not answer")]
+    Busy { instance: String },
+    #[error("`{}` gives instance `{instance}` a socket path of {bytes} bytes", home.display())]
+    SocketPath { home: PathBuf, instance: String, bytes: usize, source: io::Error },
+    #[error("could not decode what Lima keeps for instance `{instance}`")]
+    Decode { instance: String, source: Box<serde_saphyr::Error> },
+    #[error("`{}` cannot be part of a search path", folder.display())]
+    SearchPath { folder: PathBuf, source: env::JoinPathsError },
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 #[derive(Debug, Clone)]
 pub struct Lima {
     program: PathBuf,
@@ -50,6 +72,20 @@ pub struct Lima {
 }
 
 impl Lima {
+    pub const PROGRAM: &str = "bin/limactl";
+
+    pub async fn install(root: &Path) -> Result<(), LimaError> {
+        const VERSION: &str = "2.3.2";
+        const BUILD: Option<(&str, [u8; 32])> = cfg_select! {
+            all(target_os = "macos", target_arch = "aarch64") => Some(("arm64", hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"))),
+            all(target_os = "macos", target_arch = "x86_64") => Some(("x86_64", hex_literal::hex!("ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"))),
+            _ => None,
+        };
+        let (processor, sha256) = BUILD.ok_or(LimaError::UnsupportedPlatform)?;
+        let url = format!("https://github.com/lima-vm/lima/releases/download/v{VERSION}/lima-{VERSION}-Darwin-{processor}.tar.gz");
+        Ok(Download { url: &url, sha256 }.install(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
+    }
+
     pub fn new(program: PathBuf, home: PathBuf, path: &OsStr) -> Result<Self, LimaError> {
         let (program, home) = (std::path::absolute(program)?, std::path::absolute(home)?);
         let folder = program.parent().unwrap_or_else(|| Path::new("/")).to_owned();
@@ -62,33 +98,37 @@ impl Lima {
     pub const fn start_arguments(name: &str) -> [&str; 3] { ["start", "--tty=false", name] }
 
     #[must_use]
-    pub fn search_path(&self) -> &OsStr { &self.search }
-
-    pub fn require_socket_room(&self, name: &str) -> Result<(), LimaError> {
-        let socket = self.home.join(name).join("ssh.sock.1234567890123456");
-        let bytes = socket.as_os_str().len();
-        SocketAddr::from_pathname(socket).map(drop).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), bytes, source })
+    pub fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(arguments).current_dir("/").env("LIMA_HOME", &self.home).env("PATH", &self.search);
+        command
     }
 
     pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
         const FORMAT: &str = "[{{json .Status}},{{.HostAgentPID}}]";
         let folder = self.home.join(name);
+        let socket = folder.join("ssh.sock.1234567890123456");
+        let bytes = socket.as_os_str().len();
+        SocketAddr::from_pathname(socket).map_err(|source| LimaError::SocketPath { home: self.home.clone(), instance: name.to_owned(), bytes, source })?;
         let Some(kept) = existing(fs_err::tokio::read(folder.join("lima.yaml")).await)? else { return Ok(None) };
         let undecoded = |source| LimaError::Decode { instance: name.to_owned(), source: Box::new(source) };
         let template = serde_saphyr::from_slice(&kept).map_err(undecoded)?;
         let listed = self.run(&["list", "--format", FORMAT, name], &[]).await?;
         let (reported, agent) = serde_saphyr::from_slice::<(String, u32)>(&listed).map_err(undecoded)?;
-        let written = async |file: &str| existing(fs_err::tokio::metadata(folder.join(file)).await.and_then(|held| held.modified()));
-        let has_started = async || {
+        let is_busy = if reported == "Running" {
             let events = existing(fs_err::tokio::read(folder.join("ha.stdout.log")).await)?.unwrap_or_default();
             let latest = events.trim_ascii_end().rsplit(|&byte| byte == b'\n').next().and_then(|event| serde_saphyr::from_slice::<Value>(event).ok());
-            Ok::<_, LimaError>(latest.is_some_and(|event| event.pointer("/status/running") == Some(&Value::Bool(true))))
+            latest.is_none_or(|event| event.pointer("/status/running") != Some(&Value::Bool(true)))
+        } else {
+            agent > 0 && !UnixStream::connect(folder.join("ha.sock")).await.is_err_and(|source| source.kind() == ErrorKind::ConnectionRefused)
         };
-        let status = match (reported.as_str(), agent) {
-            ("Running", _) if !has_started().await? => Status::Busy,
-            ("Running", _) if written("ha.pid").await? < written("lima.yaml").await? => Status::Outdated,
-            ("Running", _) => Status::Running,
-            (_, 1..) if !UnixStream::connect(folder.join("ha.sock")).await.is_err_and(|source| source.kind() == ErrorKind::ConnectionRefused) => Status::Busy,
+        if is_busy {
+            return Err(LimaError::Busy { instance: name.to_owned() });
+        }
+        let written = async |file: &str| existing(fs_err::tokio::metadata(folder.join(file)).await.and_then(|held| held.modified()));
+        let status = match reported.as_str() {
+            "Running" if written("ha.pid").await? < written("lima.yaml").await? => Status::Outdated,
+            "Running" => Status::Running,
             _ if written("image").await?.or(written("disk").await?).is_some() => Status::Stopped,
             _ => Status::Uninitialized,
         };
@@ -122,8 +162,7 @@ impl Lima {
     }
 
     async fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, LimaError> {
-        let spawned = Process::spawn(Command::new(&self.program).args(arguments).current_dir("/").env("LIMA_HOME", &self.home).env("PATH", &self.search));
-        let process = existing(spawned)?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
+        let process = existing(Process::spawn(&mut self.command(arguments)))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
         let output = process.output(input).await?;
         Ok(output.success(|| line(iter::chain([self.program.as_os_str()], arguments.first().map(OsStr::new))))?)
     }

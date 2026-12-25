@@ -7,21 +7,20 @@ use core::num::NonZero;
 use std::ffi::OsStr;
 use std::path::Path;
 
-use zirbana_lima::configuration::DEBIAN_13;
+use zirbana_lima::configuration::Image;
 use zirbana_lima::{Configuration, Lima, LimaError};
 
 async fn start(root: &Path) -> Result<(), LimaError> {
     let release = root.join("release");
     Lima::install(&release).await?;
     let lima = Lima::new(release.join(Lima::PROGRAM), root.join("machines"), OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin"))?;
-    lima.require_socket_room("linux")?;
-    let configuration = Configuration { images: DEBIAN_13.to_vec(), cpus: NonZero::new(2), memory: NonZero::new(2 << 30), ..Configuration::default() };
-    let change = configuration.change("linux", lima.instance("linux").await?.as_ref())?;
+    let configuration = Configuration { images: Image::debian_13(), cpus: NonZero::new(2), memory: NonZero::new(2 << 30), ..Configuration::default() };
+    let change = configuration.change(lima.instance("linux").await?.as_ref());
     lima.apply("linux", &configuration, &change).await
 }
 ```
 
-Run it again after a changed configuration or an interruption. It does what is left, or nothing. While the machine starts or stops, it returns `LimaError::Busy`.
+Run it again after a changed configuration or an interruption. It does what is left, or nothing. While the machine starts or stops, `instance` returns `LimaError::Busy`.
 
 ## [01]-[ON_THE_MAC]
 
@@ -33,7 +32,7 @@ Lima runs the machine with Apple's virtualization framework, without `sudo`. Tha
 |  [02]   | Second argument of `Lima::new`  | Machines with their disks and SSH key, apart from those in `~/.lima`         |
 |  [03]   | `~/Library/Caches/lima`         | Downloaded images. `remove` leaves them                                      |
 
-Keep the path of the second folder short. macOS limits the paths of sockets in it, and `require_socket_room` refuses one that is too long.
+Keep the path of the second folder short. macOS limits the paths of sockets in it, and `instance` refuses one that is too long, also before the machine exists.
 
 Without sizes, a machine gets up to 4 processors (`DEFAULT_CPUS`), up to 4 GiB of memory (`DEFAULT_MEMORY`) and a disk of 100 GiB that takes space as it fills. It sees no folder of the Mac. Ports that its programs open are forwarded to `127.0.0.1` of the Mac, and `forwards` adds sockets.
 
@@ -56,5 +55,5 @@ Neither Lima nor `apply` takes a lock, and concurrent first starts can replace t
 Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
 
 - If `LimaError::Busy` stays, the machine hangs. `limactl stop --force` ends it without a shutdown of the guest
-- Set `LIMA_HOME` to the folder of your machines before you call `limactl` yourself
+- Call `limactl` yourself through `Lima::command`, which sets the folder of your machines and the search path
 - After `LimaError::Decode`, correct the damaged `lima.yaml`. `remove` would also delete the data

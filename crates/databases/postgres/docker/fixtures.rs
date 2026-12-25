@@ -119,7 +119,7 @@ impl Serving {
 // --- [LEASES]
 
 impl Fixture {
-    pub async fn lease(docker: &Docker, project: &Project, configuration: &Configuration<'_>, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>) -> Result<Self, PostgresError> {
+    pub async fn lease(docker: &Docker, project: &Project, configuration: &Configuration, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>) -> Result<Self, PostgresError> {
         let scope = match isolation {
             Isolation::Exclusive | Isolation::Durable => format!("{:032x}", UnwrapErr(SysRng).random::<u128>()),
             Isolation::Shared { .. } => {
@@ -180,7 +180,7 @@ impl Allocation {
         }
     }
 
-    async fn fill(&mut self, configuration: &Configuration<'_>, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>, passwords: &[SecretString; 2]) -> Result<(String, Ports), PostgresError> {
+    async fn fill(&mut self, configuration: &Configuration, declared: &FixtureDatabase<'_>, isolation: Isolation<'_>, passwords: &[SecretString; 2]) -> Result<(String, Ports), PostgresError> {
         match isolation {
             Isolation::Exclusive | Isolation::Durable => {
                 let containers = self.container().specs(&draw(), configuration, None, matches!(isolation, Isolation::Durable))?;
@@ -242,7 +242,7 @@ impl Held {
 // --- [SERVERS]
 
 impl Container<'_> {
-    async fn reach(self, configuration: &Configuration<'_>, lock: &Path) -> Result<Serving, PostgresError> {
+    async fn reach(self, configuration: &Configuration, lock: &Path) -> Result<Serving, PostgresError> {
         let is_healthy = |held: &ContainerInspectResponse| is_running(held) && held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
         let waiting = Lock::acquire_async(lock, Access::Shared).await?;
         if let Some(found) = self.serving(is_healthy).await? {

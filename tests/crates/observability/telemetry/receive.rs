@@ -37,20 +37,19 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use zirbana_faults::ran;
 use zirbana_faults::wire::served;
-use zirbana_telemetry::export::{Delivery, Destination, Destinations, Disposition};
+use zirbana_telemetry::export::{Delivery, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpReceiver, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, emptied, gauge, history, line, logs, metrics, request, traces};
+use crate::fixtures::{Failure, PROTOBUF, at, attributes, emptied, exporter, gauge, history, line, logs, metrics, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LIMIT: NonZero<u32> = NonZero::new(4096).unwrap();
-const PROTOBUF: &str = "application/x-protobuf";
 const TORN: &str = "caf~~";
 
 const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8), delivery_interval: Duration::from_millis(10) } }
@@ -59,11 +58,6 @@ async fn receiving(limits: Limits) -> Result<(TempDir, TelemetryStore, String, J
     let (folder, store) = history()?;
     let (endpoint, serving) = served(OtlpReceiver::new(store.clone(), limits, []).router()).await?;
     Ok((folder, store, endpoint, serving))
-}
-
-fn exporter(endpoint: &str, protocol: Protocol, variable: (&str, &str)) -> Result<OtlpExporter, Failure> {
-    let destinations = Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) });
-    Ok(OtlpExporter::new(&destinations, [(variable.0.into(), variable.1.into())])?)
 }
 
 async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
@@ -133,7 +127,7 @@ fn a_batch_is_stored_without_the_records_nobody_can_read_and_its_sender_hears_of
         let store = emptied().await?;
         let router = OtlpReceiver::new(store.clone(), Limits::default(), []).router().layer(map_request_with_state(protocol, damaging));
         let (endpoint, _serving) = served(router).await?;
-        let exporter = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", if is_sound { compression } else { "none" }))?;
+        let exporter = exporter(&endpoint, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", if is_sound { compression } else { "none" })])?;
         let reported = match exporter.send(&batch(signal, service, TORN, &records)).await? {
             Delivery::Accepted { warning } => (0, warning.is_some()),
             Delivery::Rejected { records: rejected, reason } => (rejected, !reason.is_empty()),
@@ -176,7 +170,7 @@ async fn a_batch_over_the_limit_is_refused_for_good_however_it_is_packed(
 ) -> Result<(), Failure> {
     let (_folder, _store, endpoint, _serving) = receiving(limits()).await?;
     let batch = logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))]);
-    let refused = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", compression))?.send(&batch).await;
+    let refused = exporter(&endpoint, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", compression)])?.send(&batch).await;
     core::assert_matches!(refused, Err(failure) if matches!(failure.disposition(), Disposition::Refused));
     Ok(())
 }
@@ -211,7 +205,7 @@ async fn exports_that_wait_leave_their_connection_to_the_one_in_work() -> Result
     let endpoint = format!("http://{}", listener.local_addr()?);
     let limits = Limits { body_bytes: Limits::default().body_bytes, ..limits() };
     let _serving = JoinSet::from_iter([OtlpReceiver::new(store, limits, []).serve(listener, pending())]);
-    let exporter = exporter(&endpoint, Protocol::Grpc, ("OTEL_EXPORTER_OTLP_TIMEOUT", "7000"))?;
+    let exporter = exporter(&endpoint, Protocol::Grpc, &[("OTEL_EXPORTER_OTLP_TIMEOUT", "7000")])?;
     let batch = logs(&[], vec![line(1, &"declined ".repeat(200_000))]);
     for sent in join_all([(); 4].map(|()| exporter.send(&batch))).await {
         assert_eq!(sent?, Delivery::Accepted { warning: None });
@@ -245,13 +239,12 @@ async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> R
     let [left, sent] = ["left", "sent"].map(|text| logs(&[], vec![line(1, text)]));
     store.record(&left, at(9), None, &["collector"]).await?;
     let (collector, _collecting) = served(OtlpReceiver::new(collected.clone(), limits(), []).router()).await?;
-    let plain = ("OTEL_EXPORTER_OTLP_COMPRESSION", "none");
-    let destination = ("collector".to_owned(), exporter(&collector, Protocol::HttpProtobuf, plain)?);
+    let destination = ("collector".to_owned(), exporter(&collector, Protocol::HttpProtobuf, &[])?);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
     let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), [destination]).serve(listener, stopped.map(drop))]);
-    assert_eq!(exporter(&endpoint, Protocol::HttpProtobuf, plain)?.send(&sent).await?, Delivery::Accepted { warning: None });
+    assert_eq!(exporter(&endpoint, Protocol::HttpProtobuf, &[])?.send(&sent).await?, Delivery::Accepted { warning: None });
     let [left, sent] = [left, sent].map(|batch| format!("{batch:?}"));
     let expected = (vec![left, sent.clone()], vec![sent]);
     let mut seen = (Vec::new(), Vec::new());
@@ -275,7 +268,7 @@ async fn a_receiver_that_is_its_own_destination_does_not_start() -> Result<(), F
     let (_folder, store) = history()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = format!("http://localhost:{}", listener.local_addr()?.port());
-    let itself = ("collector".to_owned(), exporter(&endpoint, Protocol::HttpProtobuf, ("OTEL_EXPORTER_OTLP_COMPRESSION", "none"))?);
+    let itself = ("collector".to_owned(), exporter(&endpoint, Protocol::HttpProtobuf, &[])?);
     let ended = timeout(Duration::from_secs(8), OtlpReceiver::new(store, limits(), [itself]).serve(listener, pending())).await?;
     assert_eq!(ended.map_err(|refused| refused.kind()), Err(io::ErrorKind::InvalidInput));
     Ok(())

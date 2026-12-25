@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
 use serde::Deserialize;
@@ -13,20 +13,15 @@ use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, bare_name, unused};
+use super::{Visibility, Zone, ZoneProvider, apex, bare_name, sought_names, unused};
 use crate::changes::{Capabilities, Record, RecordChange, batched, row_changes, sequence};
 use crate::errors::DnsError;
-use crate::records::fields::{decode, encode};
-use crate::records::presentation::TextForm;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute};
+use crate::records::presentation::{TextForm, decode, encode};
+use crate::records::{RecordKey, RecordSet, Ttl};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
-
-const BATCH_CHANGES: usize = 200;
-const PAGE_RECORDS: &str = "5000";
-const QUERY_NAMES: usize = 50;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,7 +41,7 @@ impl Native {
     fn observe(self) -> Result<Observation<Zone>, ProviderError> {
         let visibility = if matches!(self.setup.as_deref(), Some("partial" | "internal")) { Visibility::Private } else { Visibility::Public };
         let is_served = self.status.as_deref() != Some("initializing");
-        let zone = Zone::new(&bare_name(PROVIDER, &self.name)?, Some(PROVIDER), [self.name_servers, self.vanity_name_servers].into_iter().flatten().flatten());
+        let zone = Zone::new(&bare_name(&apex(PROVIDER, &self.name)?), Some(PROVIDER), [self.name_servers, self.vanity_name_servers].into_iter().flatten().flatten());
         Ok(Observation::new(&self.id, &self.id, None, is_served, Zone { account: Some(self.account.id), status: self.status, visibility: Some(visibility), ..zone }))
     }
 }
@@ -67,16 +62,16 @@ struct NativeRecord {
     comment: Option<String>,
     modified_on: Option<String>,
     #[serde(flatten)]
-    fields: Map<String, Value>,
+    fields: Value,
 }
 
 impl NativeRecord {
     fn decode(&self, key: &RecordKey) -> Result<RecordSet, DnsError> {
-        let is_managed = self.fields.get("meta").and_then(|meta| meta.get("read_only")).and_then(Value::as_bool).unwrap_or_default();
-        (!is_managed).ok_or_else(|| DnsError::refused(key, "another Cloudflare product manages it"))?;
-        let fields = self.fields.get("data").and_then(Value::as_object).filter(|_| is_structured(names(key.kind))).unwrap_or(&self.fields);
+        (self.fields.pointer("/meta/read_only").and_then(Value::as_bool) != Some(true)).ok_or_else(|| DnsError::refused(key, "another Cloudflare product manages it"))?;
+        let names = names(key.kind);
+        let fields = self.fields.get("data").filter(|_| !names.contains(&"content")).unwrap_or(&self.fields);
         let ttl = if self.ttl == 1 { Ttl::Automatic } else { Ttl::Seconds(self.ttl) };
-        let record = RecordSet::new(key.name.clone(), ttl, [decode(PROVIDER, key, names(key.kind), fields)?])?;
+        let record = RecordSet::new(key.name.clone(), ttl, [decode(key, names, fields)?])?;
         if self.proxied == Some(true) { record.proxied() } else { Ok(record) }
     }
 }
@@ -100,7 +95,7 @@ impl Supplier<Zone> for Account {
     fn replay(&self) -> Replay { Replay::Never }
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({ "name": bare_name(PROVIDER, domain)?, "account": { "id": self.id().await? }, "type": "full" });
+        let body = json!({ "name": bare_name(&apex(PROVIDER, domain)?), "account": { "id": self.id().await? }, "type": "full" });
         self.client.write::<Native>(self.client.request(Method::POST, ["zones"])?.json(&body)).await.map(|zone| Submission::new(zone.id, None))
     }
 
@@ -127,20 +122,19 @@ fn observed<'zones>(zones: impl Future<Output = Result<Vec<Native>, ProviderErro
 impl ZoneProvider for Account {
     fn capabilities(&self) -> Capabilities { Capabilities { proxies: true, marks_records: true, minimum_ttl: 30, ..Capabilities::default() } }
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
+    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
         observed(async move {
-            let name = absolute(domain).map_or_else(|_| domain.to_owned(), |name| name.to_utf8());
-            let zones = native(self, Some(bare(&name)), "full").await?;
+            let zones = native(self, Some(bare(&apex.to_utf8())), "full").await?;
             Ok(zones.into_iter().max_set_by_key(|zone| zone.status.as_deref() == Some("active")))
         })
     }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;
-        let names = keys.map(|keys| keys.iter().map(|key| &key.name).dedup().collect_vec()).filter(|names| names.len() <= QUERY_NAMES).unwrap_or_default();
+        let names = keys.map(sought_names).filter(|names| names.len() <= 50).unwrap_or_default();
         let any = (!names.is_empty()).then(|| ("match", "any".to_owned()));
-        let filter = names.into_iter().map(|name| ("name", bare(&TextForm::ZONE.name(name)).to_owned())).chain(any).collect_vec();
-        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", PAGE_RECORDS)]).query(&filter));
+        let filter = names.into_iter().map(|name| ("name", bare_name(name))).chain(any).collect_vec();
+        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", "5000")]).query(&filter));
         let observe = |row: NativeRecord| {
             let key = RecordKey::within(&apex, &format!("{}.", row.name), &row.kind, TextForm::ZONE)?;
             let value = row.decode(&key);
@@ -151,19 +145,19 @@ impl ZoneProvider for Account {
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let rows = row_changes(changes, held).into_iter().map(|change| match change {
-            EitherOrBoth::Left(row) => Ok((row.observed.key.name.clone(), ("deletes", json!({ "id": row.identity.id })))),
-            EitherOrBoth::Right((set, value)) => Ok((set.key().name.clone(), ("posts", body(None, set, value, Some(&Owner::inscribe(None, owner)))?))),
-            EitherOrBoth::Both(row, (set, value)) => {
-                let comment = (!row.is_owned_by(owner)).then(|| Owner::inscribe(row.observed.native.as_str(), owner));
-                Ok((set.key().name.clone(), ("patches", body(Some(&row.identity.id), set, value, comment.as_deref())?)))
-            }
+        let rows = row_changes(changes, held).into_iter().map(|(name, change)| {
+            let written = match change {
+                EitherOrBoth::Left(row) => ("deletes", json!({ "id": row.identity.id })),
+                EitherOrBoth::Right(wanted) => ("posts", body(None, wanted, owner)?),
+                EitherOrBoth::Both(row, wanted) => ("patches", body(Some(row), wanted, owner)?),
+            };
+            Ok((name, written))
         });
-        let requests = batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= BATCH_CHANGES).map(async |batch| {
+        let requests = batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= 200).map(async |batch| {
             let request = self.client.request(Method::POST, ["zones", &zone.identity.id, "dns_records", "batch"])?.json(&batch.into_iter().into_group_map());
             self.client.write::<IgnoredAny>(request).await.map(|_| None)
         });
-        sequence(vec![requests.collect()]).await
+        sequence([requests]).await
     }
 }
 
@@ -177,20 +171,25 @@ const fn names(kind: RecordType) -> &'static [&'static str] {
     }
 }
 
-fn is_structured(names: &[&str]) -> bool { !names.contains(&"content") }
-
-fn body(id: Option<&str>, set: &RecordSet, value: &RData, comment: Option<&str>) -> Result<Value, DnsError> {
-    let (RecordKey { name, kind }, names) = (set.key(), names(set.key().kind));
-    let fields = encode(value, names)?.into_iter().map(|(field, held)| match held {
+fn body(row: Option<&Observation<Record>>, (set, value): (&RecordSet, &RData), owner: Uuid) -> Result<Value, DnsError> {
+    let RecordKey { name, kind } = set.key();
+    let fields = encode(value, names(*kind))?.into_iter().map(|(field, held)| match held {
         Value::String(text) if field != "value" => (field, bare(&text).into()),
         held => (field, held),
     });
     let fields = fields.collect::<Map<_, _>>();
-    let ttl = if let Ttl::Seconds(seconds) = set.ttl() { seconds } else { 1 };
-    let proxied = matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied());
-    let common = json!({ "id": id, "name": bare(&TextForm::ZONE.name(name)), "type": kind, "ttl": ttl, "proxied": proxied, "comment": comment });
-    let stated_by = if is_structured(names) { json!({ "data": fields }) } else { fields.into() };
-    Ok(stated([common, stated_by].into_iter().filter_map(|part| if let Value::Object(held) = part { Some(held) } else { None }).flatten().collect()))
+    let is_plain = fields.contains_key("content");
+    Ok(stated(json!({
+        "id": row.map(|row| &row.identity.id),
+        "name": bare_name(name),
+        "type": kind,
+        "ttl": if let Ttl::Seconds(seconds) = set.ttl() { seconds } else { 1 },
+        "proxied": matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied()),
+        "comment": row.is_none_or(|row| !row.is_owned_by(owner)).then(|| Owner::inscribe(row.and_then(|row| row.observed.native.as_str()), owner)),
+        "content": fields.get("content"),
+        "priority": fields.get("priority").filter(|_| is_plain),
+        "data": (!is_plain).then_some(&fields),
+    })))
 }
 
 fn bare(name: &str) -> &str { name.strip_suffix('.').filter(|label| !label.is_empty()).unwrap_or(name) }

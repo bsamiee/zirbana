@@ -9,6 +9,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier};
 use zirbana_provisioning::graph::Action;
 
+use crate::networks::Networks;
 use crate::resources;
 use crate::topology::{Observed, ResourceKey, Topology};
 
@@ -24,7 +25,7 @@ pub enum Goal {
 #[derive(Debug)]
 pub struct Group<'topology> {
     topology: &'topology Topology,
-    provider: Provider,
+    networks: &'topology dyn Networks,
     keys: Vec<ResourceKey>,
     goal: Goal,
     pub(crate) known: Observed,
@@ -56,7 +57,7 @@ impl<'topology> Group<'topology> {
     #[must_use]
     pub fn new(topology: &'topology Topology, keys: impl IntoIterator<Item = ResourceKey>, goal: Goal) -> Option<Self> {
         let keys = keys.into_iter().collect_vec();
-        Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal, known: Observed::default() })
+        Some(Self { topology, networks: topology.supplier(&keys.first()?.network)?, keys, goal, known: Observed::default() })
     }
 
     #[must_use]
@@ -67,10 +68,7 @@ impl<'topology> Group<'topology> {
 
     fn name(&self) -> String { self.keys.iter().join(" and ") }
 
-    fn members(&self) -> impl Iterator<Item = ResourceKey> {
-        let enclosed = self.keys.iter().filter(|_| self.goal == Goal::Absent && self.known.is_empty()).filter_map(ResourceKey::enclosed);
-        enclosed.chain(self.keys.iter().cloned())
-    }
+    fn members(&self) -> Vec<ResourceKey> { if self.goal == Goal::Absent && self.known.is_empty() { self.keys.iter().flat_map(ResourceKey::leaving).collect() } else { self.keys.clone() } }
 
     async fn advance(&self, around: &Observed, request: Uuid) -> Result<Submission, ProviderError> {
         let next = self.topology.actions(self.goal, self.members(), around)?.into_iter().next();
@@ -83,14 +81,9 @@ impl<'topology> Group<'topology> {
 
 #[async_trait]
 impl Scope for Group<'_> {
-    fn provider(&self) -> Provider { self.provider }
+    fn provider(&self) -> Provider { self.networks.provider() }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> {
-        match self.keys.first().and_then(|key| self.topology.supplier(&key.network)) {
-            Some(networks) => networks.account().await,
-            None => Ok(None),
-        }
-    }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.networks.account().await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asked = self.keys.iter().filter_map(|key| self.topology.supplier(&key.network)).map(|networks| networks.status(operation));
@@ -105,7 +98,7 @@ impl Supplier<Members> for Group<'_> {
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Members>>, ProviderError> {
         let around = self.topology.observe_beside(self.known.clone(), self.members()).await?;
         let due = self.topology.actions(self.goal, self.members(), &around)?.into_iter().collect::<BTreeMap<_, _>>();
-        let held = self.members().filter(|key| self.goal != Goal::Absent || due.contains_key(key));
+        let held = self.members().into_iter().filter(|key| self.goal != Goal::Absent || due.contains_key(key));
         let found = Observed(held.filter_map(|key| around.get(&key).cloned().map(|found| (key, found))).collect());
         let (asked, owner) = (lookup.to_string(), if let Lookup::Owner(owner) = lookup { Some(Owner::Request(owner)) } else { None });
         if found.is_empty() && (self.goal == Goal::Absent || owner.is_some()) {

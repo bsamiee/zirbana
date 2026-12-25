@@ -37,7 +37,6 @@ serde_path_to_error.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
-toml = { workspace = true, features = ["display"] }
 url.workspace = true
 
 [dev-dependencies]
@@ -45,6 +44,7 @@ rcgen.workspace = true
 rstest.workspace = true
 rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+toml.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

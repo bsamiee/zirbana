@@ -11,18 +11,15 @@ use uuid::Uuid;
 use zirbana_accounts::google::{Project, Service, items, optional, write_error};
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, apex, made, owned, sought_rows, unused};
-use crate::changes::{Capabilities, Record, RecordChange, sequence};
+use super::{Visibility, Zone, ZoneProvider, create_once, owned, sought_names, sought_rows, unused};
+use crate::changes::{Capabilities, Record, RecordChange, sequence, set_batches};
 use crate::errors::DnsError;
-use crate::records::RecordKey;
-use crate::records::native::{NativeSet, native_batches, parse_native};
 use crate::records::presentation::TextForm;
+use crate::records::{RecordKey, RecordSet};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
-
-const PAGE_SETS: usize = 100;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -39,14 +36,14 @@ impl Supplier<Zone> for Project {
     async fn recover(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { owned(self, domain, owner).await }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-        if let Some(made) = made(self, domain, owner).await? {
-            return Ok(made);
-        }
-        let name = Owner::name("zone", owner);
-        let body = ManagedZone::new().set_name(&name).set_dns_name(TextForm::ZONE.name(&apex(PROVIDER, domain)?)).set_description(format!("Records of {domain}"));
-        let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
-        let request = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner);
-        request.send().await.map(|_| Submission::new(name, None)).map_err(write_error("create a public Cloud DNS zone"))
+        create_once(self, domain, owner, async |apex| {
+            let name = Owner::name("zone", owner);
+            let body = ManagedZone::new().set_name(&name).set_dns_name(TextForm::ZONE.name(&apex)).set_description(format!("Records of {domain}"));
+            let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
+            let request = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner);
+            request.send().await.map(|_| Submission::new(name, None)).map_err(write_error("create a public Cloud DNS zone"))
+        })
+        .await
     }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -66,7 +63,7 @@ impl Supplier<Zone> for Project {
 impl ZoneProvider for Project {
     fn capabilities(&self) -> Capabilities { Capabilities::default() }
 
-    fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { zones(self, Some(domain)) }
+    fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> { zones(self, Some(apex)) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (client, apex) = (self.client.open(ResourceRecordSets::builder()).await?, zone.observed.apex()?);
@@ -74,38 +71,33 @@ impl ZoneProvider for Project {
             let request = client.list().set_project(&self.id).set_managed_zone(&zone.identity.immutable).set_or_clear_name(name.map(|name| TextForm::ZONE.name(name)));
             items(request.by_item()).map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS record sets"))
         };
-        let names = keys.map(|keys| keys.iter().map(|key| &key.name).collect::<BTreeSet<_>>());
-        let rows = sought_rows(names, PAGE_SETS, rows(None), async |name| rows(Some(name)).try_collect::<Vec<_>>().await).await?;
+        let rows = sought_rows(keys.map(sought_names), 100, rows(None), async |name| rows(Some(name)).try_collect::<Vec<_>>().await).await?;
         let observe = |row: ResourceRecordSet| {
             let (name, kind) = row.name.as_deref().zip(row.r#type.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &zone.observed.domain))?;
             let key = RecordKey::within(&apex, name, kind, TextForm::ZONE)?;
-            let value = row.routing_policy.is_none().then(|| parse_native(PROVIDER, &key, row.ttl, &row.rrdatas, TextForm::ZONE));
+            let value = row.routing_policy.is_none().then(|| RecordSet::held(&key, row.ttl, row.rrdatas.iter().map(|text| TextForm::ZONE.parse(&key, text))));
             Ok(Record::observe(key, None, value, json!(row.rrdatas)))
         };
         rows.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let native = |NativeSet { key, ttl, data }| ResourceRecordSet::new().set_name(TextForm::ZONE.name(&key.name)).set_type(key.kind.to_string()).set_ttl(ttl.cast_signed()).set_rrdatas(data);
+        let native = |(key, ttl, texts): (&RecordKey, u32, Vec<String>)| {
+            ResourceRecordSet::new().set_name(TextForm::ZONE.name(&key.name)).set_type(key.kind.to_string()).set_ttl(ttl.cast_signed()).set_rrdatas(texts)
+        };
         let (client, id) = (self.client.open(Changes::builder()).await?, &zone.identity.immutable);
-        let requests = native_batches(changes, held, TextForm::ZONE)?.map(async |(deleted, created)| {
+        let requests = set_batches(changes, held, TextForm::ZONE)?.map(async |(deleted, created)| {
             let body = Change::new().set_deletions(deleted.into_iter().map(native)).set_additions(created.into_iter().map(native));
             let change = client.create().set_project(&self.id).set_managed_zone(id).set_body(body).send().await.map_err(write_error("change Cloud DNS record sets"))?;
             Ok(Some(self.submitted(&Service::Dns { zone: id.clone() }, change.id)?))
         });
-        sequence(vec![requests.collect()]).await
+        sequence([requests]).await
     }
 }
 
-fn zones<'zones>(account: &'zones Project, domain: Option<&'zones str>) -> Discovery<'zones, Zone> {
+fn zones<'zones>(account: &'zones Project, apex: Option<&'zones Name>) -> Discovery<'zones, Zone> {
     let listed = async move {
-        let request = account
-            .client
-            .open(ManagedZones::builder())
-            .await?
-            .list()
-            .set_project(&account.id)
-            .set_or_clear_dns_name(domain.map(|domain| apex(PROVIDER, domain).map(|name| TextForm::ZONE.name(&name))).transpose()?);
+        let request = account.client.open(ManagedZones::builder()).await?.list().set_project(&account.id).set_or_clear_dns_name(apex.map(|apex| TextForm::ZONE.name(apex)));
         Ok(items(request.by_item()).map(|zone| observed(account, &zone.map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS zones"))?)))
     };
     stream::once(listed).try_flatten().boxed()

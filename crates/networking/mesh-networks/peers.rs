@@ -22,6 +22,15 @@ pub struct Routes {
     pub enabled: BTreeSet<IpNet>,
 }
 
+impl Routes {
+    #[must_use]
+    pub fn after(&self, change: &BTreeMap<IpNet, bool>) -> BTreeSet<IpNet> {
+        let stated = change.iter().map(|(range, enabled)| (range.trunc(), *enabled));
+        let ranges = self.enabled.iter().map(|range| (*range, true)).chain(stated).collect::<BTreeMap<_, _>>();
+        ranges.into_iter().filter_map(|(range, enabled)| enabled.then_some(range)).collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Peer {
     pub addresses: BTreeSet<IpAddr>,
@@ -39,7 +48,7 @@ impl Resource for Peer {
     fn compare(found: &Observation<Self>, change: &BTreeMap<IpNet, bool>, _: Provider) -> Standing {
         match &found.observed.routes {
             None => Standing::Refused(Refusal::Unsupported("the control plane tells this login no routes of the peer")),
-            Some(routes) if change.iter().all(|(route, enabled)| routes.enabled.contains(&route.trunc()) == *enabled) => Standing::Settled,
+            Some(routes) if routes.after(change) == routes.enabled => Standing::Settled,
             Some(_) => Standing::Differs,
         }
     }
@@ -59,10 +68,6 @@ pub struct EnrollmentKeySpec<'key> {
 impl EnrollmentKeySpec<'_> {
     #[must_use]
     pub fn name(&self) -> String { Owner::name(self.description, self.request) }
-
-    pub fn seconds(&self, provider: Provider) -> Result<NonZero<u64>, ProviderError> {
-        NonZero::new(self.lifetime.as_secs()).ok_or_else(|| provider.refuse(self.name(), "an enrollment key needs a lifetime of a second or more"))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,14 +90,14 @@ pub struct IssuedKey {
 pub trait Peers: Supplier<Peer> {
     async fn enrollment_keys(&self) -> Result<Vec<EnrollmentKey>, ProviderError>;
 
-    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError>;
+    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>, seconds: NonZero<u64>) -> Result<IssuedKey, ProviderError>;
 
     async fn revoke_key(&self, id: &str) -> Result<(), ProviderError>;
 
     async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
-        spec.seconds(self.provider())?;
+        let seconds = NonZero::new(spec.lifetime.as_secs()).ok_or_else(|| self.provider().refuse(spec.name(), "an enrollment key needs a lifetime of a second or more"))?;
         self.delete_enrollment_keys(spec.request).await?;
-        self.issue_key(spec).await
+        self.issue_key(spec, seconds).await
     }
 
     async fn delete_enrollment_keys(&self, request: Uuid) -> Result<Vec<EnrollmentKey>, ProviderError> {

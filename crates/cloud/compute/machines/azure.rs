@@ -280,7 +280,7 @@ impl Kind<Subscription> for Machine {
                 }
             }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&request, owner, body).await
     }
 
     async fn mark(subscription: &Subscription, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
