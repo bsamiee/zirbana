@@ -101,7 +101,7 @@ pub struct Structure {
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     pub allow: BTreeSet<SchemaRisk> = BTreeSet::new(),
-    #[schemars(description = "Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds.")]
+    #[schemars(description = "Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds.")]
     #[serde(default = "lock_timeout", skip_serializing_if = "is_default_timeout")]
     pub lock_timeout: Duration,
 }

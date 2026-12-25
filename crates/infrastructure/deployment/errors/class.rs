@@ -12,6 +12,7 @@ use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
@@ -234,12 +235,13 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
-        PostgresError::Session { error, .. } | PostgresError::Query(error) => Cause::from(error.as_ref()).into(),
+        PostgresError::Session { error, .. } | PostgresError::Query(error) | PostgresError::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) =>
+            Cause::from(error.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }
         | PostgresError::Restore(_)
-        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        | PostgresError::Statement(DescribeError::Rejected { .. }) => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

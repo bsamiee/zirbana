@@ -41,7 +41,7 @@ async fn remaining(shared: &Shared, gone: &[&Declared<'_>]) -> Result<Vec<String
 }
 
 async fn retired(declared: &Declared<'_>) -> Result<(), PostgresError> {
-    let recorded = BTreeMap::from([(declared.name.clone(), declared.roles.clone())]);
+    let recorded = [(declared.name.clone(), declared.roles.clone())];
     declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded }, &declared.credentials).await.map(drop)
 }
 
@@ -81,7 +81,7 @@ async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_la
     taken.reconcile(taken.spec()).await?;
     let databases = [taken.spec(), DatabaseSpec { acquisition: Acquisition::Adopt, ..adopted.spec() }, DatabaseSpec { acquisition: Acquisition::Read, ..read.spec() }, sound.spec()];
     let credentials = [&adopted, &read, &sound].into_iter().flat_map(|declared| declared.credentials.clone()).collect();
-    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &BTreeMap::new() }, &credentials).await;
+    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &[] }, &credentials).await;
     let failure = failed.err().map_or_default(|failure| failure.to_string());
     assert_eq!([&taken, &adopted, &read, &sound].map(|declared| failure.contains(&declared.name)), [true, true, true, false], "databases named in `{failure}`");
     assert_eq!(remaining(&shared, &[&adopted, &read]).await?, [""; 0], "what the refused requests made");

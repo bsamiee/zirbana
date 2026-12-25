@@ -21,7 +21,7 @@ use zirbana_postgres::{PostgresError, Server};
 use super::DatabaseRequest;
 use crate::DeploymentError;
 use crate::record::Instance;
-use crate::worker::Exchange;
+use crate::worker::Transfers;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -95,9 +95,9 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
     relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::RelationalDatabase))).unique()
 }
 
-pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], exchange: &Exchange) -> Vec<LoginSpec<'request>> {
+pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], transfers: &Transfers) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, exchange));
+    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, transfers));
     let destinations = requests.iter().flat_map(|request| {
         producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
@@ -109,8 +109,8 @@ pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], 
     relays.chain(senders).collect()
 }
 
-fn relay_login<'roles>(roles: &'roles RoleNames, exchange: &Exchange) -> Option<LoginSpec<'roles>> {
-    let direct_connections = OutboxRelay::connections(exchange.partners.get(&roles.writer).copied().unwrap_or_default());
+fn relay_login<'roles>(roles: &'roles RoleNames, transfers: &Transfers) -> Option<LoginSpec<'roles>> {
+    let direct_connections = OutboxRelay::connections(transfers.partners.get(&roles.writer).copied().unwrap_or_default());
     roles.additional.first().map(|role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
 }
 
@@ -118,14 +118,14 @@ fn relay_login<'roles>(roles: &'roles RoleNames, exchange: &Exchange) -> Option<
 
 pub(super) async fn review<'request>(
     server: &Server<'_>,
-    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
+    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request [(String, RoleNames)]),
     stored: &Instance,
     live: &LiveState,
-    exchange: &Exchange,
+    transfers: &Transfers,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
-        let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
+        let wanted = desired.iter().find(|request| request.roles.writer == roles.writer).map_or(&[][..], |request| &request.queues.definitions);
         let has_relay = roles.additional.first().is_some_and(|relay| stored.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.claim == Claim::Own)).then_some((database.as_str(), roles, wanted, held.is_some()))
     });
@@ -140,7 +140,7 @@ pub(super) async fn review<'request>(
                     Installed::Absent | Installed::Behind => (false, true),
                     Installed::Current(work) => (true, is_retained(&work)),
                 };
-                Ok(Some((database, QueueWork { roles, wanted, is_draining: exchange.draining.contains(database), is_current, retains_relay })))
+                Ok(Some((database, QueueWork { roles, wanted, is_draining: transfers.draining.contains(database), is_current, retains_relay })))
             };
             observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
         });
@@ -154,8 +154,8 @@ fn is_retained(relay: &RelayWork) -> bool { relay.local || relay.queues.values()
 
 fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |source| DeploymentError::Queues { database: database.to_owned(), source } }
 
-pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, exchange: &Exchange) -> impl Iterator<Item = LoginSpec<'request>> {
-    work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| relay_login(work.roles, exchange))
+pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, transfers: &Transfers) -> impl Iterator<Item = LoginSpec<'request>> {
+    work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| relay_login(work.roles, transfers))
 }
 
 // --- [EXECUTION]

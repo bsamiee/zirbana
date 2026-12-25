@@ -56,7 +56,7 @@ impl Duty {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Exchange {
+pub(crate) struct Transfers {
     pub(crate) draining: BTreeSet<String>,
     pub(crate) partners: HashMap<String, usize>,
 }
@@ -166,13 +166,13 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
     work.queues.get(queue)?.destination.is_none().then_some(home)
 }
 
-pub(crate) async fn exchange<'record>(
+pub(crate) async fn transfers<'record>(
     server: &Name,
     runtime: (&Docker, &Project),
     instances: impl IntoIterator<Item = &'record Instance> + Clone,
     record: &'record Record,
     bound: NonZero<usize>,
-) -> Result<Exchange, DeploymentError> {
+) -> Result<Transfers, DeploymentError> {
     let declared = databases(instances.clone()).flat_map(|(database, share)| messages(&share.kind).map(move |(queue, delivery)| (database.clone(), queue, delivery))).collect::<Vec<_>>();
     let names = instances.into_iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(Instance::name);
     let observed = &observed(runtime, historical(names, record), bound).await?;
@@ -194,11 +194,11 @@ pub(crate) async fn exchange<'record>(
             let homes = stored.into_iter().map(|(home, queue, _)| (queue, home)).collect::<BTreeMap<_, _>>();
             let stated = forwarded.into_iter().filter_map(|(source, queue, _)| Some([source, homes.get(queue)?]));
             let carried = sent.clone().filter(|(.., held)| held.retained || !held.retired).map(|(source, home, _)| [source, home]);
-            let transfers = stated.chain(carried).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
+            let pairs = stated.chain(carried).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
             let here = |database: &&Database| database.instance == *server;
-            Ok(Exchange {
+            Ok(Transfers {
                 draining: sent.filter(|(.., held)| held.publishing).map(|(_, home, _)| home).filter(here).map(|home| home.name.clone()).collect(),
-                partners: transfers.into_iter().flatten().filter(here).map(|database| database.name.clone()).counts(),
+                partners: pairs.into_iter().flatten().filter(here).map(|database| database.name.clone()).counts(),
             })
         }
         Some((_, first)) => Err(DeploymentError::Unsupported {

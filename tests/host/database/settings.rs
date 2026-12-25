@@ -8,14 +8,13 @@ use std::io;
 use std::net::TcpListener;
 
 use futures::future::join3;
-use secrecy::SecretString;
-use serde::Deserialize;
-use serde_json::Value;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::time::timeout;
 use zirbana::app::source::ImageDigest;
 use zirbana_deployment::ownership::NAMESPACE;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, DockerError, Host, Project};
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_placement::catalog::ServiceEngine;
@@ -133,7 +132,7 @@ async fn a_server_keeps_its_former_settings_until_new_ones_hold_and_serves_each_
 
 async fn settings_hold_or_the_former_ones_stay(own: &Own) -> Result<(), Box<dyn Error>> {
     let (server, mut session) = (own.server(), own.login(own.ports[0], "postgres").await?);
-    let second = stated(&[("log_disconnections", "on"), ("max_connections", "40"), ("shop.region", "us")]);
+    let second = stated(&[("log_disconnections", "on"), ("log_statement", "ddl"), ("max_connections", "40"), ("shop.region", "us")]);
     Box::pin(server.run(&Configuration { memory: NonZero::new(MEMORY.get() + (1 << 26)), ..own.configuration(&second) })).await?;
     own.serves(&with(&second, &[("log_min_duration_statement", "-1"), ("shared_buffers", "256MB")]), "after a reload, where a withdrawn setting returns to its default").await?;
     session.ping().await.map_err(|ended| format!("a reload ended an open session: {ended}"))?;
@@ -157,7 +156,7 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
     let roles = RoleNames::derived("store");
     let limited = async |limit: &str, drain| {
         let settings = stated(&[("statement_timeout", limit), ("temp_file_limit", "1GB")]);
-        let [_, left] = own.reconciled(&ServerSpec { databases: &[requested(&roles, &settings, 1)], logins: &[], recorded: const { &BTreeMap::new() } }, drain).await?;
+        let [_, left] = own.reconciled(&ServerSpec { databases: &[requested(&roles, &settings, 1)], logins: &[], recorded: &[] }, drain).await?;
         Ok::<_, PostgresError>(left)
     };
     assert_eq!(limited("1s", PATIENCE).await?, ServerPlan::default(), "a plan of the applied database");
@@ -173,17 +172,11 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
 }
 
 async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Result<(), Box<dyn Error>> {
-    #[derive(Deserialize)]
-    struct Pool {
-        database: String,
-        user: String,
-        clients: [u64; 2],
-    }
     let ([direct, pooled], server) = (own.ports, own.server());
     let (shop, blog, bounded) = (RoleNames::derived("shop"), RoleNames::derived("blog"), stated(&[("temp_file_limit", "1GB")]));
     let databases = [requested(&shop, &bounded, 2), requested(&blog, &bounded, 0)];
     let logins = [LoginSpec { role: "courier", direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into() }];
-    let [planned, left] = own.reconciled(&ServerSpec { databases: &databases, logins: &logins, recorded: const { &BTreeMap::new() } }, PATIENCE).await?;
+    let [planned, left] = own.reconciled(&ServerSpec { databases: &databases, logins: &logins, recorded: &[] }, PATIENCE).await?;
     assert_eq!(left, ServerPlan::default(), "a plan of the applied limits");
     let administrator = PgPoolOptions::new().max_connections(1).connect_lazy_with(options(direct, "postgres", &own.password, "shop"));
     sqlx::raw_sql("GRANT CONNECT ON DATABASE blog, shop TO courier").execute(&administrator).await?;
@@ -217,8 +210,8 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
         until(&administrator, "EXISTS (SELECT FROM pg_locks WHERE NOT granted)").await?;
         let queued = loop {
             let observed = server.endpoints.with_pooler(async |console| PoolerSample::observe(console).await).await?;
-            let pools = serde_json::to_value(observed.ok_or("no pooler answered")?)?.get_mut("pools").map(Value::take).ok_or("a sample without pools")?;
-            let waiting = Vec::<Pool>::deserialize(pools)?.into_iter().filter(|pool| pool.clients[1] > 0).map(|pool| (pool.database, pool.user, pool.clients[1])).collect::<Vec<_>>();
+            let pools = observed.ok_or("no pooler answered")?.pools.into_iter();
+            let waiting = pools.filter(|pool| pool.waiting_clients > 0).map(|pool| (pool.database, pool.user, pool.waiting_clients)).collect::<Vec<_>>();
             if !waiting.is_empty() {
                 break waiting;
             }
@@ -235,7 +228,9 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
     assert_eq!(queued, [("shop".to_owned(), "shop".to_owned(), 1)], "clients that wait for PgBouncer");
     let locked = sampled.clients().filter(|backends| backends.wait_event_type == "Lock").map(|backends| (backends.database.as_str(), backends.role.as_deref(), backends.count));
     assert_eq!(locked.collect::<Vec<_>>(), [("shop", Some("shop"), 1)], "sessions that wait for a lock");
-    assert_eq!(sampled.oldest_lock_wait.map(|wait| (wait.blocking_backends, wait.prepared_blocker)), Some((1, false)), "who blocks the oldest of them");
+    assert_eq!(sampled.oldest_lock_wait.map(|wait| (wait.blockers, wait.has_prepared_blocker)), Some((1, false)), "who blocks the oldest of them");
+    let logged = own.docker.tail_logs(&own.project.container_name("postgres"), 10_000, Limits { .. }).await?;
+    assert!(logged.contains("CREATE ROLE") && !logged.contains(own.password.expose_secret()), "a server that logs each definition logs a password");
     Ok(())
 }
 

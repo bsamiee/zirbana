@@ -16,7 +16,7 @@ Resource `db` supplies these URLs:
 
 PgBouncer lends a server connection for one transaction, so session state is gone in the next one. Statements a driver prepares through the protocol keep working. Read URLs reach the same server as the others. They see every committed write and take no load off that server.
 
-Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. Apps that open more direct sessions take them from their own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
+Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, one for each copy a release starts beside them, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. Apps that open more direct sessions take them from their own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
 
 Servers on machines speak no TLS, and their URLs say `sslmode=disable`. Between machines, traffic is as protected as the [private network](networks.md) it uses.
 
@@ -55,7 +55,7 @@ Without options, write `structure: './sql'`. Choose `structure` before the datab
 
 ### [03.1]-[FOLDER]
 
-Files run in the order of their names, in one transaction, on a temporary server with the same settings, collation and extensions. Zirbana compares the resulting objects with the live database. When neither the files nor the database changed since the last apply, no such server starts.
+Files run in the order of their names, one statement after the other, on a temporary server with the same settings, collation and extensions. Zirbana compares the resulting objects with the live database. When neither the files nor the database changed since the last apply, no such server starts.
 
 - Files end in `.sql` and stand at the top of the folder. Apply refuses one in a subfolder
 - Rows, grants and database settings in the files never reach the live database. Fill a new one with a [`seed` task](processes.md)

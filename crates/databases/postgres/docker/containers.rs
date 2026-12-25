@@ -13,6 +13,7 @@ use zirbana_docker::{ContainerSpec, Project};
 
 use super::{Configuration, Container};
 use crate::configuration::SettingsFile;
+use crate::errors::PostgresError;
 use crate::pgbouncer::{self, PoolerLimits};
 use crate::server::PORT;
 
@@ -29,8 +30,6 @@ pub(super) const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 pub(super) const PASSWORD: &str = "POSTGRES_PASSWORD";
 
 pub(super) const READY: Duration = Duration::from_mins(1);
-
-const STOP: Duration = Duration::from_mins(10);
 
 pub(super) const SETTINGS_FILE: SettingsFile<'static> = SettingsFile { revision_setting: "configuration.revision" };
 
@@ -71,7 +70,7 @@ pub(super) fn server(password: &SecretString, parameters: &BTreeMap<String, Stri
     let body = ContainerCreateBody {
         cmd: Some(iter::once("postgres".to_owned()).chain(stated.flat_map(|setting| ["-c".to_owned(), setting.to_owned()])).collect()),
         env: Some(iter::once(format!("{PASSWORD}={}", password.expose_secret())).chain(disposable.map(|_| "POSTGRES_INITDB_ARGS=--no-sync".to_owned())).collect()),
-        stop_timeout: i64::try_from(STOP.as_secs()).ok(),
+        stop_timeout: Some(600),
         host_config: Some(HostConfig {
             mounts: Some(vec![Mount { target: Some(VOLUME.to_owned()), typ: Some(typ), source, ..Mount::default() }]),
             shm_size: i64::try_from(shared).ok(),
@@ -79,24 +78,26 @@ pub(super) fn server(password: &SecretString, parameters: &BTreeMap<String, Stri
         }),
         ..ContainerCreateBody::default()
     };
-    let access = format!("include {DATA}/pg_hba.conf\nhost all all all scram-sha-256\n");
-    (body, vec![Upload { on_change: UploadChange::Keep, ..upload(CONFIG, settings(parameters)) }, upload(HBA, access)])
+    let file = Upload { on_change: UploadChange::Keep, ..upload(CONFIG, settings(parameters)) };
+    (body, vec![file, upload(HBA, format!("include {DATA}/pg_hba.conf\nhost all all all scram-sha-256\n"))])
 }
 
-pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), configuration: &Configuration<'_>, published: Option<(NonZero<u16>, Option<NonZero<u16>>)>) -> NEVec<ContainerSpec> {
+pub(super) fn specs(
+    (project, name, password): (&Project, &str, &SecretString),
+    configuration: &Configuration<'_>,
+    published: Option<(NonZero<u16>, Option<NonZero<u16>>)>,
+) -> Result<NEVec<ContainerSpec>, PostgresError> {
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERS: &str = "/etc/pgbouncer/userlist.txt";
     let disposable = published.is_none();
     let secret = password.expose_secret();
-    let network = project.network().name;
     let spec = |alias: String, (port, listen): (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
-        let target = format!("{port}/tcp");
+        let (network, target) = (project.network().name, format!("{port}/tcp"));
         let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: listen.map(|listen| listen.to_string()) };
-        let restart = if disposable { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED };
         let host = HostConfig {
             port_bindings: Some(HashMap::from([(target.clone(), Some(vec![binding]))])),
             network_mode: Some(network.clone()),
-            restart_policy: Some(RestartPolicy { name: Some(restart), maximum_retry_count: Some(0) }),
+            restart_policy: Some(RestartPolicy { name: Some(if disposable { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED }), maximum_retry_count: Some(0) }),
             auto_remove: disposable.then_some(true),
             init: Some(true),
             ..body.host_config.unwrap_or_default()
@@ -108,9 +109,7 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
             image: configuration.image.clone(),
             body: ContainerCreateBody {
                 exposed_ports: Some(vec![target]),
-                networking_config: Some(NetworkingConfig {
-                    endpoints_config: Some(HashMap::from([(network.clone(), EndpointSettings { aliases: Some(vec![alias]), ..EndpointSettings::default() })])),
-                }),
+                networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(network, EndpointSettings { aliases: Some(vec![alias]), ..EndpointSettings::default() })])) }),
                 host_config: Some(host),
                 ..body
             },
@@ -120,7 +119,7 @@ pub(super) fn specs((project, name, password): (&Project, &str, &SecretString), 
         }
     };
     let storage = if disposable { Storage::Memory { settings: &[] } } else { Storage::Volume(project.container_name(name)) };
-    let (body, uploads) = server(password, &configuration.parameters(), configuration.planned().unwrap_or(1 << 30), storage);
+    let (body, uploads) = server(password, &configuration.parameters()?, configuration.planned().unwrap_or(1 << 30), storage);
     let primary = spec(name.to_owned(), (PORT, published.map(|(server, _)| server)), uploads, body);
     let ini = format!(
         "[databases]
@@ -158,5 +157,5 @@ dns_nxdomain_ttl = 1
             ..ContainerCreateBody::default()
         },
     );
-    nev![primary, pooler]
+    Ok(nev![primary, pooler])
 }

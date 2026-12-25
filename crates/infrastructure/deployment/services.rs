@@ -39,7 +39,7 @@ use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::{exchange, exchanges};
+use crate::worker::{exchanges, transfers};
 use crate::{DeploymentError, FailureClass, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -369,10 +369,10 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Postgres => {
                 let is_exchanging = exchanges(plan.source, record);
                 let consulted = self.instances.iter().filter(|instance| instance.name() == name || is_exchanging && exchanges(*instance, record));
-                let exchange = exchange(name, (docker, self.project), consulted, record, self.bound).await?;
+                let transfers = transfers(name, (docker, self.project), consulted, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(ShareRequest::database).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
-                postgres::reconcile(&store.postgres()?, store.stored, &databases, &exchange, created, async |_, _| Ok(()), settled).await
+                postgres::reconcile(&store.postgres()?, store.stored, &databases, &transfers, created, async |_, _| Ok(()), settled).await
             }
             ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
         };

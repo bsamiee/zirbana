@@ -150,6 +150,7 @@ base64           = { version = "0.23.1", default-features = false, features = ["
 hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal      = { version = "1.1.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false }
+stringprep       = { version = "0.1.5", default-features = false }
 
 # --- [ERRORS]
 

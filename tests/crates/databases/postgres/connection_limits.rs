@@ -9,6 +9,7 @@ use proptest::collection::vec;
 use proptest::prelude::{Just, TestCaseError, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::Index;
+use rstest::rstest;
 use zirbana_postgres::databases::{Claim, Database, DatabaseRefusal, SchemaState, ServerPlan};
 use zirbana_postgres::pgbouncer::{PoolerLimits, UserLimits};
 use zirbana_postgres::roles::{LoginSpec, Role, RoleState};
@@ -26,7 +27,7 @@ const LARGEST_TEMP_FILE_LIMIT: i32 = 1 << 30;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn destinations(login: &LoginSpec<'_>) -> u64 { login.pooled_clients.values().map(|&clients| clients.min(1)).sum() }
+fn destinations(login: &LoginSpec<'_>) -> u64 { login.pooled_clients.values().map(|&clients| clients.min(1)).sum::<u64>().max(1) }
 
 fn demand<'wanted>(wanted: &ServerSpec<'wanted>) -> (BTreeMap<&'wanted str, u64>, u64) {
     let own = wanted.databases.iter().flat_map(|database| {
@@ -65,7 +66,7 @@ fn sessions_fit(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState
     prop_assert!(servers >= through_pool && servers + pooler.clients < files && clients <= pooler.clients, "{servers} connections and {clients} clients on {files} descriptors: {pooler:?}");
     prop_assert!(pooler.users.values().all(|user| user.connections <= user.clients), "a role has connections no client can use: {pooler:?}");
     for login in wanted.logins {
-        let (asked, user) = (login.pooled_clients.values().sum::<u64>(), pooler.users.get(login.role).copied());
+        let (asked, user) = (login.pooled_clients.values().sum::<u64>().max(1), pooler.users.get(login.role).copied());
         let expected = user.map(|user| (user.pool_size * destinations(login), if files > AMPLE { asked } else { user.clients.min(asked) }));
         prop_assert_eq!(user.map(|user| (user.connections, user.clients)), expected, "connections and clients of {}, which asks for {}", login.role, asked);
     }
@@ -94,8 +95,8 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
     let ((seats, disk), planned) = (limits(plan), plan.pooler_limits.clone().unwrap_or_default());
     let databases = wanted.databases.iter().map(|database| {
         let (owner, schema) = if database.schema.is_some() { (&database.roles.owner, SchemaState::Applied(String::new())) } else { (&database.roles.writer, SchemaState::Unmanaged) };
-        let temp_file_limits = vec![disk.get(database.name).copied()];
-        (database.name.to_owned(), Database { owner: owner.clone(), schema, claim: Claim::Own, privileges_current: true, temp_file_limits, ..Database::default() })
+        let temp_file_limits = vec![disk.get(database.name).map(ToString::to_string)];
+        (database.name.to_owned(), Database { owner: owner.clone(), schema, claim: Claim::Own, granted_writers: [database.name.to_owned()].into(), temp_file_limits, ..Database::default() })
     });
     let active = seats.into_iter().map(|(role, limit)| (role.to_owned(), Role { state: RoleState::Active, connection_limit: Some(limit) }));
     let settled = LiveState { databases: databases.collect(), roles: active.collect(), ..observed.clone() };
@@ -113,6 +114,21 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::own_server(Some(1_000), 100, 1, 3, (87, 8, 80))]
+#[case::last_pooled_connection_stays(Some(1_000), 11, 1, 1, (3, 3, 1))]
+#[case::hosted_with_room_for_both(None, 25, 3, 1, (4, 3, 1))]
+#[case::hosted_with_room_for_the_writer(None, 22, 3, 1, (4, 2, 1))]
+fn a_release_takes_its_direct_sessions_from_the_pool(#[case] open_files: Option<u64>, #[case] max_connections: u32, #[case] apps: usize, #[case] replicas: usize, #[case] expected: (i32, i32, u64)) {
+    let names = ["shop_db", "blog_db", "desk_db"].map(roles);
+    let wanted = names.iter().take(apps).map(|names| DatabaseSpec { replicas, surge: replicas, ..requested(names) }).collect::<Vec<_>>();
+    let observed = LiveState { open_files, ..server(max_connections) };
+    let pooled = spec(&wanted).pooled_connections(&observed, NonZero::<usize>::MIN);
+    let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
+    let (seats, _) = limits(&plan);
+    assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
+}
 
 #[property_test]
 fn a_server_admits_no_more_than_it_holds_and_names_each_database_left_without_a_connection(

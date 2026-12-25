@@ -5,13 +5,13 @@ use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use opentelemetry_semantic_conventions::attribute::{DB_CLIENT_CONNECTION_POOL_NAME, DB_CLIENT_CONNECTION_STATE, DB_NAMESPACE, USER_NAME};
+use opentelemetry_semantic_conventions::attribute::{DB_CLIENT_CONNECTION_POOL_NAME, DB_CLIENT_CONNECTION_STATE, DB_NAMESPACE};
 use opentelemetry_semantic_conventions::metric::{DB_CLIENT_CONNECTION_COUNT, DB_CLIENT_CONNECTION_PENDING_REQUESTS};
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::pgbouncer::PoolerSample;
-use crate::statistics::{DatabaseSizes, ServerSample, SlotState};
+use crate::statistics::{Backends, DatabaseSizes, ServerSample, SlotState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ impl ServerSample {
             current("postgresql.prepared_transaction.count", "{transaction}", Some(self.prepared.len() as u64)),
             seconds("postgresql.prepared_transaction.max_duration", Some(self.prepared.first().map_or(0.0, |oldest| oldest.transaction))),
             longest("postgresql.lock.max_wait_duration", wait.map(|wait| wait.waited)),
-            current("postgresql.lock.blocker.count", "{backend}", is_visible.then(|| wait.map_or(0, |wait| wait.blocking_backends + u64::from(wait.prepared_blocker)))),
+            current("postgresql.lock.blocker.count", "{backend}", is_visible.then(|| wait.map_or(0, |wait| wait.blockers))),
             seconds("postgresql.lock.blocker.max_transaction_duration", wait.and_then(|wait| wait.blocker.as_ref()?.transaction)),
             reading("postgresql.wal.replay_backlog", "By", Gauge, standby.and_then(|standby| standby.replay_backlog_bytes).map(number)),
             seconds("postgresql.wal.replay_delay", standby.and_then(|standby| standby.replay_delay)),
@@ -52,15 +52,24 @@ impl ServerSample {
             age("postgresql.archiver.last_failure.age", archives.and_then(|archives| archives.last_failure)),
             current("postgresql.setting.pending_restart", "{setting}", Some(self.pending_restart.len() as u64)),
         ];
-        let backends = self.backends.iter().map(|held| {
-            let attributes = [
-                KeyValue::new(DB_NAMESPACE, held.database.clone()),
-                KeyValue::new("postgresql.backend.type", held.kind.clone()),
-                KeyValue::new("postgresql.backend.state", held.state.clone()),
-                KeyValue::new("postgresql.backend.wait_event.type", held.wait_event_type.clone()),
-            ];
-            let role = held.role.clone().map(|role| KeyValue::new(USER_NAME, role));
-            series("postgresql.backends", "{process}", UpDownCounter).point(number(held.count), attributes.into_iter().chain(role))
+        let known = |states: &'static [&'static str]| if is_visible { states } else { &[] };
+        let occupied = chain!(self.databases.keys(), self.backends.iter().map(|held| &held.database)).unique();
+        let backends = occupied.flat_map(|database| {
+            let rows = self.backends.iter().filter(|row| row.database == *database).collect_vec();
+            let counted = |name, key, listed: &'static [&'static str], read: fn(&Backends) -> &str| {
+                let values = chain!(known(listed).iter().copied(), rows.iter().map(|row| read(row))).unique();
+                let point = |value: &str| {
+                    let count = rows.iter().filter(|row| read(row) == value).map(|row| row.count).sum();
+                    series(name, "{process}", UpDownCounter).point(number(count), [KeyValue::new(DB_NAMESPACE, database.clone()), KeyValue::new(key, value.to_owned())])
+                };
+                values.map(point).collect_vec()
+            };
+            let conditions = &["starting", "active", "idle", "idle in transaction", "idle in transaction (aborted)", "fastpath function call", "disabled"];
+            let waits = &["none", "Activity", "Buffer", "Client", "Extension", "IO", "IPC", "Lock", "LWLock", "Timeout"];
+            chain!(
+                counted("postgresql.backends", "postgresql.backend.state", conditions, |row| &row.state),
+                counted("postgresql.backend.waits", "postgresql.backend.wait_event.type", waits, |row| &row.wait_event_type),
+            )
         });
         let locks = self.lock_waits.iter().flat_map(|(kind, held)| {
             [
@@ -108,7 +117,6 @@ impl ServerSample {
             let count = self.slots.iter().filter(|slot| slot.state == state).count() as u64;
             series("postgresql.replication.slot.count", "{slot}", UpDownCounter).point(number(count), [KeyValue::new("postgresql.replication.slot.state", state.to_string())])
         });
-        let known = |states: &'static [&'static str]| if is_visible { states } else { &[] };
         let senders = series("postgresql.wal_sender.count", "{process}", UpDownCounter).states(
             "postgresql.wal_sender.state",
             known(&["startup", "backup", "catchup", "streaming", "stopping"]),
@@ -120,10 +128,24 @@ impl ServerSample {
         });
         let checkpoints = [("scheduled", self.checkpoints.scheduled), ("requested", self.checkpoints.requested)]
             .map(|(cause, count)| since(self.checkpoints.reset, "postgresql.bgwriter.checkpoint.count", "{checkpoint}").point(number(count), [KeyValue::new("type", cause)]));
-        let maintenance = self
-            .maintenance
-            .iter()
-            .map(|(command, running)| series("postgresql.maintenance.count", "{operation}", UpDownCounter).point(number(*running), [KeyValue::new("postgresql.maintenance.command", command.clone())]));
+        let commands = known(&[
+            "ANALYZE",
+            "BASE_BACKUP",
+            "CLUSTER",
+            "CREATE INDEX",
+            "REPACK",
+            "VACUUM FULL",
+            "VACUUM normal by manual",
+            "VACUUM normal by autovacuum",
+            "VACUUM normal by autovacuum_wraparound",
+            "VACUUM aggressive by manual",
+            "VACUUM aggressive by autovacuum",
+            "VACUUM aggressive by autovacuum_wraparound",
+            "VACUUM failsafe by manual",
+            "VACUUM failsafe by autovacuum",
+            "VACUUM failsafe by autovacuum_wraparound",
+        ]);
+        let maintenance = series("postgresql.maintenance.count", "{operation}", UpDownCounter).states("postgresql.maintenance.command", commands, self.maintenance.iter().map(String::as_str));
         let optional = chain!(readings, replication, slots).flatten();
         metrics(chain!(optional, backends, locks, databases, slot_states, senders, receiver, checkpoints, maintenance)).into_iter()
     }
