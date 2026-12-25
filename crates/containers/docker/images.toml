@@ -1,2 +1,2 @@
-curl = "quay.io/curl/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"
-kube_proxy = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930"
+curl = "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c"
+kube_proxy = "registry.k8s.io/kube-proxy:v1.39.0-alpha.0@sha256:69b9fbe3645f2c0493adf6aba91c12ec192a1eb1ada9faa2dfae8be2c2f602fd"
