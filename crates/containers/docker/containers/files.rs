@@ -96,6 +96,24 @@ impl Docker {
         Ok(copy_buf(&mut self.archive(container, path), output).await?)
     }
 
+    pub(crate) async fn copy_uploads(&self, from: &str, to: &str, uploads: &[Upload]) -> Result<(), DockerError> {
+        let mut copied = Builder::new(Vec::new());
+        for Upload { path, .. } in uploads {
+            let mut file = Vec::new();
+            match self.download_archive(from, path, &mut file).await {
+                Err(absent) if absent.status() == Some(404) => (),
+                downloaded => {
+                    downloaded?;
+                    for entry in Archive::new(file.as_slice()).entries()? {
+                        let entry = entry?;
+                        copied.append_data(&mut entry.header().clone(), path.trim_matches('/'), entry)?;
+                    }
+                }
+            }
+        }
+        self.upload_archive(to, "/", io::Cursor::new(copied.into_inner()?)).await
+    }
+
     fn archive(&self, container: &str, path: &str) -> impl AsyncBufRead + Unpin {
         StreamReader::new(self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other))
     }

@@ -3,6 +3,7 @@ mod transactions;
 
 use core::iter;
 use core::mem::DropGuard;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::sync::nonpoison::Mutex;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, RestartPolicy,
+    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig, RestartPolicy,
     RestartPolicyNameEnum,
 };
 use futures::FutureExt;
@@ -29,8 +30,8 @@ use crate::client::Docker;
 use crate::containers::comparison::Difference;
 use crate::containers::health::NotReady;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of};
-use crate::errors::{Conflict, ConflictOwner, DockerError, all};
-use crate::networks::aliased;
+use crate::errors::{Conflict, ConflictOwner, DockerError, all, decode};
+use crate::networks::{aliased, joined};
 use crate::projects::plan::Resource;
 use crate::projects::{Label, Project};
 
@@ -84,7 +85,8 @@ impl Withheld {
         });
         let aliases = aliases.collect();
         let never = RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() };
-        Self { aliases, restart_policy: body.host_config.as_mut().and_then(|host| host.restart_policy.replace(never)) }
+        let stated = body.host_config.as_mut().and_then(|host| host.restart_policy.replace(never));
+        Self { aliases, restart_policy: stated.filter(|policy| !matches!(policy.name, None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY))) }
     }
 }
 
@@ -110,14 +112,9 @@ impl Docker {
         self.settle_each(&project, earlier, Handover::Resume).await?;
         let retention = *members.nonempty_iter().map(|member| &member.spec.retention).max();
         let transaction = transaction_id(&name, retention);
-        let preparing = members.into_iter().enumerate().map(|(position, member)| self.candidate(member, format!("{transaction}.{position}")));
-        let mut candidates = future::join_all(preparing).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
-        if let [Candidate { spec, body, predecessor: Some(held), withheld }] = candidates.as_mut_slice()
-            && spec.started
-            && Occupancy::from(&*body).can_run_beside(held)
-        {
-            *withheld = Some(Withheld::take(body));
-        }
+        let is_alone = members.len() == NonZero::<usize>::MIN;
+        let preparing = members.into_iter().enumerate().map(|(position, member)| self.candidate(member, is_alone, format!("{transaction}.{position}")));
+        let candidates = future::join_all(preparing).await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
         let cannot_stay = |Candidate { predecessor, withheld, .. }: &&Candidate| {
             predecessor.as_ref().is_some_and(|held| match retention {
                 Retention::Remove => false,
@@ -134,15 +131,20 @@ impl Docker {
         self.finishing_for(&project, async move { docker.perform(&replacement, &abandoned).await }).await
     }
 
-    async fn candidate(&self, Member { spec, predecessor, .. }: Member, receipt: String) -> Result<Candidate, DockerError> {
+    async fn candidate(&self, Member { spec, predecessor, .. }: Member, is_alone: bool, receipt: String) -> Result<Candidate, DockerError> {
         let (predecessor, stated) = future::join(self.predecessor(&spec, predecessor.as_deref()), self.container_body(&spec)).await;
         let (predecessor, (mut body, declared)) = (predecessor?, stated?);
-        inherit_storage(&spec, &mut body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
-        let staying = predecessor.as_ref().filter(|held| !auto_removes(held.host_config.as_ref()));
+        let shared = inherit_storage(&mut body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default());
+        if let Some(upload) = spec.uploads.iter().find(|upload| shared.iter().any(|target| Path::new(&upload.path).starts_with(target))) {
+            return Err(DockerError::Occupied { name: spec.name, path: upload.path.clone(), holder: "predecessor" });
+        }
+        let runs_beside = is_alone && spec.started && predecessor.as_ref().is_some_and(|held| Occupancy::from(&body).can_run_beside(held));
+        let withheld = runs_beside.then(|| Withheld::take(&mut body));
+        let staying = predecessor.as_ref().filter(|held| runs_beside || !ends_when_stopped(held));
         let former = staying.map(|held| Ok::<_, DockerError>(serde_json::to_string(&Former { id: id_of(held)?.to_owned(), aliases: aliased(held) })?)).transpose()?;
         let receipts = [(Label::Replacement, Some(receipt)), (Label::Predecessor, former)].into_iter().filter_map(|(label, value)| Some((label, value?)));
         body.labels.get_or_insert_default().extend(spec.project.namespace.keyed(receipts));
-        Ok(Candidate { spec, body, predecessor, withheld: None })
+        Ok(Candidate { spec, body, predecessor, withheld })
     }
 
     async fn predecessor(&self, spec: &ContainerSpec, stated: Option<&str>) -> Result<Option<ContainerInspectResponse>, DockerError> {
@@ -156,15 +158,19 @@ impl Docker {
     }
 }
 
-fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<(), DockerError> {
+fn ends_when_stopped(held: &ContainerInspectResponse) -> bool { is_active(held) && auto_removes(held.host_config.as_ref()) }
+
+fn inherit_storage(body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Vec<String> {
     let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).filter_map(|held| Some((held.name.as_deref()?, held.destination.as_deref()?, held.rw)));
     let volumes = volumes.collect::<Vec<_>>();
-    let mounts = body.host_config.get_or_insert_default().mounts.get_or_insert_default();
+    let host = body.host_config.get_or_insert_default();
+    let bound = host.binds.iter().flatten().filter_map(|bind| bind.split(':').nth(1)).chain(host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str)).map(str::to_owned).collect::<Vec<_>>();
+    let mounts = host.mounts.get_or_insert_default();
     let is_held = |mount: &Mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source));
     for mount in mounts.iter_mut().filter(|mount| is_held(mount)) {
         mount.volume_options.get_or_insert_default().no_copy = Some(true);
     }
-    let stated = mounts.iter().filter_map(|mount| mount.target.clone()).collect::<BTreeSet<_>>();
+    let stated = mounts.iter().filter_map(|mount| mount.target.clone()).chain(bound).collect::<BTreeSet<_>>();
     let inherited = volumes.iter().filter(|(_, target, _)| !stated.contains(*target) && declared.iter().any(|declared| declared == target));
     mounts.extend(inherited.map(|&(source, target, writable)| Mount {
         typ: Some(MountType::VOLUME),
@@ -175,9 +181,7 @@ fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declare
         ..Mount::default()
     }));
     let is_shared = |mount: &&Mount| previous.iter().any(|held| is_same_storage(mount, held));
-    let shared = mounts.iter().filter(is_shared).filter_map(|mount| mount.target.as_deref()).collect::<Vec<_>>();
-    let overwriting = spec.uploads.iter().find(|upload| shared.iter().any(|target| Path::new(&upload.path).starts_with(target)));
-    overwriting.map_or(Ok(()), |upload| Err(DockerError::Occupied { name: spec.name.clone(), path: upload.path.clone(), holder: "predecessor" }))
+    mounts.iter().filter(is_shared).filter_map(|mount| mount.target.clone()).collect()
 }
 
 // --- [REPLACEMENT]
@@ -249,20 +253,39 @@ impl Docker {
     }
 
     async fn set_aside(&self, Replacement { project, transaction, candidates, .. }: &Replacement) -> Result<(), DockerError> {
-        for (position, Candidate { predecessor, withheld, .. }) in candidates.iter().enumerate().rev() {
-            match predecessor {
-                None => (),
-                Some(held) if auto_removes(held.host_config.as_ref()) => self.stop_and_remove(id_of(held)?).await?,
-                Some(held) => {
-                    let (id, stage) = (id_of(held)?, if is_active(held) { Stage::Running } else { Stage::Stopped });
-                    self.rename(id, &staged_address(project, transaction, stage, position, name_of(held).unwrap_or_default())).await?;
-                    if withheld.is_none() {
-                        self.stop(id).await?;
-                    }
+        let replacing = candidates.iter().enumerate().rev().filter_map(|(position, candidate)| Some((position, candidate, candidate.predecessor.as_ref()?)));
+        for (position, Candidate { spec, withheld, .. }, held) in replacing {
+            let (id, name) = (id_of(held)?, name_of(held).unwrap_or_default());
+            let aside = |stage, position| staged_address(project, transaction, stage, position, name);
+            if withheld.is_none() && ends_when_stopped(held) {
+                let position = candidates.len() + position;
+                let copy = self.copy(spec, held, &aside(Stage::Incoming, position)).await?;
+                self.stop_and_remove(id).await?;
+                self.rename(&copy, &aside(Stage::Running, position)).await?;
+            } else {
+                self.rename(id, &aside(if is_active(held) { Stage::Running } else { Stage::Stopped }, position)).await?;
+                if withheld.is_none() {
+                    self.stop(id).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn copy(&self, spec: &ContainerSpec, held: &ContainerInspectResponse, name: &str) -> Result<String, DockerError> {
+        let (id, config) = (id_of(held)?, held.config.clone().unwrap_or_default());
+        let borrows_network = held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).is_some_and(|mode| mode.starts_with("container:"));
+        let mut body = ContainerCreateBody {
+            hostname: config.hostname.clone().filter(|hostname| !borrows_network && !id.starts_with(hostname)),
+            image: held.image.clone(),
+            host_config: held.host_config.clone(),
+            networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(held).collect()) }),
+            ..decode(name, &serde_json::to_vec(&config)?)?
+        };
+        drop(inherit_storage(&mut body, config.volumes.as_deref().unwrap_or_default(), held.mounts.as_deref().unwrap_or_default()));
+        let copy = self.create_named(spec, name, body).await?;
+        self.copy_uploads(id, &copy, &spec.uploads).await?;
+        Ok(copy)
     }
 
     pub async fn start(&self, spec: &ContainerSpec, id: &str) -> Result<(), DockerError> {

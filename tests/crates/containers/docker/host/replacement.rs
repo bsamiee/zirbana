@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::Observation;
@@ -30,6 +31,7 @@ use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes
 
 const BESIDE: &[&str] = &["web"];
 const IN_TURN: &[&str] = &["web", "store"];
+const REVISION: &str = "/settings/revision";
 
 type Held = Vec<(Option<&'static str>, String, bool)>;
 
@@ -40,6 +42,7 @@ struct Trial {
     names: &'static [&'static str],
     drain: Duration = Duration::ZERO,
     retention: Retention = Retention::Remove,
+    removes_itself: bool = false,
 }
 
 impl Trial {
@@ -54,11 +57,13 @@ impl Trial {
                 "HostConfig": {
                     "Mounts": (name == "store").then(|| json!([{ "Type": "volume", "Source": volume, "Target": "/data" }])),
                     "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
-                    "RestartPolicy": { "Name": "unless-stopped" }
+                    "AutoRemove": self.removes_itself,
+                    "RestartPolicy": { "Name": if self.removes_itself { "no" } else { "unless-stopped" } }
                 }
             });
             let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING };
-            Outcome::Ok(ContainerSpec { probe, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
+            let uploads = self.removes_itself.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
+            Outcome::Ok(ContainerSpec { probe, uploads, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
         };
         self.names.iter().map(|name| spec(name)).collect()
     }
@@ -198,9 +203,13 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
 }
 
 #[rstest]
+#[case::beside(BESIDE, false)]
+#[case::in_turn(IN_TURN, false)]
+#[case::beside_one_that_removes_itself(BESIDE, true)]
+#[case::after_one_that_removes_itself(&["store"], true)]
 #[tokio::test]
-async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[values(BESIDE, IN_TURN)] names: &'static [&'static str]) -> Outcome<()> {
-    let trial = Trial::new(names)?;
+async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[case] names: &'static [&'static str], #[case] removes_itself: bool) -> Outcome<()> {
+    let trial = Trial { removes_itself, ..Trial::new(names)? };
     trial.converge(&trial.engine, "first").await?;
     let mut specs = trial.specs("second")?;
     let last = specs.last_mut().ok_or("a trial has a container")?;
@@ -209,6 +218,13 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[v
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
+    if removes_itself {
+        assert_eq!(trial.engine.read_file(&unready, REVISION, Limits { .. }).await?.as_deref(), Some(b"first".as_slice()), "the uploads of the earlier version");
+    }
+    let (refusing, _wire) = cut(trial.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+    trial.converge(&refusing, "first").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
+    trial.converge(&trial.engine, "second").await?;
+    assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
 }
 

@@ -55,7 +55,7 @@ Nothing locks a project. Another process, or a second run of yours beside one th
 
 ## [02]-[REPLACEMENT]
 
-New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `AutoRemove`, `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
+New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
 
 | [INDEX] | [STEP]        | [BESIDE]                                            | [IN_TURN]                                    |
 | :-----: | :------------ | :-------------------------------------------------- | :------------------------------------------- |
@@ -72,7 +72,7 @@ From the moment the new one is ready until the old one gives them up, aliases re
 
 - Files outside volumes go with the old container. Volumes your request names always stay
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
-- Old containers with `AutoRemove` are deleted when they stop. If the new one fails, neither is left
+- Old containers with `AutoRemove` are deleted when they stop. If a new one fails that had to wait for that, a copy of the old one starts, with its volumes and those of its uploads that the new one has too
 - First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
 
 What an interruption leaves:
@@ -80,6 +80,7 @@ What an interruption leaves:
 - Process killed before the name moved -> Next plan goes back. Nothing serves until then if the old one had to stop
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
+- Process killed while an old one with `AutoRemove` has to stop -> Neither may be left, and the next plan starts the new one
 
 A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it. `recover_replacements` does what the next plan would do.
 

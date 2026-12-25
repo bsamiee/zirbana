@@ -237,7 +237,8 @@ impl Docker {
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let left = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
+        let stays = |volume: &String| !auto_removes(held.host_config.as_ref()) && !carried.contains(volume);
+        let left = self.anonymous_volumes(&held).await?.into_iter().filter(stays).collect::<Vec<_>>();
         self.stop(container).await?;
         if !left.is_empty() {
             tracing::warn!(
