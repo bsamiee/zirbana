@@ -3,7 +3,8 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::{Arc, OnceLock};
 
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
@@ -100,7 +101,7 @@ impl From<DockerError> for DialError {
 }
 
 impl fmt::Display for DialError {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(Ok(()), |cause| cause.fmt(out)) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.lock().as_ref().map_or(Ok(()), |cause| cause.fmt(out)) }
 }
 
 impl core::error::Error for DialError {}
@@ -127,7 +128,7 @@ pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
 pub(crate) fn carried(error: &(dyn core::error::Error + 'static)) -> Option<DockerError> {
     core::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
         let cause = cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).map_or(cause, |inner| inner);
-        cause.downcast_ref::<DialError>()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        cause.downcast_ref::<DialError>()?.0.lock().take()
     })
 }
 
