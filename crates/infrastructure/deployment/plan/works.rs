@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
 use zirbana::app::{App, Setting};
-use zirbana::daemon::{Binary, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, Binary, OUTBOX_RELAY};
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::names::Name;
@@ -83,7 +83,7 @@ pub(super) async fn read(
         let archived = here.filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<Vec<_>>();
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
-        let archiving = archiving.map(|(store, schedule)| ("backup", json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store })));
+        let archiving = archiving.map(|(store, schedule)| (BACKUP, json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store })));
         [relayed, archiving].into_iter().flatten().map(|(duty, stated)| (machine, duty, stated)).collect::<Vec<_>>()
     });
     let duties = duties.collect::<Vec<_>>();

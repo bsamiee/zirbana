@@ -11,7 +11,7 @@ use crate::app::process::Process;
 use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
 use crate::container::{Container, Volume};
-use crate::daemon::{Binary, Daemon, OUTBOX_RELAY};
+use crate::daemon::{BACKUP, Binary, Daemon, OUTBOX_RELAY};
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService};
 use crate::machine::assets::{self, Asset, Disk, DiskSnapshot, Image, ReservedAddress};
@@ -274,8 +274,10 @@ fn check_environment(scope: &Scope<'_>, receivers: &BTreeSet<Address>) -> Vec<Re
         (None, _) => None,
     });
     let machines = root.rows("machines", &environment.machines).flat_map(|(at, machine)| machine.check(&at, scope));
-    let reserved = root.rows("daemons", &environment.daemons).filter(|(_, daemon)| daemon.id.name().as_ref() == OUTBOX_RELAY);
-    let reserved = reserved.map(|(at, _)| at.key("id").refuse(format!("named environments reserve `{OUTBOX_RELAY}` for PostgreSQL message delivery")));
+    let reserved = root.rows("daemons", &environment.daemons).filter_map(|(at, daemon)| {
+        let (name, purpose) = [(BACKUP, "scheduled backups"), (OUTBOX_RELAY, "PostgreSQL message delivery")].into_iter().find(|(name, _)| daemon.id.name().as_ref() == *name)?;
+        Some(at.key("id").refuse(format!("named environments reserve `{name}` for {purpose}")))
+    });
     check_workloads(root, &environment.containers, &environment.daemons)
         .chain(reserved)
         .chain(unreceived)

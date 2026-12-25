@@ -9,7 +9,7 @@ use futures::{StreamExt, stream};
 use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
@@ -38,7 +38,7 @@ use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
-use crate::machines::daemons::{located, manager, supervise};
+use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
@@ -333,15 +333,20 @@ impl<'run> Deploying<'run> {
         let version = runtime.installed.as_ref().and_then(|(_, version)| version.as_deref());
         let relay = version.map(|version| relays.daemon(&host.machine.id, &state.services, version)).transpose()?.flatten();
         let wanted = self.placement.resources.daemons.iter().cloned().chain(relay).filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
-        let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.includes(&daemon.into()) && !self.keeps(&daemon.into());
-        let supervising = async {
-            let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise(&manager(machine.clone(), &destination.home), &self.host.root, project, Some(target), &wanted, &is_included, self.bound).await
+        let archive = continuity::schedule::service(&self.operator.document.backend, self.named, &host.target.instances, &state.services, &self.operator.held.names);
+        let (archive, unscheduled) = archive.map_or_else(|error| (None, Err(error)), |archive| (archive, Ok(())));
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| match daemon.name().as_ref() {
+            BACKUP => unscheduled.is_ok(),
+            OUTBOX_RELAY => true,
+            _ => self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
         };
-        let (instances, secrets) = (&host.target.instances, &self.operator.held.names);
-        let scheduling = continuity::schedule::schedule(&machine, &destination.home, &self.operator.document.backend, self.named, instances, &state.services, secrets);
-        let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
-        crate::errors::both(supervised, scheduled).map(drop)
+        let supervising = async {
+            let (wanted, prefix) = (located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?, service_prefix(project));
+            let services = wanted.iter().map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
+            supervise(&manager(machine.clone(), &destination.home), project, Some(target), &services, &is_included, self.bound).await
+        };
+        let supervised = Box::pin(supervising).await;
+        crate::errors::both(supervised, unscheduled).map(drop)
     }
 
     // --- [CONTAINERS]

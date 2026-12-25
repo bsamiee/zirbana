@@ -16,7 +16,7 @@ Use the [definition model](../../crates/definition/project/README.md), [Docker p
 |  [06]   | `run`                    | `continuous`           | `release` runs at release, `{ seed: 'db' }` for a new database |
 |  [07]   | `memory`, `cpus`, `gpus` | Unspecified            | Memory, processor and accelerator requests                     |
 
-Run a queue handler as an app process. Give it an entry and receiver access. A worker that serves no HTTP traffic needs no route. A daemon's `command` runs under the host supervisor with its own start and restart policies. Named environments reserve `outbox-relay` for PostgreSQL delivery. App code talks to the service a daemon exposes through its native protocol.
+Run a queue handler as an app process. Give it an entry and receiver access. A worker that serves no HTTP traffic needs no route. A daemon's `command` runs under the host supervisor with its own start and restart policies. Named environments reserve `outbox-relay` for PostgreSQL delivery and `backup` for scheduled archives, and `daemon status` reads both by these names. App code talks to the service a daemon exposes through its native protocol.
 
 Set the copies of a continuous process with `place(process, { replicas: 2 })` in TypeScript or `place(process, replicas=2)` in Python. `replicas: 'each'` runs one copy on each eligible machine. One copy runs without `replicas`.
 

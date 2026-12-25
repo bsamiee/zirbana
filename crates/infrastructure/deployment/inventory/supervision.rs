@@ -5,7 +5,7 @@ use oci_spec::image::Arch;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use zirbana::app::process::{Restart, Start, Supervision};
-use zirbana::daemon::{Daemon, OUTBOX_RELAY, Scope};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY, Scope};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -99,8 +99,9 @@ impl Host<'_> {
         });
         let instances = here.collect::<Vec<_>>();
         let relay = self.relay(&services, &architecture, &instances).await;
-        let (supervised, archived) = tokio::join!(self.daemons(&services, relay), self.archive(&services, &instances));
-        Ok(supervised?.joined(archived?))
+        let Planner { operator, named, .. } = self.planner;
+        let archive = schedule::service(&operator.document.backend, named, &instances, &self.state.services, &operator.held.names);
+        self.daemons(&services, relay, archive).await
     }
 
     async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
@@ -112,22 +113,33 @@ impl Host<'_> {
         Ok(relays.daemon(id, record, &version)?.map(|daemon| Daemon { on: (), ..daemon }))
     }
 
-    async fn daemons(&self, services: &ServiceManager, relay: Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError>) -> Result<Supervised, DeploymentError> {
+    async fn daemons(
+        &self,
+        services: &ServiceManager,
+        relay: Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError>,
+        archive: Result<Option<Service>, DeploymentError>,
+    ) -> Result<Supervised, DeploymentError> {
         let Self { planner: Planner { operator, named, bound, .. }, placement, id, .. } = self;
         let (prefix, target) = (service_prefix(&operator.project), Some(named.id.name()));
-        let (relay, unread) = relay.map_or_else(|error| (None, Some(error)), |relay| (relay, None));
+        let (relay, unrelayed) = relay.map_or_else(|error| (None, Some(error)), |relay| (relay, None));
+        let (archive, unscheduled) = archive.map_or_else(|error| (None, Some(error)), |archive| (archive, None));
         let here = placement.resources.daemons.iter().filter(|daemon| daemon.on == **id).cloned().map(|daemon| Daemon { on: (), ..daemon });
         let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.chain(relay).collect(), target, *bound).await?;
-        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).collect::<Vec<_>>();
+        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).chain(archive).collect::<Vec<_>>();
         let (observed, plan) = planned(services, &prefix, &wanted).await.map_err(|failures| refused(failures, &prefix, target))?;
-        let relayed = machine(id.name(), Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY))));
-        let address = |change: &Change| match change.service.name.strip_prefix(&prefix)?.parse().map(Segment::Daemon).ok()? {
-            Segment::Daemon(name) if name.as_ref() == OUTBOX_RELAY => unread.is_none().then(|| relayed.clone()),
-            daemon => Some(daemon.into()),
+        let duty = |name: Name| machine(id.name(), Some(Segment::Daemon(name)));
+        let address = |change: &Change| {
+            let name = change.service.name.strip_prefix(&prefix)?.parse::<Name>().ok()?;
+            match name.as_ref() {
+                BACKUP => unscheduled.is_none().then(|| duty(name)),
+                OUTBOX_RELAY => unrelayed.is_none().then(|| duty(name)),
+                _ => Some(Segment::Daemon(name).into()),
+            }
         };
         let read = plan.stages().flatten().filter_map(|change| Some((address(change)?, change)));
         let supervised = Supervised::read(services, &wanted, &observed, read)?;
-        Ok(unread.into_iter().map(|error| self.unread(&relayed, error)).fold(supervised, Supervised::joined))
+        let unread = [(literal!(Name, BACKUP), unscheduled), (literal!(Name, OUTBOX_RELAY), unrelayed)];
+        Ok(unread.into_iter().filter_map(|(name, error)| Some(self.unread(&duty(name), error?))).fold(supervised, Supervised::joined))
     }
 
     fn unread(&self, address: &Address, error: DeploymentError) -> Supervised {
@@ -137,18 +149,6 @@ impl Host<'_> {
         } else {
             Supervised { failures: vec![error.at(address.clone())], ..Supervised::default() }
         }
-    }
-
-    async fn archive(&self, services: &ServiceManager, instances: &[Instance]) -> Result<Supervised, DeploymentError> {
-        let Self { planner: Planner { operator, named, .. }, state, id, .. } = self;
-        let (archive, project) = (machine(id.name(), Some(Segment::Daemon(literal!(Name, schedule::TIMER)))), &operator.project);
-        let wanted = schedule::service(&operator.document.backend, named, instances, &state.services, &operator.held.names);
-        let wanted = match wanted {
-            Ok(wanted) => wanted,
-            Err(error) => return Ok(self.unread(&archive, error)),
-        };
-        let (observed, plan) = planned(services, &schedule::name(project), wanted.as_slice()).await?;
-        Ok(Supervised::read(services, wanted.as_slice(), &observed, plan.stages().flatten().map(|change| (archive.clone(), change)))?)
     }
 }
 

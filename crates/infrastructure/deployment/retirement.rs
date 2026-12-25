@@ -4,15 +4,15 @@ use core::future::pending;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::path::Path;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
+use zirbana::daemon::BACKUP;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::DockerError;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_machine::Machine;
@@ -261,11 +261,11 @@ impl Removing<'_> {
                 };
                 let (machine, project) = (Machine::from(connection.clone()), self.suppliers.connections.project);
                 let home = machine.home().await?;
-                let is_included = |daemon: &_| state.protection(&Address::from(daemon)).is_none();
-                match part {
-                    Segment::Daemons => supervise(&manager(machine, &home), Path::new("/"), project, None, &[], &is_included, processors()).await?,
-                    _ => crate::continuity::schedule::unschedule(&machine, &home, project).await?,
-                }
+                let is_included = |daemon: &Id<{ Kind::Daemon }>| match part {
+                    Segment::Daemon(timer) => daemon.name() == timer,
+                    _ => daemon.name().as_ref() != BACKUP && state.protection(&daemon.into()).is_none(),
+                };
+                supervise(&manager(machine, &home), project, None, &[], &is_included, processors()).await?;
                 Ok(Outputs::default())
             }
             (_, Effect::Machine(_)) if self.is_blocked && !matches!(self.found.get(target), Some(Effect::Machine(found)) if found.power.is_none()) => Err(in_use().into()),

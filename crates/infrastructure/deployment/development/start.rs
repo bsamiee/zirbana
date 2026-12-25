@@ -34,7 +34,7 @@ use crate::application::{AppHost, application, launching};
 use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, supervise};
+use crate::machines::daemons::{manager, service, service_prefix, supervise};
 use crate::rollout::Outcome;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
@@ -174,7 +174,8 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        supervise(&manager(Machine::Local, &host.home), &host.root, project, None, &resources.daemons, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
+        let services = resources.daemons.iter().map(|daemon| service(&service_prefix(project), daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        supervise(&manager(Machine::Local, &host.home), project, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
     }
 
     // --- [SERVICES]

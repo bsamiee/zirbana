@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::path::Path;
 use std::process::Output;
 
@@ -7,6 +8,7 @@ use russh::keys::ssh_key::LineEnding;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
+use zirbana::daemon::BACKUP;
 use zirbana::names::Name;
 use zirbana::project::Project;
 use zirbana_deployment::host::SYSTEM;
@@ -15,7 +17,8 @@ use zirbana_deployment::ownership;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::NativeNames;
-use zirbana_service_manager::Service;
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Schedule, Service, ServiceId};
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh_tests::Container;
 
@@ -32,7 +35,7 @@ fn listed(text: &str, change: &str) -> Option<String> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Result<(), Box<dyn Error>> {
+async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gives_them() -> Result<(), Box<dyn Error>> {
     let ((container, client), folder, checkout) = (Container::start().await?, home()?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let Auth::Key(login) = &container.options.auth else { return Err("the container takes a key".into()) };
     let (backend, environment) = (Name::try_new(unique("daemons"))?, Name::try_new("production")?);
@@ -43,13 +46,16 @@ async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Res
         let environments = json!([{ "id": format!("environment:{environment}"), "machines": [machine], "daemons": daemons }]);
         Ok::<_, Box<dyn Error>>(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "environments": environments }))
     };
-    let planned = async |daemons: &[Value]| -> Result<String, Box<dyn Error>> {
-        fs_err::write(checkout.path().join("backend.ts"), format!("export default {};\n", definition(daemons)?))?;
+    let run = async |arguments: &[&str]| -> Result<String, Box<dyn Error>> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command.env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path))).env("HOME", folder.path());
         command.env("ZIRBANA_MACHINE_WEB_KEY", login.to_openssh(LineEnding::LF)?.as_str()).current_dir(checkout.path());
-        let Output { stdout, stderr, .. } = command.args(["plan", environment.as_ref()]).output().await?;
+        let Output { stdout, stderr, .. } = command.args(arguments).output().await?;
         Ok(format!("{}{}", String::from_utf8(stdout)?, String::from_utf8(stderr)?))
+    };
+    let planned = async |daemons: &[Value]| {
+        fs_err::write(checkout.path().join("backend.ts"), format!("export default {};\n", definition(daemons)?))?;
+        run(&["plan", environment.as_ref()]).await
     };
 
     let absent = planned(&[daemon("agent", "600")]).await?;
@@ -62,13 +68,19 @@ async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Res
     let project = Project::from_json(&serde_json::to_vec(&document)?)?;
     let installed = resolved(project.document(), SYSTEM, &NativeNames::default()).map_err(|refusals| refusals.first().to_string())?.daemons;
     let installed = installed.iter().map(|stated| Service { program: "/usr/bin/sleep".to_owned(), ..service(&prefix, stated, &services.home, Path::new("/")) });
-    services.reconcile(&prefix, &installed.collect::<Vec<_>>(), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
+    let archive = Service { id: ServiceId::new(format!("{prefix}{BACKUP}"), Scope::System), program: "/usr/bin/true".to_owned(), schedule: Some(Schedule::Interval(Duration::from_hours(24))), .. };
+    services.reconcile(&prefix, &installed.chain([archive]).collect::<Vec<_>>(), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
 
     let held = planned(&[daemon("agent", "600")]).await?;
     let agent = listed(&held, "update daemon:agent, as nothing records it here").ok_or_else(|| held.clone())?;
     assert!(!agent.contains("differs") && agent.contains("interruption: none"), "a unit that is as declared needs its record alone: {agent}");
     let former = listed(&held, "remove daemon:former, as nothing declares it").ok_or_else(|| held.clone())?;
     assert!(former.contains("interruption: service"), "{former}");
+    assert!(listed(&held, "remove machine:web/daemon:backup, as nothing declares it").is_some(), "no database asks for the timer: {held}");
+    for (daemon, is_installed) in [("daemon:agent", true), ("daemon:backup", true), ("daemon:absent", false)] {
+        let status = run(&["daemon", "status", daemon, environment.as_ref()]).await?;
+        assert_eq!(status.contains("  web · system · systemd · "), is_installed, "{status}");
+    }
 
     let changed = planned(&[daemon("agent", "700"), daemon("former", "600")]).await?;
     let edited = listed(&changed, "update daemon:agent, as nothing records it here").ok_or_else(|| changed.clone())?;

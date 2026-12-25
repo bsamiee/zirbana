@@ -1,7 +1,6 @@
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use jiff::Timestamp;
 use rand::RngExt;
@@ -10,13 +9,13 @@ use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Builder;
+use zirbana::daemon::BACKUP;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana_backup::Capture;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{Host, Project};
-use zirbana_machine::Machine;
+use zirbana_docker::Host;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::services::Instance;
@@ -32,15 +31,11 @@ use crate::accounts::credentials::Secret;
 use crate::host::Run;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::engine_path;
-use crate::machines::daemons::{manager, service_name};
+use crate::machines::daemons::service_prefix;
 use crate::ownership::project;
 use crate::record::{self, Record};
 use crate::services::ServiceTarget;
 use crate::worker::{Duty, VARIABLE};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const TIMER: &str = "backup";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,8 +57,6 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
     let databases = Coverage::of(instances).databases;
     Some((&backups.store, backups.schedule?, databases)).filter(|(.., databases)| !databases.is_empty())
 }
-
-pub(crate) fn name(project: &Project) -> String { service_name(&format!("{TIMER}-{project}")) }
 
 pub(crate) fn service(
     backend: &Name,
@@ -89,7 +82,7 @@ pub(crate) fn service(
         let credentials = variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect();
         let scheduled = Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials };
         Ok::<_, DeploymentError>(Service {
-            id: ServiceId::new(name(&project(backend, named.id.name())), Scope::System),
+            id: ServiceId::new(format!("{}{BACKUP}", service_prefix(&project(backend, named.id.name()))), Scope::System),
             program: engine_path(EngineHome::System).display().to_string(),
             arguments: Duty::command(),
             environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
@@ -99,24 +92,6 @@ pub(crate) fn service(
         })
     });
     wanted.transpose()
-}
-
-pub(crate) async fn schedule(
-    machine: &Machine,
-    home: &Path,
-    backend: &Name,
-    named: &Environment,
-    instances: &[Instance],
-    record: &Record,
-    held: &BTreeMap<String, SecretString>,
-) -> Result<(), DeploymentError> {
-    arrange(machine, home, &project(backend, named.id.name()), service(backend, named, instances, record, held)?).await
-}
-
-pub(crate) async fn unschedule(machine: &Machine, home: &Path, project: &Project) -> Result<(), DeploymentError> { arrange(machine, home, project, None).await }
-
-async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Option<Service>) -> Result<(), DeploymentError> {
-    Ok(manager(machine.clone(), home).reconcile(&name(project), wanted.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {

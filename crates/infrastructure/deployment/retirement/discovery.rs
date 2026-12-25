@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use validated::Validated;
+use zirbana::daemon::BACKUP;
 use zirbana::environment::Environment;
+use zirbana::literal;
 use zirbana::machine::Machine;
 use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
@@ -118,7 +120,7 @@ impl<'definition> Inputs<'definition> {
             actions.extend(objects);
             outcomes.extend(left);
         } else if !outcomes.iter().any(Outcome::blocks_retirement) {
-            let timers = machines.keys().map(|name| Address::from(Segment::Machine(name.clone())).child(Segment::Daemon(zirbana::literal!(Name, crate::continuity::schedule::TIMER))));
+            let timers = machines.keys().map(|name| Address::from(Segment::Machine(name.clone())).child(Segment::Daemon(literal!(Name, BACKUP))));
             actions.extend(timers.map(|timer| (Target::Resource(timer), Effect::Units)));
         }
         outcomes.extend(self.assigned(state));
