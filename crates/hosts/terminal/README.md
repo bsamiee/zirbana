@@ -1,14 +1,13 @@
 # [TERMINAL]
 
-`zirbana-terminal` runs programs and remote shells from a command line tool, on Linux and macOS. Programs get a terminal and the signals of the user, end with everything they started when you stop them, and leave the terminal of the user as it was.
+`zirbana-terminal` runs programs and remote shells from a command line tool, on Linux and macOS. Programs get the terminal and the signals of the user, end with everything they started when you stop them, and leave the terminal of the user as it was.
 
 ```rust
 use core::time::Duration;
 
 use tokio::process::Command;
 use tokio::time::sleep;
-use zirbana_terminal::process::ExitStatus;
-use zirbana_terminal::pty::run;
+use zirbana_terminal::process::{ExitStatus, run};
 
 async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     let mut command = Command::new("cargo");
@@ -26,7 +25,7 @@ async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
 
 | [INDEX] | [CALL]                    | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                    |
 | :-----: | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
-|  [01]   | `pty::run`                | Caller's streams, terminals as terminals | Killed at once with all processes below it        |
+|  [01]   | `process::run`            | Caller's streams                         | Killed at once with all processes below it        |
 |  [02]   | `process::Process`        | Pipes, which the caller reads and writes | Killed at once with its process group             |
 |  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
 |  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
@@ -35,7 +34,7 @@ When a program ends by itself, the processes it left behind run on. If your own 
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
-`pty::run` hands your standard streams to the program. An output that is a terminal becomes a pseudoterminal of its own, which follows the size of the user's window. A file or a pipe is handed on and gets its bytes unchanged. Settings of the `Command` for both outputs are replaced.
+`process::run` starts the program with your standard streams, or those the `Command` states. In a terminal it is in the foreground beside your own process, so keys, sizes and job control reach it as from a shell.
 
 | [INDEX] | [EVENT]                                    | [PROGRAM]                                                                      |
 | :-----: | :----------------------------------------- | :----------------------------------------------------------------------------- |
@@ -50,9 +49,9 @@ Processes whose parent ended are no longer found and survive the kill. So do pro
 
 After the first `run`, these signals no longer end your own process, as Tokio keeps its handlers. Wait for them with `process::wait_for_signal`, which starts to listen when it is called.
 
-Output that was written before the end is delivered, also when a process left behind still holds the terminal. If a signal ended the program, the user's terminal gets its settings back.
+If a signal ended the program, the user's terminal gets its settings back.
 
-`pty::Pty::open` returns both ends of a pseudoterminal for a session you drive yourself, and `Pty::relay` copies its output.
+`pty::Pty::open` returns both ends of a pseudoterminal for a session you drive yourself. Write its input through `standard_streams::Writer::from_fd`. `Pty::relay` copies its output, also what was written before the end while a process left behind still holds the terminal.
 
 ## [03]-[RUN_WITH_PIPES]
 
@@ -77,7 +76,7 @@ To talk to a program while it runs, read and write the `Process` as a stream, al
 - When your own input cannot be read to its end, the call fails and the program is killed
 - What a process left behind writes after the program ended is not read
 
-`Group::capture` hands standard output and standard error to writers of yours, such as `capture::Capture`, which keeps the beginning and the end of a long output. Like `pty::run`, it returns the status or the reason of the interruption.
+`Group::capture` hands standard output and standard error to writers of yours, such as `capture::Capture`, which keeps the beginning and the end of a long output. Like `process::run`, it returns the status or the reason of the interruption.
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
@@ -85,13 +84,13 @@ To talk to a program while it runs, read and write the `Process` as a stream, al
 
 While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails or is dropped. A panic gives them back too: before its message with `panic = "abort"`, after it otherwise. After a failure, mouse reports, the alternate screen, a hidden cursor and keyboard modes of the remote program are switched off too. `SIGKILL` leaves the terminal in raw mode, and `reset` in the shell repairs it.
 
-`raw_mode::Terminal::raw` does this without a console. It is refused in a background process. Its guard gives the terminal back when dropped, and `RawGuard::restore` also returns an error.
+`raw_mode::Terminal::raw` does this without a console. It is refused in a background process. Its guard gives the terminal back when dropped, and `RawGuard::restore` also returns an error. End two guards of one terminal in reverse order.
 
 ## [05]-[STREAMS]
 
-`standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. A started read of a file runs to its end on the blocking pool, and on macOS so does one of a named pipe.
+`standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. A started read of a file runs to its end on the blocking pool, and on macOS so does one of a named pipe or of `/dev/tty`.
 
-Other programs that share a terminal, a socket you read or, on Linux, any pipe or socket keep their blocking mode. On macOS, a shared pipe or a socket you write is non-blocking for all of them until the last adapter drops, and `SIGKILL` leaves it so.
+Other programs that share a stream keep its blocking mode. If one of them takes the bytes of a shared pipe between the check and the read, that read blocks its thread until more arrive.
 
 ## [06]-[TOOLS_AND_DAEMONS]
 

@@ -114,9 +114,11 @@ declare
     due uuid[];
     exhausted uuid[];
     missing int;
+    is_newest boolean;
 begin
     perform pg_advisory_xact_lock(uuid_hash_extended(lease.deliveries[1], 0));
     perform jobs.keep_present(named.name, lease.version, lease.lease);
+    is_newest := jobs.takes_new(named.name, lease.version);
     loop
         observed := jobs.now();
         select array_agg(c.id order by c.turn) filter (where not c.is_exhausted and (c.turn = 1 or c.bytes <= pg_size_bytes(current_setting('work_mem')))),
@@ -126,7 +128,7 @@ begin
                   from (select w.id, w.visible_at, w.attempt >= lease.attempts as is_exhausted, case when cardinality(lease.deliveries) > 1 then octet_length(w.message::text) end as bytes
                         from jobs.job w
                         where not named.paused and w.queue = named.name and w.stream_group = lease.group_name and w.finished_at is null
-                          and w.visible_at between named.visible_from and observed and (coalesce(w.ordering_key, w.run_version) is null or jobs.is_ready_for(w, lease.version))
+                          and w.visible_at between named.visible_from and observed and case when coalesce(w.ordering_key, w.run_version) is null then is_newest else jobs.is_ready_for(w, lease.version) end
                         order by w.visible_at, w.id limit cardinality(lease.deliveries) for update skip locked) l
                   window ordered as (order by l.visible_at, l.id)) c;
         exit when exhausted is null and (missing = 0 or lease.from_start is null) or clock_timestamp() > statement_timestamp() + lease.lease / 2;
@@ -164,7 +166,7 @@ create or replace function jobs.next_visible(name text, version text, group_name
                 else (select (extract(epoch from w.visible_at - jobs.now()) * 1000000)::bigint from jobs.job w
                       where w.queue = q.name and w.stream_group = next_visible.group_name and w.finished_at is null
                         and w.visible_at >= q.visible_from and w.visible_at < 'infinity'
-                        and (coalesce(w.ordering_key, w.run_version) is null or jobs.is_ready_for(w, next_visible.version))
+                        and case when coalesce(w.ordering_key, w.run_version) is null then (select jobs.takes_new(next_visible.name, next_visible.version)) else jobs.is_ready_for(w, next_visible.version) end
                       order by w.visible_at limit 1) end
     from jobs.queue q where q.name = next_visible.name and not q.paused
 $$;

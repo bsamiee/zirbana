@@ -49,7 +49,7 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
 
 async fn surveyed(compute: &dyn Compute) -> [Kind; 5] {
     let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1", None), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z", None)];
-    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner });
+    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None });
     let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), interface: None });
     let wanted = Declared {
         machines: ["4", "5"].map(|id| Declaration { id, changes: vec![Change::Resize(&size)] }).into(),

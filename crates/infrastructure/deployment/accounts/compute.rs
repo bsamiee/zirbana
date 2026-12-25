@@ -70,7 +70,7 @@ impl Accounts {
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
         Ok(Some(Offering {
-            offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
+            offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
             quotas,
             reservations,
         }))

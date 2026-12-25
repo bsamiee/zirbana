@@ -1,4 +1,5 @@
 use http::StatusCode;
+use http::header::AUTHORIZATION;
 use itertools::Itertools;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -17,10 +18,17 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let path = path.get(1..).unwrap_or_default();
     let place = path.join("/");
     let missing = || failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found.");
+    let team = call.headers.get(AUTHORIZATION).and_then(|login| login.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default();
     match (method, path) {
+        ("GET", ["account"]) => answered(StatusCode::OK, &json!({ "account": { "status": "active", "team": { "uuid": team } } })),
+        _ if team != "token" => missing(),
         ("POST", ["tags"]) => answered(StatusCode::CREATED, &json!({ "tag": call.body })),
         ("POST", ["tags", tag, "resources"]) => {
             at(&call.body, "/resources").as_array().into_iter().flatten().for_each(|named| tagged(objects, named, tag));
+            reply(StatusCode::NO_CONTENT, "")
+        }
+        ("DELETE", ["tags", tag]) => {
+            objects.held.values_mut().filter_map(|held| held.get_mut("tags")?.as_array_mut()).for_each(|tags| tags.retain(|held| held.as_str() != Some(tag)));
             reply(StatusCode::NO_CONTENT, "")
         }
         ("POST", ["droplets", id, "actions"]) if text(&call.body, "/type") == "snapshot" => {

@@ -345,6 +345,11 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
 
 #[tokio::test]
 async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct Marked {
+        config: Config,
+    }
+
     let studio = Studio::new()?;
     let declaring = |disk: Option<Value>| Studio::declaring(&studio.host.home, disk.as_ref());
     let shown = |owner: Option<Uuid>| {
@@ -370,10 +375,19 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
 
+    drop(studio.apply(&declaring(Some(json!({"size": "20GiB"})))?).await?);
+    let origin = studio.state().await?.record(&studio.disk).and_then(|record| Some(record.outputs()?.values.get("origin")?.clone()));
+    assert_eq!(origin, Some(json!({"adopt": "fast/ledger"})), "an adopted disk stays adopted when `adopt` leaves the definition");
+    studio.peer().writes.clear();
+
     let moved = studio.apply(&declaring(Some(json!({"existing": "fast/other"})))?).await?;
     assert!(moved.plan.partial(), "another ID is refused while the environment manages the first disk: {}", moved.plan);
+    unconfirmed(studio.apply(&read).await, &studio.disk)?;
+    let released = studio.peer().writes.iter().map(|(_, _, body)| zirbana::decoding::read::<Marked>(body).map(|marked| marked.config.owner)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((owner().await?, released), (Some(request.id), vec![Uuid::nil()]), "`existing` on the same disk takes the mark off first");
+    studio.peer().volume = shown(Some(Uuid::nil()));
     drop(studio.apply(&read).await?);
-    assert_eq!(owner().await?, None, "`existing` on the same disk lets go of it");
+    assert_eq!((owner().await?, studio.peer().writes.len()), (None, 1), "and then lets go of it");
     drop(studio.apply(&declaring(None)?).await?);
     assert_eq!(studio.peer().writes.len(), 1, "nothing removes a disk the environment only read");
     Ok(())

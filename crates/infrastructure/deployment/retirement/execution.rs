@@ -197,6 +197,7 @@ impl Removing<'_> {
             (Some(failure), _) => Settlement::Unavailable(Report::new(failure).to_string()),
             (None, Some(needs)) if needs.is_empty() => Settlement::Unavailable("the run ended before its turn".to_owned()),
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
+            (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,
             (None, None) if completed.contains_key(step) && !matches!(self.found.get(target), Some(Effect::Object(None))) => Settlement::Removed,
             (None, None) => Settlement::Absent,
         };

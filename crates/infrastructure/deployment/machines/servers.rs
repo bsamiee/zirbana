@@ -177,7 +177,7 @@ pub(crate) async fn converge(
         Some(Provision::Start) => drop(step.change(machines, &held, Change::Power(Power::On), None).await?),
         Some(Provision::Allocate | Provision::Initialize | Provision::Adopt) | None => (),
     }
-    Ok(object(&held, &machine.origin)?.with(SCOPE, &machine.capacity.provider_scope())?)
+    Ok(object(step, &held, &machine.origin)?.with(SCOPE, &machine.capacity.provider_scope())?)
 }
 
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -193,10 +193,7 @@ pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Rec
 }
 
 pub(crate) async fn standing(machines: &dyn Supplier<machines::Machine>, held: &Recorded) -> Result<Option<Observation<machines::Machine>>, DeploymentError> {
-    match machines.require(held).await {
-        Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(None),
-        found => Ok(Some(found?).filter(|found| found.observed.power != PowerState::Deleted)),
-    }
+    Ok(machines.recorded(held).await?.filter(|found| found.observed.power != PowerState::Deleted))
 }
 
 pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) -> Result<(), StateFailure> {

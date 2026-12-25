@@ -32,6 +32,7 @@ pub(super) fn shell(script: &str) -> Command {
 #[case::that_ends_at_once("sleep 60 & echo $$; wait")]
 #[case::of_a_deaf_leader("trap '' TERM; sleep 60 & echo $$; wait; sleep 60")]
 #[case::of_a_deaf_descendant("(trap '' TERM; echo $$; exec sleep 60) & wait")]
+#[case::that_forks_while_it_is_killed("trap '' TERM; echo $$; while :; do sleep 60.73 & done")]
 #[tokio::test]
 async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
     let (stdout, mut started) = duplex(64);
@@ -113,7 +114,7 @@ async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box
 
 #[tokio::test]
 async fn a_pseudoterminal_returns_what_was_queued_when_its_command_exits() -> Result<(), Box<dyn Error>> {
-    let (pty, peer) = Pty::open(None)?;
+    let (pty, peer) = Pty::open()?;
     let mut child = shell("test -t 1 && seq 1 2000").stdout(peer).kill_on_drop(true).spawn()?;
     let mut output = Vec::new();
     let exited = async { drop(child.wait().await) };

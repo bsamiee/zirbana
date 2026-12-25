@@ -124,7 +124,8 @@ create table jobs.stream (
     number         int generated always as identity unique,
     next_position  bigint not null default 0,
     partition_size bigint not null check (partition_size > 0),
-    max_bytes      bigint
+    max_bytes      bigint,
+    first_position bigint not null default 0
 );
 
 create table jobs.stream_buffer (

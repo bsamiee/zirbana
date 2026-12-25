@@ -16,7 +16,7 @@
 </style>
 <h1>Telemetry</h1>
 <form>
-  <label>View <select id="view">
+  <label>View <select name="view">
     <option value="services" data-report="services">Service timings</option>
     <option value="compare" data-report="services">Compare deployments</option>
     <option value="errors" data-report="errors">Errors</option>
@@ -35,27 +35,21 @@
   <label>Deployment <input name="deployment"></label>
   <label data-views="compare">Baseline deployment <input name="baseline" required></label>
   <label data-views="services compare errors traces logs metrics all">Trace <input name="trace"></label>
-  <label data-views="errors logs all">Severity <select name="severity">
-    <option value="">Any</option>
-    <option value="debug">Debug and above</option>
-    <option value="info">Info and above</option>
-    <option value="warn">Warn and above</option>
-    <option value="error">Error and above</option>
-    <option value="fatal">Fatal</option>
+  <label data-views="errors logs all">Severity from <select name="severity">
+    <option value="">any</option><option>debug</option><option>info</option><option>warn</option><option>error</option><option>fatal</option>
   </select></label>
   <label data-views="errors logs all">Log text <input name="contains"></label>
   <label data-views="series metrics all">Metric <input name="metric"></label>
   <label data-views="series">Step <input name="step" placeholder="5m"></label>
   <button>Apply filters</button>
 </form>
-<p role="status"></p>
+<p role="status">Loading…</p>
 <section aria-label="Results"></section>
 <button type="button" hidden>Earlier batches</button>
 <script type="module">
   const [form] = document.forms;
   const [status, results, earlier] = ['[role="status"]', 'section', 'button[hidden]'].map(name => document.querySelector(name));
-  const { view, deployment, trace } = form.elements;
-  let request, page, query;
+  const { view, since, until, deployment } = form.elements;
 
   const ms = nanos => `${(nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
   const signed = (value, text) => `${value > 0 ? '+' : ''}${text}`;
@@ -82,59 +76,39 @@
     return node;
   }
 
-  function row(report, record) {
+  function row(record) {
     const traces = record.traces ?? [record.latest_trace].filter(Boolean);
-    return element('details', element('summary', titles[report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(id => {
-      const open = element('button', `Open trace ${id.slice(0, 8)}`);
-      open.onclick = () => {
-        for (const control of form.querySelectorAll('[name]:not([type])')) control.value = '';
-        [view.value, trace.value] = ['all', id];
-        apply();
-      };
+    return element('details', element('summary', titles[report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(trace => {
+      const open = element('a', `Open trace ${trace.slice(0, 8)} `);
+      open.href = `?${new URLSearchParams({ view: 'all', since: since.value, until: until.value, trace })}`;
       return open;
     }));
   }
 
-  function show(state, ...rows) {
-    status.textContent = state;
-    results.replaceChildren(...rows);
+  function arrange() {
+    for (const label of form.querySelectorAll('[data-views]')) label.hidden = label.control.disabled = !label.dataset.views.split(' ').includes(view.value);
+    deployment.required = view.value === 'compare';
   }
 
   async function load() {
-    const { report } = view.selectedOptions[0].dataset;
-    const { signal } = request = new AbortController();
-    status.textContent = 'Loading…';
-    try {
-      const response = await fetch(`query/${report}?${query}`, { signal });
-      if (!response.ok) throw new Error(await response.text());
-      page = await response.json();
-      const rows = page.records.map(record => row(report, record));
-      show(`${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} further records omitted` : ''}`, ...(rows.length ? rows : [element('p', 'No records matched.')]));
-      earlier.hidden = page.before == null;
-    } catch (error) {
-      if (!signal.aborted) show(error.message);
-    }
+    earlier.hidden = true;
+    const response = await fetch(`query/${report}?${query}`).catch(error => new Response(error.message, { status: 503 }));
+    if (!response.ok) return status.textContent = await response.text();
+    const { records, before, omitted, ...period } = await response.json();
+    status.textContent = `${period.since} · ${period.until}${omitted ? ` · ${omitted} further records omitted` : ''}`;
+    results.replaceChildren(...(records.length ? records.map(row) : [element('p', 'No records matched.')]));
+    earlier.hidden = before == null;
+    earlier.onclick = () => {
+      for (const [name, value] of Object.entries({ ...period, before })) query.set(name, value);
+      load();
+    };
   }
 
-  function apply() {
-    request?.abort();
-    earlier.hidden = true;
-    for (const label of form.querySelectorAll('[data-views]')) label.hidden = label.control.disabled = !label.dataset.views.split(' ').includes(view.value);
-    deployment.required = view.value === 'compare';
-    if (!form.checkValidity()) return show('Enter the deployment and baseline IDs.');
-    const { signal = '' } = view.selectedOptions[0].dataset;
-    const stated = [...new FormData(form), ['signal', signal]].map(([name, value]) => [name, value.trim()]).filter(([, value]) => value);
-    query = new URLSearchParams(stated.map(([name, value]) => [name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value]));
-    load();
-  }
-
-  form.noValidate = true;
-  form.onsubmit = event => { event.preventDefault(); apply(); };
-  view.onchange = apply;
-  earlier.onclick = () => {
-    for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
-    earlier.hidden = true;
-    load();
-  };
-  apply();
+  for (const [name, value] of new URLSearchParams(location.search)) if (form.elements[name]) form.elements[name].value = value;
+  arrange();
+  view.onchange = () => { arrange(); form.requestSubmit(); };
+  const { report, signal = '' } = view.selectedOptions[0].dataset;
+  const stated = [...new FormData(form), ['signal', signal]].filter(([, value]) => value.trim());
+  const query = new URLSearchParams(stated.map(([name, value]) => [name, name === 'since' || name === 'until' ? new Date(value).toISOString() : value.trim()]));
+  load();
 </script>

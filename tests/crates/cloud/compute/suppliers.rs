@@ -240,7 +240,7 @@ fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile(
         let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let held = addresses.read(Lookup::Id("web")).await?.ok_or("the address is gone")?;
         let place = disks::Placement { machine, interface: None };
-        addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER) }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
+        addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER), account: None }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
         let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
