@@ -99,7 +99,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
         }
     };
     let lock = EngineHome::System.path(Location::InstallLock);
-    connected(home, Machine::Local.while_locked(&lock, Privilege::Root, Box::pin(connected(home, installing)), DeploymentError::from)).await
+    connected(home, Box::pin(Machine::Local.while_locked(&lock, Privilege::Root, connected(home, installing), DeploymentError::from))).await
 }
 
 async fn connected(home: EngineHome<'_>, otherwise: impl Future<Output = Result<Docker, DeploymentError>>) -> Result<Docker, DeploymentError> {

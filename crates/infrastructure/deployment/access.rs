@@ -114,7 +114,7 @@ impl<'run> Lookup<'run> {
                     };
                     let task = self.task(name);
                     let held = docker.project_containers(&operator.project).await?;
-                    Ok::<_, DeploymentError>(held.into_iter().filter_map(|held| self.found(held, name, &docker, &services, task.as_deref())).collect::<Vec<_>>())
+                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, task.as_deref())).collect::<Vec<_>>())
                 };
                 listing.await.map_err(|error| error.at(Segment::Machine(name.clone())))
             })
@@ -164,9 +164,9 @@ impl<'run> Lookup<'run> {
         attempts.max().map(|(_, container)| container)
     }
 
-    fn found(&self, held: ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
+    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
         let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id.clone()?);
-        let (actual, stored) = (names(&held).next()?, labelled(labels, Label::Name)?);
+        let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
         let (address, service) = match labelled(labels, WorkloadLabel::Application) {
             Some(label) => {
                 let process = ProcessReference::from_hostname(label).ok()?;
