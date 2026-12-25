@@ -156,7 +156,7 @@ Remove the machines first. Suppliers refuse to delete a network in use, and the 
 
 `reconcile` refuses to drop a network that holds a subnet, peering or NAT gateway of somebody else. It names them and changes nothing. `contents` on `dyn Networks` lists everything inside a network, also yours. Azure would delete unused subnets with their network, so removing one through its `Supplier` is refused there until the network is empty.
 
-DigitalOcean's default networks are never deleted. On AWS, the internet gateway the run made goes with the network.
+On AWS, the internet gateway the run made goes with the network.
 
 To replace a subnet by another over the same addresses, drop the old one in one run and declare the new one in the next, because removals come last.
 
