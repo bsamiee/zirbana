@@ -96,7 +96,6 @@ zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 fs-err = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 rstest.workspace = true
-shlex.workspace = true
 tempfile.workspace = true
 zirbana-faults.workspace = true
 zirbana-ssh-tests.workspace = true

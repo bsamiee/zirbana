@@ -59,7 +59,7 @@ async fn database(
     let name = self::instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
-    let installed = InstalledServer::new(&requested, &BTreeMap::new(), (None, 1)).map_err(invalid)?;
+    let installed = InstalledServer::new(&requested, &BTreeMap::new(), None).map_err(invalid)?;
     let project = ownership::fixture(owner.clone());
     let lock = home.path(Location::FixtureLock { instance: &project.name });
     let isolation = match instance {
