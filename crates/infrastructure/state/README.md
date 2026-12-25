@@ -91,8 +91,6 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 
-After an error, `release` can be called again. If the first call did succeed, the second one answers `Ended`, and nothing is lost.
-
 ## [03]-[STORES]
 
 | [INDEX] | [STORE]              | [VALUE]                                                       | [NEEDS]                                    |
@@ -160,7 +158,7 @@ Encryption hides the values from those who can read the store. Whoever can write
 
 `origin.transfer(&destination, &holder)` moves one environment into another store. It needs an origin that nobody else has claimed and a destination without state. It copies the state, closes the origin and then opens the destination, so at most one of them accepts writes. Of the origin, only a note of where the state went is left.
 
-After an interruption, call it again with the same stores. Until then the origin answers as before, or both refuse claims: the origin with `Moved`, the destination with `Arriving`, which names who began the move. State can return to a store it left. An older copy of it cannot.
+After an interruption, call it again with the same stores. Until then the origin answers as before, or both refuse claims: the origin with `Moved`, the destination with `Arriving`, which names who began the move.
 
 Encryption depends on the destination. With a key, it takes the readers of the origin, or those of a new environment if the origin was plain. Without a key, it holds plain text.
 

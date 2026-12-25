@@ -219,7 +219,7 @@ impl<'run> Starting<'run> {
             drawing.await?;
             let mut session = self.session.lock();
             session.moved = replaced.into_iter().chain(core::mem::take(&mut session.moved)).collect();
-            Ok((record, operations))
+            Ok(operations)
         };
         start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
@@ -252,7 +252,7 @@ impl<'run> Starting<'run> {
                 Source::Image(_) => None,
                 Source::Base(_) | Source::Files(_) => {
                     let apps = document.apps.iter().collect::<Vec<_>>();
-                    let sources = self.sources.get_or_try_init(async || Sources::open(host, &apps, *bound).await).await?;
+                    let sources = self.sources.get_or_try_init(async || Sources::open(host, &document.apps, &apps, *bound).await).await?;
                     let written = sources.write(app).await?;
                     self.session.lock().files.extend(written);
                     Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)

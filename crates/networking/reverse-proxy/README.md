@@ -193,4 +193,3 @@ HTTPS routes order no certificate. Without one, Traefik serves a self-signed cer
 - Orders are proven over HTTP, which gives no wildcard certificates
 - `Proxy::certificates` looks once and returns `None` if one hostname is not covered
 - It judges the certificate Traefik serves for the hostname. An expired one of the exact name hides a valid wildcard
-- It does not recognize a default certificate you set in Traefik. In that case look at the TLS handshake

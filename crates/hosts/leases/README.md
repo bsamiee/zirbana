@@ -77,7 +77,6 @@ One key can have many holders, and its resource goes after the last one.
 - `ReleaseMode::Immediate` skips the grace. When nobody else holds the key, it returns after the cleanup, with its failure
 - `ReleaseMode::Timed` ends a timed hold, from any connection
 - Holds that arrive during a cleanup wait for its end, and their callers create the resource anew
-- Dropped calls are cancelled. A hold granted in that moment stays until release or the end of the connection
 
 Paused processes keep their connection and their leases.
 

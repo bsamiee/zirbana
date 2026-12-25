@@ -62,8 +62,6 @@ pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publicatio
 - Foreign values at your name and type end `plan` with `DnsError::Refused`, even if they are what you want
 - To take such a record over, state it in `previous`. Otherwise delete it
 - If somebody edited your record, `plan` refuses it until the value is back or the record is gone. Deleted ones are created again
-- `CNAME` records need their name for themselves. Cloudflare permits other types but `A` and `AAAA` beside one that is proxied or at the apex
-- Aliases, routing policies and records another Cloudflare product manages are refused at your name and type
 
 Pass `resumed` as `true` only if a request for this publication may have been sent. `plan` then accepts a desired value as written by you. Only Cloudflare can tell that your owner wrote it. Elsewhere you take over an equal record that names no other owner, and delete it later as your own.
 
