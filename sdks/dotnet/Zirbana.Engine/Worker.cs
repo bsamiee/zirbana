@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -153,6 +154,7 @@ public sealed partial class Engine
         catch (JsonException error)
         {
             unreadable = error;
+            child.Signal(PosixSignal.SIGTERM);
         }
         finally
         {
@@ -169,12 +171,9 @@ public sealed partial class Engine
 
         await sending.ConfigureAwait(false);
         if (drained && ended.ExitCode is 0) return;
+        if (unreadable is not null) throw new EngineException($"The worker of queue {queue.Name} wrote a line this package cannot read: {line}", unreadable);
         string end = ended.Signal is { } signal ? $"was ended by {signal}" : $"ended with status {ended.ExitCode}";
-        throw new EngineException(
-            unreadable is null
-                ? $"The worker of queue {queue.Name} {end}. The engine writes its own failures to standard error"
-                : $"The worker of queue {queue.Name} {end} after a line this package cannot read: {line}",
-            unreadable);
+        throw new EngineException($"The worker of queue {queue.Name} {end}. The engine writes its own failures to standard error");
     }
 
     private static async IAsyncEnumerable<string> LinesAsync(Stream output)

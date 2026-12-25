@@ -220,9 +220,10 @@ def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mappin
     answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
 
     failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] == "failed"]
-    assert seen[: len(seen) - row.get("fails", False)] == [*(f"{job} {CONTRACT['failure']}" for job in failures), *("cancelled" for _ in row.get("reasons", []))]
-    assert seen[-1:] == [text for text in seen[-1:] if text.startswith("EngineException") == row.get("fails", False)]
-    assert f"status {row.get('status') or 0}" in seen[-1] or "fails" not in row
+    failure = seen.pop() if "fails" in row else "EngineException"
+    assert failure.startswith("EngineException")
+    assert str(row.get("status") or "") in failure
+    assert seen == [*(f"{job} {CONTRACT['failure']}" for job in failures), *("cancelled" for _ in row.get("reasons", []))]
     assert f'"{answers[0][0].pop("protocol")}"' in (ROOT / "sdks/dotnet/Zirbana.Engine/Protocol.g.cs").read_text(encoding="utf-8")
     assert [told(turn) for turn in answers] == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
 
@@ -296,7 +297,7 @@ def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[
 )
 def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[str, str], tuple[list[str], list[Any]]], line: str) -> None:
     """Write a line of another protocol version while a handler runs, and end that handler with the worker."""
-    seen, received = exchange(
+    seen, _ = exchange(
         "work",
         f"""\
         read()
@@ -310,4 +311,3 @@ def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[
     (failure,) = seen
     assert failure.startswith("EngineException")
     assert line in failure
-    assert received[-1] == "closed"
