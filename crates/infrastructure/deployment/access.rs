@@ -69,7 +69,7 @@ struct Service {
 
 enum Destination {
     Machine(zirbana_ssh::Client),
-    Container { docker: Docker, id: String, execution: Box<ExecConfig> },
+    Container { docker: Box<Docker>, id: String, execution: Box<ExecConfig> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -236,7 +236,7 @@ impl Connect {
                 ExecConfig { cmd: Some(words.collect::<Result<_, _>>()?), ..ExecConfig::default() }
             }
         };
-        Ok(Destination::Container { docker, id, execution: Box::new(execution) })
+        Ok(Destination::Container { docker: Box::new(docker), id, execution: Box::new(execution) })
     }
 }
 
