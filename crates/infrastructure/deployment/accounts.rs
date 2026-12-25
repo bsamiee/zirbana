@@ -181,7 +181,7 @@ impl Accounts {
             Endpoint::Https(url) => {
                 let identity = self.token(credentials::INCUS, url)?;
                 let authority = self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes);
-                Ok(incus::Client::https(url.clone(), identity.as_bytes(), authority, &spec.project)?)
+                Ok(incus::Client::https(url.as_ref().clone(), identity.as_bytes(), authority, &spec.project)?)
             }
         })
         .cloned()

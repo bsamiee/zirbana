@@ -114,7 +114,7 @@ export default backend("tools", local(web));"#,
     let output = Process::captured(&mut project.command(&["plan"]))?;
     assert_eq!(
         (ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).as_ref(), output.stdout.as_slice()),
-        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses, written at backend.ts:2: `container:web` keep.start: Docker cannot honor this value\n", b"".as_slice(),),
+        (Ok(ExitCode::DataErr), "error: the definition printed a document this engine refuses, written at backend.ts:2: `local` containers[0].keep.start: `container:web` starts at `login`, which Docker does not know. State `boot` or `manual`\n", b"".as_slice(),),
     );
     project.assert_unchanged()
 }
@@ -262,11 +262,11 @@ fn missing_account_evidence_preserves_intent_without_assigning_work(#[case] verb
 
     let reasons = [
         "app:api/process:web cannot use web: the machine is unavailable",
-        "app:api/process:web requires 2 copies, assigned 0",
+        "0 of 2 copies of app:api/process:web fit on its machines",
         "instance:main cannot use web: the machine is unavailable",
-        "instance:main requires 1 copies, assigned 0",
+        "0 of 1 copies of instance:main fit on its machines",
         "daemon:sync cannot use web: the machine is unavailable",
-        "daemon:sync requires 1 copies, assigned 0",
+        "0 of 1 copies of daemon:sync fit on its machines",
     ];
     assert_eq!(plan.unscheduled.lines().collect::<Vec<_>>(), reasons, "{verb} placement refusal");
     let app = plan.applications.get("api").ok_or_else(|| io::Error::other("the report omitted app api"))?;

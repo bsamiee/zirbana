@@ -161,28 +161,28 @@ impl Points {
                 let exemplars = counter.exemplar.into_iter().map(|held| exemplar(held, time)).collect::<Result<_, _>>()?;
                 self.sum.push(NumberDataPoint { start_time_unix_nano: creation(counter.created_timestamp.as_ref(), time)?, exemplars, ..point(value, labels) });
             }
-            MetricValue::Histogram(histogram) => self.histogram.extend(histogram_point(histogram, time, labels)?),
-            MetricValue::GaugeHistogram(_) => (),
-            MetricValue::NativeHistogram(native) => self.exponential_histogram.extend(native_histogram_point(native, time, labels)?),
+            MetricValue::Histogram(histogram) => self.histogram.push(histogram_point(histogram, time, labels)?),
+            MetricValue::GaugeHistogram(_) => return Err("a gauge histogram, which OTLP cannot express"),
+            MetricValue::NativeHistogram(native) =>
+                self.exponential_histogram.push(native_histogram_point(native, time, labels)?.ok_or("a native histogram with fractional counts or custom buckets, which OTLP cannot express")?),
             MetricValue::HybridHistogram { classic, native } => match native_histogram_point(native, time, labels.clone())? {
                 Some(held) => self.exponential_histogram.push(held),
-                None => self.histogram.extend(histogram_point(classic, time, labels)?),
+                None => self.histogram.push(histogram_point(classic, time, labels)?),
             },
             MetricValue::Summary(summary) => {
                 let mut quantile_values = summary.quantile.into_iter().map(|held| summary_data_point::ValueAtQuantile { quantile: held.quantile, value: held.value }).collect::<Vec<_>>();
                 quantile_values.sort_unstable_by(|first, second| first.quantile.total_cmp(&second.quantile));
                 let is_valid = quantile_values.iter().all(|held| (0.0..=1.0).contains(&held.quantile)) && quantile_values.array_windows().all(|[first, second]| first.quantile < second.quantile);
                 is_valid.ok_or("summary quantiles that repeat or leave zero to one")?;
-                let start_time_unix_nano = creation(summary.created_timestamp.as_ref(), time)?;
-                self.summary.extend(summary.sample_count.map(|count| SummaryDataPoint {
+                self.summary.push(SummaryDataPoint {
                     attributes: labels,
                     time_unix_nano: time,
-                    start_time_unix_nano,
-                    count,
+                    start_time_unix_nano: creation(summary.created_timestamp.as_ref(), time)?,
+                    count: summary.sample_count.ok_or("a summary without its count")?,
                     sum: summary.sample_sum.map_or(0.0, Number::as_f64),
                     quantile_values,
                     ..SummaryDataPoint::default()
-                }));
+                });
             }
         }
         Ok(())
@@ -203,7 +203,7 @@ impl Points {
     }
 }
 
-fn histogram_point(histogram: owned::Histogram, time: u64, attributes: Vec<common::v1::KeyValue>) -> Result<Option<HistogramDataPoint>, &'static str> {
+fn histogram_point(histogram: owned::Histogram, time: u64, attributes: Vec<common::v1::KeyValue>) -> Result<HistogramDataPoint, &'static str> {
     let invalid = "histogram buckets that disagree with their counts";
     let (count, mut buckets) = match histogram.counts {
         BucketCount::Int { sample_count, buckets } => (sample_count, buckets.into_iter().map(|bucket| (bucket.upper_bound, bucket.cumulative_count, bucket.exemplar)).collect::<Vec<_>>()),
@@ -212,13 +212,13 @@ fn histogram_point(histogram: owned::Histogram, time: u64, attributes: Vec<commo
     };
     buckets.sort_unstable_by(|(first, ..), (second, ..)| first.total_cmp(second));
     let last = buckets.pop_if(|(bound, ..)| *bound == f64::INFINITY);
-    let Some(count) = count.or_else(|| last.as_ref().map(|(_, total, _)| *total)) else { return Ok(None) };
+    let count = count.or_else(|| last.as_ref().map(|(_, total, _)| *total)).ok_or("a histogram without its count")?;
     let is_valid =
         last.as_ref().is_none_or(|(_, total, _)| *total == count) && buckets.iter().all(|(bound, ..)| bound.is_finite()) && buckets.array_windows().all(|[(first, ..), (second, ..)]| first < second);
     is_valid.ok_or(invalid)?;
     let ends = buckets.iter().map(|(_, total, _)| *total).chain([count]);
     let bucket_counts = core::iter::once(0).chain(ends.clone()).zip(ends).map(|(before, end)| end.checked_sub(before).ok_or(invalid)).collect::<Result<_, _>>()?;
-    Ok(Some(HistogramDataPoint {
+    Ok(HistogramDataPoint {
         attributes,
         time_unix_nano: time,
         start_time_unix_nano: creation(histogram.created_timestamp.as_ref(), time)?,
@@ -228,7 +228,7 @@ fn histogram_point(histogram: owned::Histogram, time: u64, attributes: Vec<commo
         explicit_bounds: buckets.iter().map(|(bound, ..)| *bound).collect(),
         exemplars: buckets.into_iter().chain(last).filter_map(|(.., held)| held).map(|held| exemplar(held, time)).collect::<Result<_, _>>()?,
         ..HistogramDataPoint::default()
-    }))
+    })
 }
 
 fn native_histogram_point(histogram: owned::NativeHistogram, time: u64, attributes: Vec<common::v1::KeyValue>) -> Result<Option<ExponentialHistogramDataPoint>, &'static str> {

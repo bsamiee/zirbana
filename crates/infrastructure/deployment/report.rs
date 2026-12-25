@@ -15,7 +15,8 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::{AddressedRoute, Backups, Environment, Scheduling};
+use zirbana::environment::{Backups, Environment, Scheduling};
+use zirbana::route::Addressed;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
@@ -28,6 +29,7 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
 use zirbana_placement::resources::{Resources, Run};
+use zirbana_placement::scheduling::Choice;
 use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Graph;
@@ -99,17 +101,19 @@ pub enum Scope {
         #[serde(skip_serializing_if = "Selection::is_empty")]
         selection: Selection,
         scheduling: Scheduling,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        choices: BTreeMap<Address, Choice>,
         basis: Option<Fingerprint>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         schemas: Vec<Schema>,
         ingress: Option<Box<zirbana::route::Ingress>>,
         #[serde(rename = "privatePaths")]
-        private_paths: zirbana_placement::network::Routes,
+        private_paths: Box<zirbana_placement::network::Routes>,
         #[serde(skip_serializing_if = "Option::is_none")]
         backup: Option<Box<Backups>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
         backup_coverage: Option<Coverage>,
-        routes: Vec<AddressedRoute>,
+        routes: Vec<Addressed>,
         #[serde_as(as = "Vec<DisplayFromStr>")]
         images: Vec<PinnedImage>,
         #[serde(flatten)]
@@ -292,11 +296,12 @@ impl Plan {
         let scope = Scope::Named {
             selection: Selection::default(),
             scheduling: environment.scheduling,
+            choices: placement.choices.clone(),
             routes: placement.routes.clone(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).collect(),
             inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(Box::new),
-            private_paths: placement.paths.clone(),
+            private_paths: Box::new(placement.paths.clone()),
             basis: None,
             schemas: Vec::new(),
             backup: environment.backup.clone().map(Box::new),

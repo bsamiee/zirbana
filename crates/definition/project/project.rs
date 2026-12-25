@@ -13,9 +13,10 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use crate::app::App;
 use crate::app::source::ImageRepository;
 use crate::decoding::read;
-use crate::environment::{Environment, Local};
+use crate::environment::{Environment, Scope};
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
 use crate::hosting::HostedService;
+use crate::local::Local;
 use crate::names::Name;
 use crate::network::Mesh;
 use crate::provider::Store;
@@ -26,7 +27,7 @@ use crate::resource::Request;
 use crate::resource::postgres::{InvalidSetting, check_settings};
 use crate::schema::{Annotation, OmitNull, builder, record};
 use crate::telemetry::Telemetry;
-use crate::{app, environment, hosting};
+use crate::{app, environment, hosting, local};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -135,6 +136,7 @@ impl Document {
             .filter(|(target, _)| self.environments.iter().all(|environment| environment.id != **target))
             .map(|(target, path)| path.iter().fold(root.key("delivery"), |at, key| at.key(*key)).refuse(format!("`{target}` is not declared")));
         let scopes = iter::chain([None], self.environments.iter().map(Some)).map(|scope| (scope, self.declarations(scope))).collect::<Vec<_>>();
+        let environments = scopes.iter().filter_map(|(scope, declarations)| Some(Scope::new(self, (*scope)?, apps, declarations))).collect_vec();
         let unique = |address: &Address| address.parent().is_none() && !matches!(address.kind(), Kind::Bucket | Kind::Queue | Kind::Route | Kind::Zone);
         let stated = scopes.iter().flat_map(|(scope, declarations)| {
             let stated = declarations.iter().filter(|declaration| unique(&declaration.address));
@@ -142,15 +144,16 @@ impl Document {
         });
         let stated = repeated(stated.sorted_unstable().dedup(), |(_, address)| format!("`{address}` is stated more than once"));
         let renamed = scopes.iter().flat_map(|(_, declarations)| check_aliases(declarations)).collect::<BTreeSet<_>>();
-        environment::check_workloads(&Site::from(Subject::Local), &self.local.containers, &self.local.daemons)
-            .chain(hosting::check_local(&self.local.instances, &self.apps))
+        local::check(&self.local, &self.apps)
+            .into_iter()
+            .chain(hosting::check_services(&root, &self.hosted, &[]))
             .chain(app::check(&self.apps))
             .chain(app::check_processes(&self.apps, &self.environments, apps))
             .chain(state)
             .chain(relational)
             .chain(settings)
             .chain(undelivered)
-            .chain(environment::check(self, apps))
+            .chain(environment::check(&environments, &self.apps))
             .chain(stated)
             .chain(renamed)
             .collect()
@@ -224,11 +227,12 @@ impl Renames {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(derive_more::Debug, thiserror::Error)]
 pub enum DocumentError {
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("{}", refusals.iter().format("\n"))]
+    #[debug("{}", refusals.iter().format("\n"))]
     Rules { document: Box<Document>, refusals: NEVec<Refusal> },
 }
 

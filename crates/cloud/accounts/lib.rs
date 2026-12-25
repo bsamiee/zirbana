@@ -35,8 +35,8 @@ pub mod rest;
 mod supplier;
 mod survey;
 
-pub use errors::{Call, ProviderError, Refusal};
-pub use provider::{Operation, Progress, Provider, Replay, Submission};
+pub use errors::{Call, ProviderError, Refusal, present};
+pub use provider::{Looks, Operation, Progress, Provider, Replay, Submission};
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};
 pub use survey::{Declaration, Holder, Records, Survey, Surveyed};

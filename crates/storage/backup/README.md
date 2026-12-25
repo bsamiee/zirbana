@@ -25,7 +25,7 @@ async fn save_orders(storage: ObjectStorage, id: Uuid, file: &Path) -> Result<()
 Keep the source file unchanged until `save` returns. `save` stores the SHA-256 of the file beside the metadata. After a lost reply it compares the size, digest and metadata of the stored archive with the request, without downloading it.
 
 - `save` creates an archive only when its key is free. Repeating the same request returns the existing archive, and another content returns `Conflict`
-- `save` takes the time until which the store must keep the archive
+- `save` takes the time until which the store must keep the archive. An archive already stored takes it too, and no save shortens a lock
 - `open` downloads into a file open for reading and writing, returns the metadata and refuses content that differs from the digest
 - `discard_unfinished` clears the parts of interrupted uploads selected by archive ID and start time
 - `ArchiveFormat::metadata_name` holds letters, digits and underscores, as Azure accepts no other name

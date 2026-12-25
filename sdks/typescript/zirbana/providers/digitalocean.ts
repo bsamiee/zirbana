@@ -90,4 +90,4 @@ function zone(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
-export const digitalocean: { readonly droplet: typeof droplet; readonly postgres: typeof postgres; readonly spaces: typeof spaces; readonly vpc: typeof vpc; readonly zone: typeof zone } = { droplet, postgres, spaces, vpc, zone };
+export const digitalocean = { droplet, postgres, spaces, vpc, zone };
