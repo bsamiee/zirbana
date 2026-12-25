@@ -74,7 +74,7 @@ impl Kind<Team> for Network {
     }
 
     async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
+        team.post(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
     }
 
     async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -154,7 +154,7 @@ impl Kind<Team> for Peering {
     }
 
     async fn create(team: &Team, Connection { network, remote, .. }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
+        team.post(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
     }
 
     async fn apply(_: &Team, _: &Observation<Self>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
@@ -207,7 +207,7 @@ impl Kind<Team> for NatGateway {
     async fn create(team: &Team, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let placement = Placement { network: wanted.network.to_owned(), subnet: Some(wanted.subnet.to_owned()), default_gateway: false };
         let gateway = Self { state: State::Pending, size: wanted.size, placements: [placement].into(), addresses: wanted.addresses.clone(), timeouts: wanted.timeouts };
-        team.post::<Self>(&["vpc_nat_gateways"], settings(Some(&named(owner)), Some(team.region()?), &gateway)).await
+        team.post(&["vpc_nat_gateways"], settings(Some(&named(owner)), Some(team.region()?), &gateway)).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

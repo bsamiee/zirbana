@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
@@ -42,9 +43,9 @@ impl Catalog for Account {
         let selected_type = zones.as_ref().ok().and_then(|zones| zones.iter().find(|zone| is_named(zone, selected))?.zone_type());
         let listing = match (selected, selected_type) {
             (None, _) | (_, Some("availability-zone")) => machine_prices(self, size).await,
-            (Some(zone), _) => PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone")).into(),
+            (Some(zone), _) => Listing { products: Vec::new(), failure: Some(PROVIDER.refuse(zone, Refusal::Unsupported("the public prices cover Availability Zones alone"))) },
         };
-        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(ToString::to_string).collect::<Vec<_>>();
+        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let offers = types.iter().filter_map(|spec| {
             let kind = spec.instance_type()?;
             let offered = offered.as_ref().ok().map(|rows| rows.iter().filter(|row| row.instance_type() == Some(kind)).filter_map(|row| row.location()).collect());
@@ -71,7 +72,7 @@ impl Catalog for Account {
     }
 }
 
-fn region(account: &Account) -> &str { account.location().region.as_deref().unwrap_or_default() }
+fn region(account: &Account) -> &str { account.region().unwrap_or_default() }
 
 async fn machine_prices(account: &Account, size: Option<&str>) -> Listing {
     let terms = [

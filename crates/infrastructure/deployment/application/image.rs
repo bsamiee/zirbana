@@ -332,7 +332,7 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (ba
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
-fn local(backend: &Name, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{app}"), String::new()) }
+fn local(backend: &Name, app: &Name) -> Reference { Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), format!("{NAMESPACE}/{backend}/{app}"), String::new()) }
 
 pub(crate) fn is_built_for(backend: &str, held: &Image) -> bool {
     let repository = format!("{NAMESPACE}/{backend}/");
