@@ -58,20 +58,37 @@ fn sizes(folder: &Path) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
 #[case::sparse_generations(
     Some(Logs { max_files: NonZero::<u32>::MAX, ..LIMIT }),
     &[("example.sync.log", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3), ("example.sync.log.4294967295", 4)],
-    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.3", 2), ("example.sync.log.4294967294", 3)]
+    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3)]
+)]
+#[case::interrupted_while_it_moved_its_archives(
+    Some(Logs { max_files: NonZero::<u32>::MIN.saturating_add(3), ..LIMIT }),
+    &[("example.sync.log", FULL + 1), ("example.sync.log.0", 9), ("example.sync.log.1", 12), ("example.sync.log.3", 8)],
+    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 12), ("example.sync.log.3", 8)]
 )]
 #[case::logs_of_removed_services(
     Some(LIMIT),
-    &[("example.sync.log", 1), ("example.old.log", 1), ("example.old.log.4", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1)],
+    &[("example.sync.log", 1), ("example.old.log", 1), ("example.old.log.0", 1), ("example.old.log.4", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1)],
     &[("example.sync.log", 1)]
 )]
 #[case::files_of_no_service(
     Some(LIMIT),
-    &[("example.old.log.0", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)],
-    &[("example.old.log.0", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)]
+    &[("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)],
+    &[("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1), ("example-other.log", 1)]
 )]
 #[tokio::test]
 async fn rotation_keeps_the_newest_logs_of_each_installed_service(#[case] logs: Option<Logs>, #[case] written: &[(&str, u64)], #[case] kept: &[(&str, u64)]) -> Result<(), Box<dyn Error>> {
     assert_eq!(rotated(logs, written).await?, kept.iter().map(|&(name, length)| (name.to_owned(), length)).collect());
+    Ok(())
+}
+
+#[rstest]
+#[case::without_an_extension("access")]
+#[case::with_another_extension("access.txt")]
+fn a_log_of_any_name_is_rotated_apart_from_its_neighbors(#[case] name: &str) -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let written = [(name.to_owned(), FULL + 1), ("access.log".to_owned(), FULL + 1)];
+    written.iter().try_for_each(|(file, length)| fs_err::File::create(folder.path().join(file))?.set_len(*length))?;
+    Logs { max_files: NonZero::<u32>::MIN.saturating_add(1), ..LIMIT }.rotate(&folder.path().join(name))?;
+    assert_eq!(sizes(folder.path())?, [(name.to_owned(), 0), (format!("{name}.1"), FULL + 1), ("access.log".to_owned(), FULL + 1)].into());
     Ok(())
 }
