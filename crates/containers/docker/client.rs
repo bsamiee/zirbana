@@ -41,7 +41,7 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
-    terms: Terms,
+    terms: Arc<Terms>,
     effects: TaskTracker,
     releases: TaskTracker,
 }
@@ -50,7 +50,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (dialer, effects, releases) = (Dialer::new(host), TaskTracker::new(), TaskTracker::new());
         [&effects, &releases].into_iter().for_each(|tracker| _ = tracker.close());
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Terms::default(), effects, releases })
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Arc::default(), effects, releases })
     }
 
     #[must_use]
@@ -74,9 +74,10 @@ impl Docker {
     }
 
     fn on(self, terms: Terms) -> Self {
-        let sent = terms.clone();
+        let terms = Arc::new(terms);
+        let sent = Arc::clone(&terms);
         let api = self.api.with_request_modifier(move |mut request| {
-            request.extensions_mut().insert(sent.clone());
+            request.extensions_mut().insert(Arc::clone(&sent));
             request
         });
         Self { api, terms, ..self }

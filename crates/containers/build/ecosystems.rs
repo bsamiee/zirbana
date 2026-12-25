@@ -148,7 +148,7 @@ pub enum EcosystemError {
     Unlocked { folder: PathBuf, lockfiles: &'static [&'static str] },
     #[error("`{}` holds {}, each written by another package manager. Keep the one you install with", named(folder), lockfiles.iter().format(" and "))]
     Contested { folder: PathBuf, lockfiles: Vec<&'static str> },
-    #[error("`{}` is no member of the workspace at `{}`", named(folder), named(root))]
+    #[error("the workspace at `{}` has no `{}`. Correct the path, or add it to the members of the workspace", named(root), named(folder))]
     Unlisted { folder: PathBuf, root: PathBuf },
     #[error("`{}` is outside the repository", path.display())]
     Outside { path: PathBuf },
