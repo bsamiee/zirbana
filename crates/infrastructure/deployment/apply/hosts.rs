@@ -143,7 +143,7 @@ impl<'run> Deploying<'run> {
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
-                let (connection, docker, daemon) = crate::machines::engine(connection).await?;
+                let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
                 let (facts, engine) = ssh::observe(&connection, project, &workloads, self.bound).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
