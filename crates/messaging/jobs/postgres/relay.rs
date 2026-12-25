@@ -11,8 +11,7 @@ use sqlx::error::DatabaseError;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{ConnectOptions, FromRow, PgConnection};
 use tokio::sync::watch;
-use tokio::time::error::Elapsed;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
@@ -160,13 +159,8 @@ impl OutboxRelay {
         let mut deliveries = routes.iter().map(|(destination, sent)| self.supply(destination, sent, record)).collect::<FuturesUnordered<_>>();
         let waking = async {
             loop {
-                match timeout(REQUEST_LIMIT, received(&mut listener)).await {
-                    Ok(notified) => {
-                        let queue = notified?;
-                        routes.iter().filter(|(destination, _)| destination.queues.contains(queue.payload())).for_each(|(_, sent)| sent.send_replace(()));
-                    }
-                    Err(Elapsed { .. }) => _ = bounded(sqlx::query("SELECT").execute(&mut listener)).await?,
-                }
+                let queue = received(&mut listener).await?;
+                routes.iter().filter(|(destination, _)| destination.queues.contains(queue.payload())).for_each(|(_, sent)| sent.send_replace(()));
             }
         };
         tokio::select! {

@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 
@@ -23,7 +22,9 @@ use crate::workflow::StepRequest;
 
 impl Schema {
     pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<Uuid, JobsError> {
-        self.send_batch(executor, iter::once((queue, job))).await?.pop().ok_or(JobsError::UnexpectedReply)
+        let NewJob { payload, key, delay, headers } = job;
+        let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2, $3, $4, $5)")).bind(queue).bind(Json(payload));
+        Ok(send.bind(key.as_deref()).bind(delay.map(PositiveDuration::get)).bind(Json(headers)).fetch_one(executor).await?)
     }
 
     pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<Uuid>, JobsError> {
@@ -147,6 +148,10 @@ impl Schema {
     }
 
     // --- [CONFLICTS]
+
+    pub async fn forget_destination(&self, executor: impl PgExecutor<'_>, queue: &str) -> Result<(), JobsError> {
+        Ok(sqlx::query(self.sql("SELECT jobs.forget_destination($1)")).bind(queue).execute(executor).await.map(drop)?)
+    }
 
     pub async fn conflicts(&self, executor: impl PgExecutor<'_>, queue: &str, limit: NonZero<u16>) -> Result<Vec<ConflictingMessage>, JobsError> {
         let conflicts = sqlx::query_as(self.sql(

@@ -175,7 +175,7 @@ struct Relayed {
 
 impl Relayed {
     async fn delivered<T>(&self, sent: Result<T, JobsError>) -> Result<T, JobsError> {
-        until(&self.source, "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await.map_err(|_late| JobsError::UnexpectedReply)?;
+        until(&self.source, "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await.map_err(|_late| JobsError::WorkerStopped { source: None })?;
         sent
     }
 }

@@ -272,7 +272,7 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
         () = sleep(Duration::from_secs(1)) => silent.cancel(),
     }
     let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
-    assert_eq!(receiving.await?.lease.id, sent);
+    assert_eq!(timeout(Duration::from_secs(40), receiving).await??.lease.id, sent);
     Ok(server.dropped(&pool).await?)
 }
 

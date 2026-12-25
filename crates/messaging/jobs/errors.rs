@@ -60,8 +60,6 @@ pub enum JobsError {
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the worker stopped before the store confirmed all operations ({} outstanding deliveries)", leases.len())]
     IncompleteShutdown { leases: Vec<Lease> },
-    #[error("the store returned an unexpected reply")]
-    UnexpectedReply,
     #[error("this store cannot {operation}")]
     UnsupportedOperation { operation: &'static str },
     #[error("a payload is not the JSON it stands for")]

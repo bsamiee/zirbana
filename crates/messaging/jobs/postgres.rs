@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use backon::{ConstantBuilder, Retryable};
 use futures::future::{OptionFuture, join};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Acquire, Connection, PgConnection, PgPool};
 use tokio::sync::{SetOnce, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
@@ -31,6 +31,7 @@ use crate::worker::{Worker, WorkerConfig};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const RESPONSE_LIMIT: Duration = Duration::from_secs(1);
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -198,18 +199,15 @@ impl Subscriptions {
         let mut subscribed = self.queues.subscribe();
         loop {
             let unheard = subscribed.borrow_and_update().iter().filter(|(_, subscription)| !subscription.is_heard).map(|(queue, _)| Some(queue.clone())).collect::<Vec<_>>();
-            within(REQUEST_LIMIT / 2, schema.listen(&mut listener, &unheard)).await?;
+            schema.listen(&mut listener, &unheard).await?;
             self.wake(true, |queue| unheard.iter().flatten().any(|added| added == queue));
             loop {
                 tokio::select! {
                     _ = subscribed.changed() => break,
-                    notified = timeout(REQUEST_LIMIT / 2, received(&mut listener)) => match notified {
-                        Ok(notification) => {
-                            let notification = notification?;
-                            self.wake(true, |queue| queue == notification.payload());
-                        }
-                        Err(_silent) => break,
-                    },
+                    notification = received(&mut listener) => {
+                        let notification = notification?;
+                        self.wake(true, |queue| queue == notification.payload());
+                    }
                 }
             }
         }
@@ -226,9 +224,19 @@ async fn listener(options: &PgConnectOptions) -> Result<PgListener, JobsError> {
 impl Schema {
     async fn listen(&self, listener: &mut PgListener, queues: &[Option<String>]) -> Result<(), JobsError> {
         let channels = sqlx::query_scalar::<_, String>(self.sql("SELECT jobs.channel(queue) FROM unnest($1::text[]) queue")).bind(queues);
-        let channels = bounded(channels.fetch_all(&mut *listener)).await?;
-        bounded(listener.listen_all(channels.iter().map(String::as_str))).await
+        let listening = async {
+            let channels = channels.fetch_all(&mut *listener).await?;
+            listener.listen_all(channels.iter().map(String::as_str)).await
+        };
+        Ok(within(SILENCE_LIMIT, listening).await?)
     }
 }
 
-async fn received(listener: &mut PgListener) -> Result<PgNotification, sqlx::Error> { listener.try_recv().await?.ok_or_else(|| sqlx::Error::Io(ErrorKind::ConnectionAborted.into())) }
+async fn received(listener: &mut PgListener) -> Result<PgNotification, sqlx::Error> {
+    loop {
+        match timeout(SILENCE_LIMIT, listener.try_recv()).await {
+            Ok(received) => break received?.ok_or_else(|| sqlx::Error::Io(ErrorKind::ConnectionAborted.into())),
+            Err(_silent) => within(SILENCE_LIMIT, async { Acquire::acquire(&mut *listener).await?.ping().await }).await?,
+        }
+    }
+}
