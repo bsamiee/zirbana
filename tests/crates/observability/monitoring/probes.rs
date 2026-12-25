@@ -22,6 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use zirbana_faults::wire::served;
 use zirbana_monitoring::Probe;
 use zirbana_monitoring::probes::{HttpRequest, Target};
 
@@ -32,18 +33,15 @@ use crate::objectives::PROBE;
 
 const PATIENCE: Duration = Duration::from_secs(8);
 
-async fn served() -> io::Result<(String, JoinSet<io::Result<()>>)> {
+fn answers() -> Router {
     let stalled = || Body::from_stream(stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"begun")) }).chain(stream::once(pending())));
-    let router = Router::new()
+    Router::new()
         .route("/ready", get(async |headers: HeaderMap| if headers.contains_key(USER_AGENT) { StatusCode::OK } else { StatusCode::FORBIDDEN }))
         .route("/missing", get(async || StatusCode::NOT_FOUND))
         .route("/moved", get(async || Redirect::temporary("/ready")))
         .route("/endless", get(async || Body::from_stream(stream::repeat_with(|| Ok::<_, io::Error>(Bytes::from_static(&[0; 8_192]))))))
         .route("/stalled", get(async move || stalled()))
-        .route("/events", get(async move || ([(CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")], stalled())));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let address = listener.local_addr()?.to_string();
-    Ok((address, JoinSet::from_iter([axum::serve(listener, router).into_future()])))
+        .route("/events", get(async move || ([(CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")], stalled())))
 }
 
 fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), Failure> {
@@ -72,8 +70,8 @@ fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), 
 #[case::closed_http_port("http://[::1]:1/", None, Some("connect"))]
 #[tokio::test]
 async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &str, #[case] status: Option<u16>, #[case] failure: Option<&str>) -> Result<(), Failure> {
-    let (address, _serving) = served().await?;
-    let endpoint = endpoint.replace("HOST", &address);
+    let (served, _serving) = served(answers()).await?;
+    let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://"));
     let limit = if failure == Some("timeout") { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.timeout(limit).check().await;
     assert_eq!((&check.endpoint, check.status, check.failure.as_ref().map(|found| found.kind.as_str())), (&endpoint, status, failure), "{check:?}");
@@ -82,11 +80,11 @@ async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &s
 
 #[tokio::test]
 async fn a_check_accepts_the_stated_statuses_and_shows_no_credentials() -> Result<(), Failure> {
-    let (address, _serving) = served().await?;
-    let endpoint = format!("http://ann:secret@{address}/missing?token=secret").parse::<Url>()?;
+    let (served, _serving) = served(answers()).await?;
+    let endpoint = format!("{}/missing?token=secret", served.replace("//", "//ann:secret@")).parse::<Url>()?;
     let request = HttpRequest { expected: StatusCode::NOT_FOUND..=StatusCode::NOT_FOUND, ..endpoint.into() };
     let check = Probe::new(PROBE, Target::Http(request), &[], PATIENCE)?.check().await;
-    assert_eq!((check.failure, check.endpoint), (None, format!("http://{address}/missing")));
+    assert_eq!((check.failure, check.endpoint), (None, format!("{served}/missing")));
     Ok(())
 }
 
@@ -122,8 +120,8 @@ async fn a_renewed_certificate_shows_on_the_next_check(#[case] scheme: &str) -> 
 #[tokio::test]
 async fn a_probe_checks_once_in_every_interval() -> Result<(), Failure> {
     const EVERY: Duration = Duration::from_millis(20);
-    let (address, _serving) = served().await?;
-    let probe = Probe::new(PROBE, Target::try_from(format!("tcp://{address}").parse::<Url>()?)?, &[], EVERY)?;
+    let (served, _serving) = served(answers()).await?;
+    let probe = Probe::new(PROBE, Target::try_from(served.replace("http", "tcp").parse::<Url>()?)?, &[], EVERY)?;
     let checks = probe.checks().take(5).collect::<Vec<_>>().await;
     assert!(checks.iter().map(|check| check.started.as_nanosecond() / EVERY.as_nanos().cast_signed()).all_unique(), "{checks:?}");
     Ok(())

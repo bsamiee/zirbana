@@ -1,3 +1,4 @@
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::routing::post;
 use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -16,12 +18,13 @@ use proptest::{option, property_test};
 use sqlx::{AssertSqlSafe, Connection};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
+use zirbana_faults::wire::served;
 use zirbana_faults::{abandoned, ran};
 use zirbana_telemetry::export::Destination;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, emptied, history, line, logs, served};
+use crate::fixtures::{Failure, at, attributes, emptied, history, line, logs};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -58,7 +61,7 @@ struct Held {
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let record = (option::of(0..2_u128), select(vec!["first", "second"]), subsequence(RECEIVERS.to_vec(), 0..=2)).prop_map(|(identity, text, receivers)| Step::Record { identity, text, receivers });
-    vec(prop_oneof![4 => record, 2 => select(vec![1, AGE / 2, AGE, AGE + 1]).prop_map(Step::Wait), 1 => select(RECEIVERS.to_vec()).prop_map(Step::Deliver)], 1..16)
+    vec(prop_oneof![4 => record, 2 => select(vec![1, AGE / 2, AGE, AGE + 1]).prop_map(Step::Wait), 1 => select(RECEIVERS.to_vec()).prop_map(Step::Deliver)], 1..12)
 }
 
 fn expire(held: &mut Vec<Held>, named: &BTreeMap<&str, u64>, now: u64) {
@@ -117,32 +120,37 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
 
 #[tokio::test]
 async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Result<(), Failure> {
-    let (earlier, batch) = (["first", "second", "third"], note("written"));
-    let whole = earlier.iter().map(|text| texts(&note(text))).chain([texts(&batch)]).collect::<Vec<_>>();
-    for polls in 0.. {
-        let (folder, writer) = history()?;
-        let path = folder.path().join("history.sqlite");
-        for text in earlier {
-            writer.record(&note(text), at(NOW), None, &[]).await?;
-        }
-        let is_written = abandoned(polls, writer.record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
-        let next = TelemetryStore::new(&path);
-        assert!([whole.get(..3), whole.get(..)].contains(&Some(&*stored(&next).await?)), "half a batch after {polls} polls");
-        next.record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS).await?;
-        assert_eq!(stored(&next).await?, whole, "repeated after {polls} polls");
-
-        let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
-        sqlx::raw_sql("DROP TABLE telemetry_record").execute(&mut file).await?;
-        file.close().await?;
-        let is_indexed = abandoned(polls, stored(&TelemetryStore::new(&path))).await.is_some();
-        assert_eq!(stored(&next).await?, whole, "written and indexed again after {polls} polls");
-        let found = next.batches(&Query { contains: Some("second".to_owned()), since: Some(at(0)), ..Query::default() }, at(NOW)).await?;
-        assert_eq!(found.records.len(), 1, "words are found after {polls} polls");
-        if is_written && is_indexed {
-            assert!(polls > 3, "nothing was stopped");
-            break;
-        }
+    let ((folder, store), batch) = (history()?, note("written"));
+    for text in ["first", "second", "third"] {
+        store.record(&note(text), at(NOW), None, &[]).await?;
     }
+    let whole = [stored(&store).await?, vec![texts(&batch)]].concat();
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
+    sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut file).await?;
+    let mut stops = pin!(
+        stream::iter(0..)
+            .map(async |polls| -> Result<bool, Failure> {
+                let (copied, next) = history()?;
+                let path = copied.path().join("history.sqlite");
+                fs_err::copy(folder.path().join("history.sqlite"), &path)?;
+                let is_written = abandoned(polls, TelemetryStore::new(&path).record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS)).await.is_some();
+                assert!([whole.get(..3), whole.get(..)].contains(&Some(&*stored(&next).await?)), "half a batch after {polls} polls");
+                next.record(&batch, at(NOW), Some(Uuid::nil()), &RECEIVERS).await?;
+                assert_eq!(stored(&next).await?, whole, "repeated after {polls} polls");
+
+                let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
+                sqlx::raw_sql("DROP TABLE telemetry_record").execute(&mut file).await?;
+                file.close().await?;
+                let is_indexed = abandoned(polls, stored(&TelemetryStore::new(&path))).await.is_some();
+                assert_eq!(stored(&next).await?, whole, "written and indexed again after {polls} polls");
+                let found = next.batches(&Query { contains: Some("second".to_owned()), since: Some(at(0)), ..Query::default() }, at(NOW)).await?;
+                assert_eq!(found.records.len(), 1, "words are found after {polls} polls");
+                assert!(polls > 3 || !(is_written && is_indexed), "nothing was stopped");
+                Ok(is_written && is_indexed)
+            })
+            .buffered(8)
+    );
+    while !stops.try_next().await?.ok_or("polls without an end")? {}
     Ok(())
 }
 

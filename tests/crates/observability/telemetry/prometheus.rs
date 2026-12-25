@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use axum::Router;
 use axum::body::Body;
@@ -22,12 +23,13 @@ use prost::Message;
 use reqwest::Client;
 use rstest::rstest;
 use zirbana_faults::ran;
+use zirbana_faults::wire::served;
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::metrics::points;
 use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, SeriesFault, scrape};
 use zirbana_telemetry::signals::text;
 
-use crate::fixtures::{Failure, attributes, served};
+use crate::fixtures::{Failure, attributes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,6 +77,8 @@ const OPENMETRICS: Option<&str> = Some("application/openmetrics-text; version=1.
 
 const PROTOBUF: Option<&str> = Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited");
 
+static CLIENT: LazyLock<Client> = LazyLock::new(Client::new);
+
 fn offers(headers: &HeaderMap) -> impl Iterator<Item = &str> { headers.get(ACCEPT).and_then(|held| held.to_str().ok()).into_iter().flat_map(|held| held.split(',')) }
 
 fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
@@ -88,7 +92,7 @@ fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
 async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
     let (endpoint, _serving) = served(answer).await?;
     let resource = Resource { attributes: attributes(described), ..Resource::default() };
-    let read = scrape(&Client::new(), &endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, resource).await;
+    let read = scrape(&CLIENT, &endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, resource).await;
     Ok((endpoint, read))
 }
 

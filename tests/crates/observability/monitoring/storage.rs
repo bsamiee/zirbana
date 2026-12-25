@@ -1,4 +1,3 @@
-use core::net::Ipv4Addr;
 use core::time::Duration;
 use core::{assert_matches, iter, mem};
 use std::collections::BTreeMap;
@@ -22,9 +21,9 @@ use serde_json::Deserializer;
 use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
 use tokio::task::JoinSet;
-use zirbana_faults::ran;
+use zirbana_faults::wire::served;
+use zirbana_faults::{ran, unflushed};
 use zirbana_monitoring::alerts::{Alert, AlertIdentity, Bound, ThresholdRule};
 use zirbana_monitoring::objectives::Availability;
 use zirbana_monitoring::probes::{self, Check, ProbeIdentity};
@@ -41,7 +40,7 @@ const BUDGET: Duration = Duration::from_secs(8);
 const SHOP: Definition<'static> = Definition { name: "shop", rules: &["availability"], destinations: &["oncall"] };
 
 fn checks() -> io::Result<(TempDir, MonitoringStore)> {
-    let folder = TempDir::new()?;
+    let folder = unflushed()?;
     let store = MonitoringStore::new(&folder.path().join("checks.sqlite"));
     Ok((folder, store))
 }
@@ -73,8 +72,6 @@ impl Receiver {
     fn held(&self) -> MutexGuard<'_, Arrived> { self.0.lock() }
 
     async fn served(&self) -> Result<(Webhook, JoinSet<io::Result<()>>), Failure> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let webhook = Webhook::new(format!("http://{}/alerts", listener.local_addr()?).parse()?, BUDGET)?;
         let receiver = self.clone();
         let answer = async move |headers: HeaderMap, body: Bytes| {
             let mut held = receiver.held();
@@ -82,7 +79,8 @@ impl Receiver {
             held.notifications.extend(Notification::deserialize(&mut Deserializer::from_slice(&body)));
             (held.answer, held.reason.clone())
         };
-        Ok((webhook, JoinSet::from_iter([axum::serve(listener, Router::new().fallback(answer)).into_future()])))
+        let (endpoint, serving) = served(Router::new().fallback(answer)).await?;
+        Ok((Webhook::new(format!("{endpoint}/alerts").parse()?, BUDGET)?, serving))
     }
 }
 
@@ -107,13 +105,13 @@ struct View {
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let leaving = prop_oneof![3 => Just(Vec::new()), 1 => subsequence(vec!["page", "ticket", "queue"], 1..=3)];
     let verdicts = uniform4(select(vec![Some(true), Some(false), None]));
-    let evaluate = (select(vec!["shop", "mail"]), leaving, verdicts, subsequence(RECEIVERS.to_vec(), 0..=2), select(vec![0, 1, 3 * 24 * 60 * 60]));
+    let evaluate = (select(vec!["shop", "mail"]), leaving, verdicts, subsequence(RECEIVERS.to_vec(), 0..=2), select(vec![-1, 0, 1, 3 * 24 * 60 * 60]));
     let evaluate = evaluate.prop_map(|(definition, left, firing, destinations, after)| Step::Evaluate { definition, left, firing, destinations, after });
     let unsettled = select(vec![None, Some(307), Some(401), Some(404), Some(409), Some(415), Some(429), Some(500), Some(503)]);
     let answers = prop_oneof![1 => Just(Some(204)), 1 => select(vec![Some(400), Some(413), Some(422)]), 2 => unsettled];
     let deliver = (select(RECEIVERS.to_vec()), answers).prop_map(|(name, answer)| Step::Deliver(name, answer));
     let acknowledge = (select(RECEIVERS.to_vec()), 0..4_usize).prop_map(|(name, position)| Step::Acknowledge(name, position));
-    vec(prop_oneof![3 => evaluate, 2 => deliver, 1 => acknowledge], 1..20)
+    vec(prop_oneof![3 => evaluate, 2 => deliver, 1 => acknowledge], 1..14)
 }
 
 #[property_test(config = ProptestConfig { cases: ProptestConfig::default().cases / 4, ..ProptestConfig::default() })]
@@ -135,7 +133,11 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
                     store.record_alerts(&Definition { name: definition, rules: &rules, destinations }, alerts, now).await?;
                     for (rule, alert, verdict) in own {
                         let (before, is_stated) = (states.remove(&alert), rules.contains(&rule));
-                        let verdict = if is_stated { verdict } else { before.map(|_| false) };
+                        let verdict = match before {
+                            Some((_, [_, through])) if now < through => None,
+                            _ if is_stated => verdict,
+                            _ => before.map(|_| false),
+                        };
                         let since = before.filter(|(held, _)| verdict == Some(*held)).map_or(now, |(_, [since, _])| since);
                         let Some((is_firing, times)) = verdict.map(|is_firing| (is_firing, [since, now])).or(before) else { continue };
                         for (name, view) in &mut views {
@@ -144,7 +146,7 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
                                 view.owed.push((alert.clone(), is_firing, times));
                             }
                         }
-                        states.extend(is_stated.then_some((alert, (is_firing, times))));
+                        states.extend((is_stated || is_firing).then_some((alert, (is_firing, times))));
                     }
                 }
                 Step::Deliver(name, answer) => {

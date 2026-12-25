@@ -9,6 +9,7 @@ use std::sync::Arc;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_runtime_api::client::result::ConnectorError;
+use axum::Router;
 use futures::future::{Either, select};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client;
@@ -25,6 +26,12 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::Line;
 
 // --- [HTTP] ----------------------------------------------------------------------------
+
+pub async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    Ok((endpoint, JoinSet::from_iter([axum::serve(listener, router).into_future()])))
+}
 
 pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
     let upstream = upstream.to_owned();

@@ -10165,11 +10165,13 @@ name = "zirbana-faults"
 version = "0.0.0"
 dependencies = [
  "aws-smithy-runtime-api",
+ "axum",
  "derive_more",
  "futures",
  "hyper",
  "hyper-util",
  "proptest",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
