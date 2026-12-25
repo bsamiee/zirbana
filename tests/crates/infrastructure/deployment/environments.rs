@@ -76,7 +76,7 @@ impl Recorded {
     pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
-            let revision = Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(number + 1) };
+            let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
             Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
         };
         match step {
