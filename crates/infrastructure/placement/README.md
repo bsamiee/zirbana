@@ -122,6 +122,7 @@ Instances with `serves` take the requests of the apps and named queues they list
 - `postgres::image` and `postgres::parameters` choose the image and server settings for the extensions that `Instance::postgres_installation` returns
 - `NativeNames` holds the names that servers and databases already have. Pass them, and a renamed declaration keeps its data
 - `connection::Bindings` finds the instance or process behind each request. `Bindings::connect` turns all of an app's requests into its variables
+- `Bindings::authorities` lists the certificate files that the URLs of managed databases name
 
 ## [05]-[THIS_COMPUTER]
 

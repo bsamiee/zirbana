@@ -64,14 +64,11 @@ impl Access<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tls {
-    #[display("disable")]
     Disabled,
-    #[display("require")]
     Require,
-    #[display("verify-full")]
-    VerifyFull,
+    Verified { authority: String },
 }
 
 #[derive(Debug, Clone)]

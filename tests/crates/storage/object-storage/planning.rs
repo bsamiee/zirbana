@@ -44,6 +44,36 @@ struct Held {
     bucket: Option<Settings>,
     user: Option<Identity>,
     is_confirmed: bool,
+    is_cut_off: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Change {
+    first: Held,
+    stated: Option<(BucketSpec, bool)>,
+    former: Option<&'static str>,
+    stop: Option<usize>,
+}
+
+impl Change {
+    fn desired(&self) -> Option<Grant<'static>> { self.stated.map(|(spec, is_read)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former: self.former, spec, is_read }) }
+
+    fn contradicts(&self) -> bool { self.stated.is_some_and(|(spec, is_read)| !is_read && self.first.bucket.clone().unwrap_or_default().contradicts(spec, Provider::S3Compatible)) }
+
+    fn finished(&self) -> Result<Held, TestCaseError> {
+        let mut held = self.first.clone();
+        for limit in self.stop.into_iter().chain([usize::MAX]) {
+            held.is_confirmed = false;
+            let accepted = held.plan(self.desired())?.into_iter().take(limit).try_for_each(|change| held.accept(change));
+            accepted.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+        }
+        Ok(held)
+    }
+
+    fn buckets(&self) -> Result<(Settings, Settings, BucketSpec), TestCaseError> {
+        let [before, after] = [self.first.clone(), self.finished()?].map(|held| held.bucket.unwrap_or_default());
+        Ok((before, after, self.stated.map_or_default(|(spec, _)| spec)))
+    }
 }
 
 impl Settings {
@@ -53,19 +83,18 @@ impl Settings {
 
     fn owns_retention(&self) -> bool {
         let is_governed = self.retention().and_then(DefaultRetention::mode) == Some(&ObjectLockRetentionMode::Governance);
-        is_governed && self.retained.default_days.is_some() && self.retained.default_days.map(u32::cast_signed) == self.retention().and_then(DefaultRetention::days)
+        let rule = self.retention().and_then(DefaultRetention::days).map(i32::cast_unsigned);
+        is_governed && rule.is_some() && (self.retained.days..=self.retained.default_days).contains(&rule)
     }
 
-    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days == Some(days) }
+    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days >= Some(days) }
 
-    fn statements(&self) -> Vec<&Value> {
+    fn statements(&self, is_owned: bool) -> Vec<&Value> {
         let listed = self.policy.iter().filter_map(|policy| policy.get("Statement")).flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
-        listed.filter(|statement| statement.get("Sid").is_none_or(|sid| sid != "PublicRead")).collect()
+        listed.filter(|statement| statement.get("Sid").is_some_and(|sid| sid == "PublicRead") == is_owned).collect()
     }
 
-    fn owns_access(&self) -> bool { self.policy.as_ref().is_some_and(|policy| policy.to_string().contains("PublicRead")) }
-
-    fn states(&self, sid: &str) -> bool { self.statements().iter().any(|statement| statement.get("Sid").is_some_and(|held| held == sid)) }
+    fn states(&self, sid: &str) -> bool { self.statements(false).iter().any(|statement| statement.get("Sid").is_some_and(|held| held == sid)) }
 
     fn contradicts(&self, spec: BucketSpec, provider: Provider) -> bool {
         let is_unversioned = (self.lock.is_some() || provider == Provider::Backblaze) && !spec.append_only && spec.versioned == Some(false);
@@ -109,8 +138,9 @@ impl Settings {
                 assert!(provider != Provider::Backblaze || days <= LONGEST_ON_BACKBLAZE, "the store holds no version for {days} days");
                 let is_ours = self.retention().is_none() || self.owns_retention();
                 let mode = self.retention().and_then(DefaultRetention::mode).cloned().unwrap_or(ObjectLockRetentionMode::Governance);
+                let held_days = self.retained.days.min(self.held_days().map(i32::cast_unsigned)).min(Some(days));
                 self.lock = Some(locked(Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
-                self.retained = Retained { default_days: is_ours.then_some(days), ..Retained::default() };
+                self.retained = Retained { default_days: is_ours.then_some(days), days: held_days, uploads_until: None };
             }
             BucketChange::RetainVersions { days } => {
                 assert!(self.held_days() >= Some(days.cast_signed()), "older versions follow an active rule");
@@ -152,7 +182,10 @@ impl Held {
                 assert!(self.active().contains(&login.id) && self.grants("s3:ListBucket"), "the new key cannot list the bucket yet");
                 self.is_confirmed = true;
             }
-            TenantChange::DeleteAccessKey(id) => assert!(self.user.as_mut().and_then(|user| user.keys.remove(&id)).is_some(), "the key was missing"),
+            TenantChange::DeleteAccessKey(id) => {
+                self.is_cut_off |= !self.is_confirmed;
+                assert!(self.user.as_mut().and_then(|user| user.keys.remove(&id)).is_some(), "the key was missing");
+            }
             TenantChange::DeleteUser => assert!(self.user.take().is_some_and(|user| user.keys.is_empty()), "a user with keys stays"),
         }
         Ok(())
@@ -194,9 +227,10 @@ fn lifecycles() -> impl Strategy<Value = Option<GetBucketLifecycleConfigurationO
 }
 
 fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Retained)> {
-    let retention = (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![Just((Some(30), None)), Just((None, Some(1)))])
-        .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
-    let retained = (option::of(Just(30)), option::of(Just(30))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
+    let retention =
+        (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![2 => select(vec![1, 30]).prop_map(|days| (Some(days), None)), 1 => Just((None, Some(1)))])
+            .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
+    let retained = (option::of(select(vec![1, 30])), option::of(select(vec![1, 30]))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
     prop_oneof![
         select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
         (option::of(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
@@ -214,7 +248,7 @@ fn tenants() -> impl Strategy<Value = Held> {
     let status = select(vec![StatusType::Active, StatusType::Inactive]);
     let policy = select(vec![None, Some(json!({ "Statement": [{ "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::other/*"] }] }))]);
     let user = (btree_map(select(vec![KEY, "old", "older"]).prop_map(str::to_owned), status, 0..=3), policy).prop_map(|(keys, policy)| Identity { keys, policy });
-    (option::of(settings()), option::of(user)).prop_map(|(bucket, user)| Held { bucket, user, is_confirmed: false })
+    (option::of(settings()), option::of(user)).prop_map(|(bucket, user)| Held { bucket, user, is_confirmed: false, is_cut_off: false })
 }
 
 fn specs() -> impl Strategy<Value = BucketSpec> {
@@ -227,61 +261,99 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
     })
 }
 
+fn changes(is_read: impl Strategy<Value = bool>) -> impl Strategy<Value = Change> {
+    let drawn = (tenants(), option::of((specs(), is_read)), option::of(Just("old")), option::of(0..12_usize));
+    drawn.prop_map(|(first, stated, former, stop)| Change { first, stated, former, stop })
+}
+
+fn finishable(is_read: impl Strategy<Value = bool>) -> impl Strategy<Value = Change> { changes(is_read).prop_filter("the store or another owner rules it out", |change| !change.contradicts()) }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[property_test]
-fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(
-    #[strategy = tenants()] first: Held,
-    #[strategy = option::of((specs(), any::<bool>()))] stated: Option<(BucketSpec, bool)>,
-    #[strategy = option::of(Just("old"))] former: Option<&'static str>,
-    #[strategy = option::of(0..12_usize)] stop: Option<usize>,
-) {
-    let desired = stated.map(|(spec, is_read)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former, spec, is_read });
-    let contradicts = desired.is_some_and(|grant| !grant.is_read && first.bucket.clone().unwrap_or_default().contradicts(grant.spec, Provider::S3Compatible));
-    prop_assert_eq!(first.plan(desired).is_err(), contradicts, "a plan the store or another owner rules out is refused as a whole");
-    if contradicts {
-        return Ok(());
-    }
-    let mut held = first.clone();
-    for limit in stop.into_iter().chain([usize::MAX]) {
-        held.is_confirmed = false;
-        for change in held.plan(desired)?.into_iter().take(limit) {
-            let is_retired = matches!(change, TenantChange::DeleteAccessKey(_));
-            prop_assert!(desired.is_none() || !is_retired || held.is_confirmed, "{:?} goes before the new key was seen to work", change);
-            held.accept(change).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
-        }
-    }
-    prop_assert_eq!(held.plan(desired)?, [], "nothing is left to change");
+// --- [PLANS]
 
-    let changes_bucket = desired.is_none_or(|grant| !grant.is_read);
-    let keys = held.user.iter().flat_map(|user| user.keys.keys().map(String::as_str)).filter(|key| Some(*key) != former).collect::<Vec<_>>();
-    prop_assert_eq!(keys, desired.map_or_else(Vec::new, |_| vec![KEY]), "the stated key and the former one are left");
-    prop_assert!(held.user.is_none() == desired.is_none() && desired.is_none_or(|_| held.active().contains(&KEY)), "the stated key opens the bucket");
-    prop_assert!(desired.is_none_or(|grant| held.grants("s3:PutObject") && held.grants("s3:DeleteObject") != grant.spec.append_only));
-    let (Some(bucket), spec) = (&held.bucket, desired.map_or_default(|grant| grant.spec)) else {
-        prop_assert!(!changes_bucket || desired.is_none());
-        return Ok(());
-    };
-    let before = first.bucket.unwrap_or_default();
-    prop_assert_eq!((bucket.statements(), bucket.rules(false)), (before.statements(), before.rules(false)), "settings of others stay");
-    if changes_bucket {
-        let expiry = bucket.rules(true).iter().filter_map(|rule| rule.expiration()?.days()).collect::<Vec<_>>();
-        prop_assert!(bucket.states("ForeignRead") || bucket.observed().is_public() == Some(spec.public), "public access is as stated");
-        prop_assert_eq!(&expiry, &spec.expiration_days.map(|days| days.get().cast_signed()).into_iter().collect::<Vec<_>>());
-        let replaced = bucket.rules(true).iter().filter_map(|rule| rule.noncurrent_version_expiration()?.noncurrent_days()).collect::<Vec<_>>();
-        prop_assert!(bucket.versioning.is_none() || expiry.is_empty() || !replaced.is_empty(), "replaced versions of a bucket that expires stay for good");
-        let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
-        prop_assert!(!spec.append_only || bucket.is_kept_for(wanted), "a locked bucket keeps every version for {} days", wanted);
-        prop_assert!(spec.versioned != Some(true) || replaced.first() == expiry.first(), "asked to keep versions, replaced ones leave after {:?} days", replaced);
-        let is_foreign = before.retention().is_some() && !before.owns_retention();
-        prop_assert!(spec.append_only || !is_foreign || bucket.lock == before.lock, "the lock of others stays");
-        prop_assert!(!is_foreign || bucket.held_days() >= before.held_days(), "the lock of others never gets shorter");
-        let is_open = bucket.block.as_ref().is_some_and(|block| (block.block_public_policy, block.restrict_public_buckets) != (Some(true), Some(true)));
-        let was_opened = before.owns_access() && !spec.public && !bucket.states("ForeignRead");
-        prop_assert!(!was_opened || !is_open, "the block that public access opened closes with it");
-        let is_compliant = before.retention().and_then(DefaultRetention::mode) == Some(&ObjectLockRetentionMode::Compliance);
-        prop_assert!(!is_compliant || bucket.held_days() >= before.held_days(), "a compliance rule never gets shorter");
-    }
+#[property_test]
+fn a_plan_the_store_or_another_owner_rules_out_is_refused_as_a_whole(#[strategy = changes(any::<bool>())] change: Change) {
+    prop_assert_eq!(change.first.plan(change.desired()).is_err(), change.contradicts());
+}
+
+#[property_test]
+fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(#[strategy = finishable(any::<bool>())] change: Change) {
+    prop_assert_eq!(change.finished()?.plan(change.desired())?, []);
+}
+
+// --- [LOGINS]
+
+#[property_test]
+fn an_old_key_goes_only_after_the_new_one_was_seen_to_work(#[strategy = finishable(any::<bool>())] change: Change) {
+    prop_assert!(change.stated.is_none() || !change.finished()?.is_cut_off);
+}
+
+#[property_test]
+fn a_login_holds_its_stated_keys_and_leaves_with_its_request(#[strategy = finishable(any::<bool>())] change: Change) {
+    let held = change.finished()?;
+    let kept = change.former.filter(|former| change.first.user.as_ref().is_some_and(|user| user.keys.contains_key(*former)));
+    let keys = held.user.as_ref().map(|user| user.keys.keys().map(String::as_str).collect::<Vec<_>>());
+    prop_assert_eq!(keys, change.stated.map(|_| core::iter::once(KEY).chain(kept).collect()));
+    prop_assert!(change.stated.is_none() || held.active().contains(&KEY), "the stated key is active");
+}
+
+#[property_test]
+fn a_login_writes_to_its_bucket_and_deletes_unless_the_bucket_is_locked(#[strategy = finishable(any::<bool>())] change: Change) {
+    let (held, stated) = (change.finished()?, change.stated.map(|(spec, _)| (true, !spec.append_only)));
+    prop_assert_eq!((held.grants("s3:PutObject"), held.grants("s3:DeleteObject")), stated.unwrap_or_default());
+}
+
+// --- [BUCKETS]
+
+#[property_test]
+fn a_login_that_reads_the_bucket_of_another_changes_none_of_its_settings(#[strategy = finishable(Just(true))] change: Change) {
+    let (before, after, _) = change.buckets()?;
+    prop_assert!(change.stated.is_none() || format!("{before:?}") == format!("{after:?}"), "{:?} became {:?}", before, after);
+}
+
+#[property_test]
+fn statements_rules_and_locks_of_others_outlast_every_change(#[strategy = finishable(Just(false))] change: Change) {
+    let (before, after, spec) = change.buckets()?;
+    prop_assert_eq!((after.statements(false), after.rules(false)), (before.statements(false), before.rules(false)));
+    let is_foreign = before.retention().is_some() && !before.owns_retention();
+    prop_assert!(spec.append_only || !is_foreign || after.lock == before.lock, "{:?} became {:?}", before.lock, after.lock);
+    prop_assert!(!is_foreign || after.held_days() >= before.held_days(), "a lock of others got shorter");
+}
+
+#[property_test]
+fn a_bucket_is_open_to_everybody_exactly_while_it_is_stated_public(#[strategy = finishable(Just(false))] change: Change) {
+    let (before, after, spec) = change.buckets()?;
+    let own = json!({ "Sid": "PublicRead", "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::files/*" });
+    let expected = (spec.public && after.switch.is_none()).then_some(&own).into_iter().collect::<Vec<_>>();
+    prop_assert_eq!((after.switch, after.statements(true)), (before.switch.map(|_| spec.public), expected));
+    let is_blocked = after.block.as_ref().map(|block| (block.block_public_policy, block.restrict_public_buckets));
+    prop_assert!(!spec.public || is_blocked.is_none_or(|flags| flags == (Some(false), Some(false))), "the block still closes the bucket");
+    let was_opened = !before.statements(true).is_empty() && !spec.public && !after.states("ForeignRead");
+    prop_assert!(!was_opened || is_blocked.is_none_or(|flags| flags == (Some(true), Some(true))), "the block that public access opened stays open");
+}
+
+#[property_test]
+fn objects_and_their_replaced_versions_expire_as_stated(#[strategy = finishable(Just(false))] change: Change) {
+    let (_, after, spec) = change.buckets()?;
+    let days = spec.expiration_days.map(|days| days.get().cast_signed());
+    let rules = after.rules(true).into_iter().map(|rule| {
+        let replaced = rule.noncurrent_version_expiration().and_then(NoncurrentVersionExpiration::noncurrent_days);
+        (rule.status(), rule.filter().and_then(LifecycleRuleFilter::prefix), rule.expiration().and_then(LifecycleExpiration::days), replaced)
+    });
+    let rules = rules.collect::<Vec<_>>();
+    prop_assert_eq!(rules.iter().filter_map(|(.., current, _)| *current).collect::<Vec<_>>(), days.into_iter().collect::<Vec<_>>());
+    prop_assert!(rules.iter().all(|(status, prefix, ..)| (*status, *prefix) == (&ExpirationStatus::Enabled, Some(""))), "{:?} leaves some objects out", rules);
+    let replaced = rules.iter().find_map(|(.., replaced)| *replaced);
+    prop_assert!(after.versioning.is_none() || days.is_none() || replaced.is_some(), "replaced versions of a bucket that expires stay for good");
+    prop_assert!(spec.versioned != Some(true) || replaced == days, "asked to keep versions, replaced ones leave after {:?} days", replaced);
+}
+
+#[property_test]
+fn a_locked_bucket_holds_every_version_for_at_least_the_days_asked(#[strategy = finishable(Just(false))] change: Change) {
+    let (_, after, spec) = change.buckets()?;
+    let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
+    prop_assert!(!spec.append_only || after.is_kept_for(wanted), "{:?} is not kept for {} days", after, wanted);
 }
 
 #[property_test]

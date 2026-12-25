@@ -42,7 +42,7 @@ pub enum Credential<'kept> {
 }
 
 struct Account<'held> {
-    subject: Subject,
+    instance: &'held Name,
     category: ServiceKind,
     endpoint: Cow<'held, HostedEndpoint>,
     provider: Option<&'held HostedService>,
@@ -54,7 +54,7 @@ struct Account<'held> {
 }
 
 impl Account<'_> {
-    fn refused(&self, reason: String) -> PlanError { PlanError::unconnected(self.subject.clone(), reason) }
+    fn refused(&self, reason: String) -> PlanError { PlanError::unconnected(service(self.instance), reason) }
 
     fn secret(&self, login: &str, property: Property) -> Result<&SecretString, PlanError> {
         match (self.credentials.get(login).copied(), property) {
@@ -66,18 +66,18 @@ impl Account<'_> {
     }
 
     fn url(&self, (host, port): (&Host<String>, NonZero<u16>), login: &str, database: Option<&str>) -> Result<String, PlanError> {
-        let tls = self.endpoint.tls;
-        let scheme = match (database, tls) {
-            (Some(_), _) => "postgresql",
-            (None, Tls::Disabled) => "redis",
-            (None, Tls::Require | Tls::VerifyFull) => "rediss",
+        let (cache, trust) = match self.endpoint.tls {
+            Tls::Disabled => ("redis", "sslmode=disable".to_owned()),
+            Tls::Require => ("rediss", "sslmode=require".to_owned()),
+            Tls::Verified { .. } => ("rediss", format!("sslmode=verify-full&sslrootcert={}", authority(self.instance))),
         };
+        let scheme = database.map_or(cache, |_| "postgresql");
         let unheld = |source: ParseError| self.refused(format!("has an address no URL can hold: {source}"));
         let [user, password] = [login, self.secret(login, Property::Password)?.expose_secret()].map(|text| text.replace('%', "%25"));
         let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(unheld)?;
         let signed = url.set_username(&user).and_then(|()| url.set_password(Some(&password)));
         signed.and_then(|()| url.path_segments_mut().map(|mut path| _ = path.extend(database))).map_err(|()| unheld(ParseError::EmptyHost))?;
-        url.set_query(database.map(|_| format!("sslmode={tls}")).as_deref());
+        url.set_query(database.map(|_| trust.as_str()));
         Ok(url.into())
     }
 
@@ -148,7 +148,7 @@ impl<P: ServicePlacement> Bindings<'_, P> {
                         ServiceEndpoint::Machine(ports) => Cow::Owned(access.service(need.kind, name, placed.engine().ok_or_else(|| PlanError::unrecorded(name))?, ports)?),
                     };
                     let account = Account {
-                        subject: Subject::from(bound.instance.address()),
+                        instance: name,
                         category: need.kind,
                         endpoint,
                         provider: placed.provider(),
@@ -163,6 +163,16 @@ impl<P: ServicePlacement> Bindings<'_, P> {
             }
         });
         connections.collect::<Validated<Vec<_>, _>>().map(|values| values.into_iter().flatten().collect()).ok()
+    }
+
+    #[must_use]
+    pub fn authorities(&self, app: &App, kept: &BTreeMap<Name, Serving<'_>>) -> BTreeMap<String, String> {
+        let servers = self.resolve(app).filter_map(|(.., binding)| if let Ok(Binding::Service(bound)) = binding { Some(bound.instance.name()) } else { None });
+        let verified = servers.filter_map(|name| match kept.get(name)?.endpoint {
+            ServiceEndpoint::Hosted(HostedEndpoint { tls: Tls::Verified { authority: trusted }, .. }) => Some((authority(name), trusted.clone())),
+            ServiceEndpoint::Hosted(_) | ServiceEndpoint::Machine(_) => None,
+        });
+        verified.collect()
     }
 }
 
@@ -179,9 +189,11 @@ pub fn outputs(
     let reading = engine_role(login, EngineRole::Reader);
     let credentials = BTreeMap::from([(login, Credential::Password(password)), (reading.as_str(), Credential::Password(reader))]);
     let endpoint = Cow::Owned(Access::Loopback.service(category, instance, engine, loopback)?);
-    let account = Account { subject: service(instance), category, endpoint, provider: None, credentials: &credentials, login, object: native_name, message: None, app: None };
+    let account = Account { instance, category, endpoint, provider: None, credentials: &credentials, login, object: native_name, message: None, app: None };
     properties(category).iter().map(|&property| account.value(property).map(|value| (property, value))).collect()
 }
+
+fn authority(instance: &Name) -> String { format!("/etc/ssl/{instance}.pem") }
 
 fn unbracketed(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
 
