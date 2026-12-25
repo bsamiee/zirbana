@@ -105,7 +105,7 @@ impl Collection {
         let machines = self.machines.iter().flat_map(|(name, sample)| {
             let host = (name.as_ref() != LOCAL).then(|| name.to_string());
             let machine = ServiceIdentity { namespace: Some(self.namespace.to_string()), environment: Some(self.environment.to_string()), host, ..ServiceIdentity::default() };
-            let hosts = sample.host.iter().flatten().filter_map(|host| resource(&machine, [], host.facts.metrics(host.observed))).collect::<Vec<_>>();
+            let hosts = sample.host.iter().flatten().filter_map(|observed| resource(&machine, [], observed.facts.metrics(observed.observed))).collect::<Vec<_>>();
             sample.containers.iter().flat_map(move |samples| container_metrics(machine.clone(), samples)).chain(hosts)
         });
         let scraped = self.prometheus.iter().filter_map(|sample| match &sample.outcome {
@@ -173,14 +173,14 @@ fn container_metrics(machine: ServiceIdentity, samples: &ContainerSamples) -> im
     let project = samples.project.to_string();
     samples.containers.iter().filter_map(move |(id, container)| {
         let application = container.application.as_ref();
-        let name = application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone());
+        let service = application.map(|process| process.app.name().to_string()).or_else(|| container.name.clone()).unwrap_or_else(|| project.clone());
         let attributes = [
             Some(KeyValue::new(CONTAINER_ID, id.clone())),
             Some(KeyValue::new("zirbana.project", project.clone())),
             container.name.as_ref().map(|name| KeyValue::new(CONTAINER_NAME, name.clone())),
             application.map(|process| KeyValue::new(APPLICATION, process.hostname().to_string())),
         ];
-        resource(&ServiceIdentity { name: Some(name), instance: container.name.clone(), ..machine.clone() }, attributes.into_iter().flatten(), container.metrics())
+        resource(&ServiceIdentity { name: Some(service), instance: container.name.clone(), ..machine.clone() }, attributes.into_iter().flatten(), container.metrics())
     })
 }
 

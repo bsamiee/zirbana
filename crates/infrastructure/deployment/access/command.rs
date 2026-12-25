@@ -96,8 +96,8 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         Ok(shares) => shares,
         Err(errors) => return session.finish(Err(errors.into())).await,
     };
-    let name = app.id.name().as_ref();
-    let service = ServiceIdentity { instance: Some(format!("{name}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, name) };
+    let service = app.id.name().as_ref();
+    let identity = ServiceIdentity { instance: Some(format!("{service}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, service) };
     let mut spawned = Command::new(program);
     let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
     env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
@@ -107,7 +107,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         .args(arguments)
         .current_dir(&host.root)
         .env("PATH", &host.path)
-        .envs(instrumentation(&service, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(instrumentation(&identity, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
     Ok((spawned, session))

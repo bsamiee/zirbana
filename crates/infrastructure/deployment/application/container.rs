@@ -94,19 +94,19 @@ impl Workload<'_> {
             HashMap::from([(key, Some(iter::once(binding(Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| binding(ip, None))).collect()))])
         });
         let (telemetry, provenance) = release.map_or_default(|(runtime, document, environment)| {
-            let service = ServiceIdentity {
+            let identity = ServiceIdentity {
                 instance: Some(name.clone()),
                 host: Some(runtime.machine.to_string()),
                 ..ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), app.id.name().as_ref())
             };
             let described = |service: &ServiceIdentity| {
-                let stated = instrumentation(service, Some(&address), environment.telemetry.as_ref().or(document.telemetry.as_ref()), &app.source);
-                stated.into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
+                let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
+                instrumentation(service, Some(&address), settings, &app.source).into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
             };
             let revision = runtime.release.id.to_string();
-            let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..service.clone() });
-            let variables = released.filter(|(variable, _)| variable == RESOURCE_ATTRIBUTES).collect();
-            (described(&service).collect::<Vec<_>>(), Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision)]), variables })
+            let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });
+            let released = released.filter(|(variable, _)| variable == RESOURCE_ATTRIBUTES).collect();
+            (described(&identity).collect::<Vec<_>>(), Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision)]), variables: released })
         });
         let served = site.iter().flat_map(|_| iter::once("SERVER_ROOT=/public".to_owned()).chain(port.map(|port| format!("SERVER_PORT={port}"))));
         let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(|target| format!("PORT={target}"))).chain(served);
