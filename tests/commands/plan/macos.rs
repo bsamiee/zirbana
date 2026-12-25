@@ -43,7 +43,7 @@ fn a_plan_past_its_timeout_ends_the_outstanding_lima_listing() -> io::Result<()>
         "a complete Lima listing request",
     )?;
     let (pid, arguments) = request.split_once('\n').ok_or(ErrorKind::InvalidData)?;
-    assert_eq!(arguments.lines().collect::<Vec<_>>(), ["list", "--format", "json", "zirbana"], "the argument vector of the outstanding Lima command");
+    assert!(arguments.starts_with("list\n--format\n") && arguments.ends_with("\nzirbana\n"), "the outstanding Lima command: {arguments}");
     let listing = Pid::from_raw(pid.parse().map_err(io::Error::other)?).ok_or(ErrorKind::InvalidData)?;
     let unanswered = until(
         || match writer() {

@@ -60,6 +60,7 @@ base64.workspace = true
 bollard.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 jsonrpsee-types.workspace = true
@@ -83,6 +84,7 @@ semver.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
+tar.workspace = true
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
@@ -96,7 +98,9 @@ zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
+zirbana-backup-tests.workspace = true
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true

@@ -12,13 +12,14 @@ doctest = false
 bench   = false
 
 [dependencies]
+aws-smithy-runtime-api = { workspace = true, features = ["client"] }
 derive_more = { workspace = true, features = ["display", "error"] }
 futures = { workspace = true, features = ["std"] }
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["net", "rt"] }
 
 [lints]
 workspace = true

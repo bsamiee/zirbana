@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/faults", "xtask"]
+members = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -52,6 +52,7 @@ zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
 zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
 zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-backup-tests = { path = "tests/crates/storage/backup" }
 zirbana-accounts-tests = { path = "tests/crates/cloud/accounts" }
 zirbana-docker-tests = { path = "tests/crates/containers/docker" }
 zirbana-faults = { path = "tests/faults" }
@@ -222,13 +223,14 @@ aws-sdk-rds = { version = "=1.171.0", default-features = false, features = ["beh
 aws-sdk-route53 = { version = "1.143.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-s3-transfer = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
 aws-sdk-s3 = { version = "1.166.0", default-features = false, features = ["behavior-version-latest", "http-1x", "rt-tokio"] }
+aws-sdk-secretsmanager = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-servicequotas = { version = "1.128.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
 aws-smithy-async = { version = "1.3.1", default-features = false }
 aws-smithy-http-client = { version = "1.6.2", default-features = false }
 aws-smithy-runtime-api = { version = "1.23.1", default-features = false, features = ["client"] }
 aws-smithy-types = { version = "1.10.1", default-features = false }
-aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-streams"] }
+aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-jiff-1-x", "convert-streams"] }
 aws-types = { version = "1.8.0", default-features = false }
 
 # --- [OBJECT_STORES]
@@ -323,7 +325,6 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 # --- [TESTING]
 
-insta = { version = "1.49.0", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
@@ -532,6 +533,9 @@ trim-paths = "all"
 debug = false
 
 [profile.dev.package.hmac-sha256]
+opt-level = 3
+
+[profile.dev.package.microlp]
 opt-level = 3
 
 [profile.dev.package.zirbana-cli]

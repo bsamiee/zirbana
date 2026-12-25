@@ -72,15 +72,6 @@ pub enum TenantChange {
     ConfirmAccess { user: String, bucket: String },
 }
 
-impl TenantChange {
-    fn subject(&self) -> &str {
-        match self {
-            Self::CreateBucket { bucket } | Self::ChangeBucket { bucket, .. } => bucket,
-            Self::CreateUser { user } | Self::CreateAccessKey { user } | Self::UpdateAccessKey { user, .. } | Self::PutUserPolicy { user, .. } | Self::ConfirmAccess { user, .. } => user,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct TenantOutcome<'change> {
     pub completed: Vec<&'change TenantChange>,
@@ -186,22 +177,20 @@ impl Server {
 impl Server {
     pub async fn apply<'change, 'credentials>(
         &self,
-        changes: &'change [TenantChange],
+        changes: &'change BTreeMap<Tenancy<'_>, Vec<TenantChange>>,
         credential: impl Fn(&str) -> Option<(&'credentials SecretString, &'credentials SecretString)>,
         concurrency: NonZero<usize>,
-    ) -> BTreeMap<&'change str, TenantOutcome<'change>> {
-        let mut grouped = BTreeMap::<&str, Vec<&TenantChange>>::new();
-        changes.iter().for_each(|change| grouped.entry(change.subject()).or_default().push(change));
-        stream::iter(grouped)
-            .map(async |(subject, group)| {
-                let mut completed = Vec::with_capacity(group.len());
-                for change in group {
+    ) -> BTreeMap<Tenancy<'change>, TenantOutcome<'change>> {
+        stream::iter(changes)
+            .map(async |(&tenancy, planned)| {
+                let mut completed = Vec::with_capacity(planned.len());
+                for change in planned {
                     match self.apply_change(change, &credential).await {
                         Ok(()) => completed.push(change),
-                        Err(error) => return (subject, TenantOutcome { completed, failed: Some((change, error)) }),
+                        Err(error) => return (tenancy, TenantOutcome { completed, failed: Some((change, error)) }),
                     }
                 }
-                (subject, TenantOutcome { completed, failed: None })
+                (tenancy, TenantOutcome { completed, failed: None })
             })
             .buffer_unordered(concurrency.get())
             .collect()

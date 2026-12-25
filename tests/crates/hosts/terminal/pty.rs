@@ -6,7 +6,8 @@ use std::process::Stdio;
 
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::termios::Winsize;
-use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, duplex};
+use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana_terminal::process::ExitStatus;
@@ -59,4 +60,23 @@ async fn a_command_gets_a_terminal_of_the_callers_size_and_its_signals() -> Resu
     let (relayed, signalled) = timeout(DEADLINE, async { tokio::join!(relaying, signalling) }).await?;
     signalled?;
     Ok(relayed?)
+}
+
+#[tokio::test]
+async fn a_stopped_command_ends_with_every_process_it_started() -> Result<(), Box<dyn Error>> {
+    if let Ok(script) = env::var(SCRIPT) {
+        let mut started = pipe::OpenOptions::new().open_receiver("started")?;
+        assert_eq!(run(shell(&script), async { started.read_u8().await.is_ok() }).await?, Err(true));
+        return Ok(());
+    }
+    let folder = tempfile::TempDir::new()?;
+    Command::new("mkfifo").arg("started").arg("held").current_dir(&folder).status().await?.exit_ok()?;
+    let started = pipe::OpenOptions::new().read_write(true).open_receiver(folder.path().join("started"))?;
+    let mut held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
+    let script = "exec 9>held; sleep 60 & echo >started; wait";
+    let status = timeout(DEADLINE, caller("pty::a_stopped_command_ends_with_every_process_it_started", script)?.stdout(Stdio::null()).current_dir(&folder).status()).await??;
+    drop(started);
+    status.exit_ok()?;
+    assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
+    Ok(())
 }

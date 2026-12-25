@@ -1,125 +1,142 @@
 use core::error::Error;
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::time::Duration;
+use core::iter;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{self, Read};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use axum::Router;
-use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::http::header::{CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
-use axum::response::IntoResponse;
-use axum::routing::{any, get};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{ConfigBuilder, Descriptor, ImageIndex, MediaType, Platform};
+use rstest::rstest;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio_util::task::AbortOnDropHandle;
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{AuthConfig, Client, Layout, PinnedImage, RegistryError, sha256};
+use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, sha256};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Default)]
-struct Manifests {
-    held: Mutex<BTreeMap<String, Bytes>>,
-    is_claimed: AtomicBool,
+type Outcome<T> = Result<T, Box<dyn Error>>;
+
+type Entries = BTreeMap<PathBuf, Vec<u8>>;
+
+struct Peer {
+    host: String,
+    held: Entries,
+    refusal: Option<StatusCode>,
+    readers: Mutex<Vec<String>>,
 }
 
-async fn read(State(manifests): State<Arc<Manifests>>, Path((_, id)): Path<(String, String)>) -> impl IntoResponse {
-    let found = manifests.held.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
-    found.map(|bytes| ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], bytes)).ok_or(StatusCode::NOT_FOUND)
-}
+async fn token(headers: HeaderMap) -> Json<Value> { Json(json!({ "token": if headers.contains_key(AUTHORIZATION) { "signed" } else { "anonymous" } })) }
 
-async fn write(State(manifests): State<Arc<Manifests>>, Path((_, id)): Path<(String, String)>, bytes: Bytes) -> impl IntoResponse {
-    if id == "shared" && manifests.is_claimed.swap(true, Ordering::Relaxed) {
-        sleep(Duration::from_millis(600)).await;
+async fn answer(State(peer): State<Arc<Peer>>, Path((_, digest)): Path<(String, String)>, headers: HeaderMap) -> Response {
+    let Some(reader) = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) else {
+        return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, format!("Bearer realm=\"http://{}/token\",service=\"apps\"", peer.host))]).into_response();
+    };
+    peer.readers.lock().unwrap_or_else(PoisonError::into_inner).push(reader.to_owned());
+    match (peer.refusal.filter(|_| reader == "anonymous"), peer.held.get(&PathBuf::from("blobs").join(digest.replace(':', "/")))) {
+        (Some(refusal), _) => refusal.into_response(),
+        (None, Some(bytes)) => ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], bytes.clone()).into_response(),
+        (None, None) => StatusCode::NOT_FOUND.into_response(),
     }
-    let (location, digest) = (format!("/v2/apps/manifests/{id}"), sha256(&bytes).to_string());
-    manifests.held.lock().unwrap_or_else(PoisonError::into_inner).extend([(id, bytes.clone()), (digest, bytes)]);
-    (StatusCode::CREATED, [(LOCATION, location)])
 }
 
-async fn serving(routes: Router, servers: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<String> {
+async fn serving(held: Entries, refusal: Option<StatusCode>) -> io::Result<(Arc<Peer>, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let host = listener.local_addr()?.to_string();
-    servers.spawn(async move { axum::serve(listener, routes).await });
-    Ok(host)
+    let peer = Arc::new(Peer { host: listener.local_addr()?.to_string(), held, refusal, readers: Mutex::default() });
+    let content = get(answer);
+    let routes = Router::new().route("/token", get(token)).route("/v2/{repository}/manifests/{digest}", content.clone()).route("/v2/{repository}/blobs/{digest}", content);
+    let routes = routes.with_state(Arc::clone(&peer));
+    Ok((peer, AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, routes).await }))))
 }
 
-fn named(host: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), "apps".to_owned(), tag.to_owned()) }
+async fn image() -> Outcome<Layout> {
+    let labels = (0..16).map(|index| (format!("label.{index}"), index.to_string())).collect::<HashMap<_, _>>();
+    let config = ConfigBuilder::default().labels(labels).build()?;
+    Ok(Layout::pack([(Kind::Image(Platform::default(), Box::new(config)), |_: &mut Layer<'_>| Ok(()))]).await?)
+}
 
-async fn artifact(client: &Client, target: &Reference, content: &str) -> Result<PinnedImage, RegistryError> {
-    let kind = Kind::Artifact(MediaType::from("application/x.test+json"), format!("\"{content}\"").into_bytes());
-    client.publish(&Layout::pack([(kind, |_: &mut Layer<'_>| Ok(()))]).await?, target).await
+fn entries(layout: &Layout) -> io::Result<Entries> {
+    tar::Archive::new(layout.archive()?)
+        .entries()?
+        .map(|entry| {
+            let (mut entry, mut bytes) = (entry?, Vec::new());
+            entry.read_to_end(&mut bytes)?;
+            Ok((entry.path()?.into_owned(), bytes))
+        })
+        .collect()
+}
+
+fn archived(entries: &Entries) -> io::Result<tempfile::NamedTempFile> {
+    let mut archive = tar::Builder::new(tempfile::NamedTempFile::new()?);
+    for (path, bytes) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len().try_into().map_err(io::Error::other)?);
+        archive.append_data(&mut header, path, bytes.as_slice())?;
+    }
+    archive.into_inner()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
+#[case::open(None, "anonymous")]
+#[case::refused(Some(StatusCode::UNAUTHORIZED), "signed")]
+#[case::limited(Some(StatusCode::TOO_MANY_REQUESTS), "signed")]
 #[tokio::test]
-async fn writers_that_claim_one_tag_together_agree_on_what_it_names() -> Result<(), Box<dyn Error>> {
-    let mut servers = JoinSet::new();
-    let routes = Router::new()
-        .route("/v2/", get(StatusCode::OK))
-        .route("/v2/{repository}/blobs/{digest}", any(StatusCode::OK))
-        .route("/v2/{repository}/manifests/{id}", get(read).put(write))
-        .with_state(Arc::<Manifests>::default());
-    let host = serving(routes, &mut servers).await?;
-    let (one, other, shared) = (Client::new(AuthConfig::default()), Client::new(AuthConfig::default()), named(&host, "shared"));
-    let (first, second) = (artifact(&one, &named(&host, "first"), "9").await?, artifact(&other, &named(&host, "second"), "10").await?);
-    let (claimed, contested) = tokio::join!(one.claim(&first, &shared), other.claim(&second, &shared));
-    let (claimed, contested) = (claimed?.digest, contested?.digest);
-    assert_eq!(claimed, contested, "both writers of {shared}");
-    assert_eq!(one.claim(&first, &shared).await?.digest, claimed, "a later writer of {shared} keeps what it names");
+async fn a_read_is_signed_once_its_registry_refuses_or_limits_an_anonymous_one(#[case] refusal: Option<StatusCode>, #[case] answered: &str) -> Outcome<()> {
+    let layout = image().await?;
+    let (peer, _serving) = serving(entries(&layout)?, refusal).await?;
+    let credentials = AuthConfig { hosts: BTreeMap::from([(peer.host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() };
+    let reference = Reference::with_digest(peer.host.clone(), "apps".to_owned(), layout.digest().to_string());
+    let found = Client::new(credentials).find(&reference).await?;
+    let readers = peer.readers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(found.map(|image| image.digest), Some(layout.digest().clone()));
+    assert_eq!((readers.first().map(String::as_str), readers.last().map(String::as_str)), (Some("anonymous"), Some(answered)), "{readers:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn layouts_of_equal_images_have_one_digest() -> Result<(), Box<dyn Error>> {
-    let pack = async || {
-        let labels = (0..16).map(|index| (format!("label.{index}"), index.to_string())).collect::<HashMap<_, _>>();
-        let config = ConfigBuilder::default().labels(labels).build()?;
-        let layout = Layout::pack([(Kind::Image(Platform::default(), Box::new(config)), |_: &mut Layer<'_>| Ok(()))]).await?;
-        Ok::<_, Box<dyn Error>>(layout.digest().clone())
-    };
-    assert_eq!(pack().await?, pack().await?, "digest of one image packed again");
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_exported_image_keeps_its_digest_beside_what_refers_to_it() -> Result<(), Box<dyn Error>> {
-    let image = Layout::pack([(Kind::Image(Platform::default(), Box::default()), |_: &mut Layer<'_>| Ok(()))]).await?;
-    let mut exported = tar::Builder::new(tempfile::NamedTempFile::new()?);
-    for entry in tar::Archive::new(image.archive()?).entries()? {
-        let mut entry = entry?;
-        let (path, mut bytes) = (entry.path()?.into_owned(), Vec::new());
-        entry.read_to_end(&mut bytes)?;
-        if path.as_os_str() == "index.json" {
-            let mut index = serde_path_to_error::deserialize::<_, ImageIndex>(&mut serde_json::Deserializer::from_slice(&bytes))?;
-            let mut listed = index.manifests().clone();
-            let mut statement = Descriptor::new(MediaType::ImageManifest, 2, sha256(b"{}"));
-            statement.set_annotations(Some(HashMap::from([("io.containerd.manifest.subject".to_owned(), image.digest().to_string())])));
-            listed.push(statement);
-            index.set_manifests(listed);
-            bytes = serde_json::to_vec(&index)?;
-        }
-        let mut header = entry.header().clone();
-        header.set_size(u64::try_from(bytes.len())?);
-        exported.append_data(&mut header, path, bytes.as_slice())?;
+async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_read() -> Outcome<()> {
+    let layout = image().await?;
+    let whole = entries(&layout)?;
+    for path in whole.keys().filter(|path| path.starts_with("blobs")) {
+        let mut changed = whole.clone();
+        changed.entry(path.clone()).and_modify(|bytes| bytes.extend(b" "));
+        let (peer, _serving) = serving(changed.clone(), None).await?;
+        let image = PinnedImage::parse(&format!("{}/apps@{}", peer.host, layout.digest()))?;
+        let served = Client::new(AuthConfig::default()).unpack(&image, |_: &Value, files| files.entries()?.try_for_each(|entry| entry.map(drop))).await;
+        assert!(served.is_err(), "a registry that answers other bytes for {}", path.display());
+        assert!(Layout::read(archived(&changed)?).await.is_err(), "an archive with other bytes in {}", path.display());
     }
-    assert_eq!(Layout::read(exported.into_inner()?).await?.digest(), image.digest(), "root of the exported archive");
+    let short = archived(&whole)?;
+    short.as_file().set_len(short.as_file().metadata()?.len() / 2)?;
+    assert!(matches!(Layout::read(short).await, Err(RegistryError::Layout { .. } | RegistryError::Io(_))), "an archive cut short");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_write_without_a_credential_names_its_registry_and_the_sign_in() -> Result<(), Box<dyn Error>> {
-    let mut servers = JoinSet::new();
-    let host = serving(Router::new().fallback((StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Basic realm=\"apps\"")])), &mut servers).await?;
-    let refused = artifact(&Client::new(AuthConfig::default()), &named(&host, "release"), "private").await.err().ok_or("the registry accepted an anonymous write")?;
-    assert!(matches!(&refused, RegistryError::Unauthorized { host: named, .. } if named.to_string() == host), "{refused:?}");
-    let expected = format!("Run `docker login {host}` or state its credential in `DOCKER_AUTH_CONFIG`");
-    assert!(refused.to_string().ends_with(&expected), "{refused}");
+async fn layouts_of_equal_images_have_one_digest() -> Outcome<()> {
+    assert_eq!(image().await?.digest(), image().await?.digest());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exported_image_keeps_its_digest_beside_what_refers_to_it() -> Outcome<()> {
+    let layout = image().await?;
+    let mut exported = entries(&layout)?;
+    let listed = exported.get_mut(&PathBuf::from("index.json")).ok_or("a layout without an index")?;
+    let mut index = serde_path_to_error::deserialize::<_, ImageIndex>(&mut serde_json::Deserializer::from_slice(listed))?;
+    let mut statement = Descriptor::new(MediaType::ImageManifest, 2, sha256(b"{}"));
+    statement.set_annotations(Some(HashMap::from([("io.containerd.manifest.subject".to_owned(), layout.digest().to_string())])));
+    index.set_manifests(iter::chain(index.manifests().clone(), [statement]).collect());
+    *listed = serde_json::to_vec(&index)?;
+    assert_eq!(Layout::read(archived(&exported)?).await?.digest(), layout.digest());
     Ok(())
 }
