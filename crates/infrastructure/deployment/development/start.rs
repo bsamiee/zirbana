@@ -50,14 +50,19 @@ struct Engine {
     settled: Observation,
 }
 
+struct Acquired {
+    image: Runnable,
+    source: Digest,
+}
+
 struct LocalApp<'run> {
     app: &'run App,
-    image: OnceCell<(Runnable, Digest)> = OnceCell::const_new(),
+    acquired: OnceCell<Acquired> = OnceCell::const_new(),
     configuration: OnceCell<Configuration> = OnceCell::const_new(),
 }
 
 impl LocalApp<'_> {
-    fn image(&self) -> Result<&(Runnable, Digest), DeploymentError> { self.image.get().ok_or_else(|| missing(&self.app.id)) }
+    fn acquired(&self) -> Result<&Acquired, DeploymentError> { self.acquired.get().ok_or_else(|| missing(&self.app.id)) }
 }
 
 pub(super) struct Starting<'run> {
@@ -135,10 +140,10 @@ impl<'run> Starting<'run> {
         let is_running = |name: &Name| completed.contains_key(&record.address(name).child(Segment::Runtime));
         let ports = record.instances.iter().filter(|(name, _)| is_running(name)).map(|(name, held)| (name.clone(), held.ports.clone())).collect();
         let released = completed.keys().filter_map(|address| ProcessReference::try_from(address).ok()).filter_map(|reference| {
-            let LocalApp { app, image, .. } = self.apps.get(reference.app.name())?;
+            let LocalApp { app, acquired, .. } = self.apps.get(reference.app.name())?;
             app.processes().find(|(name, process)| **name == reference.process && matches!(process.run, Trigger::Release))?;
             let name = process_name(&self.project, app.id.name(), &reference.process, None);
-            Some(Launch::completed(reference, name, image.get()?.0.reference.digest.clone()))
+            Some(Launch::completed(reference, name, acquired.get()?.image.reference.digest.clone()))
         });
         let launched = session.processes.into_iter().sorted_by(|left, right| left.reference.cmp(&right.reference));
         Session { processes: released.chain(launched).collect(), ports, record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
@@ -249,7 +254,7 @@ impl<'run> Starting<'run> {
 
     async fn acquire(&self, name: &Name) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, host, bound, .. } = self.environment;
-        let (LocalApp { app, image: held, .. }, Engine { docker, daemon, .. }) = (self.app(name)?, self.engine()?);
+        let (LocalApp { app, acquired: held, .. }, Engine { docker, daemon, .. }) = (self.app(name)?, self.engine()?);
         let acquiring = async {
             let capture = match app.source {
                 Source::Image(_) => None,
@@ -263,8 +268,7 @@ impl<'run> Starting<'run> {
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
             let image = image((docker, daemon), host, (&self.project, app), capture, *bound).await?;
-            let source = source.unwrap_or_else(|| image.reference.digest.clone());
-            Ok((image, source))
+            Ok(Acquired { source: source.unwrap_or_else(|| image.reference.digest.clone()), image })
         };
         let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
         let (acquired, ()) = both(acquired, settled)?;
@@ -275,7 +279,7 @@ impl<'run> Starting<'run> {
     async fn configured<'held>(&'held self, held: &'held LocalApp<'run>) -> Result<(&'held Runnable, &'held Configuration), DeploymentError> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let configuring = held.configuration.get_or_try_init(async || configuration::local((document, &self.project), held.app, &resources.instances, &self.claim.state().services));
-        Ok((&held.image()?.0, configuring.await?))
+        Ok((&held.acquired()?.image, configuring.await?))
     }
 
     async fn launch(&self, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<(), DeploymentError> {
@@ -298,7 +302,7 @@ impl<'run> Starting<'run> {
         let (docker, state) = (Some(&self.engine()?.docker), self.claim.state());
         let shares = data(&resources.dependencies(document), &resources.instances, &held.app.id).into_iter().map(|(instance, share)| (instance.name(), share, docker));
         let key = state.key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
-        let contents = sealed(&key, &(process, settings, &held.image()?.1))?;
+        let contents = sealed(&key, &(process, settings, &held.acquired()?.source))?;
         Ok(Purpose::Release { contents, data: data_identity(&state.services, project, shares).await? })
     }
 
@@ -317,7 +321,8 @@ impl<'run> Starting<'run> {
             }
             Lifetime::Session | Lifetime::Command => {
                 let retired = self.retire(|owner| self.apps.values().all(|held| held.app.names().all(|known| known != owner))).await;
-                let is_current = |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.image.get().is_none_or(|(current, _)| held.has_digest(&current.reference.digest)));
+                let is_current =
+                    |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.acquired.get().is_none_or(|Acquired { image, .. }| held.has_digest(&image.reference.digest)));
                 let is_needed = |held: &Image, image: &str| built_app(&self.project, image).is_none_or(|app| is_current(held, &app));
                 let pruned = self.engine()?.docker.prune_images(Some(&built(&self.project)), is_needed, *bound).await;
                 DeploymentError::cleaned(retired, pruned.map(drop).map_err(DeploymentError::from))

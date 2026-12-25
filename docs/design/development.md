@@ -38,7 +38,7 @@ Another `up` in the same checkout waits until the first has started, then shares
 
 Databases, key-value stores and buckets keep their data in Docker volumes. No end of a session deletes them, and the next `up` opens them with the same passwords. Cache entries go with the session, and so do files an app wrote in its container. Services of `apply`, daemons and containers with the default lifetime `stable` keep running. Finished `release` tasks do not run again until [something they use changes](../../crates/infrastructure/deployment/README.md#02-local_apply), also after a killed `up`.
 
-The image of an app goes when a newer one replaced it, and the last one with the session. The next `up` builds it again from the build cache of Docker.
+Images of an app go when a newer one replaces them, and the last one with the session. After a killed session process, `zirbana prune` removes it. The next `up` builds the image again from the build cache of Docker.
 
 `up` uses the services `apply` started and leaves them running. In the other order, `apply` is refused with status 75 while a session runs the same services, and the error names that session and the version of its engine. End the session, wait 10 seconds and repeat `apply`. An updated engine is refused in the same way until the session of the old one has ended.
 
@@ -64,7 +64,7 @@ To remove a whole checkout, end its sessions, delete the folder and run `zirbana
 
 Checkouts are told apart by the path of their folder. Clones and Git worktrees start with empty databases. So does a folder you moved or renamed, and `prune` stops what ran for the old path. Move the folder back to get its data again.
 
-Each record names the Docker engine that holds the data. When another engine is selected, commands stop and print the recorded socket. Set `DOCKER_HOST` to that socket. If the engine lost its data, delete the record.
+Each record names the Docker engine that holds the data. When another engine is selected, commands that need Docker stop and print the recorded socket. Set `DOCKER_HOST` to that socket. If the engine lost its data, delete the record.
 
 ## [04]-[COMMANDS]
 

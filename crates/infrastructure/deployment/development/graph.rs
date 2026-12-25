@@ -14,8 +14,7 @@ use zirbana_docker::containers::{is_running, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Change;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::resources::Resources;
-use zirbana_placement::resources::runs;
+use zirbana_placement::resources::{Resources, runs};
 use zirbana_provisioning::graph::{Action, Graph};
 
 use super::{Lifetime, LocalEnvironment, guest};
@@ -111,8 +110,13 @@ impl LocalEnvironment<'_> {
         let observing = async {
             let (runtime, engine) = tokio::join!(self.runtime(), guest::observe(EngineHome::User(&host.home)));
             let (runtime, engine) = both(runtime, engine.map_err(DeploymentError::from))?;
-            let checked = engine.as_ref().map(|(docker, daemon)| state.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref())).map(|()| docker)).transpose()?;
-            let observed = OptionFuture::from(checked.map(|docker| docker.observe_project(project, *bound))).await.transpose()?;
+            let foreign = engine.as_ref().zip(state.checkout.as_ref()).and_then(|((_, daemon), checkout)| checkout.require(daemon.info.id.as_deref()).err());
+            let engine = match foreign {
+                None => Ok(engine),
+                Some(_) if !self.needs_docker() => Ok(None),
+                Some(foreign) => Err(foreign),
+            }?;
+            let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe_project(project, *bound))).await.transpose()?;
             Ok::<_, DeploymentError>((runtime, engine.zip(observed)))
         };
         let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
@@ -180,7 +184,7 @@ impl LocalEnvironment<'_> {
                 (_, None) => Reached::New,
                 (None, Some(_)) => Reached::Silent("Docker does not answer"),
                 (Some((docker, observed, _)), Some(stored)) if is_serving(observed) => Reached::Serving(ServiceTarget { docker, project, stored, bound: *bound }),
-                (Some((_, observed, _)), _) if observed.volumes.iter().all(|volume| volume.name != unit) => Reached::New,
+                (Some((_, observed, _)), _) if observed.lacks_volume(&unit) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
             let reviewed = Review::of(instance, inputs, is_compatible, |_| true, server).await;

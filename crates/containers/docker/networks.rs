@@ -75,8 +75,8 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
 }
 
 pub(crate) fn conflict(namespace: &Namespace, request: &NetworkCreateRequest, held: &Network) -> Result<Option<ConflictOwner>, DockerError> {
-    if !namespace.accepts(request.labels.as_ref(), held.labels.as_ref()) {
-        return Ok(Some(namespace.holder(request.labels.as_ref(), held.labels.as_ref(), ConflictOwner::Network(held.id.clone()))));
+    if let Some(owner) = namespace.conflict(request.labels.as_ref(), held.labels.as_ref(), ConflictOwner::Network(held.id.clone())) {
+        return Ok(Some(owner));
     }
     let wanted = serde_json::to_value(NetworkCreateRequest { labels: None, ..request.clone() })?;
     let held = serde_json::to_value(held)?;

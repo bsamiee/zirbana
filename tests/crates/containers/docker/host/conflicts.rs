@@ -42,12 +42,15 @@ async fn names_that_belong_to_someone_else_are_refused_together_and_left_alone()
 async fn what_a_session_of_the_same_project_holds_names_that_session() -> Outcome<()> {
     let (engine, project) = (engine()?, project("held")?);
     let owner = Owner { home: "ours".to_owned(), session: "shop".to_owned(), engine: "1.4.2".to_owned() };
-    let joining = json!({ "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } } });
+    let joining = json!({
+        "NetworkingConfig": { "EndpointsConfig": { (project.network().name): {} } },
+        "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] }
+    });
     let web = |project: &Project| stated(echoing(project, "web"), &joining);
     engine.converge(&web(&project.clone().owned_by(owner.clone()))?).await.map_err(shown)?;
     for next in [project.clone(), project.clone().owned_by(Owner { engine: "1.5.0".to_owned(), ..owner.clone() })] {
         let refused = refusal(engine.converge(&web(&next)?).await)?;
-        assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 2, "{refused}");
+        assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 3, "{refused}");
     }
     Ok(())
 }

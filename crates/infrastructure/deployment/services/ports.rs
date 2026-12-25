@@ -152,7 +152,7 @@ impl Instance {
         }
         let observed = async {
             let observed = match docker.api().inspect_volume(&unit).await {
-                Err(Error::DockerResponseServerError { status_code: 404, .. }) if !is_complete && self.volume_conflict(&unit, None).is_none() => return Ok(None),
+                Err(Error::DockerResponseServerError { status_code: 404, .. }) if !is_complete && !self.has_volume() => return Ok(None),
                 Err(error @ Error::DockerResponseServerError { status_code: 404, .. }) =>
                     return Err(self.volume_conflict(&unit, None).map_or_else(|| error.into(), |reason| RecordError::Retained(NEVec::new(reason)).into())),
                 observed => observed?,

@@ -232,13 +232,13 @@ impl<'plan> Index<'plan> {
     fn named(&self) -> impl Iterator<Item = Named<'plan>> { self.observed.listed.iter().flat_map(Named::listed).chain(self.observed.containers.iter().filter_map(Named::inspected)) }
 
     fn taken_names(&self) -> impl Iterator<Item = Conflict> {
-        let holds = |spec: &ContainerSpec, held: &Named<'_>| {
+        let conflict = |spec: &ContainerSpec, held: &Named<'_>| {
             let managers = [spec.body.labels.as_ref(), held.labels].map(|labels| self.ownership.project.namespace.value(labels, Label::Manager));
-            spec.project.shares(held.labels) && managers.iter().all_equal()
+            let foreign = || ConflictOwner::Container(held.id.map(str::to_owned));
+            spec.project.conflict(held.labels, foreign()).or_else(|| (!managers.iter().all_equal()).then(foreign))
         };
-        let taken = self.named().filter_map(|held| Some((self.specs.iter().find(|spec| spec.name == held.name && !holds(spec, &held))?, held)));
-        let taken = taken.unique_by(|(spec, _)| &spec.name).sorted_by_key(|(spec, _)| &spec.name);
-        taken.map(|(spec, held)| Conflict { name: spec.name.clone(), owner: spec.project.holder(held.labels, ConflictOwner::Container(held.id.map(str::to_owned))) })
+        let taken = self.named().filter_map(|held| Some((held.name, self.specs.iter().filter(|spec| spec.name == held.name).find_map(|spec| conflict(spec, &held))?)));
+        taken.unique_by(|(name, _)| *name).sorted_by_key(|(name, _)| *name).map(|(name, owner)| Conflict { name: name.to_owned(), owner })
     }
 
     fn differing_networks(&self) -> Result<Vec<Conflict>, DockerError> {
@@ -271,8 +271,11 @@ impl<'plan> Index<'plan> {
     }
 
     fn taken_volumes(&self) -> impl Iterator<Item = Conflict> {
-        let taken = self.volumes().filter(move |(volume, spec)| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.owns_volume(&held.labels)));
-        taken.map(|(volume, _)| volume).unique().map(|volume| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })
+        let taken = self.volumes().filter_map(move |(volume, spec)| {
+            let held = self.observed.volumes.iter().find(|held| held.name == volume)?;
+            Some((volume, spec.volume_conflict(&held.labels)?))
+        });
+        taken.unique_by(|(volume, _)| *volume).map(|(volume, owner)| Conflict { name: volume.to_owned(), owner })
     }
 
     // --- [REPLACEMENTS]

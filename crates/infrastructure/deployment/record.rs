@@ -63,12 +63,10 @@ impl Record {
     }
 
     pub(crate) fn forget_lost(&mut self, project: &Project, observed: &Observation) -> Vec<String> {
-        let is_held = |unit: &str| !observed.volumes_complete || observed.volumes.iter().any(|volume| volume.name == unit);
-        let lost = self.instances.iter_mut().filter_map(|(name, held)| {
-            let unit = project.container_name(name);
-            held.volume_conflict(&unit, None).filter(|_| !is_held(&unit))?;
+        let stored = self.instances.iter_mut().filter(|(_, held)| held.has_volume()).map(|(name, held)| (project.container_name(name), held));
+        let lost = stored.filter(|(volume, _)| observed.lacks_volume(volume)).map(|(volume, held)| {
             *held = Instance { ports: core::mem::take(&mut held.ports), ..Instance::default() };
-            Some(unit)
+            volume
         });
         lost.collect()
     }
@@ -148,10 +146,12 @@ impl Instance {
         self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
     }
 
+    pub(crate) const fn has_volume(&self) -> bool { self.volume_created_at.is_some() || self.system_identifier.is_some() }
+
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
         match (observed.map(created), self.volume_created_at) {
-            (None, recorded) => (recorded.is_some() || self.system_identifier.is_some()).then(|| format!("retained volume {volume} is missing")),
+            (None, _) => self.has_volume().then(|| format!("retained volume {volume} is missing")),
             (Some(None), Some(expected)) => Some(format!("retained volume {volume} has no creation timestamp to match {expected}")),
             (Some(Some(observed)), Some(expected)) if observed != expected => Some(format!("retained volume {volume} was created at {observed}, expected {expected}")),
             (Some(_), _) => None,

@@ -145,7 +145,10 @@ impl ContainerSpec {
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
 
-    pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
+    pub(crate) fn volume_conflict(&self, labels: &HashMap<String, String>) -> Option<ConflictOwner> {
+        let is_named = self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity);
+        self.project.conflict(Some(labels), ConflictOwner::Volume).or_else(|| (!is_named).then_some(ConflictOwner::Volume))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -181,8 +184,7 @@ impl Docker {
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) if spec.owns_volume(&held.labels) => Ok(()),
-            Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
+            Some(held) => spec.volume_conflict(&held.labels).map_or(Ok(()), |owner| Err(DockerError::from(Conflict { name: volume.to_owned(), owner }))),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });
         future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;

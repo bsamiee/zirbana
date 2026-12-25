@@ -159,9 +159,11 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
 pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
     let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
     let recorded = recorded.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
+    let reached = docker.map(async |docker| Ok::<_, DeploymentError>((docker, docker.api().info().await?.id)));
+    let reached = OptionFuture::from(reached).await.transpose()?;
     let removing = stream::iter(recorded).map(async |records| match records.file_name().and_then(OsStr::to_str) {
         Some(unfinished) if unfinished.starts_with('.') => fs_err::tokio::remove_dir_all(&records).await.map(|()| None).map_err(DeploymentError::from),
-        Some(name) => remove(docker, folder, &Project::new(NAMESPACE, name), &records, bound).await,
+        Some(name) => remove(reached.as_ref(), folder, &Project::new(NAMESPACE, name), &records, bound).await,
         None => Ok(None),
     });
     let (removed, failures): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
@@ -172,22 +174,23 @@ pub(super) async fn discard_images(docker: &Docker, project: &Project, _holding:
     docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await.map(drop)
 }
 
-async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
+async fn remove(reached: Option<&(&Docker, Option<String>)>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
     let Some(holding) = vacant(EngineHome::User(folder).path(Location::CheckoutLock { project: &project.name })).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
+    let required = checkout.require(reached.and_then(|(_, daemon)| daemon.as_deref()));
+    let reached = reached.filter(|_| checkout.docker.is_some());
     if !checkout.is_gone().await? {
-        let discarding = docker.filter(|_| checkout.docker.is_some()).map(|docker| discard_images(docker, project, &holding, bound));
+        let discarding = reached.filter(|_| required.is_ok()).map(|(docker, _)| discard_images(docker, project, &holding, bound));
         return Ok(OptionFuture::from(discarding).await.transpose().map(|_| None)?);
     }
     let root = PathBuf::from(&checkout.folder);
     let incomplete =
         |source: DeploymentError| source.during(format!("finish Docker cleanup for checkout `{}`. Rerun `zirbana prune` with the original Docker socket selected by DOCKER_HOST", root.display()));
     let observing = async {
-        let Some(docker) = docker.filter(|_| checkout.docker.is_some()) else { return checkout.require(None).map(|()| None).map_err(DeploymentError::from) };
-        let native = docker.api().info().await.map_err(|source| incomplete(source.into()))?;
-        checkout.require(native.id.as_deref())?;
+        required?;
+        let Some((docker, _)) = reached else { return Ok(None) };
         let observed = docker.observe_project(project, bound).await.map_err(|failures| incomplete(failures.into()))?;
-        Ok::<_, DeploymentError>(Some((docker, observed)))
+        Ok::<_, DeploymentError>(Some((*docker, observed)))
     };
     let observed = observing.await;
     if let Ok(Some((_, observed))) = &observed
@@ -196,10 +199,10 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         return Ok(None);
     }
     manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await?;
-    if let Some((reached, observed)) = observed? {
+    if let Some((docker, observed)) = observed? {
         let removing = async {
-            reached.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            discard_images(reached, project, &holding, bound).await?;
+            docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
+            discard_images(docker, project, &holding, bound).await?;
             Ok::<_, DeploymentError>(())
         };
         removing.await.map_err(incomplete)?;
