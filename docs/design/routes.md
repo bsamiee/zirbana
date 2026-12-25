@@ -33,7 +33,7 @@ Hostnames are the `subdomain` of the route in front of the `zone`. Environments 
 
 If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches. Environments with routes need an `ingress`, and evaluation refuses them without one.
 
-Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
+Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged. Paths are compared decoded, so `/ab` and `/a%62` are one path, and evaluation refuses the second route.
 
 Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
 
@@ -78,6 +78,8 @@ route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 ```
 
 - Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
+- Its free certificate covers the zone and one label below. `plan` refuses a deeper hostname that no certificate of the zone covers
+- For a deeper hostname the token needs `SSL and Certificates Read`. Total TLS orders no certificate for a tunnel
 - `cache: true` caches what `Cache-Control` of the app permits. Responses without that header are not cached
 - Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
@@ -99,7 +101,6 @@ After you remove a route, the next `apply` takes its hostname from the proxy. Th
 
 ## [07]-[NOT_BUILT]
 
-- Plans refuse a tunnel hostname that Cloudflare's certificate does not cover. The free one covers one label below the zone, and deeper names fail in the browser
 - Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
 - Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
 - Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route

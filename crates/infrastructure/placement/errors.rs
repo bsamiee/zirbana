@@ -63,20 +63,28 @@ pub enum PlacementConflict {
     Unsuitable { workload: Address, machine: Name, reason: String },
     #[display("no open path joins {workload} on {machine} and {destination}")]
     Unreachable { workload: Address, machine: Name, destination: String },
+    #[display(
+        "{sender} stays on {machine} and sends to {queue}, whose home would be {after}{}, not on that machine. Keep the home on {machine}, or move the sender with it",
+        fmt::from_fn(|out| before.iter().try_for_each(|before| write!(out, " in place of {before}")))
+    )]
+    Parted { queue: Address, sender: Address, machine: Name, before: Option<Address>, after: Address },
     #[display("{}", fmt::from_fn(|out| {
         let (wanted, shares) = (resource.amount(needed.values().sum()), resource.shares(needed));
         match observed {
             None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted}{shares}"),
             Some(amount) => {
                 let (taken, holders) = (resource.amount(held.values().sum()), resource.shares(held));
-                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount((*amount).into()))
+                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount((*amount).into()))?;
+                others.iter().try_for_each(|&bytes| write!(out, " beside {} of other projects and programs", resource.amount(bytes.into())))
             }
         }
     }))]
-    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
+    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64>, others: Option<u64> },
     #[display("{machine} has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, claims: NEVec<Site> },
-    #[display("quota {name} in {scope} has {remaining} left, and the machines need {required}")]
+    #[display("{claim} needs TCP port {port} of {machine}, where another project or a program of the host listens on it")]
+    Taken { machine: Name, port: NonZero<u16>, claim: Site },
+    #[display("quota {name} in {scope} has {remaining} left, and the orders need {required}")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
     Joint(NEVec<Address>),
@@ -89,7 +97,7 @@ impl PlacementConflict {
     pub const fn machine(&self) -> Option<&Name> {
         match self {
             Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) | Self::Untried(_) => None,
-            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
+            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Parted { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } | Self::Taken { machine, .. } => Some(machine),
         }
     }
 }

@@ -4,8 +4,10 @@
 
 import { build } from "#values";
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
 export type CloudSql = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
     readonly credential?: string;
     /** The Google Cloud project ID. */
     readonly project: string;
@@ -37,7 +39,7 @@ export type Launch = {
     readonly image: string;
     /** An existing network resource path. Omit when a subnetwork identifies its network. */
     readonly network?: string;
-    /** An existing subnetwork resource path. Omit when a declared subnet assigns this machine. */
+    /** An existing subnetwork resource path. Leave it out when a declared subnet lists this machine. */
     readonly subnetwork?: string;
 };
 
@@ -51,6 +53,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     readonly project: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -64,7 +68,7 @@ function compute(...stated: unknown[]): unknown {
     return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
 }
 
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable. */
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
 function cloudSql(options: CloudSql): {
     readonly "google.cloudSql": CloudSql;
 };
@@ -107,6 +111,7 @@ function dns(domain: string, options: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "project"
     | "protect"
 >): {

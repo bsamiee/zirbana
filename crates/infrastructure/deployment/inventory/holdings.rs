@@ -10,12 +10,11 @@ use nonempty_collections::NEVec;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::errors::grouped;
-use zirbana::hosting::Instance;
+use zirbana::hosting::{HostedService, Instance};
 use zirbana::machine::assets::Asset;
 use zirbana::machine::{Machine, ProviderScope};
 use zirbana::network::{self, Vpc};
 use zirbana::provider::DnsZone;
-use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Declaration, Holder, Location, Observation, Provider, ProviderError, Records, Scope, Standing, Supplier, Survey, Surveyed};
 use zirbana_compute::disks::Attachment;
@@ -130,7 +129,7 @@ struct Claim<'plan, D> {
 }
 
 impl<'plan, D> Claim<'plan, D> {
-    fn adopted(&self) -> Option<&'plan str> { if let Origin::Adopt(id) = self.origin { Some(id) } else { None } }
+    fn adopted(&self) -> Option<&'plan str> { self.origin.id().filter(|_| matches!(self.origin, Origin::Adopt(_))) }
 }
 
 struct Station<'plan> {
@@ -156,7 +155,7 @@ pub(crate) struct Surveying<'plan> {
     pub planner: &'plan Planner<'plan>,
     pub topology: Topology<'plan>,
     pub state: &'plan Snapshot,
-    pub databases: Vec<(Address, &'plan Postgres)>,
+    pub databases: Vec<(Address, &'plan HostedService)>,
 }
 
 type Reading = Result<(Holdings, Vec<Adoption>), DeploymentError>;
@@ -199,7 +198,8 @@ impl<'plan> Surveying<'plan> {
 
     fn records(&self) -> Records {
         let requests = self.state.records.values().flat_map(Record::requests).map(|request| request.id);
-        Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).collect() }
+        let lost = self.planner.operator.document.declarations(Some(self.planner.named)).into_iter().filter_map(|declared| declared.origin.mark());
+        Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).chain(lost).collect() }
     }
 
     fn claim<D>(&self, address: Address, origin: &'plan Origin, declared: D) -> Option<Claim<'plan, D>> {
@@ -261,29 +261,27 @@ impl<'plan> Surveying<'plan> {
         let Part { provider, network, .. } = claims.first().declared;
         let client = self.planner.operator.accounts.networks(provider, network.id.name()).await?;
         let specs = claims.iter().filter(|claim| claim.declared.subnet.is_none()).filter_map(|claim| {
-            let prefixes = claim.declared.network.blocks.iter().copied().collect();
-            Some((claim.adopted()?, NetworkSpec { owner: Uuid::nil(), source: Source::Create, prefixes, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None }))
+            let Vpc { blocks, ipv6, .. } = claim.declared.network;
+            let prefixes = blocks.iter().copied().collect();
+            Some((claim.adopted()?, NetworkSpec { owner: Uuid::nil(), source: Source::Create, prefixes, ipv6: *ipv6, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None }))
         });
         let specs = specs.collect::<Vec<_>>();
         let wholes = specs.iter().map(|(id, spec)| Declaration { id, changes: vec![spec] }).collect::<Vec<_>>();
         let parts = claims.iter().filter_map(|claim| {
             let subnet = claim.declared.subnet?;
-            Some(Declaration { id: claim.adopted()?, changes: vec![resources::Segment { network: "", prefix: subnet.cidr, location: subnet.location.as_deref() }] })
+            Some(Declaration { id: claim.adopted()?, changes: vec![resources::Segment { network: "", prefix: subnet.cidr, ipv6: subnet.ipv6, location: subnet.location.as_deref() }] })
         });
         let parts = parts.collect::<Vec<_>>();
         let survey = join((&*client as &dyn Supplier<Network>).survey(records, &wholes), (&*client as &dyn Supplier<resources::Subnet>).survey(records, &parts));
         Holdings::of(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await
     }
 
-    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan Postgres)>>) -> Reading {
+    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan HostedService)>>) -> Reading {
         let (claim, accounts) = (claims.first(), &self.planner.operator.accounts);
         let (instance, provider) = claim.declared;
-        let team = accounts.database_account(instance.id.name(), provider)?;
-        let servers = match claim.adopted() {
-            Some(id) => hosted::survey(accounts, instance.id.name(), provider, id, records).await?,
-            None => (&team as &dyn Supplier<Server>).survey(records, &[]).await,
-        };
-        Holdings::of(&team, &claims, ready(Held::Databases(servers))).await
+        let account = accounts.database_account(instance.id.name(), provider).await?;
+        let servers = hosted::survey(&*account, provider, claim.adopted(), records).await;
+        Holdings::of(&*account, &claims, ready(Held::Databases(servers))).await
     }
 
     async fn zone(&self, records: &Records, claims: NEVec<Claim<'plan, &'plan DnsZone>>) -> Reading {

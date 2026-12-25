@@ -83,6 +83,8 @@ def place_order(order: str) -> None:
 
 On an `AsyncConnection`, await `send`. On a connection with `autocommit`, open a transaction first, or the job stays when a later statement fails.
 
+State the JSON Schema of the messages as `message` of the queue or stream in the definition. For a type checker, `send` then accepts that type alone, and `job.payload` of a `Job[Receipts]` has it. The types check your code, not the jobs a queue already holds. Without a schema, both are `object`.
+
 `work` runs an async handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
 ```python
@@ -111,6 +113,25 @@ Jobs run at least once, and attempts of one job can overlap. `job.id` is the sam
 - After SIGTERM, handlers have 8 seconds to finish, or the time in `grace`. Jobs that did not finish run again
 - Outside the main thread, or beside a SIGTERM handler of your own, pass an `asyncio.Event` as `shutdown` and set it to stop
 - `work` raises when its database refuses it or its engine ends. Let the process exit, and its container starts again
+
+Record each effect of a job as a step. Steps run side by side, and an effect can take steps of its own. `charge`, `label` and `mail` are async functions of the app.
+
+```python
+async def handle(job: Job) -> None:
+    payment, printed = await asyncio.gather(
+        job.step("charge", lambda: charge(job.payload, f"{job.id}/charge")),
+        job.step("label", lambda: label(job.payload)),
+    )
+    await job.sleep(timedelta(hours=1))
+    await job.step("mail", lambda: mail(payment, printed, f"{job.id}/mail"))
+```
+
+Pass `job.id` with the name of the step as the key of an outside service, as an effect that was not recorded runs again.
+
+- After a retry the handler starts from its first line, and recorded steps return their result without running
+- Give an inner step a name that no other step of the job has
+- `sleep` and `wait` suspend the job once the steps before them are recorded. Inside an effect they are refused
+- When a step fails, the ones beside it are still recorded. Later calls of `step`, `sleep` and `wait` in that attempt fail too
 
 [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 

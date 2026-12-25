@@ -65,7 +65,10 @@ impl Account<'_> {
         let (cache, trust) = match self.endpoint.tls {
             Tls::Disabled => ("redis", "sslmode=disable".to_owned()),
             Tls::Require => ("rediss", "sslmode=require".to_owned()),
-            Tls::Verified { .. } => ("rediss", format!("sslmode=verify-full&sslrootcert={}", authority(self.instance))),
+            Tls::Verified { .. } => {
+                let mode = if matches!(host, Host::Domain(_)) { "verify-full" } else { "verify-ca" };
+                ("rediss", format!("sslmode={mode}&sslrootcert={}", authority(self.instance)))
+            }
         };
         let scheme = database.map_or(cache, |_| "postgresql");
         let unheld = |source: ParseError| self.refused(format!("has an address no URL can hold: {source}"));

@@ -15,6 +15,7 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Target;
+use zirbana::telemetry::Telemetry;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
@@ -58,7 +59,8 @@ pub(super) async fn read(
         };
         let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
         let telemetry = crate::observation::settings(operator.document, Some(named));
-        let settings = sealed(key, &json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
+        let secrets = held(app, telemetry, &operator.held.names);
+        let settings = sealed(key, &json!({ "stated": app.settings, "secrets": secrets, "overrides": overrides, "telemetry": telemetry }))?;
         let runs = placement.processes.iter().filter(|run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
         let configured = joined(source.clone(), json!({ "settings": settings }));
         Ok(runs.map(|run| (Address::from(&run.process), configured.clone())).chain([(Address::from(&app.id).child(Segment::Artifacts), source)]).collect::<Vec<_>>())
@@ -80,7 +82,7 @@ pub(super) async fn read(
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
-        let archived = here.filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<Vec<_>>();
+        let archived = crate::continuity::databases(here).map(|(_, share)| &share.owner).collect::<Vec<_>>();
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
         let archiving = archiving.map(|(store, schedule)| (BACKUP, json!({ "databases": archived, "every": schedule.every, "within": schedule.limit(), "keep": schedule.keep, "store": store })));
@@ -101,8 +103,9 @@ pub(super) async fn read(
     Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
 }
 
-fn held<'held>(app: &App, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
+fn held<'held>(app: &App, telemetry: Option<&Telemetry>, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
     let named = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| app_variable(&app.id, key));
+    let named = named.chain(telemetry.into_iter().flat_map(|stated| stated.headers.values().cloned()));
     named.map(|name| (name.to_string(), secrets.get(name.as_ref()).map(ExposeSecret::expose_secret))).collect()
 }
 

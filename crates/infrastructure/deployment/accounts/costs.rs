@@ -3,8 +3,10 @@ use core::ops::Range;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
+use zirbana::environment::Environment;
 use zirbana::machine::Capacity;
 use zirbana::names::VariableName;
+use zirbana::provider::google::BillingExport;
 use zirbana_accounts::aws::home_region;
 use zirbana_accounts::{Location, Provider, aws, azure, google};
 use zirbana_costs::charges::google::Export;
@@ -27,18 +29,18 @@ pub enum BilledAccount<'account> {
     Aws { region: &'static str },
     Azure { subscription: &'account str },
     Digitalocean,
-    Google { project: &'account str },
+    Google { project: &'account str, export: Option<&'account BillingExport> },
     Hostinger,
 }
 
 impl<'account> BillingScope<'account> {
     #[must_use]
-    pub fn of(capacity: &'account Capacity) -> Option<Self> {
+    pub fn of(capacity: &'account Capacity, environment: &'account Environment) -> Option<Self> {
         let account = match capacity {
             Capacity::Aws(spec) => Some(BilledAccount::Aws { region: home_region(&spec.region) }),
             Capacity::Azure(spec) => Some(BilledAccount::Azure { subscription: &spec.subscription }),
             Capacity::Digitalocean(_) => Some(BilledAccount::Digitalocean),
-            Capacity::Google(spec) => Some(BilledAccount::Google { project: &spec.project }),
+            Capacity::Google(spec) => Some(BilledAccount::Google { project: &spec.project, export: environment.billing_exports.get(&spec.project) }),
             Capacity::Hostinger(_) => Some(BilledAccount::Hostinger),
             Capacity::Ssh(_) | Capacity::Incus(_) => None,
         };
@@ -55,7 +57,10 @@ impl Accounts {
             BilledAccount::Aws { region } => Box::new(aws::Account::new(&accounts.aws(region, Provider::Aws).await?, location)),
             BilledAccount::Azure { subscription } => Box::new(azure::Subscription { client: accounts.azure(Provider::Azure)?, id: subscription.to_owned(), group: None, location }),
             BilledAccount::Digitalocean => Box::new(accounts.digitalocean(Provider::Digitalocean)?),
-            BilledAccount::Google { project } => Box::new(Export { project: google::Project { client: accounts.google(Provider::Google)?, id: project.to_owned(), location }, table: None }),
+            BilledAccount::Google { project, export } => {
+                let project = google::Project { client: accounts.google(Provider::Google)?, id: project.to_owned(), location };
+                Box::new(Export { project, table: export.map(ToString::to_string) })
+            }
             BilledAccount::Hostinger => Box::new(accounts.hostinger(Provider::Hostinger)?),
         };
         Ok(account.statement(period, at).await?)

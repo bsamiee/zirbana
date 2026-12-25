@@ -197,6 +197,25 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
     Ok(server.dropped(&pool).await?)
 }
 
+#[tokio::test]
+async fn a_row_locked_for_a_moment_is_settled_before_the_next_poll() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "moment", &[local(ORDERS)]).await?;
+    Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    let worker = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig { poll_interval: seconds(3_600), ..WorkerConfig::default() });
+    let held = work(&worker).await?;
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SELECT FROM jobs.job WHERE id = $1 FOR UPDATE").bind(held.lease.id).execute(&mut *transaction).await?;
+    let releasing = async {
+        sleep(Duration::from_millis(100)).await;
+        transaction.rollback().await
+    };
+    let (completed, released) = timeout(Duration::from_secs(4), async { tokio::join!(worker.complete(held.lease.completion(Outcome::Completed)), releasing) }).await?;
+    released?;
+    completed?;
+    Ok(server.dropped(&pool).await?)
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_wait_past_its_deadline_is_decided_by_the_signal_that_was_open_then(#[values(true, false)] commits: bool) -> Result<(), Box<dyn Error>> {

@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
-use super::schema::Schema;
+use super::schema::{Destination, Schema};
 use super::{REQUEST_LIMIT, bounded, listener, named, received};
 use crate::errors::{ErrorCode, JobsError};
 
@@ -29,14 +29,20 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub struct OutboxRelay {
     options: PgConnectOptions,
     schema: Schema,
-    destinations: Vec<Destination>,
+    destinations: BTreeMap<Destination, Login>,
 }
 
 #[derive(Debug, Clone)]
-struct Destination {
+struct Login {
     options: PgConnectOptions,
     schema: Schema,
-    queues: BTreeSet<String>,
+}
+
+struct Route<'relay> {
+    database: String,
+    login: &'relay Login,
+    queues: &'relay BTreeSet<String>,
+    sent: watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -59,7 +65,8 @@ pub struct ConflictingMessage {
     pub payload: Box<RawValue>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
 pub enum ConflictResolution {
     Requeue,
     Discard,
@@ -124,14 +131,12 @@ async fn ended(relaying: AbortOnDropHandle<!>) {
 
 impl OutboxRelay {
     #[must_use]
-    pub const fn new(options: PgConnectOptions, schema: Schema) -> Self { Self { options, schema, destinations: Vec::new() } }
+    pub const fn new(options: PgConnectOptions, schema: Schema) -> Self { Self { options, schema, destinations: BTreeMap::new() } }
 
-    pub fn with_destination(mut self, options: PgConnectOptions, schema: Schema, queues: impl IntoIterator<Item = impl Into<String>>) -> Result<Self, JobsError> {
-        let queues = queues.into_iter().map(Into::into).collect::<BTreeSet<_>>();
-        let assigned = self.destinations.iter().find_map(|held| held.queues.intersection(&queues).next());
-        assigned.map_or(Ok(()), |queue| Err(JobsError::DuplicateDestination { queue: queue.clone() }))?;
-        self.destinations.push(Destination { options, schema, queues });
-        Ok(self)
+    #[must_use]
+    pub fn with_destination(mut self, destination: Destination, options: PgConnectOptions, schema: Schema) -> Self {
+        self.destinations.insert(destination, Login { options, schema });
+        self
     }
 
     #[must_use]
@@ -151,23 +156,72 @@ impl OutboxRelay {
     async fn serve(&self, database: &str, record: &impl Fn(&str, Option<JobsError>), connected: &mut Option<Instant>) -> Result<!, JobsError> {
         let mut listener = listener(&self.options).await?;
         self.elect(&mut listener, || record(database, None)).await?;
-        self.schema.listen(&mut listener, &[None]).await?;
+        self.schema.listen(&mut listener, &[None, Some(String::new())]).await?;
+        let mut routes = self.routes(&mut listener).await?;
         record(database, None);
         *connected = Some(Instant::now());
         let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(named(&self.options));
-        let routes = self.destinations.iter().map(|destination| (destination, watch::Sender::<()>::default())).collect::<Vec<_>>();
-        let mut deliveries = routes.iter().map(|(destination, sent)| self.supply(destination, sent, record)).collect::<FuturesUnordered<_>>();
-        let waking = async {
+        let delivering = async {
             loop {
-                let queue = received(&mut listener).await?;
-                routes.iter().filter(|(destination, _)| destination.queues.contains(queue.payload())).for_each(|(_, sent)| sent.send_replace(()));
+                routes = self.follow(&mut listener, &routes, record).await?;
             }
         };
         tokio::select! {
-            interrupted = waking => interrupted,
-            Some(interrupted) = deliveries.next() => interrupted,
+            interrupted = delivering => interrupted,
             never = self.schema.keep_maintained(&maintained) => never,
         }
+    }
+
+    async fn routes(&self, listener: &mut PgListener) -> Result<BTreeMap<Destination, BTreeSet<String>>, JobsError> {
+        let work = bounded(self.schema.relay_work(listener)).await?;
+        let sent = work.queues.into_iter().filter_map(|(queue, held)| {
+            let is_publishing = held.is_publishing();
+            let destination = Destination::from(held.destination.filter(|remote| !remote.app.is_empty())?);
+            (is_publishing || held.retained && self.destinations.contains_key(&destination)).then_some((destination, queue))
+        });
+        Ok(sent.fold(BTreeMap::new(), |mut routes, (destination, queue)| {
+            routes.entry(destination).or_default().insert(queue);
+            routes
+        }))
+    }
+
+    async fn follow(
+        &self,
+        listener: &mut PgListener,
+        stated: &BTreeMap<Destination, BTreeSet<String>>,
+        record: &impl Fn(&str, Option<JobsError>),
+    ) -> Result<BTreeMap<Destination, BTreeSet<String>>, JobsError> {
+        let routes = stated.iter().filter_map(|(destination, queues)| {
+            let database = destination.to_string();
+            match self.destinations.get(destination) {
+                Some(login) => Some(Route { database, login, queues, sent: watch::Sender::default() }),
+                None => {
+                    let error = JobsError::UnknownDestination { destination: database.clone(), queues: queues.iter().cloned().collect() };
+                    tracing::warn!(database, error = %Report::new(&error), "Outbox messages wait for a login to their destination");
+                    record(&database, Some(error));
+                    None
+                }
+            }
+        });
+        let routes = routes.collect::<Vec<_>>();
+        let mut deliveries = routes.iter().map(|route| self.supply(route, record)).collect::<FuturesUnordered<_>>();
+        let redefined = async {
+            loop {
+                match received(listener).await?.payload() {
+                    "" => match self.routes(listener).await? {
+                        read if read != *stated => break Ok(read),
+                        _ => {}
+                    },
+                    queue => routes.iter().filter(|route| route.queues.contains(queue)).for_each(|route| route.sent.send_replace(())),
+                }
+            }
+        };
+        let ended = tokio::select! {
+            changed = redefined => changed,
+            Some(Err(interrupted)) = deliveries.next() => Err(interrupted),
+        };
+        stated.keys().for_each(|destination| record(&destination.to_string(), None));
+        ended
     }
 
     async fn elect(&self, listener: &mut PgListener, waiting: impl Fn()) -> Result<(), JobsError> {
@@ -182,34 +236,32 @@ impl OutboxRelay {
 
     // --- [DESTINATION]
 
-    async fn supply(&self, destination: &Destination, sent: &watch::Sender<()>, record: &impl Fn(&str, Option<JobsError>)) -> Result<!, JobsError> {
-        let (database, mut delays) = (address(&destination.options), delays());
+    async fn supply(&self, route: &Route<'_>, record: &impl Fn(&str, Option<JobsError>)) -> Result<!, JobsError> {
+        let mut delays = delays();
         loop {
             let mut connected = None;
-            match self.transfer(destination, &database, sent.subscribe(), record, &mut connected).await {
+            match self.transfer(route, record, &mut connected).await {
                 Ok(()) => {}
                 Err(Interruption::Source(error)) => return Err(error),
-                Err(Interruption::Destination(error)) => interrupted(&mut delays, &database, record, connected, error).await,
+                Err(Interruption::Destination(error)) => interrupted(&mut delays, &route.database, record, connected, error).await,
             }
         }
     }
 
     async fn transfer(
         &self,
-        Destination { options, schema, queues }: &Destination,
-        database: &str,
-        mut sends: watch::Receiver<()>,
+        Route { database, login: Login { options, schema }, queues, sent }: &Route<'_>,
         record: &impl Fn(&str, Option<JobsError>),
         connected: &mut Option<Instant>,
     ) -> Result<(), Interruption> {
-        let selected = queues.iter().map(String::as_str).collect::<Vec<_>>();
+        let (mut sends, selected) = (sent.subscribe(), queues.iter().map(String::as_str).collect::<Vec<_>>());
         let mut target = listener(options).await.map_err(Interruption::Destination)?;
         schema.listen(&mut target, &[Some(String::new())]).await.map_err(Interruption::Destination)?;
         let stored = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.local_queues($1)")).bind(selected.as_slice());
         let local = bounded(stored.fetch_one(&mut target)).await.map_err(Interruption::Destination)?;
-        let found = sqlx::query(schema.sql("SELECT count(jobs.find_queue(name)) FROM unnest($1::text[]) name")).bind(selected.as_slice());
+        let found = sqlx::query(schema.sql("SELECT count(jobs.require_local_queue(name, NULL)) FROM unnest($1::text[]) name")).bind(selected.as_slice());
         let absent = match bounded(found.execute(&mut target)).await {
-            Err(error) if error.code() == Some(ErrorCode::UnknownQueue) => {
+            Err(error) if matches!(error.code(), Some(ErrorCode::UnknownQueue | ErrorCode::WrongQueueKind)) => {
                 tracing::warn!(database, error = %Report::new(&error), "Outbox messages wait for their queue");
                 Some(error)
             }

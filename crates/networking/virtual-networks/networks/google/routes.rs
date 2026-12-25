@@ -167,7 +167,7 @@ async fn forward(project: &Project, found: &Observation<IpForwarding>, enabled: 
     let send = async || {
         let (path, native) = current::<Instance, _>(project, found).await?;
         let disks = native.disks.iter().cloned().map(|disk| disk.set_or_clear_initialize_params(None::<AttachedDiskInitializeParams>)).collect_vec();
-        let call = UpdateRequest::new().set_zone(path.place).set_instance(path.name).set_most_disruptive_allowed_action(MostDisruptiveAllowedAction::Refresh);
+        let call = UpdateRequest::new().set_zone(path.place.name()).set_instance(path.name).set_most_disruptive_allowed_action(MostDisruptiveAllowedAction::Refresh);
         call.set_body(native.set_disks(disks).set_can_ip_forward(enabled)).submit(project).await
     };
     uncontended(is_contended, send).await

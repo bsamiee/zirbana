@@ -5,6 +5,7 @@
 ```rust
 #![feature(default_field_values)]
 
+use core::slice;
 use std::path::Path;
 
 use zirbana::App;
@@ -19,8 +20,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let file = file?;
         files.push((app.id.name(), file.path, file.target.render(app)));
     }
-    let written = tree.write(files).await.map_err(|(app, error)| format!("app `{app}`: {error}"))?;
-    written.iter().for_each(|path| println!("{}", path.display()));
+    let written = tree.write(slice::from_ref(&web), files).await.map_err(|(_, error)| error)?;
+    written.files.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
 ```
@@ -43,6 +44,10 @@ These programs have to be installed:
 
 `write` also adds a `.gitignore`, which keeps the file out of the repository. Delete it to check the file in, and it stays deleted.
 
+`write` records the path and digest of each file in `.zirbana/generated.json` under `root`, also out of the repository. Pass every app of the definition with the files you write now, as a recorded file goes once its app is gone, is an image or has its file elsewhere. Files of the other apps stay.
+
+`Written::removed` lists the files that went. `Written::kept` lists a file whose text somebody changed, and a folder that holds other files. They stay, and the record forgets them. After an error, call `write` again to finish the removal. Runs that write in one `root` at once wait for each other.
+
 ## [03]-[GENERATED_CODE]
 
 | [INDEX] | [LANGUAGE]             | [ONE_RESOURCE]         | [ALL]                         |
@@ -58,8 +63,25 @@ Declare each credential as a secret. Records and errors show the value of any ot
 
 C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;`.
 
-Generated files need no package, except for SQL queries. To pass a Rust or C# connection to another library, make the app depend on [`zirbana-resources`](../resources/README.md) or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md), and the file uses their types. In Cargo this has to be a normal dependency, not optional, renamed or for one platform. In .NET, every target framework needs it.
+Generated files need no package, except for SQL queries and [messages](#04-messages). To pass a Rust or C# connection to another library, make the app depend on [`zirbana-resources`](../resources/README.md) or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md), and the file uses their types. In Cargo this has to be a normal dependency, not optional, renamed or for one platform. In .NET, every target framework needs it.
 
-## [04]-[SQL_QUERIES]
+## [04]-[MESSAGES]
+
+When a queue or stream states a `message`, the file declares its type, named after the key of the resource, and a connection that carries it. The jobs functions of the SDK then check what the app sends and give a handler its payload in that type.
+
+| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                     | [PACKAGE] |
+| :-----: | :--------- | :-------------------------- | :--------------------------------------------- | :-------- |
+|  [01]   | TypeScript | `type Receipts`             | `QueueReceiver & jobs.QueueReceiver<Receipts>` | `zirbana` |
+|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[Receipts]`                      | `zirbana` |
+|  [03]   | C#         | `record`, or the plain type | `QueueReceiverConnection<Receipts>`            | `Zirbana` |
+
+- `message` takes the JSON Schema keywords `type`, `properties`, `required`, `items`, `enum`, `const`, `anyOf`, `oneOf` and `description` alone
+- Each schema has to state one type, so an object needs `properties` and an array `items`
+- Nested objects are named after their place, as `ReceiptsLinesItem`. A name the file already uses gets `Message` or a number, as `QueueMessage`
+- C# reads a value of more than one kind as `JsonElement`, and an `enum` as the type of its values
+- Only C# checks a message when it arrives, and only for its required fields
+- JavaScript, Rust and browser apps get the connection without a type, and so do C# apps without the package
+
+## [05]-[SQL_QUERIES]
 
 With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. It takes the statement and its [description](../../databases/postgres/README.md#051-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access). Rust and C# apps cannot have queries.

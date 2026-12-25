@@ -27,6 +27,8 @@ pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
+pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
+
 pub(crate) const INSTRUMENTS: [Instrument; 5] = [Instrument::Counter, Instrument::UpDownCounter, Instrument::Gauge, Instrument::Delta, Instrument::UpDownDelta];
 
 pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
@@ -38,7 +40,9 @@ pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
 pub(crate) async fn emptied() -> Result<TelemetryStore, Failure> {
     thread_local! { static OPEN: OnceCell<(TempDir, TelemetryStore)> = const { OnceCell::new() } }
     let store = OPEN.with(|open| open.get_or_try_init(history).map(|(_, store)| store.clone()))?;
-    store.expire(Timestamp::MAX).await?;
+    for destination in RECEIVERS {
+        store.abandon(destination, Timestamp::MAX).await?;
+    }
     Ok(store)
 }
 

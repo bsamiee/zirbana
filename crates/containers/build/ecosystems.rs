@@ -38,7 +38,7 @@ pub(crate) static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(inc
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ecosystem {
-    Node { folder: PathBuf },
+    Node { folder: PathBuf, include_workspace_root: bool = false },
     Python { folder: PathBuf },
     Rust { folder: PathBuf, binary: Option<String> },
     Dotnet { project: PathBuf },
@@ -56,7 +56,7 @@ impl Ecosystem {
 
     pub(crate) fn folder(&self) -> &Path {
         match self {
-            Self::Node { folder } | Self::Python { folder } | Self::Rust { folder, .. } => folder,
+            Self::Node { folder, .. } | Self::Python { folder } | Self::Rust { folder, .. } => folder,
             Self::Dotnet { project } => project.parent().unwrap_or_else(|| Path::new("")),
         }
     }
@@ -91,7 +91,7 @@ impl Application {
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {
         match &self.ecosystem {
-            Ecosystem::Node { folder } => Ok(node::read(self, &Workspace::new(folder, &node::LOCKS, manifests)?)?),
+            Ecosystem::Node { folder, .. } => Ok(node::read(self, &Workspace::new(folder, &node::LOCKS, manifests)?)?),
             Ecosystem::Python { folder } => Ok(python::read(self, &Workspace::new(folder, &[python::LOCK], manifests)?)?),
             Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::new(folder, &[rust::LOCK], manifests)?, run).await,
             Ecosystem::Dotnet { project } => dotnet::read(self, &Workspace::new(project, &[dotnet::GLOBAL], manifests)?, run).await,

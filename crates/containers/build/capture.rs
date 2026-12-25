@@ -93,6 +93,8 @@ impl Capture {
     #[must_use]
     pub fn on(&self, platforms: NEVec<Platform>) -> Self { Self { definition: self.definition.clone().on(platforms), source: self.source.clone() } }
 
+    fn alone(&self, platform: &Platform) -> ImageDefinition { self.definition.clone().on(NEVec::new(platform.clone())) }
+
     pub async fn build(&self, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
         let target = self.definition.published_in(build.repository);
         match build.destination {
@@ -148,14 +150,14 @@ impl Capture {
         if let Some(image) = registry.find(target).await.map_err(BuildError::from)? {
             return Ok(image);
         }
-        let tag = |platform: &Platform| part(target, &platforms::display(platform).to_string());
+        let tag = |platform: &Platform| part(&self.alone(platform).published_in(build.repository), &platforms::display(platform).to_string());
         let files = FileTree::read(&self.source).await.map_err(BuildError::from)?;
         let exported = [target.registry(), target.repository()].join("/");
         let attempting = future::join_all(platforms.iter().map(async |platform| {
             let tag = tag(platform);
             let building = async || {
                 let (_, builder) = self.nearest(builders.iter().enumerate(), platform)?;
-                builder.image(&tag.whole(), &exported, &self.definition.clone().on(NEVec::new(platform.clone())), files.clone(), build).await
+                builder.image(&tag.whole(), &exported, &self.alone(platform), files.clone(), build).await
             };
             registry.claim(&tag, building).await
         }));
@@ -211,7 +213,7 @@ impl Capture {
         let files = FileTree::read(&self.source).await?;
         let building = self.definition.platforms.iter().map(async |platform| {
             let (&docker, builder) = self.nearest(iter::zip(engines, &builders), platform)?;
-            let definition = self.definition.clone().on(NEVec::new(platform.clone()));
+            let definition = self.alone(platform);
             let (name, exported) = (definition.published_in(build.repository).whole(), part(target, &Uuid::new_v4().simple().to_string()).whole());
             let digest = builder.image(&name, &exported, &definition, files.clone(), build).await?;
             docker.tag_image(digest.as_ref(), &name).await?;

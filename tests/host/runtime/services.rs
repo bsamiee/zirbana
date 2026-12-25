@@ -15,6 +15,7 @@ use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
 use bollard::models::ExecConfig;
+use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo, RedisConnectionInfo, RedisError};
 use rstest::rstest;
@@ -23,13 +24,16 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use zirbana::app::process::Ready;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana_deployment::continuity::{self, Rehearsal};
+use zirbana_deployment::host::Run;
+use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_valkey::ValkeyError;
 
 use super::cause;
-use crate::support::services::{LocalServices, credential, deployment_failure, recorded_port, secret, shared};
+use crate::support::services::{LocalServices, credential, decoded, deployment_failure, recorded_port, secret, shared};
 
 const REDIS: NonZero<u16> = NonZero::new(6379).unwrap();
 
@@ -160,7 +164,8 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     let case = LocalServices::new("host-key-value").await?;
     let user = "portfolio_sessions";
     let key = format!("{user}:lock");
-    let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, selection.as_slice())).await;
+    let document = case.document(&json!({"portfolio": {"sessions": { "kv": {} }}}), &shared(ResourceKind::Kv, selection.as_slice()));
+    let apply = async || case.apply_document(&document).await;
     apply().await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let port = recorded_port(&held, REDIS)?;
@@ -196,6 +201,8 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     assert_eq!((recorded_port(&again, REDIS)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
     let mut restored = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "renewed", "a replacement recovers the subsequent acknowledged write from the same volume");
+    let recovery = Box::pin(continuity::recover(&Run::new("restore", Timestamp::now()), &decoded(&document)?, &Target::Local, &case.host, &"app:portfolio/kv:sessions".parse()?)).await?;
+    assert_matches!(recovery.rehearsal, Rehearsal::Valkey { keys: 1, .. }, "a copy of the live store loads elsewhere");
     Ok(())
 }
 

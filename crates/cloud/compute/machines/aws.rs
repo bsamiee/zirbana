@@ -17,8 +17,8 @@ use zirbana_accounts::aws::{Account, read_error, write_error};
 use zirbana_accounts::ec2::{Regional, filter, made, owner_tags, tag};
 use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
-use crate::disks::{DiskKind, check_exclusive};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
+use crate::disks::{DiskKind, check_exclusive, launched};
 use crate::hardware::{Hardware, architecture};
 use crate::offers;
 
@@ -82,7 +82,7 @@ impl Kind<Account> for Machine {
         let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
         let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
         let (public, private) = addresses(instance)?;
-        let is_removed_running = ephemeral.is_some() || instance.instance_lifecycle() == Some(&InstanceLifecycleType::Spot);
+        let is_unstoppable = ephemeral.is_some() || instance.instance_lifecycle() == Some(&InstanceLifecycleType::Spot);
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
@@ -92,7 +92,7 @@ impl Kind<Account> for Machine {
             interfaces: interfaces.collect(),
             public,
             private,
-            is_removed_running,
+            removal: if is_unstoppable { Removal::Running } else { Removal::Stopped },
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
@@ -147,6 +147,12 @@ impl Kind<Account> for Machine {
         made(launched.instances.into_iter().flatten().next().and_then(|instance| instance.instance_id), owner)
     }
 
+    async fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let marked = launched(account, found).await?.into_iter().map(|disk| disk.identity.id).chain([found.identity.id.clone()]).collect();
+        let call = account.writer(&found.location).create_tags().set_resources(Some(marked)).tags(tag(Owner::KEY, owner));
+        call.send().await.map(|_| None).map_err(write_error("tag the EC2 instance and its volumes with their owner"))
+    }
+
     async fn apply(account: &Account, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (id, client) = (&found.identity.id, account.writer(&found.location));
         match change {
@@ -177,7 +183,7 @@ impl Kind<Account> for Machine {
     async fn check_removal(account: &Account, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(account, found, None).await }
 
     async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        OptionFuture::from(found.observed.is_removed_running.then(|| cancel_spot_request(account, found))).await.transpose()?;
+        OptionFuture::from((found.observed.removal == Removal::Running).then(|| cancel_spot_request(account, found))).await.transpose()?;
         Natives::<<Self as Kind<Account>>::Native>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await
     }
 }

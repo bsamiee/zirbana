@@ -68,7 +68,7 @@ impl Subcommand for Requested {
         let groups = [
             ("daemon", "Inspect and restart installed daemons"),
             ("state", "Inspect and recover named deployment state"),
-            ("backup", "Archive PostgreSQL databases and test their recovery"),
+            ("backup", "Archive databases and key-value stores and test their recovery"),
             ("telemetry", "Collect, query and explore deployment telemetry"),
         ];
         let operations = Operation::all();
@@ -143,6 +143,12 @@ pub(crate) struct Serve {
     pub(crate) in_flight: NonZero<u16>,
     #[arg(long, help = "Time one export or query may take, its wait included")]
     pub(crate) request_timeout: Option<Duration>,
+    #[arg(
+        long,
+        value_name = "DESTINATION",
+        help = "Owe what is received to the collector of this shell's OTEL_EXPORTER_OTLP_* variables, and send what waits for this destination. `metrics --otlp` names its own backend/environment"
+    )]
+    pub(crate) otlp: Option<String>,
     #[command(flatten)]
     pub(crate) output: Output,
 }

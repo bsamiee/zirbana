@@ -158,6 +158,7 @@ impl Accounts {
             .map(azure::Credential::AccessToken)
             .or_else(|| secret.map(|[tenant, client, secret]| azure::Credential::ClientSecret { tenant, client, secret }))
             .or_else(|| workload.map(|[tenant, client, token_file]| azure::Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }))
+            .or_else(|| self.value(credentials::AZURE_CLIENT_ID).map(|client| azure::Credential::ManagedIdentity { client }))
             .or_else(|| self.ambient(credentials::AZURE, azure::Credential::Environment));
         let authority = self.value(credentials::AZURE_AUTHORITY_HOST).or_else(|| (!self.is_native()).then_some(""));
         self.client(&self.clients.azure, credentials::AZURE, target, credential, |credential| azure::Client::connect(credential, authority))

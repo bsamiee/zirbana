@@ -12,7 +12,7 @@ use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_accounts::{Observation, Recorded, is_same};
-use zirbana_compute::disks::{Disk, check_exclusive};
+use zirbana_compute::disks::check_exclusive;
 use zirbana_compute::machines::{Machine, MachineDisk, PowerState};
 use zirbana_provisioning::record::Record;
 
@@ -23,7 +23,7 @@ use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlem
 use super::{RemovalError, in_use, protected};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::compute::{AssetDetails, is_ordered, provider, retention};
+use crate::accounts::compute::{AssetDetails, provider, retention};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::Topology;
@@ -215,7 +215,7 @@ impl Inputs<'_> {
     }
 }
 
-fn consumer(state: &Snapshot, removed: &Address, leaving: &BTreeSet<Address>) -> Option<Address> {
+pub(crate) fn consumer(state: &Snapshot, removed: &Address, leaving: &BTreeSet<Address>) -> Option<Address> {
     let is_tracked = |address: &Address| {
         matches!(address.segments(), [_] | [Segment::Network(_), Segment::Subnet(_) | Segment::Peering(_)] | [.., Segment::Gateway | Segment::Tunnel] | [Segment::Instance(_), Segment::Runtime])
     };
@@ -234,7 +234,7 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
     let Retirement { machine, capacity, storage, .. } = request;
     state.protection(&machine.into()).map_or(Ok(()), |held| Err(RemovalError::refused(protected(held))))?;
     let target = owned(request, state)?;
-    let provider = provider(capacity).filter(|_| !is_ordered(capacity)).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
+    let provider = provider(capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let volumes = state.volumes.iter().filter(|(_, on)| *on == machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     let account = accounts.compute(capacity, None).await?;
     let (found, disposition) = (standing(account.machines(), &target).await?, retention(*storage));
@@ -246,11 +246,11 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
             StorageDisposition::Delete if !volumes.is_empty() => Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
             _ => Ok(()),
         }?;
-        check_exclusive(account.storage::<Disk>()?, server, Some(disposition)).await?;
+        OptionFuture::from(account.stock().stock().disks.map(|disks| check_exclusive(disks, server, Some(disposition)))).await.transpose()?;
     }
-    let allocation = found.map(|Observation { observed: Machine { power, is_removed_running, disks, .. }, .. }| Allocation {
+    let allocation = found.map(|Observation { observed: Machine { power, removal, disks, .. }, .. }| Allocation {
         power,
-        is_removed_running,
+        removal,
         disks: disks.into_iter().map(|disk| MachineDisk { retention: disposition.for_disk(&disk), ..disk }).collect(),
     });
     Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, allocation })

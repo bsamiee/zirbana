@@ -205,10 +205,9 @@ fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ 
 pub(crate) async fn resolve_images<'read>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    host: &crate::host::Host,
+    registry: &Client,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, Result<PinnedImage, RegistryError>>, DeploymentError> {
-    let registry = Client::new(host.registries(None));
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {

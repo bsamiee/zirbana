@@ -9,13 +9,12 @@ use zirbana::app::process::{Probe, Ready};
 use zirbana::quantities::Size;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Provider, Refusal};
-use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, healthcheck};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
-use zirbana_placement::services::{BucketPolicy, ShareKind};
+use zirbana_placement::services::ShareKind;
 
 use super::containers::ServiceContainer;
-use super::{ServiceTarget, ShareRequest};
+use super::{ServiceTarget, ShareRequest, bucket_spec};
 use crate::DeploymentError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,6 +37,7 @@ pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, Secr
         "-s3.port.iceberg=0",
         "-s3.port.lance=0",
         "-s3.autoCreateBucket=false",
+        "-s3.allowedOrigins=",
         "-s3.iam.readOnly=false",
     ];
     let secured = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
@@ -67,9 +67,8 @@ pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(),
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let wanted = requests.iter().filter_map(|request| {
-        let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
-        let expiration_days = expire.map(|days| days.0.into());
-        Some((request.share.native_name.as_str(), (request.share, BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() })))
+        let ShareKind::Bucket(policy) = &request.share.kind else { return None };
+        Some((request.share.native_name.as_str(), (request.share, bucket_spec(policy))))
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
     connected(target, async |server| {
@@ -78,7 +77,7 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
             let (held, stated) = (observed?, wanted.get(tenancy.user));
             let is_missing = held.bucket.is_none() && stated.is_some_and(|(share, _)| share.origin.id().is_some());
             (!is_missing).ok_or_else(|| Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent))?;
-            let access = stated.map(|&(share, spec)| {
+            let access = stated.map(|(share, spec)| {
                 let read = |word| target.stored.credential(tenancy.user, word).map(SecretString::expose_secret);
                 let key = AccessKey { id: read(Generated::AccessKeyId)?, secret: read(Generated::SecretAccessKey)?, session_token: None };
                 Ok::<_, DeploymentError>(Grant { key, spec, is_read: share.is_read(), .. })

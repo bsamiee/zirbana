@@ -1,19 +1,25 @@
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+use futures::future::OptionFuture;
 use google_cloud_billing_v1::model::geo_taxonomy::Type;
 use google_cloud_billing_v1::model::{GeoTaxonomy, Sku};
 use jiff::Timestamp;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana_accounts::Location;
+use uuid::Uuid;
 use zirbana_accounts::google::{Client, Credential, Project};
-use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, google_key, online, reply};
-use zirbana_compute::machines::Size;
+use zirbana_accounts::{Location, Lookup, ProviderError, Recorded, Resource, Supplier};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, census, google_key, online, reply};
+use zirbana_compute::addresses::Address;
+use zirbana_compute::disks::{self, Disk, DiskKind};
+use zirbana_compute::inventory::Compute;
+use zirbana_compute::machines::{self, BootDisk, Machine, Size};
 use zirbana_compute::offers::Catalog;
 use zirbana_costs::prices::google::{covers, price};
 use zirbana_costs::prices::{Measure, Period, Price};
@@ -22,7 +28,7 @@ use zirbana_costs::prices::{Measure, Period, Price};
 
 const CUSTOM: &str = "custom-2-16384-ext";
 
-const METERS: [(&str, &str, &str, u64); 22] = [
+const METERS: [(&str, &str, &str, u64); 23] = [
     ("CPU", "E2 Instance Core", "h", 21_811_590),
     ("RAM", "E2 Instance Ram", "GiBy.h", 2_923_530),
     ("CPU", "E2 Custom Instance Core", "h", 22_902_170),
@@ -45,6 +51,7 @@ const METERS: [(&str, &str, &str, u64); 22] = [
     ("CPU", "M4 Sole Tenancy Instance Core", "h", 20_106_240),
     ("RAM", "M4Ultramem224 Instance Ram", "GiBy.h", 6_000_000),
     ("CPU", "M4Ultramem224 Instance Core", "h", 24_000_000),
+    ("SSD", "SSD backed PD Capacity", "GiBy.mo", 170_000_000),
 ];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -122,6 +129,34 @@ fn catalog(sold: impl Fn(&str, u64) -> Vec<Option<u64>>) -> Vec<Value> {
 
 fn rate(price: Price) -> (Decimal, String, Measure, Period) { (price.amount.round_dp(9), price.currency, price.measure, price.period) }
 
+fn shelf() -> Shelf {
+    Shelf::google(|objects| {
+        let held = [("zones/us-central1-a", "disks", "logs"), ("regions/us-central1", "disks", "copied"), ("regions/us-central1", "addresses", "web"), ("global", "addresses", "entry")];
+        for (scope, kind, name) in held {
+            objects.stock(kind, &format!("compute/v1/projects/shop/{scope}/{kind}/{name}"), &json!({ "name": name, "id": "7000", "sizeGb": "10" }));
+        }
+    })
+}
+
+fn project(key: &str) -> Outcome<Project> {
+    let location = Location { region: None, zone: Some("us-central1-a".to_owned()) };
+    Ok(Project { client: Client::connect(Credential::ServiceAccount(key))?, id: "shop".to_owned(), location })
+}
+
+async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &str, change: Option<T::Change<'_>>) -> Outcome<T> {
+    let ids = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().map(|found| found.identity.id).collect::<BTreeSet<_>>());
+    let listed = ids().await?;
+    let found = supplier.read(Lookup::Id(id)).await?.ok_or("nothing is read by the ID")?;
+    let held = Recorded { identity: found.identity, owner: Some(Uuid::from_u128(7)), account: None };
+    supplier.adopt(&held, None).await?;
+    OptionFuture::from(change.as_ref().map(|change| supplier.change(&held, change, Uuid::new_v4()))).await.transpose()?;
+    let changed = supplier.require(&held).await?.observed;
+    supplier.remove(&held, Uuid::new_v4()).await?;
+    assert_eq!(&ids().await? | &BTreeSet::from([id.to_owned()]), listed, "{id} is listed by its ID");
+    assert_eq!(supplier.read(Lookup::Id(id)).await?.map(|left| left.identity), None, "{id} is removed");
+    Ok(changed)
+}
+
 fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&str]) -> bool) -> Outcome {
     let want = machines().into_iter().map(|(machine, meters, published)| {
         let price = published.filter(|_| is_priced(meters)).map(str::parse::<Decimal>).transpose()?.map(|amount| (amount, "USD".to_owned(), Measure::Item, Period::Hour));
@@ -129,8 +164,7 @@ fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&st
     });
     let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
     online(google, async |_| {
-        let client = Client::connect(Credential::ServiceAccount(key))?;
-        let project = Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("us-central1-a".to_owned()) } };
+        let project = project(key)?;
         let listed = project.offers(None, Timestamp::UNIX_EPOCH).await?;
         let custom = project.offer(&Size::Named(CUSTOM.to_owned()), Timestamp::UNIX_EPOCH).await?;
         let found = listed.into_iter().chain([custom]).map(|offer| (offer.name, (!offer.price_warnings.is_empty(), offer.prices.into_iter().map(rate).collect::<Vec<_>>())));
@@ -182,6 +216,21 @@ fn a_machine_costs_the_published_sum_of_its_billed_parts() -> Outcome {
 }
 
 #[rstest]
+#[case::billed_by_its_size_alone("pd-ssd", Some(("1.7", Measure::Item, Period::Month)))]
+#[case::billed_by_its_rates_too("hyperdisk-balanced", None)]
+fn a_disk_has_a_price_only_if_its_size_decides_it(#[case] name: &str, #[case] want: Option<(&str, Measure, Period)>) -> Outcome {
+    let key = google_key("shop")?;
+    online(Google { skus: catalog(|_, rate| vec![Some(rate)]), is_whole: true }, async |_| {
+        let project = project(&key)?;
+        let kind = DiskKind { name: name.to_owned(), iops: None, throughput: None };
+        let found = project.disk_price(Some(&kind), NonZero::new(10 << 30).ok_or("a size")?, Timestamp::UNIX_EPOCH).await?;
+        let want = want.map(|(amount, measure, period)| Ok::<_, rust_decimal::Error>((amount.parse::<Decimal>()?, "USD".to_owned(), measure, period))).transpose()?;
+        assert_eq!(found.map(rate), want, "10 GiB of {name}");
+        Ok(())
+    })
+}
+
+#[rstest]
 #[case::missing(|_| vec![])]
 #[case::unreadable(|_| vec![None])]
 #[case::competing(|rate: u64| vec![Some(rate), Some(rate + 1)])]
@@ -198,4 +247,85 @@ fn a_machine_stays_listed_without_a_price_unless_each_part_has_one_readable_mete
 fn a_catalog_read_in_part_prices_no_machine_and_hides_none() -> Outcome {
     let google = Google { skus: catalog(|_, rate| vec![Some(rate)]), is_whole: false };
     assert_offers(&google_key("shop")?, google, "the second page of the catalog is refused", |_| false)
+}
+
+#[rstest]
+#[case::in_a_zone("logs")]
+#[case::in_a_region("projects/shop/regions/us-central1/disks/copied")]
+fn a_disk_is_taken_over_grown_and_removed_by_the_id_it_is_listed_by(#[case] id: &str) -> Outcome {
+    let key = google_key("shop")?;
+    online(shelf(), async |_| {
+        let grown = taken_over_and_removed::<Disk>(&project(&key)?, id, NonZero::new(20 << 30).map(disks::Change::Grow)).await?;
+        assert_eq!(grown.bytes, Some(20 << 30), "{id}");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::in_a_region("web")]
+#[case::in_every_region("projects/shop/global/addresses/entry")]
+fn an_address_is_taken_over_and_removed_by_the_id_it_is_listed_by(#[case] id: &str) -> Outcome {
+    let key = google_key("shop")?;
+    online(shelf(), async |_| taken_over_and_removed::<Address>(&project(&key)?, id, None).await.map(drop))
+}
+
+#[test]
+fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome {
+    const PLACE: &str = "projects/shop/zones/us-central1-a";
+    const LOST: Uuid = Uuid::from_u128(3);
+    let (owner, key) = (Uuid::from_u128(7), google_key("shop")?);
+    let shelf = Shelf::google(|objects| {
+        let boot = json!({ "boot": true, "autoDelete": true, "deviceName": "boot", "source": format!("{PLACE}/disks/root") });
+        let marks = json!({ "owning-request": LOST });
+        let server = json!({ "name": "web", "id": "7000", "labels": marks, "status": "TERMINATED", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "disks": [boot] });
+        let disk = json!({ "name": "root", "id": "7000", "labels": marks, "status": "READY", "sizeGb": "10", "users": [format!("{PLACE}/instances/web")] });
+        [("instances", "web", server), ("disks", "root", disk)].iter().for_each(|(kind, name, stated)| objects.stock(kind, &format!("compute/v1/{PLACE}/{kind}/{name}"), stated));
+    });
+    online(shelf, async |_| {
+        let project = &project(&key)?;
+        let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
+        let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
+        machines.adopt(&held, Some(LOST)).await?;
+        let root = disks.read(Lookup::Id("root")).await?.and_then(|disk| disk.owning_request());
+        machines.remove(&held, Uuid::new_v4()).await?;
+        assert_eq!((root, machines.read(Lookup::Id("web")).await?), (Some(owner), None), "the owner of the disk, and the machine once removed with it");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_project_with_os_login_takes_the_key_into_the_account_and_names_its_user() -> Outcome {
+    const GOVERNED: Answers = Answers(|request| {
+        const SERVER: &str = "/compute/v1/projects/shop/zones/us-central1-a/instances";
+        let governed = || json!({ "items": [{ "key": "enable-oslogin", "value": "TRUE" }] });
+        let stated = str::from_utf8(request.body()).ok().and_then(|body| body.parse::<Value>().ok()).unwrap_or_default();
+        match (request.method(), request.uri().path()) {
+            (&Method::GET, "/compute/v1/projects/shop") => Some(json!({ "commonInstanceMetadata": governed() })),
+            (&Method::GET, "/compute/v1/projects/shop/zones/us-central1-a/machineTypes/e2-small") => Some(json!({ "name": "e2-small", "guestCpus": 2, "memoryMb": 2_048 })),
+            (&Method::POST, "/v1/users/deploy@shop.iam.gserviceaccount.com:importSshPublicKey") => (stated == json!({ "key": "ssh-ed25519 AAAA web" })).then(|| json!({})),
+            (&Method::GET, "/v1/users/deploy@shop.iam.gserviceaccount.com/loginProfile") => Some(json!({
+                "name": "7",
+                "posixAccounts": [{ "username": "windows", "primary": true, "systemId": "1" }, { "username": "sa_7", "primary": true }, { "username": "former" }],
+                "sshPublicKeys": { "1": { "key": "ssh-ed25519 AAAA" } }
+            })),
+            (&Method::POST, SERVER) => (stated.get("metadata") == Some(&governed())).then(|| json!({ "name": "operation-1" })),
+            (&Method::GET, path) if path.strip_prefix(SERVER) == Some("/web") =>
+                Some(json!({ "name": "web", "id": "7000", "status": "RUNNING", "machineType": "machineTypes/e2-small", "zone": "zones/us-central1-a", "metadata": governed() })),
+            _ => None,
+        }
+    });
+    let key = google_key("shop")?;
+    online(GOVERNED, async |_| {
+        let project = project(&key)?;
+        let launch = machines::google::Launch { image: "debian".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true, user: "deploy".to_owned() };
+        let size = Size::Named("e2-small".to_owned());
+        let order = machines::Request { name: "web", size: &size, boot: BootDisk::default(), network: None, public_key: "ssh-ed25519 AAAA web", port: None, launch: &launch };
+        let machines: &dyn Supplier<Machine> = &project;
+        machines.create(order, Uuid::new_v4()).await?;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let users = (project.user(&web, "ssh-ed25519 AAAA another-comment").await?, project.user(&web, "ssh-ed25519 BBBB web").await?);
+        assert_eq!(users, (Some("sa_7".to_owned()), None), "the user of a key the account holds, and of one it does not");
+        Ok(())
+    })
 }

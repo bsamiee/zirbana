@@ -1,5 +1,5 @@
 use core::error::Error;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::ops::RangeInclusive;
 use core::time::Duration;
 use core::{fmt, iter};
@@ -7,7 +7,8 @@ use std::error::Report;
 use std::io;
 use std::sync::Arc;
 
-use futures::stream::{self, Stream};
+use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
+use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::redirect::Policy;
@@ -228,7 +229,7 @@ impl Connection {
             }
             Self::Socket(address, tls) => {
                 let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
-                let stream = TcpStream::connect(addresses.as_slice()).await.map_err(|source| Failure::new("connect", source))?;
+                let stream = raced(&addresses).await.map_err(|source| Failure::new("connect", source))?;
                 check.peer = stream.peer_addr().ok().map(|peer| peer.ip());
                 if let Some((config, name)) = tls {
                     let secured = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new("tls", source))?;
@@ -237,6 +238,22 @@ impl Connection {
             }
         }
         Ok(())
+    }
+}
+
+async fn raced(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+    let (preferred, other) = addresses.iter().copied().partition::<Vec<_>, _>(|address| addresses.first().is_some_and(|first| first.is_ipv6() == address.is_ipv6()));
+    let mut waiting = preferred.into_iter().interleave(other);
+    let (mut attempts, mut failure) = (FuturesUnordered::new(), io::ErrorKind::AddrNotAvailable.into());
+    loop {
+        attempts.extend(waiting.next().map(TcpStream::connect));
+        match timeout(ATTEMPT_DELAY, attempts.next()).await {
+            Ok(Some(Ok(stream))) => break Ok(stream),
+            Ok(Some(Err(source))) => failure = source,
+            Ok(None) => break Err(failure),
+            Err(_) => {}
+        }
     }
 }
 

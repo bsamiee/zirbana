@@ -13,7 +13,7 @@ const SHARED: &str = r#"{
     "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
     "state": { "cloudflare.r2": { "bucket": "company-state" } },
     "hosted": [{ "digitalocean.spaces": { "region": "sfo3" } }],
-    "apps": [{ "id": "app:portfolio", "source": { "node": { "path": "./portfolio" } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } }, "processes": { "web": {} } }],
+    "apps": [{ "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": ["NPM_TOKEN"] } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } }, "processes": { "web": {} } }],
     "environments": [{ "id": "environment:production", "machines": [
         { "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } },
         { "id": "machine:web-2", "capacity": { "ssh": { "host": "203.0.113.8" } }, "connection": { "identity": { "sshAgent": {} } } }
@@ -24,14 +24,14 @@ const HOSTED: &str = r#"{
     "schema": "<version>", "backend": "tools",
     "hosted": [{ "digitalocean.spaces": { "region": "sfo3", "credential": "MEDIA" } }],
     "apps": [
-        { "id": "app:portfolio", "source": { "node": { "path": "./portfolio" } }, "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": {} } },
+        { "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": ["NPM_TOKEN"] } }, "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": {} } },
         { "id": "app:worker", "source": { "node": { "path": "./worker" } }, "processes": { "work": {} }, "resources": { "assets": { "bucket": {} } } }
     ],
     "environments": [{
         "id": "environment:production", "apps": ["app:worker"],
         "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
         "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
-        "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } }, "schedule": { "every": "1d", "keep": 7 } }
+        "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } }, "schedule": { "every": "1d", "keep": "7d" } }
     }]
 }"#;
 
@@ -49,7 +49,7 @@ const ELSEWHERE: &str = r#"{
     [
         &[("backend", "R2_ACCESS_KEY_ID"), ("backend", "ZIRBANA_ROOT_KEY"), ("machine:web-1", "ZIRBANA_MACHINE_WEB_1_KEY")][..],
         &[],
-        &[("backend", "TAILSCALE_API_KEY"), ("app:portfolio/setting:stripeKey", "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY")],
+        &[("backend", "TAILSCALE_API_KEY"), ("app:portfolio", "NPM_TOKEN"), ("app:portfolio/setting:stripeKey", "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY")],
     ]
 )]
 #[case::rented_machine_beside_an_app_that_runs_elsewhere(
@@ -83,6 +83,6 @@ fn one_complete_credential_is_enough_and_a_session_token_stays_optional() -> Res
     let document = decode(SHARED)?;
     let wanted = required(&document, document.environments.first().ok_or("the declared environment")?, Scope::Deploy(Vec::new()));
     assert!(input_variables(&wanted).contains("R2_SESSION_TOKEN"), "a session token is read where one is set");
-    assert_refused(unheld(wanted, |name| HELD.contains(&name), false), &["`app:portfolio/setting:stripeKey`"], SHARED);
+    assert_refused(unheld(wanted, |name| HELD.contains(&name), false), &["`app:portfolio`", "`app:portfolio/setting:stripeKey`"], SHARED);
     Ok(())
 }

@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use zirbana_telemetry::Protocol;
 
-use crate::names::{Endpoint, Name};
+use crate::names::{Endpoint, HeaderName, Name, Threshold, VariableName};
 use crate::quantities::{Duration, Size};
 use crate::schema::{builder, record};
 
@@ -19,6 +21,8 @@ pub struct Telemetry {
     pub logs: Option<Exporter> = None,
     #[schemars(description = "Destination of traces. Defaults to the collector.")]
     pub traces: Option<Exporter> = None,
+    #[schemars(description = "Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value.")]
+    pub headers: BTreeMap<HeaderName, VariableName> = BTreeMap::new(),
     #[schemars(description = "Maximum export request size. Defaults to 64 MiB.")]
     pub request: Option<Size> = None,
     #[schemars(description = "Maximum collector response size. Defaults to 4 MiB.")]
@@ -45,4 +49,17 @@ pub struct Scrape {
     pub timeout: Option<Duration> = None,
     #[schemars(description = "Maximum response size to ingest from this endpoint. Defaults to 16 MiB.")]
     pub maximum: Option<Size> = None,
+}
+
+#[record]
+#[schemars(description = "Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.", transform = builder(&["rule", "metric"]))]
+pub struct Alert {
+    #[schemars(description = "Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.")]
+    pub rule: Threshold,
+    #[schemars(description = "Name of the metric whose series the rule judges.")]
+    pub metric: String,
+    #[schemars(description = "Service whose series the rule judges. Defaults to every service of the environment.")]
+    pub service: Option<Name> = None,
+    #[schemars(description = "Judge the growth of a counter per second in place of its value.")]
+    pub rate: bool = false,
 }

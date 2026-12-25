@@ -276,7 +276,7 @@ impl Plan {
         };
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
         let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
-        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
+        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::run_by(engine, None), major: None };
         Self { graph: Some(Kept(changes.clone())), changes: Some(changes.into()), ..Self::new((document, None), resources, runs, |()| None, placed, scope) }
     }
 
@@ -319,6 +319,7 @@ impl Plan {
             let hosting = match hosting {
                 Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
                 Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
+                Hosting::Unserved(engine) => Hosting::Unserved(*engine),
             };
             InstancePlacement { hosting, major: *major }
         };

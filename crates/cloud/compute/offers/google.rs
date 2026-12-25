@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use std::collections::HashMap;
 use std::error::Report;
 
@@ -16,7 +17,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use zirbana_accounts::compute_engine::zone_of;
 use zirbana_accounts::google::{Project, items, optional};
-use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::google::{covers, price, skus};
 use zirbana_costs::prices::{Measure, Period, Price};
 
@@ -87,17 +88,15 @@ impl Catalog for Project {
         Ok(offers.collect())
     }
 
-    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        let (region, kind) = (self.region()?, kind.unwrap_or("pd-standard"));
-        let subject = match kind.strip_prefix("pd-") {
-            Some("standard") => "Storage PD Capacity".to_owned(),
-            Some("ssd") => "SSD backed PD Capacity".to_owned(),
-            Some(tier) => format!("{tier} PD Capacity"),
-            None => format!("{kind} Capacity"),
+    async fn storage_prices(&self, kind: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        let subject = match kind {
+            None | Some("pd-standard") => "Storage PD Capacity",
+            Some("pd-balanced") => "Balanced PD Capacity",
+            Some("pd-ssd") => "SSD backed PD Capacity",
+            Some(_) => return Ok(Vec::new()),
         };
         let catalog = skus(&self.client, COMPUTE_ENGINE, CURRENCY).await?;
-        let prices = Meters::new(&catalog, region).of(&subject).iter().copied().map(price).collect::<Result<Vec<_>, _>>()?;
-        (!prices.is_empty()).then_some(prices).ok_or_else(|| PROVIDER.refuse(kind, Refusal::Unsupported("the price list names no rate per GiB for this disk type in the region")))
+        Meters::new(&catalog, self.region()?).of(subject).iter().copied().map(price).collect()
     }
 }
 

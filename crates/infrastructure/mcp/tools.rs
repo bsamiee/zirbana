@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::quantities::Duration;
 use zirbana_deployment::requests::{self, Advice, Answers, Command, Effect, Operation, Reply, Request, Streams, Visitor};
+use zirbana_deployment::retirement::Selection;
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
@@ -137,9 +138,13 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.advice().map(|Advice { command, environment }| {
+        let next = error.advice().map(|Advice { command, environment, selection }| {
+            let selected = selection.map(|selection| match selection {
+                Selection::Obsolete { data } => ("delete".to_owned(), json!(data)),
+                Selection::Workloads => ("workloads".to_owned(), json!(true)),
+            });
             let directory = directory.map(|directory| ("directory".to_owned(), json!(directory)));
-            Next { name: tool_name(command), arguments: iter::chain([("environment".to_owned(), json!(environment))], directory).collect() }
+            Next { name: tool_name(command), arguments: iter::chain([("environment".to_owned(), json!(environment))], selected).chain(directory).collect() }
         });
         Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }
     }

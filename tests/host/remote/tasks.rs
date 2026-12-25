@@ -8,10 +8,14 @@ use serde_json::{Value, json};
 use zirbana_faults::{Fault, Line};
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, answering, app};
+use crate::support::machine::{Machine, answering, app, internet};
 use crate::support::{Report, succeeded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn last_run(machine: &Machine, task: &str) -> Result<Value, Box<dyn Error>> {
+    Ok(zirbana::decoding::read(succeeded(machine.engine(&["repeat", task, "production", "--json"]).output().await?)?.as_bytes())?)
+}
 
 fn until_awaited(machine: &Machine) -> Result<Arc<Line>, Box<dyn Error>> {
     let line = Arc::new(Line::new(Fault::Dropped, 0));
@@ -95,37 +99,43 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     assert!(ended.is_none(), "the controller is killed while the migration runs: {ended:?}");
     let migration = machine.running().await?.into_values().find(|id| released.values().all(|held| held != id)).ok_or("no migration runs")?;
     machine.docker.remove(&migration).await?;
-    repeats("a migration whose container was removed before its exit was read").await.map(drop)
+    repeats("a migration whose container was removed before its exit was read").await?;
+    let lost = last_run(&machine, "app:web/process:migrate").await?;
+    assert_eq!((lost.pointer("/last/container"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), Some(&Value::Null), None), "{lost}");
+    Ok(())
 }
 
 #[rstest]
 #[case::seed(json!({ "seed": "db" }))]
 #[case::release(json!("release"))]
 #[tokio::test]
-async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_again(#[case] run: Value) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("settled").await?;
+async fn a_failed_task_holds_its_app_back_until_it_is_repeated(#[case] run: Value) -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("repeated").await?;
     let define = |script: &str| machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "work": { "entry": ["sh", "-c", script], "run": run } }))]), &json!({}));
-    let applied = async |expected: (bool, usize, bool), case: &str| -> Result<(), Box<dyn Error>> {
-        let (report, changes) = machine.changes(machine.apply()).await?;
+    let ran = async |arguments: &[&str], expected: (bool, usize, bool), case: &str| -> Result<(), Box<dyn Error>> {
+        let (report, changes) = machine.changes(async { Report::read(&machine.engine(arguments).arg("--json").envs(internet()).output().await?) }).await?;
         let started = changes.iter().filter(|change| change.starts_with("start ") && change.contains(".app.web.work.")).count();
         let found = (report.released.contains("web"), started, report.failures.iter().any(|failure| failure.contains("refused")));
         assert_eq!(found, expected, "{case}: {report:?}");
         Ok(())
     };
-    let settled = async || -> Result<(), Box<dyn Error>> {
-        let state = machine.state().await?;
-        let open = state.record(&"app:web/process:work".parse()?).and_then(|record| record.open()).ok_or("the failed task left no open request")?;
-        succeeded(machine.engine(&["state", "settle", "production", &open.id.to_string(), "--absent"]).output().await?).map(drop)
-    };
+    let work = "app:web/process:work";
+    let (apply, repeat) = (["apply", "production"], ["repeat", work, "production"]);
+    let again = [repeat.as_slice(), &["--apply"]].concat();
+    let plan = machine.path("plan.json").display().to_string();
     define("echo refused; exit 3")?;
-    applied((false, 1, true), "the task fails").await?;
-    applied((false, 0, true), "its failure is reported again, and it does not run again").await?;
-    settled().await?;
-    applied((false, 1, true), "once settled, it runs from its beginning").await?;
-    settled().await?;
+    ran(&apply, (false, 1, true), "the task fails").await?;
+    ran(&apply, (false, 0, true), "its failure is reported again, and it does not run again").await?;
+    let failed = last_run(&machine, work).await?;
+    assert_eq!((failed.pointer("/last/exit"), failed.get("output")), (Some(&json!(3)), Some(&json!("refused"))), "{failed}");
+    ran(&again, (false, 1, true), "once repeated, it runs from its beginning").await?;
     define("true")?;
-    applied((true, 1, false), "the corrected task runs, and its app is released").await?;
-    applied((false, 0, false), "nothing is left to do, and it does not run again").await?;
+    machine.saved(&repeat).await?;
+    assert!(!fs_err::read_to_string(&plan)?.contains("refused"), "the saved file holds nothing the task printed");
+    ran(&["apply", "--plan", plan.as_str()], (true, 1, false), "the corrected task runs, and its app is released").await?;
+    ran(&apply, (false, 0, false), "nothing is left to do, and it does not run again").await?;
+    let finished = machine.engine(&again).output().await?;
+    assert_eq!(finished.status.code(), Some(65), "a task that ended with success is not repeated: {finished:?}");
     Ok(())
 }
 

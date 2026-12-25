@@ -1,13 +1,15 @@
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, RemoveContainerOptions};
+use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions};
+use futures::future::join_all;
 use itertools::Itertools;
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -22,13 +24,18 @@ use tokio::time::{sleep, timeout};
 use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::{Docker, Label};
+use zirbana_docker::projects::Owner;
+use zirbana_docker::{Docker, Label, Project};
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
-use zirbana_postgres::pgbouncer;
+use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::docker::{self, Configuration, Fixture, FixtureDatabase};
+use zirbana_postgres::schema::Declaration;
+use zirbana_postgres::{PostgresError, pgbouncer};
+use zirbana_registry::PinnedImage;
 
-use super::server::sqlstate;
+use super::server::{login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::{ENGINE, home, own_home, session};
+use crate::support::{ENGINE, home, own_home, session, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -124,8 +131,44 @@ impl Holder {
 async fn standing(docker: &Docker, home: &str) -> Result<Vec<String>, bollard::errors::Error> {
     let filters = Some(HashMap::from([("label".to_owned(), vec![format!("{}={home}", NAMESPACE.key(Label::Home))]), ("name".to_owned(), vec!["fixture".to_owned()])]));
     let containers = docker.api().list_containers(Some(ListContainersOptions { all: true, filters: filters.clone(), ..ListContainersOptions::default() })).await?;
-    let networks = docker.api().list_networks(Some(ListNetworksOptions { filters })).await?;
-    Ok(containers.into_iter().filter_map(|held| held.names?.into_iter().next()).chain(networks.into_iter().filter_map(|held| held.name)).collect())
+    let networks = docker.api().list_networks(Some(ListNetworksOptions { filters: filters.clone() })).await?;
+    let volumes = docker.api().list_volumes(Some(ListVolumesOptions { filters })).await?.volumes.unwrap_or_default();
+    let named = containers.into_iter().filter_map(|held| held.names?.into_iter().next()).chain(networks.into_iter().filter_map(|held| held.name));
+    Ok(named.chain(volumes.into_iter().map(|held| held.name)).collect())
+}
+
+struct Library {
+    docker: Docker,
+    project: Project,
+    image: PinnedImage,
+    home: String,
+}
+
+impl Library {
+    async fn new(home: &Path) -> Result<Self, Box<dyn Error>> {
+        let (docker, image) = (local_docker().await?, ServiceEngine::Postgres.image());
+        let owner = Owner { home: own_home(&docker, home)?, session: "library".to_owned(), engine: "tests".to_owned() };
+        let (own, project) = (owner.home.clone(), Project::new(NAMESPACE, unique("fixture")).owned_by(owner));
+        Ok(Self { docker, project, image: PinnedImage::new(&image.reference, image.digest.clone(), None), home: own })
+    }
+
+    async fn lease(&self, declared: &FixtureDatabase<'_>, isolation: docker::Isolation<'_>) -> Result<Fixture, PostgresError> {
+        Box::pin(Fixture::lease(&self.docker, &self.project, &Configuration { image: &self.image, .. }, declared, isolation)).await
+    }
+}
+
+async fn read<T>(fixture: &Fixture, port: NonZero<u16>, query: &'static str) -> Result<T, sqlx::Error>
+where T: for<'row> sqlx::Decode<'row, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin {
+    let mut session = login(port, &fixture.database, &fixture.password, &fixture.database).await?;
+    let held = sqlx::query_scalar(query).fetch_one(&mut session).await?;
+    session.close().await?;
+    Ok(held)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Stop,
+    Crash,
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -242,4 +285,50 @@ async fn databases_withdrawn_at_any_moment_of_their_copy_leave_a_shared_server()
     assert_eq!(after, before, "databases and roles after {withdrawn} withdrawals");
     observer.close().await?;
     staying.leave().await
+}
+
+#[tokio::test]
+async fn twenty_four_leases_at_once_of_a_schema_with_three_hundred_tables_each_get_a_copy() -> Result<(), Box<dyn Error>> {
+    let home = home()?;
+    let library = Library::new(home.path()).await?;
+    let table = |index| (PathBuf::from(format!("{index:03}.sql")), format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL);").into_bytes());
+    let files = (0..300).map(table).collect::<BTreeMap<_, _>>();
+    let schema = Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. };
+    let (declared, lock) = (FixtureDatabase { name: "stock", schema: Some(schema), .. }, home.path().join("lock"));
+    let leased = join_all(iter::repeat_with(|| library.lease(&declared, docker::Isolation::Shared { lock: &lock })).take(24)).await;
+    let mut fixtures = leased.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let counted = join_all(fixtures.iter().map(async |fixture| {
+        let tables = read::<i64>(fixture, fixture.ports.server, "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'").await?;
+        Ok::<_, sqlx::Error>((fixture.database.clone(), tables))
+    }));
+    let counted = counted.await.into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
+    assert_eq!(counted.into_values().counts(), HashMap::from([(300, 24)]), "tables in each database of its own");
+    let stopped = fixtures.first().ok_or("no lease was granted")?.stop().await;
+    assert!(matches!(stopped, Err(PostgresError::Refused { .. })), "{stopped:?} for a server that others share and that holds its data in memory");
+    Ok(join_all(fixtures.iter_mut().map(Fixture::release)).await.into_iter().collect::<Result<(), _>>()?)
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_durable_server_comes_back_with_what_was_committed_and_leaves_nothing_after_its_release(#[values(Ending::Stop, Ending::Crash)] ending: Ending) -> Result<(), Box<dyn Error>> {
+    let home = home()?;
+    let library = Library::new(home.path()).await?;
+    let mut fixture = library.lease(&FixtureDatabase { name: "shop", .. }, docker::Isolation::Durable).await?;
+    let mut writer = login(fixture.ports.server, &fixture.database, &fixture.password, &fixture.database).await?;
+    sqlx::raw_sql("CREATE TABLE note (body text); INSERT INTO note VALUES ('committed')").execute(&mut writer).await?;
+    sqlx::raw_sql("BEGIN; INSERT INTO note VALUES ('open')").execute(&mut writer).await?;
+    match ending {
+        Ending::Stop => fixture.stop().await?,
+        Ending::Crash => fixture.crash().await?,
+    }
+    let ended = writer.ping().await;
+    fixture.start().await?;
+    let mut kept = Vec::new();
+    for port in [fixture.ports.server, fixture.ports.pooler] {
+        kept.push(read::<Vec<String>>(&fixture, port, "SELECT array_agg(body) FROM note").await?);
+    }
+    assert_eq!((ended.is_err(), kept), (true, vec![vec!["committed".to_owned()]; 2]), "whether {ending:?} ended the open session, then the rows through the server and its pooler");
+    fixture.release().await?;
+    assert_eq!(standing(&library.docker, &library.home).await?, Vec::<String>::new(), "containers, networks and volumes after the release");
+    Ok(())
 }

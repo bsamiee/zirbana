@@ -11,7 +11,7 @@ use proptest::property_test;
 use proptest::sample::select;
 use proptest::strategy::Strategy;
 use zirbana_postgres::databases::{Database, DatabaseRefusal, SchemaState};
-use zirbana_postgres::schema::changes::HazardKind;
+use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, read};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, PostgresError};

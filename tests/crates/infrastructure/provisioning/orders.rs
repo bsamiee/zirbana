@@ -83,9 +83,9 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
                     step.remove(cloud, &Recorded { identity: found.identity, owner: Some(owner), account: None }).await?;
                 }
             }
-            (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity).await?),
+            (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity, None).await?),
             (Act::AdoptThenResize, Some(held)) => {
-                let taken = Recorded { identity: step.adopt(cloud, &held.identity).await?.identity, owner: Some(step.request.id), account: None };
+                let taken = Recorded { identity: step.adopt(cloud, &held.identity, None).await?.identity, owner: Some(step.request.id), account: None };
                 step.change(cloud, &taken, Alteration::Resize(2), None).await?;
             }
             (Act::Resize, Some(held)) => {

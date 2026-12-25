@@ -5,7 +5,7 @@ use futures::future::join;
 use serde::Deserialize;
 use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::azure::hourly;
+use zirbana_costs::prices::azure::on_demand;
 
 use super::{Catalog, Doubt, Offer, Terms};
 
@@ -38,7 +38,7 @@ struct Capability {
 impl Catalog for Subscription {
     async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);
-        let (locations, listing) = join(capabilities(self, region), hourly("Azure Database for PostgreSQL", region, None, terms.at)).await;
+        let (locations, listing) = join(capabilities(self, region), on_demand("Azure Database for PostgreSQL", region, None, terms.at)).await;
         let locations = locations?;
         let editions = available(&locations).flat_map(|location| available(&location.supported_server_editions).map(move |edition| (location, edition)));
         let mut offered = editions.filter(|(_, edition)| terms.tier.is_none_or(|tier| edition.name.eq_ignore_ascii_case(tier)));

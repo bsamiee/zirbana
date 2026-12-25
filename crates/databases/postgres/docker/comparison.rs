@@ -17,9 +17,10 @@ use crate::database_settings;
 use crate::databases::{DatabaseRefusal, Effect};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
+use crate::hazards::HazardKind;
 use crate::installation::ADMINISTRATOR;
 use crate::replica::Replica;
-use crate::schema::changes::{Catalog, Changes, HazardKind, Lock};
+use crate::schema::changes::{Catalog, Changes, Lock};
 use crate::schema::{Comparison, Pending, digest};
 use crate::server::Server;
 
@@ -151,7 +152,7 @@ impl Changes {
         let alone = |statement: &String| {
             format!("{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n")
         };
-        let together = (!self.together.is_empty()).then(|| format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", self.together.join(";\n")));
+        let together = self.transactions.iter().map(|statements| format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", statements.join(";\n")));
         let script = self.before.iter().map(alone).chain(together).chain(self.online.iter().map(|online| alone(&online.statement))).join("");
         let printed = session.psql(format!("{REHEARSAL}{script}").as_bytes(), &[]).await?;
         let read = printed.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(|line| PostgresError::decode::<Vec<Lock>>("psql", line));

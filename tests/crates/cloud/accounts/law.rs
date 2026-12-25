@@ -146,7 +146,7 @@ where
         let stranger = found.owner.map(|_| (Refusal::Foreign, Recorded { owner: Some(Uuid::new_v4()), ..recorded.clone() }));
         self.internet.written();
         for (refusal, other) in stranger.into_iter().chain([(Refusal::Replaced, replaced)]) {
-            let refused = [supplier.adopt(&other).await, supplier.remove(&other, request).await].map(|answer| answer.err().and_then(|error| error.refusal()));
+            let refused = [supplier.adopt(&other, None).await, supplier.remove(&other, request).await].map(|answer| answer.err().and_then(|error| error.refusal()));
             assert_eq!((refused, self.internet.written()), ([Some(refusal); 2], 0), "{case} for {other:?}");
         }
         let answer = self.internet.losing(line, loss, supplier.remove(&recorded, request)).await;
@@ -172,17 +172,17 @@ where
         let held = Recorded { identity: unmarked.identity, owner: Some(owner), account: None };
         let refused = supplier.remove(&held, owner).await.err().and_then(|error| error.refusal());
         assert_eq!((refused, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} before its owner is recorded");
-        let answer = self.internet.losing(line, loss, supplier.adopt(&held)).await;
+        let answer = self.internet.losing(line, loss, supplier.adopt(&held, None)).await;
         let is_marked = supplier.read(Lookup::Id(&held.identity.id)).await?.is_some_and(|found| found.is_owned_by(owner));
         assert!(Self::is_told(&answer, is_marked, false, loss), "{case} answered {answer:?}");
         self.is_followed(&answer).await?;
-        supplier.adopt(&held).await?;
+        supplier.adopt(&held, None).await?;
         self.internet.written();
-        supplier.adopt(&held).await?;
+        supplier.adopt(&held, None).await?;
         let taken = supplier.require(&held).await?;
         assert_eq!((taken.is_owned_by(owner), taken.observed == unmarked.observed, self.internet.written()), (true, true, 0), "{case}, then twice more");
         let next = Recorded { owner: Some(Uuid::new_v4()), ..held };
-        let foreign = supplier.adopt(&next).await.err().and_then(|error| error.refusal());
+        let foreign = supplier.adopt(&next, None).await.err().and_then(|error| error.refusal());
         assert_eq!((foreign, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} by another owner as well");
         Ok(())
     }
@@ -205,8 +205,14 @@ where
         let free = supplier.require(&Recorded { owner: None, ..recorded.clone() }).await?;
         assert_eq!((free.owner, free.observed == found.observed, self.internet.written()), (None, true, 0), "{case}, then twice more, leaves the object as it was made");
         let next = Recorded { owner: Some(Uuid::new_v4()), ..recorded };
-        self.is_followed(&supplier.adopt(&next).await).await?;
+        self.is_followed(&supplier.adopt(&next, None).await).await?;
         assert!(supplier.require(&next).await?.is_owned_by(next.owner.unwrap_or_default()), "{case} and adopted by the next owner");
+        let last = Recorded { owner: Some(Uuid::new_v4()), ..next.clone() };
+        self.internet.written();
+        let unproven = supplier.adopt(&last, last.owner).await.err().and_then(|error| error.refusal());
+        assert_eq!((unproven, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} and claimed under a mark it does not carry");
+        self.is_followed(&supplier.adopt(&last, next.owner).await).await?;
+        assert!(supplier.require(&last).await?.is_owned_by(last.owner.unwrap_or_default()), "{case} and taken back by the mark of a lost owner");
         Ok(())
     }
 

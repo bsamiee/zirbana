@@ -1,3 +1,4 @@
+use core::any::Any;
 use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
@@ -5,7 +6,6 @@ use core::num::NonZero;
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
 
@@ -42,7 +42,7 @@ pub struct Machine {
     pub interfaces: Vec<NetworkInterface>,
     pub public: Vec<IpAddr>,
     pub private: Vec<IpAddr>,
-    pub is_removed_running: bool,
+    pub removal: Removal,
 }
 
 impl Resource for Machine {
@@ -77,7 +77,7 @@ impl Resource for Machine {
             PowerState::Deleting | PowerState::Stopping => Standing::Underway,
             PowerState::Stopped if is_busy(found) => Standing::Underway,
             PowerState::Stopped => Standing::Differs,
-            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.is_removed_running => Standing::Differs,
+            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.removal != Removal::Stopped => Standing::Differs,
             PowerState::Unknown if found.failure.is_some() => Standing::Differs,
             _ => Standing::Refused(Refusal::State("it must be stopped first")),
         }
@@ -114,6 +114,14 @@ impl PowerState {
     pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Removal {
+    Stopped,
+    Running,
+    TermEnd,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineDisk {
     pub id: Option<String>,
@@ -143,15 +151,13 @@ pub struct Request<'input> {
     pub network: Option<&'input NetworkAttachment>,
     pub public_key: &'input str,
     pub port: Option<NonZero<u16>>,
-    pub launch: &'input Launch,
+    pub launch: &'input dyn Launch,
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
 impl<'input> Request<'input> {
-    pub(crate) fn launch<Settings>(&self, provider: Provider) -> Result<&'input Settings, ProviderError>
-    where &'input Settings: TryFrom<&'input Launch> {
+    pub fn launch<Settings: Launch>(&self, provider: Provider) -> Result<&'input Settings, ProviderError> {
         self.network.is_none_or(|network| network.provider == provider).ok_or_else(|| provider.refuse(self.name, "the network attachment belongs to another provider"))?;
-        self.launch.try_into().map_err(|_| provider.refuse(self.name, "its launch settings belong to another provider"))
+        (self.launch as &dyn Any).downcast_ref().ok_or_else(|| provider.refuse(self.name, "its launch settings belong to another provider"))
     }
 
     #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
@@ -164,22 +170,12 @@ impl<'input> Request<'input> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::From, derive_more::TryInto)]
-#[try_into(ref)]
-#[non_exhaustive]
-pub enum Launch {
-    #[cfg(feature = "aws")]
-    Aws(aws::Launch),
-    #[cfg(feature = "azure")]
-    Azure(azure::Launch),
-    #[cfg(feature = "digitalocean")]
-    Digitalocean(digitalocean::Launch),
-    #[cfg(feature = "google")]
-    Google(google::Launch),
-    #[cfg(feature = "hostinger")]
-    Hostinger(hostinger::Launch),
-    #[cfg(feature = "incus")]
-    Incus(incus::Launch),
+pub trait Launch: Any + fmt::Debug + Send + Sync {
+    fn is_same(&self, other: &dyn Launch) -> bool;
+}
+
+impl<Settings: Any + fmt::Debug + PartialEq + Send + Sync> Launch for Settings {
+    fn is_same(&self, other: &dyn Launch) -> bool { (other as &dyn Any).downcast_ref() == Some(self) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,10 +277,9 @@ impl DiskDisposition {
 
 // --- [FIRST_BOOT]
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
 impl Request<'_> {
-    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
-    pub(crate) fn user_data(&self, user: &str) -> String {
+    #[must_use]
+    pub fn user_data(&self, user: &str) -> String {
         let settings = stated(serde_json::json!({
             "disable_root": user != "root",
             "users": [{

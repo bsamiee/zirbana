@@ -269,6 +269,61 @@ async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_sign
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn steps_side_by_side_and_inside_another_each_read_their_own_result_back() -> Result<(), Failed> {
+    let (queue, stop) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
+    let _id = queue.send(NewJob::new(&1)?);
+    let (effects, read) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let workflow = async |delivery: &Delivery<'_>| -> Result<(), JobsError> {
+        let attempt = delivery.envelope().lease.attempt.get();
+        let mail = async |to: u64, fails: bool| {
+            let effect = async || {
+                sleep(Duration::from_secs(3 - to)).await;
+                effects.borrow_mut().push((attempt, format!("mail {to}")));
+                if fails { Err(JobsError::UnsupportedOperation { operation: "reach the mail server" }) } else { Ok(to) }
+            };
+            delivery.step("mail", effect).await
+        };
+        let pack = delivery.step("pack", async || {
+            let label = delivery.step("label", async || Ok::<_, JobsError>(7)).await?;
+            effects.borrow_mut().push((attempt, format!("pack {label}")));
+            Ok::<_, JobsError>(label + 1)
+        });
+        let (first, second, packed) = tokio::join!(mail(1, attempt == 1), mail(2, false), pack);
+        read.borrow_mut().push((attempt, second?, packed?));
+        let last = (attempt, first?, mail(3, false).await?);
+        read.borrow_mut().push(last);
+        Ok(())
+    };
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        let outcome = workflow(delivery).await;
+        outcome.is_ok().then(|| stop.notify_one());
+        outcome
+    });
+    run.await?;
+    let performed = [(1, "pack 7"), (1, "mail 2"), (1, "mail 1"), (2, "mail 1"), (2, "mail 3")].map(|(attempt, effect)| (attempt, effect.to_owned()));
+    assert_eq!((effects.into_inner(), read.into_inner()), (performed.to_vec(), vec![(1, 2, 8), (2, 2, 8), (2, 1, 3)]), "each effect once, but the failed one, and what its call read");
+    assert!(queue.dead_letters().is_empty(), "{:?}", queue.dead_letters());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_step_repeats_in_its_attempt_and_refuses_a_sleep_until_it_succeeds() -> Result<(), Failed> {
+    let (queue, stop, seen) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()));
+    let _id = queue.send(NewJob::new(&1)?);
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        let failed = delivery.step("charge", async || Err::<u32, _>(JobsError::UnsupportedOperation { operation: "charge" })).await;
+        let paused = delivery.sleep(Duration::from_secs(1)).await;
+        let charged = delivery.step("charge", async || Ok::<_, JobsError>(41)).await;
+        seen.borrow_mut().push((failed.is_err(), matches!(paused, Err(JobsError::UnfinishedStep { .. })), charged.ok()));
+        stop.notify_one();
+        Outcome::Completed
+    });
+    run.await?;
+    assert_eq!((seen.into_inner(), queue.dead_letters().len()), (vec![(true, true, Some(41))], 0), "one attempt, which completes the job");
+    Ok(())
+}
+
 // --- [TRACES]
 
 #[tokio::test(start_paused = true)]

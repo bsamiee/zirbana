@@ -1,6 +1,6 @@
 # [MESH_NETWORKS]
 
-`zirbana-mesh-networks` adds machines to a WireGuard mesh of Tailscale or NetBird and removes them. It issues enrollment keys that work once, finds and deletes peers, and at Tailscale enables the routes a peer offers.
+`zirbana-mesh-networks` adds machines to a WireGuard mesh of Tailscale or NetBird and removes them. It issues enrollment keys that work once, finds and deletes peers, and enables or withdraws the address ranges a peer routes.
 
 You install and start the client of the mesh on each machine yourself. The library neither reads nor writes access rules, so write rules for the tag or group before a machine joins.
 
@@ -53,13 +53,12 @@ Whoever holds an unused key can join the mesh with its groups. Keep `lifetime` s
 - `create_enrollment_key` deletes the earlier key of the same `request`. Do not call it again while a machine still joins
 - With `ephemeral`, the control plane deletes the peer once it was offline for a while
 
-| [INDEX] | [SUBJECT]                 | [TAILSCALE]                | [NETBIRD]                     |
-| :-----: | :------------------------ | :------------------------- | :---------------------------- |
-|  [01]   | `groups`                  | Tags, such as `tag:server` | Group IDs                     |
-|  [02]   | `lifetime`                | Up to 90 days              | One day to one year           |
-|  [03]   | `description`             | At most 17 characters      | No limit in this library      |
-|  [04]   | Approval of a new machine | Given by the key           | Decided by the account        |
-|  [05]   | Routes of a peer          | Read and changed           | Not read, `change` is refused |
+| [INDEX] | [SUBJECT]                 | [TAILSCALE]                | [NETBIRD]                |
+| :-----: | :------------------------ | :------------------------- | :----------------------- |
+|  [01]   | `groups`                  | Tags, such as `tag:server` | Group IDs                |
+|  [02]   | `lifetime`                | Up to 90 days              | One day to one year      |
+|  [03]   | `description`             | At most 17 characters      | No limit in this library |
+|  [04]   | Approval of a new machine | Given by the key           | Decided by the account   |
 
 At Tailscale, state a tag. Without one, the machine belongs to the user of the token and drops out of the mesh when its own key expires, which `Peer::expires` states.
 
@@ -71,7 +70,17 @@ At Tailscale, state a tag. Without one, the machine belongs to the user of the t
 
 ## [04]-[ROUTES]
 
-At Tailscale, `change` takes address ranges, each with `true` to enable it or `false` to disable it. Other enabled routes stay. A route carries traffic once the machine advertises it too, for example with `tailscale set --advertise-routes`.
+`Peer::routes` holds the address ranges a peer offers (`advertised`) and those in use (`enabled`). `change` takes ranges, each with `true` to enable it or `false` to withdraw it. Other enabled ranges stay.
+
+- At Tailscale, a range carries traffic once the machine advertises it too, for example with `tailscale set --advertise-routes`
+- At NetBird, a peer routes the resources of each network it is a router of, and its older routes. Domains among them are left out
+- `change` switches a NetBird resource or route that this peer alone serves
+- For any other range, it adds a resource to a network whose name is the peer's ID, and creates that network first
+- Added resources are in no group, so nobody reaches them until your policies admit them
+- `change` refuses to withdraw a NetBird range that other peers route too
+- `remove` deletes the network of the peer with it. NetBird refuses while another network names the peer as its router
+
+`Peer::routes` is `None` when a NetBird token does not read networks and routes, or the server is too old to have networks. `change` is refused then.
 
 If programs change the routes of one machine at the same moment, the later one can undo the other. Call `change` again.
 
@@ -79,4 +88,4 @@ If programs change the routes of one machine at the same moment, the later one c
 
 `tailscale::Client` takes an access token, or an OAuth client with the scopes `devices:core`, `devices:routes` and `auth_keys`. Keys of an OAuth client need at least one tag which that client owns.
 
-`netbird::Client` takes a token and the URL of the management API with its path, such as `https://api.netbird.io/api`.
+`netbird::Client` takes a token and the URL of the management API with its path, such as `https://api.netbird.io/api`. The token needs write access to networks and routes for `change`.

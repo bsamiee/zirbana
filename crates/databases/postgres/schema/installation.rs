@@ -7,10 +7,11 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{Connection, PgConnection, Postgres};
 
-use super::changes::{Catalog, HazardKind};
+use super::changes::Catalog;
 use super::digest;
 use crate::connection::{execute, execute_formatted, identifier, literal, milliseconds};
 use crate::errors::PostgresError;
+use crate::hazards::HazardKind;
 use crate::installation::LOCK_TIMEOUT;
 
 // --- [TYPES] ---------------------------------------------------------------------------

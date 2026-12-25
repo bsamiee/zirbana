@@ -4,6 +4,7 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
+from collections.abc import Mapping
 from typing import TypedDict
 import zirbana
 
@@ -24,6 +25,7 @@ __all__ = [
     "Limits",
     "Logs",
     "MachineConnection",
+    "Message",
     "Origin",
     "PostgresLimits",
     "Process",
@@ -31,6 +33,7 @@ __all__ = [
     "ReadyExec",
     "ReadyHttp",
     "ReadyTcp",
+    "RegistryConnectionAuthority",
     "RequestProcess",
     "SshAlgorithms",
     "Stop",
@@ -41,12 +44,12 @@ __all__ = [
 
 
 class BackupSchedule(TypedDict):
-    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
+    """An explicit schedule and retention policy for recovery copies in the selected bucket."""
 
     every: zirbana.Interval
-    """Time between scheduled backup attempts for one database."""
-    keep: int
-    """Number of completed recovery copies kept for each database."""
+    """Time between scheduled backup attempts for one database or key-value store."""
+    keep: zirbana.Duration
+    """Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them."""
     within: NotRequired[zirbana.Duration]
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
@@ -151,11 +154,35 @@ class MachineConnection(TypedDict):
     """Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script."""
 
 
+class Message(TypedDict):
+    """JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`."""
+
+    anyOf: NotRequired[ListOf[zirbana.Message]]
+    """Types it can have."""
+    const: NotRequired[zirbana.SettingValue]
+    """The one value it can have."""
+    description: NotRequired[str]
+    """Comment that the generated type carries."""
+    enum: NotRequired[ListOf[zirbana.SettingValue]]
+    """Every value it can have."""
+    items: NotRequired[zirbana.Message]
+    """Type of each item of an array."""
+    oneOf: NotRequired[ListOf[zirbana.Message]]
+    """Types it can have, exactly one at a time."""
+    properties: NotRequired[Mapping[str, zirbana.Message]]
+    """Fields of an object by name."""
+    required: NotRequired[ListOf[str]]
+    """Names of the fields that every object has. The others can be absent."""
+    type: NotRequired[zirbana.JsonType]
+
+
 class Origin(TypedDict):
     adopt: NotRequired[str]
     """Native ID of an existing object to take over. The engine then manages it as one it created."""
     existing: NotRequired[str]
     """Native ID of an object to read. The engine uses it and never changes or removes it."""
+    mark: NotRequired[str]
+    """UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused."""
 
 
 class PostgresLimits(TypedDict):
@@ -211,6 +238,12 @@ class ReadyTcp(TypedDict):
 
     tcp: int
     within: NotRequired[zirbana.Duration]
+
+
+class RegistryConnectionAuthority(TypedDict):
+    """HTTPS with a certificate of the authority in this PEM file, stated by its content."""
+
+    authority: str
 
 
 class RequestProcess(TypedDict):

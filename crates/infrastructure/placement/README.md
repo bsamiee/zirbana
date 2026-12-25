@@ -67,9 +67,12 @@ instance:main on machine:web (1)
 |  [07]   | `messages`                       | Queues and streams each database holds    | They are as the definition states them         |
 |  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
 |  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [10]   | `allocating`, `quotas`           | Machines to order, limits of the account  | Machine exists, order has no limit             |
+|  [10]   | `allocating`, `quotas`           | Machines to order, limits and orders      | Machine exists, order has no limit             |
+|  [11]   | `reviewed`                       | Machines and copies of an earlier review  | Every allowed machine is considered            |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
+
+What other projects and programs hold on a machine goes into `Limits`: `reserved_bytes` is taken off `memory_bytes`, and `listeners` are the TCP sockets they listen on. Leave out the sockets and memory of your own workloads, or a running one is refused beside itself.
 
 Pass the names that servers and databases already have as `NativeNames`. The library derives missing names from addresses, so a renamed app would get a new, empty server while its data stays on the old one.
 
@@ -78,6 +81,8 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 `Change::chosen` names what you want to change, and `None` covers the whole environment. An app brings its processes, tasks and routes, and the resources no other app uses. What it needs and `Evidence` does not list becomes part of the change as well.
 
 With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
+
+When a queue changes its database, each sender outside the change has to stay on the machine of the new one. `PlacementConflict::Parted` names queue, sender, old and new database.
 
 Read `Placement::selection` before you act. It gives each address one role, with the reasons:
 - `Included` is created, changed or removed
@@ -111,6 +116,8 @@ Machines change between observing and acting. Read them again and call `Placemen
 ## [05]-[CONNECTIONS]
 
 Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
+
+Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
 
 Self-hosted servers run the images pinned in [`images.toml`](images.toml). `postgres::image` and `postgres::parameters` return image and settings for the extensions its databases request.
 

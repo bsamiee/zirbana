@@ -15,13 +15,17 @@ use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::SCHEMA_URL;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
-use percent_encoding::{CONTROLS, utf8_percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use prost::Message;
 use serde::de::DeserializeOwned;
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Protocol;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,7 +36,7 @@ macro_rules! signals {
         #[strum(serialize_all = "snake_case")]
         pub enum Signal { $($signal),+ }
 
-        #[cfg(any(feature = "export", feature = "receive"))]
+        #[cfg(feature = "export")]
         impl Signal {
             pub(crate) const fn grpc_path(self) -> &'static str { match self { $(Self::$signal => concat!("/opentelemetry.proto.collector.", stringify!($module), ".v1.", $service, "/Export")),+ } }
         }
@@ -182,8 +186,7 @@ pub(crate) fn instrumentation_scope() -> InstrumentationScope {
 
 #[must_use]
 pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
-    let reserved = const { &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\') };
-    let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), reserved), utf8_percent_encode(&pair.value.as_str(), reserved)));
+    let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), RESERVED), utf8_percent_encode(&pair.value.as_str(), RESERVED)));
     pairs.collect::<Vec<_>>().join(",")
 }
 

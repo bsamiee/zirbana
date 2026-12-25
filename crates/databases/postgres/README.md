@@ -11,7 +11,7 @@ zirbana-postgres = { version = "0.0.0", features = ["docker"] }
 zirbana-registry = "0.0.0"
 ```
 
-Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation` and `pgbouncer` still state names, ports, limits and libraries. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
+Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation`, `pgbouncer` and `hazards` still state names, ports, limits, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
 
 ## [01]-[SERVER_ON_DOCKER]
 
@@ -80,7 +80,7 @@ Show changes before they happen: `reconcile` is `observe`, `plan` and `apply`, w
 
 `schema::read` takes the `.sql` files at the top of a folder, which describe the whole schema. `reconcile` runs them on a temporary server, compares the result with the live database and changes what differs.
 
-What the files lack is dropped, also when somebody made it by hand. For a loss of data, `reconcile` refuses until `allowed_hazards` holds its kind, such as `DropColumn`. Renaming a table or a column in a file gives a new, empty one and drops the old one.
+What the files lack is dropped, also when somebody made it by hand. For a loss of data, `reconcile` refuses until `allowed_hazards` holds its kind, such as `HazardKind::DropColumn`. Renaming a table or a column in a file gives a new, empty one and drops the old one.
 
 Files cannot write rows, or change grants or settings. Extensions and settings belong in the `DatabaseSpec`. Publications, subscriptions, foreign tables, operators, casts, collations, text search objects and event triggers are refused in files, and those made by hand stay. [Declared schemas](../../../docs/design/postgresql.md#03-declarative_schema) explains losses, locks, the order of statements and what an interrupted change leaves.
 
@@ -100,14 +100,13 @@ For a server of a provider, state its host, port and administrator in `Endpoints
 
 ## [05]-[TEST_DATABASES]
 
-`Fixture::lease` returns an empty database on a server that keeps its data in memory. This function reads the types of a query from it:
+`Fixture::lease` returns an empty database on a server in Docker, or one with the tables of `FixtureDatabase::schema`. This function reads the types of a query from it:
 
 ```rust
 #![feature(default_field_values)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 use zirbana_docker::{Docker, Project};
 use zirbana_postgres::PostgresError;
@@ -119,13 +118,21 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
     let orders = FixtureDatabase { name: "orders", .. };
     let mut fixture = Fixture::lease(docker, project, &Configuration { image, .. }, &orders, Isolation::Shared { lock }).await?;
     let queries = BTreeMap::from([("clock".to_owned(), "SELECT now() AS at".to_owned())]);
-    let described = fixture.describe(queries, Duration::from_secs(3)).await;
+    let described = fixture.describe(queries).await;
     fixture.release().await?;
     described
 }
 ```
 
-`Shared` keeps the server for the next lease, until you remove its containers. `Exclusive` removes it on release. A killed process leaves its database or server behind.
+| [INDEX] | [ISOLATION] | [SERVER]                                                                                  |
+| :-----: | :---------- | :---------------------------------------------------------------------------------------- |
+|  [01]   | `Shared`    | One in memory for all leases of its lock file, with a database for each. It stays running |
+|  [02]   | `Exclusive` | Your own in memory, removed on release                                                    |
+|  [03]   | `Durable`   | Your own on a volume with `fsync` on. Both are removed on release                         |
+
+Tests of a restart take `Durable`. `Fixture::stop` ends the server as an orderly shutdown does, `Fixture::crash` kills it, and `Fixture::start` brings it back with what was committed. Read `Fixture::ports` again after `start`, as Docker assigns others. `crash` ends a process and not the machine, so it proves nothing about a lost power supply.
+
+A killed process leaves its database, or its server and volume, behind. Set an `Owner` on the `Project` and hold `Docker::reaper` for its scope, and Docker removes them when the process is gone.
 
 ### [05.1]-[STATEMENT_DESCRIPTION]
 

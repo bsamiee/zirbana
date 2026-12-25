@@ -1,9 +1,11 @@
 use core::fmt;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,8 @@ use zirbana_postgres::docker::rehearse;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_registry::{AuthConfig, Client};
+use zirbana_registry::Client;
+use zirbana_valkey::container::{Dataset, Engine};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
@@ -39,18 +42,19 @@ use crate::operator::Operator;
 use crate::ownership::NAMESPACE;
 use crate::plan::{Target, placement};
 use crate::requests::backups::ArchiveId;
-use crate::services::ServiceTarget;
+use crate::services::{ServiceTarget, valkey};
 use crate::state::{Claim, claimed};
 use crate::storage::refused;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod removal;
+pub(crate) mod restoration;
 pub mod schedule;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/x-tar", metadata_name: "snapshot" };
+const FORMAT: ArchiveFormat = ArchiveFormat { content_type: "application/octet-stream", metadata_name: "snapshot" };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,13 +70,18 @@ pub struct Database {
 
 impl Database {
     fn of(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Self> {
-        let is_managed = instance.placed.engine() == Some(ServiceEngine::Postgres) && matches!(share.kind, ShareKind::Database { .. });
-        is_managed.then(|| Self { instance: instance.name().clone(), name: share.object().to_owned() })
+        const WHOLE_STORE: &str = "0";
+        let name = match (instance.placed.engine()?, &share.kind) {
+            (ServiceEngine::Postgres, ShareKind::Database { .. }) => share.object(),
+            (ServiceEngine::Valkey | ServiceEngine::Redis, ShareKind::Prefix) if instance.category == ServiceKind::Resource(ResourceKind::Kv) => WHOLE_STORE,
+            _ => return None,
+        };
+        Some(Self { instance: instance.name().clone(), name: name.to_owned() })
     }
 
     fn subject(&self) -> Subject { Subject { service: self.instance.to_string(), name: self.name.clone() } }
 
-    fn unmanaged(&self) -> DeploymentError { DeploymentError::Destination { name: self.to_string(), reason: "the environment runs no host-managed PostgreSQL database with this name".to_owned() } }
+    fn unmanaged(&self) -> DeploymentError { DeploymentError::Destination { name: self.to_string(), reason: "no machine of the environment runs a PostgreSQL database or key-value store with this name".to_owned() } }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -94,8 +103,6 @@ pub struct Exclusion {
 pub enum ExclusionReason {
     #[display("provider-hosted PostgreSQL")]
     HostedPostgres,
-    #[display("durable key-value storage")]
-    KeyValue,
     #[display("object storage")]
     ObjectStorage,
 }
@@ -103,19 +110,24 @@ pub enum ExclusionReason {
 impl Coverage {
     pub(crate) fn of(instances: &[Instance<impl ServicePlacement>]) -> Self {
         let excluded = shares(instances).filter_map(|(instance, share)| {
-            let reason = match (&share.kind, instance.category) {
-                (ShareKind::Database { .. }, _) if instance.placed.provider().is_some() => ExclusionReason::HostedPostgres,
-                (ShareKind::Bucket(_), _) => ExclusionReason::ObjectStorage,
-                (ShareKind::Prefix, ServiceKind::Resource(ResourceKind::Kv)) => ExclusionReason::KeyValue,
+            let reason = match &share.kind {
+                ShareKind::Database { .. } if instance.placed.provider().is_some() => ExclusionReason::HostedPostgres,
+                ShareKind::Bucket(_) => ExclusionReason::ObjectStorage,
                 _ => return None,
             };
             Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
         });
-        Self { databases: shares(instances).filter_map(|(instance, share)| Database::of(instance, share)).collect(), excluded: excluded.collect() }
+        Self { databases: databases(instances).map(|(database, _)| database).collect(), excluded: excluded.collect() }
     }
 }
 
-fn shares<P>(instances: &[Instance<P>]) -> impl Iterator<Item = (&Instance<P>, &Share)> { instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))) }
+pub(crate) fn databases<'instances, P: ServicePlacement + 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (Database, &'instances Share)> {
+    shares(instances).filter_map(|(instance, share)| Some((Database::of(instance, share)?, share)))
+}
+
+fn shares<'instances, P: 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (&'instances Instance<P>, &'instances Share)> {
+    instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)))
+}
 
 #[derive(Debug, Default, Serialize)]
 pub struct Backups {
@@ -153,8 +165,8 @@ impl Backups {
 
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, hold, .. }| {
-            write!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes))?;
+        self.archives.iter().try_for_each(|Archive { subject, id, captured, is_scheduled, bytes, hold, .. }| {
+            write!(out, "{subject}  {id}  {captured}  {}  {}", bytesize::ByteSize(*bytes), if *is_scheduled { "scheduled" } else { "on request" })?;
             match hold {
                 Some(Hold::Until(until)) => writeln!(out, "  held until {until}"),
                 Some(Hold::Indefinite) => writeln!(out, "  held"),
@@ -171,27 +183,63 @@ impl fmt::Display for Backups {
 #[serde(rename_all = "camelCase")]
 pub struct Recovery {
     pub database: Database,
-    pub source: Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<Name>,
-    pub restored: VerifiedRestore,
+    #[serde(flatten)]
+    pub rehearsal: Rehearsal,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Rehearsal {
+    Postgres { source: Snapshot, restored: VerifiedRestore },
+    Valkey { source: Dataset, keys: u64 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    Postgres(Snapshot),
+    Valkey(Dataset),
+}
+
+impl Source {
+    const fn captured(&self) -> Timestamp {
+        match self {
+            Self::Postgres(snapshot) => snapshot.captured,
+            Self::Valkey(dataset) => dataset.captured,
+        }
+    }
+
+    fn portable(&self) -> Result<Reference, DockerError> {
+        let (Self::Postgres(Snapshot { image, .. }) | Self::Valkey(Dataset { image, .. })) = self;
+        let reference = image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some());
+        reference.ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{image}`") })
+    }
 }
 
 impl fmt::Display for Recovery {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { database, source, archive, machine, restored } = self;
-        write!(out, "Restored `{database}` as captured on cluster {} at {}", source.system, source.captured)?;
-        archive.iter().try_for_each(|archive| write!(out, " from archive {archive}"))?;
-        out.write_str(" in an isolated PostgreSQL instance")?;
-        machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
-        let VerifiedRestore { relations, rows, large_objects, changed } = restored;
-        writeln!(
-            out,
-            ". It holds {relations} relations, {rows} rows and {large_objects} large objects. Rows, large objects, sequences and locale match the source, and PostgreSQL consistency checks passed."
-        )?;
-        changed.iter().try_for_each(|difference| writeln!(out, "{difference}"))
+        let Self { database, archive, machine, rehearsal } = self;
+        let place = fmt::from_fn(|line| {
+            archive.iter().try_for_each(|archive| write!(line, " from archive {archive}"))?;
+            line.write_str(" in an isolated server")?;
+            machine.iter().try_for_each(|machine| write!(line, " on {machine}"))
+        });
+        match rehearsal {
+            Rehearsal::Postgres { source, restored: VerifiedRestore { relations, rows, large_objects, changed } } => {
+                writeln!(
+                    out,
+                    "Restored `{database}` as captured on cluster {} at {}{place}. It holds {relations} relations, {rows} rows and {large_objects} large objects. Rows, large objects, sequences and locale match the source, and PostgreSQL consistency checks passed.",
+                    source.system, source.captured
+                )?;
+                changed.iter().try_for_each(|difference| writeln!(out, "{difference}"))
+            }
+            Rehearsal::Valkey { source: Dataset { engine, captured, .. }, keys } =>
+                writeln!(out, "Restored `{database}` as captured on {engine} at {captured}{place}. The checksum of the copy matches, and the server loaded {keys} keys. Their number at the source is unknown, as apps went on writing."),
+        }
     }
 }
 
@@ -207,23 +255,19 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let covered = Coverage::of(&instances);
     let requested = match selected {
         Some(database) => covered.databases.contains(database).then(|| Coverage { databases: BTreeSet::from([database.clone()]), ..Coverage::default() }).ok_or_else(|| database.unmanaged())?,
-        None if covered.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no host-managed PostgreSQL database").into()),
+        None if covered.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no PostgreSQL database or key-value store on a machine").into()),
         None => covered,
     };
-    let owners = shares(&instances)
-        .filter_map(|(instance, share)| Some((Database::of(instance, share)?, &share.owner)))
-        .filter(|(database, _)| requested.databases.contains(database))
-        .collect::<BTreeMap<_, _>>();
+    let owners = databases(&instances).filter(|(database, _)| requested.databases.contains(database)).map(|(database, share)| (database, &share.owner)).collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
     let (store, storage) = (destination(named)?, run.bounded(async || storage(&operator, named).await).await?);
-    let keep = named.backup.as_ref().and_then(|backups| backups.schedule).map(|schedule| schedule.keep);
     let saving = operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
         let save = async |database: &Database| {
             let owner = owners.get(database).ok_or_else(|| database.unmanaged())?;
             Box::pin(recorded(run, &operator, (store, &storage), database, owner, claim)).await
         };
-        saved(run, requested, &storage, keep, save).await
+        saved(run, requested, &storage, None, save).await
     });
     saving.await
 }
@@ -232,14 +276,18 @@ async fn saved(
     run: &Run,
     Coverage { databases, excluded }: Coverage,
     storage: &Repository,
-    keep: Option<NonZero<usize>>,
+    keep: Option<Duration>,
     save: impl AsyncFn(&Database) -> Result<Archive, DeploymentError>,
 ) -> Result<Backups, DeploymentError> {
     let save_one = async |database: &Database| {
         let (archive, unread, failure) = match DeploymentError::contained(run.bounded(async || save(database).await).await)? {
             Ok(archive) => {
-                let expiring = OptionFuture::from(keep.map(|keep| expire(storage, &archive, keep, run.parallel)));
-                let (unread, failure) = run.bounded(async || expiring.await.transpose()).await.map_or_else(|source| (Vec::new(), Some(source)), Option::unwrap_or_default);
+                let retaining = async || OptionFuture::from(keep.map(|keep| storage.retain(&archive, keep, run.parallel))).await.transpose().map_err(DeploymentError::from);
+                let (unread, failure) = match run.bounded(retaining).await {
+                    Ok(retained) => (retained.map_or_default(|(_, unread)| unread), None),
+                    Err(DeploymentError::Repository(RepositoryError::Unremoved { removed, left, unread })) => (unread, Some(RepositoryError::Unremoved { removed, left, unread: Vec::new() }.into())),
+                    Err(source) => (Vec::new(), Some(source)),
+                };
                 (Some(archive), unread, failure)
             }
             Err(source) => (None, Vec::new(), Some(source)),
@@ -254,18 +302,6 @@ async fn saved(
     Ok(Backups { archives: archives.into_iter().flatten().collect(), unread: unread.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded })
 }
 
-async fn expire(storage: &Repository, archive: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(Vec<Unread>, Option<DeploymentError>), DeploymentError> {
-    let Archive { subject, id, captured, .. } = archive;
-    let (archives, unread) = storage.list(Some(subject), bound).await?;
-    let is_kept = archives.iter().take(keep.get()).any(|held| held.id == *id);
-    let misdated = || {
-        let newer = format!("the {keep} newest archives of {subject} are dated after this one of {captured}, so none was removed");
-        DeploymentError::Reported(format!("{newer}. Check its server's clock, then plan the removal of the archives with a wrong date with `backup remove`"))
-    };
-    let failure = if is_kept { storage.retain(subject, keep, bound).await.err().map(DeploymentError::from) } else { Some(misdated()) };
-    Ok((unread, failure))
-}
-
 async fn recorded(run: &Run, operator: &Operator<'_>, (store, storage): (&Store, &Repository), database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
     let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
     let (backend, environment) = (&operator.document.backend, &operator.name());
@@ -276,7 +312,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, (store, storage): (&Store,
     let (captured, file) = capture(service, &database.name).await?;
     let submission = serde_json::to_value(Submission { database: database.clone(), store: store.clone() })?;
     let id = claim.record(address, |held| held.intend(Action::Run, Value::Null, submission)).await?;
-    let archive = storage.save(Capture { subject: &subject, id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?;
+    let archive = storage.save(Capture { subject: &subject, id, captured: captured.captured(), is_scheduled: false, description: &captured, file: file.path(), retain_until: None }).await?;
     let outputs = stored(storage, &subject, id)?;
     claim.record(address, |held| held.complete(outputs)).await?;
     Ok(archive)
@@ -347,11 +383,11 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         };
         let (found, connected) = tokio::join!(finding, connecting);
         let (found, docker) = both(found, connected)?;
-        let source = found.read_description::<Snapshot>()?;
+        let source = found.read_description::<Source>()?;
         let file = NamedTempFile::new()?;
         storage.open(&found, file.reopen()?).await?;
-        let restored = restore(&docker, &source, &file, operator.registries()).await?;
-        Ok(Recovery { database: database.clone(), source, archive: Some(found.id), machine: machine.cloned(), restored })
+        let rehearsal = restore(&docker, source, &file, &operator.registry()?).await?;
+        Ok(Recovery { database: database.clone(), archive: Some(found.id), machine: machine.cloned(), rehearsal })
     })
     .await
 }
@@ -368,44 +404,48 @@ pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Hos
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let (source, file) = capture(ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel }, &database.name).await?;
-        let restored = restore(&docker, &source, &file, operator.registries()).await?;
-        Ok(Recovery { database, source, archive: None, machine: machine.cloned(), restored })
+        let rehearsal = restore(&docker, source, &file, &operator.registry()?).await?;
+        Ok(Recovery { database, archive: None, machine: machine.cloned(), rehearsal })
     })
     .await
 }
 
 fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>], request: &Address) -> Result<Database, DeploymentError> {
-    let missing = || DeploymentError::Destination { name: request.to_string(), reason: "choose a deployed PostgreSQL resource of an app".to_owned() };
-    let [Segment::App(app), Segment::Database(key)] = request.segments() else { return Err(missing()) };
+    let missing = || DeploymentError::Destination { name: request.to_string(), reason: "choose a deployed `postgres()` or `kv()` of an app".to_owned() };
+    let [Segment::App(app), Segment::Database(key) | Segment::Kv(key)] = request.segments() else { return Err(missing()) };
     let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
     match Bindings::new(instances).get(app, key)?.ok_or_else(missing)? {
-        Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
+        Binding::Service(binding) =>
             Database::of(binding.instance, binding.share).ok_or_else(|| Database { instance: binding.instance.name().clone(), name: binding.share.object().to_owned() }.unmanaged()),
-        _ => Err(missing()),
+        Binding::Process(_) => Err(missing()),
     }
 }
 
 // --- [SNAPSHOTS]
 
-async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Snapshot, NamedTempFile), DeploymentError> {
+async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Source, NamedTempFile), DeploymentError> {
     let file = NamedTempFile::new()?;
     let mut archive = tokio::fs::File::from_std(file.reopen()?);
-    let snapshot = Box::pin(target.postgres()?.dump(database, &mut archive)).await?;
-    archive.flush().await?;
-    portable(&snapshot)?;
-    Ok((snapshot, file))
-}
-
-async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, credentials: AuthConfig) -> Result<VerifiedRestore, DeploymentError> {
-    let (reference, platform) = (portable(snapshot)?, docker.daemon().await?.platform);
-    let image = match docker.image(&snapshot.image, Some(&platform)).await? {
-        Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
+    let source = match target.stored.ownership()?.engine {
+        ServiceEngine::Postgres => Source::Postgres(Box::pin(target.postgres()?.dump(database, &mut archive)).await?),
+        ServiceEngine::Valkey => Source::Valkey(valkey::copy(target, Engine::Valkey, &mut archive).await?),
+        ServiceEngine::Redis => Source::Valkey(valkey::copy(target, Engine::Redis, &mut archive).await?),
+        engine => return Err(DeploymentError::Unsupported { target: target.stored.name.clone(), reason: format!("no backup covers what {engine} holds") }),
     };
-    Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
+    archive.flush().await?;
+    source.portable()?;
+    Ok((source, file))
 }
 
-fn portable(snapshot: &Snapshot) -> Result<Reference, DockerError> {
-    let reference = snapshot.image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some());
-    reference.ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{}`", snapshot.image) })
+async fn restore(docker: &Docker, source: Source, file: &NamedTempFile, registry: &Client) -> Result<Rehearsal, DeploymentError> {
+    let (reference, platform, file) = (source.portable()?, docker.daemon().await?.platform, tokio::fs::File::from_std(file.reopen()?));
+    let image = match docker.image(&reference.to_string(), Some(&platform)).await? {
+        Some(found) => found,
+        None => docker.acquire(&registry.resolve(&reference).await?.0, Some(&platform)).await?,
+    };
+    let image: &str = image.id.as_ref();
+    Ok(match source {
+        Source::Postgres(source) => Rehearsal::Postgres { restored: Box::pin(rehearse(docker, &NAMESPACE, image, &source, file)).await?, source },
+        Source::Valkey(source) => Rehearsal::Valkey { keys: Box::pin(source.rehearse(docker, &NAMESPACE, image, file)).await?, source },
+    })
 }

@@ -33,7 +33,8 @@ pub fn display(platform: &Platform) -> impl fmt::Display {
 
 #[must_use]
 pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
-    match ((one.os(), one.architecture()) == (other.os(), other.architecture()), one.variant() == other.variant()) {
+    let is_one_system = (one.os(), one.architecture()) == (other.os(), other.architecture()) && one.os_version().as_ref().zip(other.os_version().as_ref()).is_none_or(|(one, other)| one == other);
+    match (is_one_system, one.variant() == other.variant()) {
         (false, _) => None,
         (true, true) => Some(Ordering::Equal),
         (true, false) => level(one)?.partial_cmp(&level(other)?),

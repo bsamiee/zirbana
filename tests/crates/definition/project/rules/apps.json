@@ -24,6 +24,7 @@
                 "history": { "stream": {} },
                 "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
                 "jobs": { "queue": { "refused": {} } },
+                "letters": { "related": { "queue": { "name": "letters", "message": { "type": "string" }, "database": "db" } } },
                 "uploads": { "refused": { "related": { "queue": { "name": "uploads", "retention": "3d", "database": "db" } } } },
                 "images": { "related": { "bucket": { "name": "images", "public": true } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } }
@@ -37,7 +38,7 @@
         },
         {
             "id": "app:tiler",
-            "source": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": { "refused": "0" }, "TARGETARCH": { "refused": "arm64" } }, "cache": ["tiler/cache", { "refused": "tiler" }] } },
+            "source": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": { "refused": "0" }, "TARGETARCH": { "refused": "arm64" } }, "cache": ["tiler/cache", { "refused": "tiler" }], "secrets": ["CARGO_REGISTRIES_STUDIO_TOKEN", { "refused": "SOURCE" }, { "refused": "TARGETPLATFORM" }] } },
             "resources": {
                 "db": { "postgres": { "queries": { "refused": "./queries" } } },
                 "images": { "refused": { "bucket": { "name": "images" } } },
@@ -53,6 +54,7 @@
             "resources": {
                 "db": { "postgres": {} },
                 "thumbs": { "refused": { "receive": { "queue": { "name": "thumbs" } } } },
+                "letters": { "refused": { "receive": { "queue": { "name": "letters", "message": { "type": "integer" } } } } },
                 "shop": { "process": "app:shop/process:web" },
                 "ghost": { "refused": { "process": "app:ghost/process:web" } },
                 "worker": { "refused": { "process": "app:shop/process:worker" } },
@@ -65,6 +67,7 @@
             "resources": { "load": { "refused": { "cache": {} } } },
             "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
         },
+        { "id": { "refused": "app:pg" }, "source": { "node": { "path": "./pg" } }, "resources": { "db": { "postgres": {} } } },
         { "id": "app:press", "source": { "dotnet": { "path": { "refused": "./services/press" } } } },
         { "id": "app:guide", "source": { "refused": { "files": { "folder": "shop" } } } },
         { "id": "app:resize", "source": { "rust": { "path": "./media", "bin": "resize" } } },

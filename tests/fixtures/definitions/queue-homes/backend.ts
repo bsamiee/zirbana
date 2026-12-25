@@ -29,7 +29,7 @@ const production = environment(
     primary,
     instance('postgres', 'accounts', {
         serves: [billing, letters],
-        hosted: azure.flexibleServer({ subscription: 'data-team', region: 'westus2', tier: 'GeneralPurpose', size: 'Standard_D2s_v3' }),
+        hosted: azure.flexibleServer({ subscription: 'data-team', region: 'westus2', resourceGroup: 'accounts', tier: 'GeneralPurpose', size: 'Standard_D2s_v3' }),
     }),
     place(billing, { on: primary }),
     route(shop.processes.web),

@@ -7,6 +7,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use async_trait::async_trait;
+use axum::http::StatusCode;
 use axum::{Json, Router};
 use bollard::models::VolumeCreateRequest;
 use jiff::Timestamp;
@@ -27,7 +29,8 @@ use zirbana::literal;
 use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, google_key, online};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, Unplugged, online, reply};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
@@ -106,7 +109,7 @@ async fn placed(home: &Path, document: &Document, apps: &Apps) -> Result<Option<
         started: Timestamp::now(),
     };
     let proposal = Proposal::prepare(&Run::new("plan", host.started), document, &literal!(Name, "production"), apps, &host).await?;
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Parted { .. } | PlacementConflict::Count { .. });
     let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
     match proposal.report() {
         Plan { graph: Some(Kept(changes)), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),
@@ -191,7 +194,25 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 
 // --- [SUPPLIERS]
 
-fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
+#[derive(Debug)]
+struct Databases(Shelf);
+
+#[async_trait]
+impl Cloud for Databases {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        match request.uri().path() {
+            "/" => reply(StatusCode::OK, "198.51.100.9\n"),
+            "/v2/databases/options" | "/v2/catalog/product-groups/pg/skus" => Answers(digitalocean).answer(request).await,
+            _ => self.0.answer(request).await,
+        }
+    }
+
+    async fn reset(&self) -> Outcome { self.0.reset().await }
+}
+
+fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome { planned_after(&[], production, peer, read) }
+
+fn planned_after(applied: &[Value], production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
     let home = TempDir::new_in("/tmp")?;
     let host = Host {
         root: home.path().to_owned(),
@@ -202,9 +223,14 @@ fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Pl
         doppler_token: None,
         started: Timestamp::now(),
     };
-    let document = decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [production] }).to_string())?;
-    temp_env::with_vars(["DIGITALOCEAN_TOKEN", "HOSTINGER_API_TOKEN", "ZIRBANA_MACHINE_EDGE_KEY", "ZIRBANA_MACHINE_VPS_KEY"].map(|name| (name, Some("trial"))), || {
+    let declared = |environment: &Value| decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [environment] }).to_string());
+    let (document, applied) = (declared(production)?, applied.iter().map(declared).collect::<Result<Vec<_>, _>>()?);
+    temp_env::with_vars(["DIGITALOCEAN_TOKEN", "HOSTINGER_API_TOKEN", "ZIRBANA_MACHINE_EDGE_KEY", "ZIRBANA_MACHINE_VPS_KEY"].map(|name| (name, Some("token"))), || {
         online(peer, async |_| {
+            for earlier in &applied {
+                let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), earlier, &literal!(Name, "production"), &Apps::new(), &host).await?;
+                drop(Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?);
+            }
             let (run, began) = (Run::new("plan", Timestamp::now()), Instant::now());
             let plan = inspect(&run, &document, &Target::Named(literal!(Name, "production")), &Apps::new(), &host, false).await?;
             read(&plan, began.elapsed())
@@ -212,9 +238,9 @@ fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Pl
     })
 }
 
-fn hosting(existing: Option<&str>, operators: &[&str]) -> Value {
+fn hosting(existing: Option<&str>, admits: &[&str]) -> Value {
     let mut server =
-        json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "operators": operators } } });
+        json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "admits": admits } } });
     server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
     server
 }
@@ -224,6 +250,7 @@ fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
     let size = json!({ "sku": "1-DO-PG", "attributes": attributes,
         "prices": [{ "currency": "USD", "rate": "0.08", "unit": "ITEM_PER_HOUR" }] });
     match request.uri().path() {
+        "/" => Some("198.51.100.9\n".into()),
         "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
         "/v2/databases" => Some(json!({ "databases": [] })),
         "/v2/databases/options" => Some(json!({
@@ -250,15 +277,31 @@ fn hostinger(request: &Request<Bytes>) -> Option<Value> {
 }
 
 #[rstest]
-#[case::ordered(None, &[], "  accepts: connections from every address", 1)]
-#[case::ordered_for_stated_ranges(None, &["203.0.113.0/24"], "", 0)]
-#[case::standing_without_a_rule(Some("open"), &[], "note: instance:main accepts connections from every address", 1)]
-#[case::standing_with_a_rule(Some("closed"), &[], "", 0)]
-fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] operators: &[&str], #[case] want: &str, #[case] times: usize) -> Outcome {
-    planned(&json!({ "id": "environment:production", "instances": [hosting(existing, operators)] }), Answers(digitalocean), |plan, _| {
+#[case::ordered_for_no_machine(None, &[], &["  accepts: 198.51.100.9/32"])]
+#[case::ordered_for_a_range(None, &["203.0.113.0/24"], &["  accepts: 203.0.113.0/24"])]
+#[case::ordered_for_everybody(None, &["0.0.0.0/0"], &["  accepts: 0.0.0.0/0", "note: instance:main accepts connections from every address, with its password and TLS as the only protection"])]
+#[case::standing_without_a_rule(Some("open"), &[], &["note: instance:main accepts connections from every address, with its password and TLS as the only protection"])]
+#[case::standing_with_a_rule(Some("closed"), &[], &[])]
+fn a_plan_says_who_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] admits: &[&str], #[case] want: &[&str]) -> Outcome {
+    planned(&json!({ "id": "environment:production", "instances": [hosting(existing, admits)] }), Answers(digitalocean), |plan, _| {
         let shown = plan.to_string();
-        let told = shown.lines().filter(|line| line.contains("every address")).collect::<Vec<_>>();
-        assert_eq!((told.len(), told.iter().all(|line| line.starts_with(want))), (times, true), "{shown}");
+        let told = shown.lines().filter(|line| line.contains("accepts")).collect::<BTreeSet<_>>();
+        assert_eq!(told, want.iter().copied().collect(), "{shown}");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::same_range(&["203.0.113.0/24"], &[])]
+#[case::range_beside_it(&["203.0.113.0/24", "198.18.0.0/15"], &["update instance:main/runtime", "  accepts: 203.0.113.0/24, 198.18.0.0/15"])]
+#[case::another_range(&["198.18.0.0/15"], &["update instance:main/runtime", "  accepts: 198.18.0.0/15", "  closes: 203.0.113.0/24"])]
+fn a_changed_admission_of_a_running_server_is_a_change_of_the_plan(#[case] admits: &[&str], #[case] want: &[&str]) -> Outcome {
+    let production = |stated: &[&str]| json!({ "id": "environment:production", "instances": [hosting(None, stated)] });
+    planned_after(&[production(&["203.0.113.0/24"])], &production(admits), Databases(Shelf::digitalocean(|objects| objects.publish("databases", &json!({ "status": "online" })))), |plan, _| {
+        let shown = plan.to_string();
+        let told = shown.lines().filter(|line| ["update instance:main/runtime", "  accepts", "  closes"].iter().any(|start| line.starts_with(start)));
+        let told = told.map(|line| want.iter().copied().find(|want| line.starts_with(want)).unwrap_or(line)).collect::<BTreeSet<_>>();
+        assert_eq!(told, want.iter().copied().collect(), "{shown}");
         Ok(())
     })
 }
@@ -270,6 +313,56 @@ fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
         let orders = plan.changes.iter().flat_map(|graph| graph.changes()).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
         assert_eq!((plan.is_partial(), orders), (false, vec![Action::Create]), "{plan}");
         assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
+        Ok(())
+    })
+}
+
+fn volumes(request: &Request<Bytes>) -> Option<Value> {
+    match request.uri().path() {
+        "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
+        "/v2/account/resource_limits" => Some(json!({ "resource_limits": [
+            { "product": "volume", "resource": "volume_count", "limit": "2", "unit": "count" },
+            { "product": "volume", "resource": "volume_global_capacity_bytes", "limit": "17592186044416", "unit": "bytes" }
+        ] })),
+        "/v2/volumes" => Some(json!({ "volumes": [{ "id": "logs", "name": "logs", "size_gigabytes": 10, "region": { "slug": "nyc3" } }] })),
+        "/v2/catalog/product-groups/volume-volumes/skus" => {
+            let price = json!({ "currency": "USD", "unit": "GIB_PER_HOUR", "rate": "0.00015", "monthly_cap": "0.10" });
+            Some(json!({ "skus": [{ "sku": "volume", "attributes": [], "prices": [price] }], "next_page_token": "" }))
+        }
+        _ => None,
+    }
+}
+
+fn disk(request: &Request<Bytes>) -> Option<Value> {
+    const DATA: &str = "projects/shop/zones/us-east1-b/disks/data";
+    let kind = "projects/shop/zones/us-east1-b/diskTypes/pd-standard";
+    let is_asked = request.uri().path().strip_prefix("/compute/v1/") == Some(DATA);
+    is_asked.then(|| json!({ "name": "data", "id": "7", "selfLink": DATA, "zone": "zones/us-east1-b", "type": kind, "status": "READY", "sizeGb": "10" }))
+}
+
+#[rstest]
+#[case::as_it_was_ordered("pd-standard", false)]
+#[case::changed("pd-ssd", true)]
+fn a_plan_refuses_another_kind_for_a_disk_that_exists(#[case] kind: &str, #[case] is_refused: bool) -> Outcome {
+    let key = google_key("shop")?;
+    let web = json!({ "id": "machine:web", "capacity": { "google.compute": { "project": "shop", "zone": "us-east1-b", "machineType": "e2-small" } } });
+    let data = json!({ "id": "disk:data", "on": "machine:web", "adopt": "data", "kind": { "name": kind }, "detached": true });
+    temp_env::with_var("GOOGLE_SERVICE_ACCOUNT_JSON", Some(key), || {
+        planned(&json!({ "id": "environment:production", "machines": [web], "disks": [data] }), Answers(disk), |plan, _| {
+            assert_eq!(plan.to_string().contains("has another `kind`"), is_refused, "{plan}");
+            Ok(())
+        })
+    })
+}
+
+#[rstest]
+#[case::priced_within_it(&["disk:data"], "disk data: volume 0.0015")]
+#[case::refused_past_it(&["disk:data", "disk:logs"], "quota volume_count in DigitalOcean 1 has 1 left, and the orders need 2")]
+fn a_plan_prices_new_disks_and_adds_up_the_quota_they_take(#[case] disks: &[&str], #[case] want: &str) -> Outcome {
+    let web = json!({ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
+    let disks = disks.iter().map(|id| json!({ "id": id, "on": "machine:web", "size": "10GiB", "detached": true })).collect::<Vec<_>>();
+    planned(&json!({ "id": "environment:production", "machines": [web], "disks": disks }), Answers(volumes), |plan, _| {
+        assert!(plan.to_string().contains(want), "{plan}");
         Ok(())
     })
 }
