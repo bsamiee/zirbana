@@ -64,10 +64,14 @@ Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. 
 |  [05]   | `Address`  | Address family, with a machine where supported | Assign, move and unassign                                    |
 
 - `Resource::compare` answers what a change would do to an observed resource, before anything is sent
-- Stop a machine before removing it, and detach a disk or address first
+- Stop a machine before removing it, and detach a disk or address first. A machine that failed to start can be removed as it is
 - `Change::Retain` decides whether each disk outlives its machine. Set it before the removal
 - `Power::Off` asks the guest to stop, and `Power::Cut` stops it without the guest. Hostinger only stops gracefully
+- `Power::On` resumes a suspended machine. On Google Cloud, resume one before you stop it
+- `PowerState::Halted` is an Azure machine that is off and still billed. Send `Power::Off` again to release it
 - `Address::moves_directly` is true on AWS and DigitalOcean. Elsewhere, unassign the address before assigning it
+- Repeat a change until `compare` answers `Settled`. Google Cloud keeps one disk, and frees an interface before it assigns an address, in one request each
+- An image is captured from a stopped machine
 - `Observation::failure` holds the reason a provider gives for a resource that will never become ready
 
 ## [04]-[SURVEY_AN_ACCOUNT]
@@ -93,10 +97,31 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 
 ## [06]-[PROVIDER_DETAILS]
 
-- Azure needs a resource group to create, and reads and changes resources in any group. Interfaces created with a machine are deleted with it
-- For an Azure address, name the full IP configuration ID and use its address family. Images come from generalized machines
-- DigitalOcean records no owner on a reserved address. Keep the returned IP, as a lost reply leaves nothing to search for
-- Deregistering an EC2 image keeps its snapshots until they are removed
-- Compute Engine prices cover machine types billed by vCPU, memory and accelerator at a rate the catalog names
-- Incus volume IDs are `{pool}/{name}`. Deleting an instance deletes its root disk
-- Hostinger purchases stay `Progress::Awaiting` until paid. Removal ends the subscription, and the machine runs until its term does
+AWS:
+- `Launch::public_ip` states whether an instance gets a public address. Without it, the setting of the subnet at that moment decides
+- Quotas count the vCPUs of running On-Demand instances and unused Capacity Reservations against the quota of the family
+- Deregistering an image keeps its snapshots until they are removed
+
+Azure:
+- Creating needs a resource group. Reading and changing work in any group. Interfaces created with a machine are deleted with it
+- For an address, name the full IP configuration ID and use its address family
+- Snapshots are incremental. A managed image comes from a generalized x64 machine of security type `Standard`
+
+Google Cloud:
+- Prices cover machine types, bundled disks, GPUs and TPUs that the public price list sells on demand. Any other type is listed without a price
+- A machine takes its SSH key from its metadata, so OS Login is off for it. An organization that enforces OS Login refuses the order
+- GPU, bare metal and H4D machines stop for host maintenance
+
+DigitalOcean:
+- A reserved address records no owner. Keep the returned IP, as a lost reply leaves nothing to search for
+- A quote is the size's own rate, with a cap on the sizes that have one
+
+Hostinger:
+- An order is a purchase that renews by default. `Account::quote` returns its amount, currency and term before you order
+- Purchases stay `Progress::Awaiting` until paid. Removal ends the renewal, and the machine runs until its term does
+- After a lost reply, `awaiting_setup` lists the machines bought since a time. `set_up` completes the one you choose
+
+Incus:
+- Volume IDs are `{pool}/{name}`. Deleting an instance deletes its root disk
+- A selected region is the cluster member that a new instance or volume starts on
+- An address counts as public by its range, so a machine on a private bridge has none

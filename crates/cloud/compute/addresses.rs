@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing, is_same};
 
-use crate::disks::{Attachment, Placement};
+use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -75,7 +75,7 @@ impl Resource for Address {
             Err(refusal) => return Standing::Refused(refusal),
         };
         let is_here = found.observed.is_at(provider, &place.machine.identity.id, interface);
-        match (change, found.observed.assigned.as_slice()) {
+        let standing = match (change, found.observed.assigned.as_slice()) {
             (Change::Assign(_) | Change::Move { .. }, _) if is_here => Standing::Settled,
             (Change::Assign(_) | Change::Move { .. }, []) => Standing::Differs,
             (Change::Move { from, .. }, [held]) if is_same(provider, &held.machine, from) =>
@@ -87,10 +87,13 @@ impl Resource for Address {
             (Change::Unassign(_), []) => Standing::Settled,
             (Change::Unassign(_), [_]) if is_here => Standing::Differs,
             _ => Standing::Refused(Refusal::State("it is assigned elsewhere")),
-        }
+        };
+        settling(found, standing)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.assigned.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is still assigned")) } }
+    fn removal(found: &Observation<Self>) -> Standing {
+        settling(found, if found.observed.assigned.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is still assigned")) })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

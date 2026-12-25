@@ -12,17 +12,18 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let (method, path) = call.route();
     let place = path.iter().join("/").to_ascii_lowercase();
     let missing = || answered(StatusCode::NOT_FOUND, &json!({ "error": { "code": "ResourceNotFound", "message": format!("The Resource {place} was not found.") } }));
+    let is_viewed = call.asks("statusOnly") == Some("true") || call.asks("$expand") == Some("instanceView");
+    let view = if is_viewed { json!({ "properties": { "instanceView": objects.published("instanceView") } }) } else { json!({}) };
     match (method, path.as_slice()) {
         ("GET", ["subscriptions", _, "providers", _, kind]) => {
             let listed = objects.held.iter().filter(|(held, _)| held.split('/').nth_back(1) == Some(kind.to_ascii_lowercase().as_str()));
-            answered(StatusCode::OK, &json!({ "value": listed.map(|(held, _)| whole(objects, held)).collect_vec() }))
+            answered(StatusCode::OK, &json!({ "value": listed.filter_map(|(held, _)| Some(merged(whole(objects, held)?, &view))).collect_vec() }))
         }
-        ("GET", [.., _, "instanceView"]) => answered(StatusCode::OK, &objects.published("instanceView")),
         ("GET", [zone @ .., "all"]) => {
             let zone = format!("{}/", zone.iter().join("/").to_ascii_lowercase());
             answered(StatusCode::OK, &json!({ "value": objects.held.iter().filter(|(held, _)| held.starts_with(&zone)).map(|(_, set)| set).collect_vec() }))
         }
-        ("GET", _) => whole(objects, &place).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
+        ("GET", _) => whole(objects, &place).map_or_else(missing, |held| answered(StatusCode::OK, &merged(held, &view))),
         _ if !is_current(objects.held.get(&place), call) => answered(StatusCode::PRECONDITION_FAILED, &json!({ "error": { "code": "PreconditionFailed", "message": "The condition was not met." } })),
         ("PUT", [.., kind, name]) => {
             let number = objects.number();

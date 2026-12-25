@@ -2,6 +2,7 @@ use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
 
+use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
@@ -52,16 +53,17 @@ impl Resource for Machine {
         match (change, power) {
             (Change::Retain(_), PowerState::Deleting | PowerState::Deleted) | (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) =>
                 Standing::Settled,
+            (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => Standing::Settled,
             (Change::Retain(disposition), _) if disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
             (Change::Resize(size), _) if size.matches(&found.observed, provider) => Standing::Settled,
             (Change::Power(Power::On), PowerState::Starting) | (Change::Power(Power::Off), PowerState::Stopping) => Standing::Underway,
             (Change::Retain(_), _)
             | (Change::Resize(_), PowerState::Stopped)
-            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted)
-            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted)
-            | (Change::Power(Power::Cut), PowerState::Running | PowerState::Starting | PowerState::Stopping | PowerState::Halted) => Standing::Differs,
+            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted | PowerState::Suspended)
+            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted | PowerState::Suspended)
+            | (Change::Power(Power::Cut), PowerState::Running | PowerState::Starting | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
             (Change::Resize(_), _) => Standing::Refused(Refusal::State("it changes size while stopped")),
-            (Change::Power(_), _) => Standing::Refused(Refusal::State("it is changing state, suspended or being deleted")),
+            (Change::Power(_), _) => Standing::Refused(Refusal::State("it is changing state or being deleted")),
         }
     }
 
@@ -70,6 +72,7 @@ impl Resource for Machine {
             PowerState::Deleted => Standing::Settled,
             PowerState::Deleting => Standing::Underway,
             PowerState::Stopped => Standing::Differs,
+            PowerState::Unknown if found.failure.is_some() => Standing::Differs,
             _ => Standing::Refused(Refusal::State("it must be stopped first")),
         }
     }
@@ -175,12 +178,10 @@ pub enum Launch {
     Incus(incus::Launch),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Size {
-    #[display("{_0}")]
     Named(String),
-    #[display("{} vCPUs, {} bytes", cpus.map_or(0, NonZero::get), memory_bytes.map_or(0, NonZero::get))]
     Limits { cpus: Option<NonZero<u32>>, memory_bytes: Option<NonZero<u64>> },
 }
 
@@ -198,6 +199,26 @@ impl Size {
         match self {
             Self::Named(name) => Ok(name),
             Self::Limits { .. } => Err(provider.refuse(self, Refusal::Unsupported("the provider sells machines by a named size"))),
+        }
+    }
+
+    pub fn limits(&self, provider: Provider) -> Result<(Option<NonZero<u32>>, Option<NonZero<u64>>), ProviderError> {
+        match self {
+            Self::Limits { cpus, memory_bytes } => Ok((*cpus, *memory_bytes)),
+            Self::Named(name) => Err(provider.refuse(name, Refusal::Unsupported("the provider sizes a machine by its limits"))),
+        }
+    }
+}
+
+impl fmt::Display for Size {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(name) => formatter.write_str(name),
+            Self::Limits { cpus: None, memory_bytes: None } => formatter.write_str("no limits"),
+            Self::Limits { cpus, memory_bytes } => {
+                let (cpus, memory) = (cpus.map(|count| format!("{count} vCPUs")), memory_bytes.map(|bytes| format!("{} memory", ByteSize::b(bytes.get()).display().iec())));
+                write!(formatter, "{}", cpus.into_iter().chain(memory).format(", "))
+            }
         }
     }
 }

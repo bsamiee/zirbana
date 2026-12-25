@@ -86,7 +86,7 @@ natives! {
     SecurityGroup group_id tags [describe_security_groups];
     Snapshot snapshot_id tags [describe_snapshots.set_owner_ids(own)] [delete_snapshot snapshot_id];
     Subnet subnet_id tags [describe_subnets] [delete_subnet subnet_id];
-    Volume volume_id tags [describe_volumes] [delete_volume volume_id] except |held: &Self| held.state() == Some(&VolumeState::Deleted);
+    Volume volume_id tags [describe_volumes] [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting));
     Vpc vpc_id tags [describe_vpcs] [delete_vpc vpc_id];
     VpcPeeringConnection vpc_peering_connection_id tags [describe_vpc_peering_connections] [delete_vpc_peering_connection vpc_peering_connection_id]
         except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired | PeeringCode::Failed));
@@ -121,7 +121,7 @@ impl Native for Address {
 fn own(filters: Option<&Vec<Filter>>) -> Option<Vec<String>> { filters.is_none().then(|| vec!["self".to_owned()]) }
 
 fn is_ended(native: &Instance) -> bool {
-    let by_request = |code: &str| ["Client.UserInitiatedShutdown", "Client.InstanceInitiatedShutdown"].contains(&code);
+    let by_request = |code: &str| ["Client.InstanceInitiatedShutdown", "Client.UserInitiatedShutdown", "Server.SpotInstanceTermination"].contains(&code);
     let is_terminated = native.state().and_then(|state| state.name()) == Some(&InstanceStateName::Terminated);
     is_terminated && native.state_reason().and_then(|reason| reason.code()).is_none_or(by_request)
 }

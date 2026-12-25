@@ -5,6 +5,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::operation::Status;
 use google_cloud_compute_v1::{client, model};
+use google_cloud_gax::options::RequestOptionsBuilder;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -104,21 +105,17 @@ impl Project {
 // --- [CALLS] ---------------------------------------------------------------------------
 
 macro_rules! mutation {
-    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident $($anonymous:ident)?) => {
+    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident) => {
         #[async_trait]
         impl Mutation for model::$module::$request {
             async fn submit(self, project: &Project) -> Result<Operation, ProviderError> {
                 let location = Location::$place$((self.$field.clone()))?;
-                let call = project.client.open(client::$client::builder()).await?.$call().with_request(identified!(self $($anonymous)?).set_project(&project.id));
-                submitted(&project.id, &location, call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?)
+                let call = project.client.open(client::$client::builder()).await?.$call().with_request(self.set_project(&project.id)).with_idempotency(false);
+                let started = call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?;
+                google::submitted(&project.id, &Service::Compute(location), started.name)
             }
         }
     };
-}
-
-macro_rules! identified {
-    ($request:ident) => { $request.set_request_id(Uuid::new_v4()) };
-    ($request:ident anonymous) => { $request };
 }
 
 macro_rules! listing {
@@ -165,8 +162,8 @@ macro_rules! location {
 }
 
 macro_rules! resources {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident $($anonymous:ident)?),* })+) => {$(
-        $(mutation!($client $module $place $call $request $($anonymous)?);)*
+    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident),* })+) => {$(
+        $(mutation!($client $module $place $call $request);)*
         mutation!($client $module $place insert InsertRequest);
         mutation!($client $module $place delete DeleteRequest);
 
@@ -202,15 +199,15 @@ resources! {
     Addresses addresses Address address (Region region) [region] (RegionSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Disks disks Disk disk (Zone zone) [zone] (ZoneSetLabelsRequest on resource) { resize ResizeRequest, set_labels SetLabelsRequest }
     Firewalls firewalls Firewall firewall (Global) [] () { update UpdateRequest }
-    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest anonymous }
+    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance) {
-        add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest,
+        add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
         set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
         update UpdateRequest
     }
     Networks networks Network network (Global) [] () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
     Routes routes Route route (Global) [] () {}
-    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest anonymous }
+    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Subnetworks subnetworks Subnetwork subnetwork (Region region) [region] () {}
 }
 
@@ -232,11 +229,6 @@ pub(crate) async fn progress(client: &Client, project: &str, location: Location,
         Some(Ok(model::Operation { status: Some(Status::Pending | Status::Running), .. })) => Ok(Progress::Pending { after: None }),
         Some(Ok(answer)) => Err(ProviderError::sdk(PROVIDER, "read the Compute Engine operation")(format!("the status of {name} is {:?}", answer.status))),
     }
-}
-
-pub fn submitted(project: &str, location: &Location, answer: model::Operation) -> Result<Operation, ProviderError> {
-    let answer = answer.to_result().map_err(ProviderError::sdk(PROVIDER, "complete the Compute Engine operation"))?;
-    google::submitted(project, &Service::Compute(location.clone()), answer.name)
 }
 
 #[must_use]

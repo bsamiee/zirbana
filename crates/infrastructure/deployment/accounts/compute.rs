@@ -97,7 +97,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
             subnet: spec.subnet.clone(),
             security_groups: spec.security_groups.clone(),
             ssh_key: spec.ssh_key.clone(),
-            public_ip: spec.public_ip,
+            public_ip: spec.public_ip.or((!login.private).then_some(true)),
             user,
         }
         .into(),

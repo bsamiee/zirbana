@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Fixed, Identity, Observation, Provider, Refusal, Resource, Standing, is_same};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
-use zirbana_accounts::{Lookup, Supplier};
+use zirbana_accounts::{Lookup, Recorded, Supplier};
 
 use crate::machines::Machine;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
@@ -89,17 +89,17 @@ impl Resource for Disk {
         let is_at = |held: &Attachment, place: &Placement<'_>| is_same(provider, &held.machine, &place.machine.identity.id);
         let fits = |held: &Attachment, place: &Placement<'_>| place.interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_same(provider, held, wanted)));
         let attached = found.observed.attached.as_slice();
-        match change {
+        let standing = match change {
             Change::Grow(bytes) => match found.observed.bytes {
                 Some(held) if held.div_ceil(GIB) > bytes.get().div_ceil(GIB) => Standing::Refused(Refusal::Unsupported("a disk cannot shrink")),
                 Some(held) if held >= bytes.get() => Standing::Settled,
                 _ => Standing::Differs,
             },
             Change::Attach(place) => match attached {
+                _ if attached.iter().any(|held| is_at(held, place) && fits(held, place)) => Standing::Settled,
                 [] if place.interface.is_some_and(|wanted| place.machine.observed.disks.iter().any(|held| held.interface.as_deref() == Some(wanted))) =>
                     Standing::Refused(Refusal::State("the machine holds another disk at the requested interface")),
                 [] => Standing::Differs,
-                [held] if is_at(held, place) && fits(held, place) => Standing::Settled,
                 _ => Standing::Refused(Refusal::State("it is attached to another machine or interface")),
             },
             Change::Detach(place) => match attached.iter().find(|held| is_at(held, place)) {
@@ -109,10 +109,13 @@ impl Resource for Disk {
                     Standing::Refused(Refusal::Unsupported("the machine boots from it")),
                 Some(_) => Standing::Differs,
             },
-        }
+        };
+        settling(found, standing)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) } }
+    fn removal(found: &Observation<Self>) -> Standing {
+        settling(found, if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) })
+    }
 }
 
 // --- [SNAPSHOTS]
@@ -133,14 +136,21 @@ impl Resource for Snapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) const fn settling<T>(found: &Observation<T>, standing: Standing) -> Standing {
+    match standing {
+        Standing::Settled | Standing::Differs if !found.ready && found.failure.is_none() => Standing::Underway,
+        standing => standing,
+    }
+}
+
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 pub(crate) fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }
 
 #[cfg(any(feature = "azure", feature = "google"))]
 async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
     let Some(source) = source else { return Ok(()) };
-    let (provider, found) = (snapshots.provider(), snapshots.find(Lookup::Id(&source.id)).await?);
-    found.is_some_and(|found| found.ready && found.is(provider, source)).ok_or_else(|| provider.refuse(&source.id, "the source snapshot changed or is still being created"))
+    let found = snapshots.require(&Recorded { identity: source.clone(), owner: None }).await?;
+    found.ready.ok_or_else(|| snapshots.provider().refuse(&source.id, Refusal::State("the source snapshot is still being created")))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]

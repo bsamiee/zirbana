@@ -3,7 +3,10 @@ use core::num::NonZero;
 
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::instance::Status;
-use google_cloud_compute_v1::model::{self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, Metadata, access_config, attached_disk, instances, metadata};
+use google_cloud_compute_v1::model::scheduling::OnHostMaintenance;
+use google_cloud_compute_v1::model::{
+    self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
+};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, current, last, marks, zone_of};
@@ -40,7 +43,7 @@ impl Kind<Project> for Machine {
     const ENDPOINT: &'static str = "vm";
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, zone) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?);
+        let (launch, zone, size) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
         let network = request.joins(PROVIDER, launch.network.as_deref(), |held| &held.network)?;
         let subnetwork = request.joins(PROVIDER, launch.subnetwork.as_deref(), |held| &held.subnet)?;
         (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
@@ -56,10 +59,13 @@ impl Kind<Project> for Machine {
             .set_or_clear_disk_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
-        let metadata = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned())];
+        let metadata = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned()), ("enable-oslogin", "FALSE".to_owned())];
+        let listed = offers::google::machine_type(project, zone, size).await?;
+        let is_pinned = size.starts_with("h4d-") || size.ends_with("-metal") || listed.is_some_and(|listed| !listed.accelerators.is_empty());
         let instance = model::Instance::new()
             .set_description(request.name)
-            .set_machine_type(format!("zones/{zone}/machineTypes/{}", request.size.name(PROVIDER)?))
+            .set_machine_type(format!("zones/{zone}/machineTypes/{size}"))
+            .set_or_clear_scheduling(is_pinned.then(|| Scheduling::new().set_on_host_maintenance(OnHostMaintenance::Terminate)))
             .set_can_ip_forward(request.network.is_some_and(|held| held.ip_forwarding))
             .set_labels(marks(owner))
             .set_metadata(Metadata::new().set_items(metadata.map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
@@ -71,12 +77,13 @@ impl Kind<Project> for Machine {
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Path { place, name } = model::Instance::at(project, found)?;
         match change {
+            Change::Power(_) if found.observed.power == PowerState::Suspended => instances::ResumeRequest::new().set_zone(place).set_instance(name).submit(project).await,
             Change::Power(Power::On) => instances::StartRequest::new().set_zone(place).set_instance(name).submit(project).await,
             Change::Power(stop) => {
-                let (_, held) = current::<model::Instance, _>(project, found).await?;
+                let ((_, held), is_cut) = (current::<model::Instance, _>(project, found).await?, *stop == Power::Cut);
                 let scratch = held.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch));
-                let call = instances::StopRequest::new().set_zone(place).set_instance(name).set_no_graceful_shutdown(*stop == Power::Cut);
-                call.set_or_clear_discard_local_ssd(scratch.then_some(false)).submit(project).await
+                let call = instances::StopRequest::new().set_zone(place).set_instance(name).set_no_graceful_shutdown(is_cut);
+                call.set_or_clear_discard_local_ssd(scratch.then_some(is_cut)).submit(project).await
             }
             Change::Resize(size) => {
                 let body = InstancesSetMachineTypeRequest::new().set_machine_type(format!("zones/{place}/machineTypes/{}", size.name(PROVIDER)?));
@@ -96,12 +103,11 @@ impl Kind<Project> for Machine {
     async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
 
     async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
-        let base = native.observation(false, ())?;
-        let missing = || ProviderError::incomplete(PROVIDER, &base.identity.id);
+        let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a Compute Engine instance"));
         let size = last(native.machine_type.as_deref()).ok_or_else(missing)?;
         let status = native.status.as_ref().ok_or_else(missing)?;
         let interfaces = &native.network_interfaces;
-        let listed = offers::google::machine_type(project, base.location.zone.as_deref().unwrap_or_default(), &size).await;
+        let listed = offers::google::machine_type(project, &last(native.zone.as_deref()).unwrap_or_default(), &size).await;
         let unlisted = || PROVIDER.refuse(&size, "the zone lists no such machine type");
         let specification = listed.and_then(|listed| listed.or_else(|| offers::google::custom_machine_type(&size)).ok_or_else(unlisted));
         let hardware = specification.as_ref().map_or_else(Hardware::unknown, offers::google::hardware);
@@ -140,8 +146,8 @@ impl Kind<Project> for Machine {
             public: addresses(public)?,
             private: addresses(private)?,
         };
-        let found = base.map(|()| observed);
-        Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ready: power.is_settled(), ..found })
+        let found = native.observation(power.is_settled(), observed)?;
+        Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })
     }
 }
 

@@ -93,4 +93,4 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
-- Store an operation as JSON and follow it from any process with `Scope::status`. The account that made it knows every kind it can hold
+- Store an operation as JSON and follow it from any process with `Scope::status`

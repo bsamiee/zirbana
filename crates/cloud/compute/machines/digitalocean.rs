@@ -4,12 +4,13 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;
@@ -33,19 +34,27 @@ struct Droplet {
     id: NonZero<u64>,
     name: String,
     status: String,
+    locked: Option<bool>,
     region: RegionSlug,
     size_slug: String,
     size: Option<Size>,
     vcpus: Option<u32>,
     memory: Option<u64>,
+    disk_info: Option<Vec<OwnDisk>>,
     networks: BTreeMap<String, Vec<Interface>>,
-    volume_ids: Option<Vec<Uuid>>,
+    volume_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct Size {
     gpu_info: Option<Gpus>,
+}
+
+#[derive(Deserialize)]
+struct OwnDisk {
+    #[serde(rename = "type")]
+    role: String,
 }
 
 #[derive(Deserialize)]
@@ -76,27 +85,36 @@ impl Kind<Team> for Machine {
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let droplet = PROVIDER.decode::<Droplet>(native)?;
-        let power = match droplet.status.as_str() {
-            "new" => PowerState::Starting,
-            "active" => PowerState::Running,
-            "off" => PowerState::Stopped,
+        let power = match (droplet.status.as_str(), droplet.locked) {
+            ("new", _) => PowerState::Starting,
+            ("active", _) => PowerState::Running,
+            ("off", Some(true)) => PowerState::Stopping,
+            ("off", _) => PowerState::Stopped,
             _ => PowerState::Unknown,
         };
         let addresses = |scope: &str| droplet.networks.values().flatten().filter(|interface| interface.scope == scope).map(|interface| interface.ip_address).unique().collect();
-        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume.to_string()), interface: None, retention: DiskRetention::Retain, boot: false });
+        let is_ready = power.is_settled() && droplet.networks.values().any(|interfaces| !interfaces.is_empty());
+        let scratch = droplet.disk_info.into_iter().flatten().filter(|disk| disk.role == "scratch").map(|_| MachineDisk { boot: false, ..MachineDisk::ephemeral() });
+        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), interface: None, retention: DiskRetention::Retain, boot: false });
         let observed = Self {
             state: droplet.status,
             power,
             size: droplet.size_slug,
             hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
-            disks: iter::once(MachineDisk::ephemeral()).chain(data).collect(),
+            disks: iter::once(MachineDisk::ephemeral()).chain(scratch).chain(data).collect(),
             interfaces: Vec::new(),
             public: addresses("public"),
             private: addresses("private"),
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };
-        Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) })
+        Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, is_ready, observed) })
+    }
+
+    async fn recover(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let listings = <Self as Kind<Team>>::ENDPOINT.listings.iter().map(|(collection, kind)| team.client.rows([*collection], kind.iter().copied().chain([("name", request.name)])));
+        let named = stream::select_all(listings).and_then(|native| Self::observe(team, native));
+        Lookup::Owner(owner).select(PROVIDER, named.boxed()).await
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -126,9 +144,10 @@ impl Kind<Team> for Machine {
             Change::Power(Power::Off) => json!({ "type": "shutdown" }),
             Change::Power(Power::Cut) => json!({ "type": "power_off" }),
             Change::Resize(size) => json!({ "type": "resize", "size": size.name(PROVIDER)?, "disk": false }),
-            Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's boot disk goes with it and its volumes stay"))),
+            Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's own disks go with it and its volumes stay"))),
         };
-        team.act::<Self>(id, body).await.map(Some)
+        let started = team.act::<Self>(id, body).await?;
+        Ok((!matches!(change, Change::Power(Power::Off))).then_some(started))
     }
 }
 

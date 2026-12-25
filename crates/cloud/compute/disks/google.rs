@@ -3,11 +3,10 @@ use core::num::NonZero;
 use async_trait::async_trait;
 use futures::future::join_all;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, disk, disks, instances, snapshot};
-use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, check_source};
 use crate::machines::google::PROVIDER;
@@ -54,14 +53,16 @@ impl Kind<Project> for Disk {
     }
 
     async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> {
-        let link = native.self_link.as_deref().map(|link| within(project, link));
-        let holds = |instance: &model::Instance| instance.disks.iter().find(|disk| disk.source.as_deref().map(|source| within(project, source)) == link)?.device_name.clone();
+        let link = native.self_link.as_deref().map(resource_path);
+        let holds = |instance: &model::Instance| instance.disks.iter().find(|disk| disk.source.as_deref().map(resource_path) == link)?.device_name.clone();
         let attached = attachments(project, &native.users, holds).await?;
         let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
         let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
+        let found = native.observation(native.status == Some(disk::Status::Ready), Self { bytes: bytes(native.size_gb), kind, attached })?;
         Ok(Observation {
+            location: Location { region: found.location.region.or_else(|| last(native.region.as_deref())), ..found.location },
             failure: (native.status == Some(disk::Status::Failed)).then(|| "creating the Compute Engine disk failed".to_owned()),
-            ..native.observation(native.status == Some(disk::Status::Ready), Self { bytes: bytes(native.size_gb), kind, attached })?
+            ..found
         })
     }
 }
@@ -72,12 +73,9 @@ pub(crate) fn performance(zone: &str, kind: Option<&DiskKind>) -> (Option<String
 }
 
 pub(crate) async fn attachments(project: &Project, users: &[String], interface: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {
-    let held = users.iter().map(|user| within(project, user)).map(async |user| match user.split('/').collect_tuple() {
-        Some(("zones", place, "instances", name)) => {
-            let found = model::Instance::read(project, Path { place, name }).await?;
-            Ok(Attachment { machine: name.to_owned(), interface: found.as_ref().and_then(&interface) })
-        }
-        _ => Ok(Attachment { machine: user.to_owned(), interface: None }),
+    let held = users.iter().map(async |user| match model::Instance::path(project, &project.location, user) {
+        Ok(path) => Ok(Attachment { machine: path.name.to_owned(), interface: model::Instance::read(project, path).await?.as_ref().and_then(&interface) }),
+        Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), interface: None }),
     });
     join_all(held).await.into_iter().collect()
 }
@@ -105,8 +103,3 @@ impl Kind<Project> for Snapshot {
 }
 
 pub(crate) fn source(project: &Project, zone: &str, disk: &str) -> String { format!("projects/{}/zones/{zone}/disks/{disk}", project.id) }
-
-fn within<'link>(project: &Project, link: &'link str) -> &'link str {
-    let path = resource_path(link);
-    path.strip_prefix("projects/").and_then(|path| path.split_once('/')).filter(|(owner, _)| *owner == project.id).map_or(path, |(_, path)| path)
-}
