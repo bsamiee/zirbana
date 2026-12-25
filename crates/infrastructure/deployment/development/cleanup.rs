@@ -28,7 +28,7 @@ use crate::DeploymentError;
 use crate::development::{checkouts, guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME};
 use crate::host::processors;
-use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
+use crate::machines::bootstrap::{cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, home_identity};
 
