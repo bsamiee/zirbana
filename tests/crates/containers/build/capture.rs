@@ -27,7 +27,7 @@ fn write(checkout: &Path, files: &[(&str, &str)]) -> io::Result<()> {
 
 async fn captured(home: &Path, content: Content, platforms: NEVec<Platform>, printed: Option<&str>) -> Result<Digest, BuildError> {
     let working = WorkingTree::read(&home.join("checkout")).await?;
-    let evaluate = async |_: Evaluation<'_>| printed.map(|text| text.as_bytes().to_vec()).ok_or_else(|| BuildError::from(DockerError::Stopped { socket: "docker.sock".into() }));
+    let evaluate = async |_: Evaluation<'_>| printed.map(|text| text.as_bytes().to_vec()).ok_or_else(|| BuildError::from(DockerError::Missing { subject: "docker.sock".to_owned() }));
     Ok(working.capture(&Image { content, platforms, .. }, evaluate).await?.definition().digest())
 }
 
@@ -57,7 +57,7 @@ async fn a_capture_changes_with_its_own_source_and_platforms_alone() -> Result<(
     let resumed = captured(home, tiler(), nev![answered.clone()], Some(PACKAGES)).await?;
     assert_eq!(resumed, planned, "neither a change elsewhere nor the platform as Docker states it, once for each machine, changes the capture");
     assert_ne!(captured(home, site(), nev![answered.clone()], None).await?, served, "files are captured with no engine, and follow their own folder");
-    assert_matches!(captured(home, tiler(), nev![answered.clone()], None).await, Err(BuildError::Docker(DockerError::Stopped { .. })), "a source with dependencies reports the engine it lacks");
+    assert_matches!(captured(home, tiler(), nev![answered.clone()], None).await, Err(BuildError::Docker(DockerError::Missing { .. })), "a source with dependencies reports the engine it lacks");
 
     let moved = captured(home, tiler(), nev![platforms::new(Os::Linux, Arch::Amd64, None)], Some(PACKAGES)).await?;
     assert_ne!(moved, planned, "another target platform is another capture");

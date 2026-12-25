@@ -60,7 +60,7 @@ In Python, import `work` from `zirbana.jobs` and pass an async handler to `await
 
 Pass `slots` to `work` to run that many handlers at once in Python or TypeScript. One delivery runs at a time unless stated. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
 
-In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay)` or `Outcome.Failed`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay, reason)` or `Outcome.Failed(reason)`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there. Relays retry a failing database and keep delivering for the others.
 
@@ -72,7 +72,7 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 ## [02]-[DELIVERY]
 
-Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
+Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. A lease whose reply was lost is asked for again by its token. Retry, failure and dead lettering retain cause, reason and identity for inspection or replay.
 
 [Rust apps](../../crates/messaging/jobs/README.md#012-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
 
@@ -97,9 +97,9 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. A run stays with the worker version that recorded its first step while a worker of that version is present, then goes to the newest version present. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
-Rust queue workers enqueue jobs by schedule and due time. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
+Queue workers enqueue jobs by schedule and due time, on the clock of the database. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 

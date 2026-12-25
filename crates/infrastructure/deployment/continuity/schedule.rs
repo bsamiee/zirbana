@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana_backup::Capture;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{DockerError, Host, Project};
+use zirbana_docker::{Host, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
@@ -123,8 +123,7 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
     let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let archiving = async || {
-        let socket = Path::new(SYSTEM_SOCKET);
-        let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
+        let docker = Host::socket(SYSTEM_SOCKET.as_ref()).answer().await?;
         let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {

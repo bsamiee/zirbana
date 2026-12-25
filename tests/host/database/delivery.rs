@@ -45,7 +45,7 @@ async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), B
         let reserved = delivery.step_in_transaction("reserve", async |connection| {
             sqlx::query_scalar::<_, i64>("INSERT INTO reserved (queue, kind) VALUES ($1, $2) RETURNING id").bind(queue).bind(kind).fetch_one(connection).await
         });
-        let Ok(receipt) = reserved.await else { return Outcome::Retry { delay: None } };
+        let Ok(receipt) = reserved.await else { return Outcome::Retry { delay: None, reason: None } };
         let charging = delivery.complete_in_transaction(async |connection| {
             sqlx::query("INSERT INTO charged (queue, kind, receipt) VALUES ($1, $2, $3)").bind(queue).bind(kind).bind(receipt).execute(&mut *connection).await?;
             match kind {
@@ -54,7 +54,7 @@ async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), B
                 _ => Ok(()),
             }
         });
-        charging.await.map_or(Outcome::Retry { delay: None }, |()| Outcome::Completed)
+        charging.await.map_or(Outcome::Retry { delay: None, reason: None }, |()| Outcome::Completed)
     });
     let ending = async {
         let outcome = finished.await;
@@ -100,7 +100,7 @@ async fn a_handlers_rows_and_its_completion_commit_once_whichever_answer_is_lost
             charged(Postgres::new(open(reached(&pool, server.port.get())), Schema::default()).queue(queue.clone(), impatient()), &pool, &queue).await?;
         }
         assert_eq!(ledger(&pool, &queue).await?, [("plain".to_owned(), 1, 1)], "one reservation and its charge, {line}");
-        let status = Schema::default().status(&pool, &queue, &id).await?;
+        let status = Schema::default().status(&pool, &queue, id).await?;
         assert!(matches!(status, Some(JobStatus::Completed { .. })), "{status:?}, {line}");
         Ok::<_, Box<dyn Error>>(())
     });
@@ -167,7 +167,7 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
     let (holder, rival) = (jobs.queue(ORDERS.to_owned(), impatient()), jobs.queue(ORDERS.to_owned(), impatient()));
     let [locked, sibling, renewed] = [work(&holder).await?, work(&holder).await?, work(&holder).await?];
     let mut transaction = pool.begin().await?;
-    sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid FOR UPDATE").bind(&locked.lease.id).execute(&mut *transaction).await?;
+    sqlx::query("SELECT FROM jobs.job WHERE id = $1 FOR UPDATE").bind(locked.lease.id).execute(&mut *transaction).await?;
     let mut completing = pin!(holder.complete(locked.lease.completion(Outcome::Completed)));
     let working = async {
         holder.complete(sibling.lease.completion(Outcome::Completed)).await?;

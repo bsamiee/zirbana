@@ -19,12 +19,11 @@
                 "history": { "stream": {} },
                 "events": { "related": { "stream": { "database": { "refused": "cache" } } } },
                 "jobs": { "queue": { "refused": {} } },
-                "imports": { "queue": { "database": { "refused": "warehouse" } } },
                 "uploads": { "refused": { "related": { "queue": { "name": "uploads", "retention": "3d", "database": "db" } } } },
                 "images": { "related": { "bucket": { "name": "images", "public": true } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } }
             },
-            "settings": { "db": { "refused": "main" }, "eventsApp": { "refused": "3d" }, "Cache": { "refused": "on" }, "dbPool": 9007199254740991, "limit": { "refused": -9007199254740992 }, "toJSON": { "refused": "x" } },
+            "settings": { "db": { "refused": "main" }, "eventsApp": { "refused": "3d" }, "Ca_che": { "refused": "on" }, "dbPool": 9007199254740991, "limit": { "refused": -9007199254740992 } },
             "processes": {
                 "web": { "port": 3000 },
                 "fill": { "run": { "seed": "db" } },
@@ -33,7 +32,7 @@
         },
         {
             "id": "app:tiler",
-            "source": { "refused": { "rust": { "path": "./tiler", "env": { "SOURCE": "main" } } } },
+            "source": { "refused": { "refused": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": "0" } } } } },
             "resources": {
                 "db": { "postgres": { "queries": { "refused": "./queries" } } },
                 "images": { "refused": { "bucket": { "name": "images" } } },
@@ -60,7 +59,8 @@
         {
             "id": "app:desk",
             "source": { "dotnet": { "path": "./desk/Desk.csproj" } },
-            "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "load": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
+            "resources": { "load": { "refused": { "cache": {} } } },
+            "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
         },
         {
             "id": "app:left",
