@@ -93,7 +93,7 @@ After an error the library reads the records again, so a change whose reply was 
 
 ## [04]-[PROOF]
 
-Route 53 and Cloud DNS report when a change is done, and `settle` waits for that. It then asks the parent zone for the name servers and puts the question to each address of each server, past every cache. Values and TTL have to match, and deleted records have to be gone. Behind Cloudflare's proxy, addresses other than your own prove the record.
+Route 53 and Cloud DNS report when a change is done, and `settle` waits for that. It then asks the parent zone for the name servers and puts the question to each address of each server, past every cache. Values and TTL have to match, and deleted records have to be gone. Behind Cloudflare's proxy, addresses other than your own prove the record. Cloudflare can also answer a `CNAME` with addresses, and then any address proves it, also the one of an earlier record.
 
 - Your program needs a Tokio runtime and outgoing port 53 over UDP and TCP
 - Servers that do not answer hold the proof back. `Unconfirmed` names each server that is not right and what it said

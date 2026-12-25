@@ -137,7 +137,7 @@ export type Bucket = {
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `false`. */
+    /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
     readonly public?: boolean;
 };
 
@@ -158,7 +158,7 @@ export type Capacity = {
     readonly "incus.machine": import("#providers/incus").Machine;
 };
 
-/** Standalone Docker container with its own lifetime and restart policy. */
+/** Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot. */
 declare class Container extends Declared<"container"> {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
@@ -174,13 +174,13 @@ declare class Container extends Declared<"container"> {
     readonly id: `container:${string}`;
     /** Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time. */
     readonly image: string;
-    /** Startup, restart, readiness, and shutdown settings. */
-    readonly keep?: Supervision;
+    /** Readiness and shutdown settings. */
+    readonly keep?: Lifecycle;
     /** Container removal policy. Defaults to `stable`. */
     readonly lifetime?: Lifetime;
     /** Rotation policy for Docker's `json-file` logging driver. */
     readonly logs?: Logs;
-    /** Listening port used by routes and readiness probes that omit a port. */
+    /** Listening port used by routes and readiness. */
     readonly port?: number;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -380,8 +380,6 @@ declare class Environment extends Declared<"environment"> {
     readonly snapshots?: ReadonlyArray<DiskSnapshot>;
     /** Override the telemetry collector for this environment. */
     readonly telemetry?: Telemetry;
-    /** Docker volumes that outlive the containers using them. */
-    readonly volumes?: ReadonlyArray<Volume>;
     /** Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it. */
     readonly zone?: Zone;
 }
@@ -430,12 +428,10 @@ export type HostedService = {
 /** HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`. */
 export type HttpProbe = string;
 
-/** Identity provider registration for an app or native client. */
+/** Identity provider registration for an app. */
 export type Identity = {
     /** Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE. */
     readonly callback?: string;
-    /** Redirect URIs for an optional separate native client. */
-    readonly native?: ReadonlyArray<string>;
 };
 
 /** Prebuilt container image. */
@@ -449,7 +445,7 @@ export type ImageRepository = string;
 
 /** Machine that receives the requests for every route, and the addresses that DNS records lead to. */
 declare class Ingress extends Declared<"ingress"> {
-    /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at. */
+    /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the public addresses of the machine. */
     readonly addresses?: ReadonlyArray<string>;
     /** Account that orders TLS certificates for public routes. Omit to answer them over HTTP. */
     readonly certificates?: Acme;
@@ -484,8 +480,6 @@ declare class Instance extends Declared<"instance"> {
     }>];
     /** Resource category this instance serves, such as `postgres` or `bucket`. */
     readonly service: ResourceKind;
-    /** Volume holding the data of a self-hosted instance. Selecting a volume is unavailable. */
-    readonly volume?: Volume;
 }
 export type { Instance };
 
@@ -501,16 +495,16 @@ export type Ipv4Net = string;
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
 
-/** Readiness and shutdown settings for an application process. */
+/** Readiness and shutdown settings for an application process or container. */
 export type Lifecycle = {
-    /** Readiness probe. A running process is ready by default unless its source supplies a probe. */
+    /** Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs. */
     readonly ready?: Ready;
     /** Shutdown signal and grace period. */
     readonly stop?: Stop;
 };
 
 /** When the engine removes a container. */
-export type Lifetime = "ephemeral" | {
+export type Lifetime = {
     readonly expiring: {
         /** Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use. */
         readonly renew?: boolean;
@@ -543,8 +537,6 @@ declare class Local extends Declared<"local"> {
     readonly postgres?: { readonly [key: string]: SettingValue };
     /** Overrides for default self-hosted service implementations on the development computer. */
     readonly selfHosted?: ReadonlyArray<SelfHostedService>;
-    /** Docker volumes that outlive the containers using them. */
-    readonly volumes?: ReadonlyArray<Volume>;
 }
 export type { Local };
 
@@ -783,7 +775,7 @@ export type Process = {
     readonly keep?: Lifecycle;
     /** Memory requested and limited per replica. Omit for no limit. */
     readonly memory?: Size;
-    /** Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port. */
+    /** Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number;
     /** What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app. */
     readonly run?: "continuous" | "release" | {
@@ -909,7 +901,7 @@ export type ResourceOptions = {
     readonly protect?: boolean;
 };
 
-/** Restart policy after a daemon or container exits. */
+/** Restart policy after a daemon exits. */
 export type Restart = "never" | "on-failure" | "always";
 
 /** Server to remove from its provider account, declared where its machine was. */
@@ -1036,7 +1028,7 @@ export type SshIdentity = {
     };
 };
 
-/** When a daemon or container starts. */
+/** When a daemon starts. */
 export type Start = "boot" | "login" | "manual";
 
 /** Range of addresses that a subnet reaches through a machine of its network. */
@@ -1124,15 +1116,15 @@ declare class Subnet extends Declared<"subnet"> {
 }
 export type { Subnet };
 
-/** Startup, restart, readiness, and shutdown settings for a daemon or container. */
+/** Startup, restart, readiness, and shutdown settings for a daemon. */
 export type Supervision = {
     /** Maximum number of start attempts. Unlimited by default. */
     readonly attempts?: Attempts;
-    /** Readiness probe. A daemon or container is ready at startup by default. */
+    /** Readiness probe. A daemon is ready at startup by default. */
     readonly ready?: Ready;
-    /** Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default. */
+    /** Restart policy after exit. Daemons restart after failure by default. */
     readonly restart?: Restart;
-    /** Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request. */
+    /** Start automatically at login for user daemons and at boot for system daemons. */
     readonly start?: Start;
     /** Shutdown signal and grace period. */
     readonly stop?: Stop;
@@ -1158,23 +1150,6 @@ declare class Telemetry extends Declared<"telemetry"> {
 export type { Telemetry };
 
 export type Visibility = "public" | "private";
-
-/** Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable. */
-declare class Volume extends Declared<"volume"> {
-    /** Native ID of an existing object to take over. The engine then manages it as one it created. */
-    readonly adopt?: string;
-    /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<Address>;
-    /** Native ID of an object to read. The engine uses it and never changes or removes it. */
-    readonly existing?: string;
-    /** Unique volume name within its environment. The document writes it as `volume:<name>`. */
-    readonly id: `volume:${string}`;
-    /** Machine holding the volume. Omit to use the machine of the service instance that keeps its data there. */
-    readonly on?: Machine;
-    /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
-    readonly protect?: boolean;
-}
-export type { Volume };
 
 /** Private address space with its subnets and routes. */
 declare class Vpc extends Declared<"vpc"> {
@@ -1230,7 +1205,7 @@ declare class ProcessHandle extends Declared<"process"> {
     readonly keep?: Lifecycle;
     /** Memory requested and limited per replica. Omit for no limit. */
     readonly memory?: Size;
-    /** Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port. */
+    /** Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port. */
     readonly port?: number;
     /** What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app. */
     readonly run?: "continuous" | "release" | {
@@ -1376,7 +1351,7 @@ export function ssh(...stated: unknown[]): unknown {
 }
 
 /**
- * Standalone Docker container with its own lifetime and restart policy.
+ * Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot.
  *
  * @param name Unique container name within its environment. The document writes it as `container:<name>`.
  */
@@ -1494,11 +1469,10 @@ export function environment(name: string, ...declarations: (Declared<
     | "route"
     | "scrape"
     | "telemetry"
-    | "volume"
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1528,7 +1502,6 @@ export function instance(service: ResourceKind, name: string, options?: Pick<Ins
     | "major"
     | "protect"
     | "serves"
-    | "volume"
 >): Instance;
 export function instance(...stated: unknown[]): unknown {
     return build({"arguments":["service","id"],"builder":"instance","identity":["id","instance"],"kind":"instance"}, stated);
@@ -1561,14 +1534,9 @@ export type LocalOptions = Pick<Local, "docker" | "postgres" | "selfHosted"> & U
  *
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
-export function local(...declarations: (Declared<
-    | "container"
-    | "daemon"
-    | "instance"
-    | "volume"
-> | LocalOptions)[]): Local;
+export function local(...declarations: (Declared<"container" | "daemon" | "instance"> | LocalOptions)[]): Local;
 export function local(...stated: unknown[]): unknown {
-    return build({"builder":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]},"kind":"local"}, stated);
+    return build({"builder":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"]},"kind":"local"}, stated);
 }
 
 /**
@@ -1752,7 +1720,7 @@ export function receive(...stated: unknown[]): unknown {
     return build({"arguments":["queue"],"builder":"receive","converted":{"queue":{"copied":{"dropped":["database"],"tag":"queue"}}},"kind":"Request","tag":"receive"}, stated);
 }
 
-/** Request sign-in for an app or native client. Identity provider deployment is unavailable. */
+/** Request sign-in for an app. Identity provider deployment is unavailable. */
 export function identity(options?: Identity): {
     readonly identity: Identity;
 };
@@ -1949,22 +1917,6 @@ export function telemetry(endpoint: string, options?: Pick<Telemetry,
 >): Telemetry;
 export function telemetry(...stated: unknown[]): unknown {
     return build({"arguments":["endpoint"],"builder":"telemetry","kind":"telemetry"}, stated);
-}
-
-/**
- * Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.
- *
- * @param name Unique volume name within its environment. The document writes it as `volume:<name>`.
- */
-export function volume(name: string, options?: Pick<Volume,
-    | "adopt"
-    | "aliases"
-    | "existing"
-    | "on"
-    | "protect"
->): Volume;
-export function volume(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"volume","identity":["id","volume"],"kind":"volume"}, stated);
 }
 
 export type VpcOptions = Pick<Vpc,

@@ -62,7 +62,7 @@ impl Interface {
             Request::Queue(_) => Self::QueueSender,
             Request::Receive(_) => Self::QueueReceiver,
             Request::Stream(_) => Self::Stream,
-            Request::Identity(Identity { callback: None, .. }) => Self::Identity,
+            Request::Identity(Identity { callback: None }) => Self::Identity,
             Request::Identity(_) if matches!(source, Source::Files(_)) => Self::IdentityPublicClient,
             Request::Identity(_) => Self::IdentityConfidentialClient,
             Request::Process(_) => Self::Process,

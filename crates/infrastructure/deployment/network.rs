@@ -20,8 +20,8 @@ use zirbana_accounts::{Lookup, Recorded, Supplier};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::record::Record;
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
 use zirbana_virtual_networks::Networks;
 use zirbana_virtual_networks::group::{Goal, Group, Members};
 use zirbana_virtual_networks::resources::{IngressRule, Machine};
@@ -238,11 +238,15 @@ impl<'deployment> Topology<'deployment> {
     }
 
     pub(crate) fn attachment(&self, machine: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Option<NetworkAttachment>, DeploymentError> {
-        let joined = self.environment.subnets_for(machine).find_map(|(network, subnet)| Some((Address::from(&network.id), subnet, Place::from(network.provider.as_ref()?).provider())));
-        let Some((network, subnet, provider)) = joined else { return Ok(None) };
-        let held = identities.held(&network)?.zip(identities.held(&network.child(Segment::Subnet(subnet.cidr)))?);
-        let ip_forwarding = self.gateways().any(|gateway| gateway == machine.name());
-        Ok(held.map(|(whole, segment)| NetworkAttachment { provider, network: whole.identity.id, subnet: segment.identity.id, ip_forwarding }))
+        let joined = self.environment.subnets_for(machine).find_map(|(network, subnet)| Some((network, subnet, Place::from(network.provider.as_ref()?).provider())));
+        let attached = joined.map(|(network, subnet, provider)| {
+            let address = Address::from(&network.id);
+            let ends = [address.child(Segment::Subnet(subnet.cidr)), address];
+            let [segment, whole] = ends.try_map(|end| identities.held(&end)?.ok_or_else(|| refused(&end, format!("has no native identity that {machine} could join"))))?;
+            let ip_forwarding = self.gateways().any(|gateway| gateway == machine.name());
+            Ok(NetworkAttachment { provider, network: whole.identity.id, subnet: segment.identity.id, ip_forwarding })
+        });
+        attached.transpose()
     }
 
     pub(crate) async fn close(&self, network: &Name, ingress: Option<&Ingress>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -260,7 +264,7 @@ impl<'deployment> Topology<'deployment> {
         step: &mut Step<'_, Address, DeploymentError>,
         state: &Snapshot,
     ) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let is_gateway = self.gateways().any(|gateway| gateway == machine.name());
         let forwarded = self.provided().find_map(|network| {
             let routes = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine);
@@ -284,7 +288,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn ensure(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         if matches!(address.segments(), [.., Segment::RouteTable | Segment::Ingress]) && self.keys(native, address).is_empty() {
             return Ok(Outputs::default());
         }
@@ -344,7 +348,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let group = self.group(native, address, Goal::Absent)?;
         step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.held(address)?, step.request.id)).await?;
         Ok(Outputs::default())

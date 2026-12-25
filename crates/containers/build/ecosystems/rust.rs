@@ -60,7 +60,7 @@ fn steps(application: &Application, folder: &str, binary: Option<&str>, pinned: 
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
     const HOME: &str = "/cargo";
-    const INCREMENTAL: &str = r#"built=$CARGO_BUILD_BUILD_DIR/sources
+    const INCREMENTAL: &str = r#"built=/target/sources
 touch "$built"
 find /repo -xdev -type f -exec sha256sum {} + > /tmp/files
 state=$({ find /repo -xdev ! -type d -exec stat -c '%a %N' {} +; grep -v '^[^\\].*\.rs$' /tmp/files; } | sort | sha256sum)
@@ -82,7 +82,7 @@ cp /tmp/sources "$built""#;
         install: pinned.then(|| "rustup toolchain install".to_owned()),
         stores: &[HOME],
         outputs: &[TARGET],
-        build: Some(exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words))),
+        build: exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words)),
         output: folder.to_owned(),
         runtime: iter::chain(application.trusted("/etc/ssl/certs/ca-certificates.crt"), [runtime]).join("\n"),
         ..

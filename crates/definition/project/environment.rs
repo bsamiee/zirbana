@@ -8,7 +8,7 @@ use itertools::Itertools;
 use crate::app::process::Process;
 use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
-use crate::container::{Container, Volume};
+use crate::container::Container;
 use crate::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService, Workload};
@@ -65,8 +65,6 @@ pub struct Environment {
     pub backup: Option<Backups> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     pub instances: Vec<Instance> = Vec::new(),
-    #[schemars(description = "Docker volumes that outlive the containers using them.")]
-    pub volumes: Vec<Volume> = Vec::new(),
     #[schemars(description = "Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.")]
     pub apps: Option<Vec<Id<{ Kind::App }>>> = None,
     #[schemars(description = "Explicit workload and service placement rules. Omit a rule to let the engine choose placement.")]
@@ -135,7 +133,7 @@ impl Environment {
                 None => declaration,
             }
         });
-        declared!(self, root, machines, disks, snapshots, addresses, images, networks, instances, volumes, containers, daemons).chain(subnets).chain(routes).chain(zones).collect()
+        declared!(self, root, machines, disks, snapshots, addresses, images, networks, instances, containers, daemons).chain(subnets).chain(routes).chain(zones).collect()
     }
 
     #[must_use]
@@ -377,7 +375,7 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
         let ordered = unordered.chain(circular).map(|reason| at.key("after").refuse(reason));
         ordered.chain(daemon.check(&at)).collect_vec()
     });
-    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(daemons)
+    root.rows("containers", containers).filter_map(|(at, container)| container.check(&at)).chain(daemons)
 }
 
 fn check_reserved(Scope { environment, site, .. }: &Scope<'_>) -> impl Iterator<Item = Refusal> {
@@ -397,8 +395,7 @@ fn check_machines(scope: &Scope<'_>) -> Vec<Refusal> {
     let Scope { environment, site, .. } = scope;
     let machines = site.rows("machines", &environment.machines).flat_map(|(at, machine)| machine.check(&at, scope));
     let ingress = environment.ingress.as_ref().map(|ingress| (site.keys(&["ingress", "machine"]), &ingress.machine));
-    let volumes = site.rows("volumes", &environment.volumes).filter_map(|(at, volume)| Some((at.key("on"), volume.on.as_ref()?)));
-    let unlocated = iter::chain(ingress, volumes).filter_map(|(at, machine)| Some(at.refuse(scope.absent(machine)?)));
+    let unlocated = ingress.into_iter().filter_map(|(at, machine)| Some(at.refuse(scope.absent(machine)?)));
     machines.chain(check_jumps(scope)).chain(unlocated).collect()
 }
 

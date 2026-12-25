@@ -1,12 +1,14 @@
 use core::iter;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
+use bollard::models::HostConfig;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Start, Trigger};
+use zirbana::app::process::Trigger;
 use zirbana::container::Lifetime;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
@@ -16,7 +18,9 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
+use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::projects::replacement::stops_first;
 use zirbana_docker::projects::Storage;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
@@ -82,7 +86,7 @@ pub(crate) struct Planning<'plan> {
 
 impl<'plan> Planning<'plan> {
     pub(crate) fn new(assignment: &'plan Assignment<'plan>, inventory: &'plan Inventory, state: &'plan Snapshot) -> Result<Self, DeploymentError> {
-        let gateway = crate::ingress::owner(assignment.named, &assignment.placement, state)?;
+        let gateway = crate::ingress::owner(&assignment.placement, state)?;
         let (topology, published) = (assignment.operator.topology(assignment.named), publications(state)?);
         Ok(Self { assignment, topology, inventory, state, gateway, published, kept: OnceLock::new(), running: OnceLock::new() })
     }
@@ -100,9 +104,10 @@ impl<'plan> Planning<'plan> {
             works: &self.works,
             live: &live,
             protected: protected(self.operator.document, Some(self.named)),
+            stopping: self.stopping(),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
-        let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_), Segment::Ingress]) || self.covers(address));
+        let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_) | Segment::Machine(_), Segment::Ingress] | [.., Segment::RouteTable]) || self.covers(address));
         let priced = |address: &Address| match address.segments() {
             [Segment::Machine(name)] => Some(self.inventory.machines.get(name).and_then(|machine| Some(machine.observed.as_ref()?.offer.prices.as_slice())).unwrap_or_default()),
             [Segment::Instance(_), Segment::Runtime] => {
@@ -171,13 +176,29 @@ impl<'plan> Planning<'plan> {
         self.state.standing().filter(stands).chain(&self.inventory.standing).cloned().collect()
     }
 
+    fn stopping(&self) -> BTreeSet<Address> {
+        let held = |address: &Address, on: &Name| {
+            let (units, engine) = (self.units(address), self.machines.get(on).and_then(|reached| reached.engine.as_ref()));
+            engine.into_iter().flat_map(|(_, _, observed)| &observed.containers).filter(move |held| name_of(held).is_some_and(|name| units.contains(name)))
+        };
+        let processes = self.placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
+            let address = Address::from(&run.process);
+            let ports = run.port.zip(run.published).map(|(port, published)| publish([PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), Some(published))]));
+            let next = |host: HostConfig| HostConfig { port_bindings: ports.clone(), device_requests: host.device_requests.filter(|_| run.gpus.is_some()), ..host };
+            run.on.keys().into_iter().any(|on| held(&address, on.name()).any(|held| stops_first(held, next))).then_some(address)
+        });
+        let containers = self.placement.resources.containers.iter().map(|container| (Address::from(&container.id), container.on.name()));
+        let containers = containers.filter(|(address, on)| held(address, on).any(|held| stops_first(held, |host| host)));
+        processes.chain(containers.map(|(address, _)| address)).collect()
+    }
+
     fn is_up(&self, address: &Address) -> bool {
         let (placed, container) = (self.placed(address), self.placement.resources.containers.iter().find(|held| Address::from(&held.id) == *address));
-        let (is_expiring, starts) = container.map_or((false, true), |held| (matches!(held.lifetime, Lifetime::Expiring { .. }), held.keep.start == Start::Boot));
+        let is_expiring = container.is_some_and(|held| matches!(held.lifetime, Lifetime::Expiring { .. }));
         let recorded = self.state.record(address).and_then(|record| record.outputs()?.values.get(CONTAINERS)?.as_object());
         let is_present = |on: &Name, unit: &str, id: Option<&str>| {
             let held = self.inventory.machines.get(on).and_then(|machine| machine.host.as_ref()?.containers()?.get(unit));
-            self.is_silent(on) || held.is_some_and(|held| (held.running || !starts) && id.is_none_or(|id| held.id == id))
+            self.is_silent(on) || held.is_some_and(|held| held.running && id.is_none_or(|id| held.id == id))
         };
         let is_same = |(unit, id): (&String, &Value)| placed.iter().any(|(on, held)| held == unit && is_present(on, unit, id.as_str()));
         is_expiring || !placed.is_empty() && placed.iter().all(|(on, unit)| is_present(on, unit, None)) && recorded.into_iter().flatten().all(is_same)
@@ -202,6 +223,10 @@ impl<'plan> Planning<'plan> {
             }
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
+        iter::successors(Some(host), move |host| self.named.machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
     }
 
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> { self.placed(address).into_iter().map(|(_, unit)| unit).collect() }
@@ -438,7 +463,9 @@ impl<'plan> Relations<'plan> {
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
                 let zone = Address::from(route.address.zone.id());
                 let tunnel = route.route.edge.is_some().then(|| zone.child(Segment::Tunnel).child(Segment::Runtime));
-                let work = json!({ "zone": zone, "edge": route.route.edge, "at": named.ingress.as_ref().map(|ingress| &ingress.addresses) });
+                let entry = named.ingress.as_ref().filter(|_| route.route.edge.is_none());
+                let (machine, addresses, ttl) = (entry.map(|entry| &entry.machine), entry.map(|entry| &entry.addresses), entry.and_then(|entry| entry.ttl));
+                let work = json!({ "zone": zone, "edge": route.route.edge, "machine": machine, "addresses": addresses, "ttl": ttl });
                 Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
             });
             hosts.chain([Wanted::new(owner.child(Segment::Ingress), goal, json!({ "routes": stated }))]).collect::<Vec<_>>()
@@ -487,9 +514,8 @@ impl<'plan> Relations<'plan> {
 
     fn shares(&self, asset: &Segment, other: &Segment) -> bool { self.place(asset).zip(self.place(other)).is_some_and(|(place, other)| place.meets(other)) }
 
-    fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
-        let machines = &self.planning.named.machines;
-        iter::successors(Some(host), move |host| machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
+    pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
+        iter::successors(Some(host), move |host| self.named.machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
     }
 
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_on(asset, host) }
@@ -512,8 +538,9 @@ impl<'plan> Relations<'plan> {
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let takes_over = |host: &Name| self.places.values().any(|place| place.on == Some(host) && place.left().is_some());
         match (of.address.segments(), on.address.segments()) {
-            ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
-            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
+            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_)])
+            | ([Segment::Network(_), Segment::Ingress], [Segment::Network(_)] | [Segment::Network(_), Segment::Subnet(_)])
+            | ([Segment::Network(_), Segment::Subnet(_), Segment::RouteTable] | [Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
@@ -533,11 +560,11 @@ impl<'plan> Relations<'plan> {
                 needs(topology.joins(network, host)),
 
             ([Segment::Machine(host)], [Segment::Network(network), Segment::Subnet(cidr)]) => needs(topology.is_member(network, cidr, host)),
-            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && self.way(host).any(|step| step == other)),
+            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && planning.way(host).any(|step| step == other)),
             ([Segment::Machine(host)], [asset @ (Segment::Image(_) | Segment::Address(_))]) => after(self.is_on(asset, host)),
             ([Segment::Machine(host)], [disk @ Segment::Disk(_)]) => after(self.place(disk).is_some_and(|place| place.from.as_ref() == Some(host))),
             ([Segment::Machine(host)], [disk @ Segment::Disk(_), Segment::Attachment]) => after(self.leaves(disk, host) && !takes_over(host)),
-            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(self.way(host).any(|step| topology.joins(network, step))),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(planning.way(host).any(|step| topology.joins(network, step))),
             ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable]) =>
                 needs(topology.is_member(network, cidr, host) && !topology.routes_through(network, cidr, host)),
             ([Segment::Machine(host), Segment::Runtime], [asset, Segment::Attachment]) => needs(self.is_on(asset, host) && !self.moves_to(asset, host)),

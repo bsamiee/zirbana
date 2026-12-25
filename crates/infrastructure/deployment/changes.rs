@@ -8,7 +8,7 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Lifecycle, Restart, Start, Supervision, Trigger};
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
@@ -25,7 +25,7 @@ use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{DeliveryMode, Instance, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Input, Interruption, Output, Reason};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
@@ -38,6 +38,8 @@ use crate::worker::exchanges;
 const PROTECT: &str = "protect";
 
 const BESIDE: [&str; 4] = ["id", "env", "aliases", PROTECT];
+
+const LIVE: [&str; 2] = ["cpus", "memory"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,7 +105,6 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
     let states = |field: &str| work.get(field).is_some_and(|value| !value.is_null());
     let retaining = |interruption| (interruption, DataEffect::Retained);
     let [reconnecting, untouched] = [Interruption::Connections, Interruption::None].map(|interruption| (interruption, DataEffect::None));
-    let stopping = |is_stopped| retaining(if is_stopped { Interruption::Service } else { Interruption::Connections });
     match address.segments() {
         [Segment::Machine(_)] => Nature { within: minutes(15), changed: retaining(Interruption::Service), .. },
         [Segment::Machine(_), Segment::Runtime] => Nature { within: minutes(15), changed: retaining(Interruption::Unknown), .. },
@@ -117,12 +118,11 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Disk(_)] => Nature { within: minutes(10), is_unpriced: true, changed: untouched, .. },
         [Segment::Address(_)] => Nature { within: minutes(5), is_unpriced: true, changed: untouched, .. },
         [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
-        [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: stopping(!states("provider")), .. },
+        [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
         [Segment::Instance(_)] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
-        [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Service), .. },
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
-        [Segment::App(_), Segment::Process(_)] => Nature { evidence: Evidence::Containers, changed: stopping(states("published") || states("gpus")), .. },
+        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Connections), .. },
         [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
         [.., Segment::Database(_)] => {
             let may_drop = work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty());
@@ -135,6 +135,10 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
 }
 
 // --- [IDENTITIES]
+
+pub(crate) fn made() -> BTreeMap<String, Output> { [(OBJECT.to_owned(), Output::of::<Recorded>())].into() }
+
+pub(crate) fn taken(from: &Address) -> (String, Input<Address>) { (from.to_string(), Input::of::<Recorded>(from.clone(), OBJECT)) }
 
 fn is_identified(address: &Address) -> bool {
     matches!(address.kind(), Kind::Machine | Kind::Runtime | Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Image | Kind::Network | Kind::Subnet | Kind::Gateway | Kind::Zone | Kind::Tunnel)
@@ -209,7 +213,7 @@ impl Limits {
 
 fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }
 
-fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops): (Option<&Live>, bool), prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
     let retained = held.and_then(|held| Limits::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Limits::default));
@@ -217,6 +221,8 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
+        (_, Reason::Declared(fields)) if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
+            (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)
@@ -225,7 +231,7 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
-        _ => (nature.changed.0, nature.changed.1, cost),
+        _ => (if stops { Interruption::Service } else { nature.changed.0 }, nature.changed.1, cost),
     }
 }
 
@@ -247,6 +253,7 @@ pub(crate) struct Decisions<'run> {
     pub works: &'run BTreeMap<Address, Value>,
     pub live: &'run BTreeMap<Address, Live> = const { &BTreeMap::new() },
     pub protected: BTreeSet<Address>,
+    pub stopping: BTreeSet<Address> = BTreeSet::new(),
     pub refusals: BTreeMap<Address, String> = BTreeMap::new(),
 }
 
@@ -287,11 +294,11 @@ impl Decisions<'_> {
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
             let producers = change.dependencies.iter().filter(|on| takes(address, on) && decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)));
-            let inputs = producers.map(|on| (on.to_string(), Input::of::<Recorded>(on.clone(), OBJECT))).collect();
+            let inputs = producers.map(taken).collect();
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded | Goal::Supplied(_), .. }));
-            let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
+            let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address), is_reconciled, stays(address));
             let held = self.state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
-            let (interruption, data, cost) = effects(&change, held, live(address), priced(address));
+            let (interruption, data, cost) = effects(&change, held, (live(address), self.stopping.contains(*address)), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
@@ -344,7 +351,7 @@ impl Decisions<'_> {
             protected: protected && !is_step && *goal != Goal::Withdrawn,
             scope: machine.filter(|_| is_step),
             part_of: part_of.clone(),
-            outputs: is_made.then(|| (OBJECT.to_owned(), Output::of::<Recorded>())).into_iter().collect(),
+            outputs: is_made.then(made).unwrap_or_default(),
             ..planned
         }
     }
@@ -355,21 +362,15 @@ impl Decisions<'_> {
         (!is_known).then(|| format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
     }
 
-    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, (is_reconciled, stays): (bool, bool)) -> Change<Address, Value> {
+    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, is_reconciled: bool, stays: bool) -> Change<Address, Value> {
         let record = self.state.record(&change.address);
-        let standing = record.and_then(|record| record.standing.as_ref());
-        let is_rebound = standing.is_none_or(|request| change.needs() != request.dependencies.iter().collect());
-        let due = by.map(|by| Reason::Required(by.to_string())).or_else(|| (is_reconciled && standing.is_some() && is_rebound).then_some(Reason::Standing));
-        let next = match due.filter(|_| matches!(change.action, Action::Check | Action::Keep)) {
-            Some(reason) => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
-            None => change,
-        };
-        let is_kept = next.recorded && (next.action == Action::Keep || next.action == Action::Update && stays);
-        let is_made = next.outputs.keys().all(|name| record.and_then(Record::outputs).is_some_and(|held| held.values.contains_key(name)));
-        match is_kept.then_some(!is_rebound && is_made) {
-            None => next,
-            Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..next },
-            Some(false) => Change { action: Action::Update, reason: Reason::Standing, ..next },
+        let is_made = |request: &Request<Address>| matches!(&request.outcome, Some(Ok(outputs)) if change.outputs.keys().all(|name| outputs.values.contains_key(name)));
+        let stands = record.and_then(|record| record.standing.as_ref()).map(|request| is_made(request) && change.needs() == request.dependencies.iter().collect());
+        let required = by.filter(|_| !stays).map(|by| Reason::Required(by.to_string()));
+        match (change.action, required.or_else(|| (stands == Some(false)).then_some(Reason::Standing))) {
+            (Action::Check | Action::Keep, Some(reason)) if is_reconciled => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
+            (Action::Update, _) if change.recorded && stays && stands == Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..change },
+            _ => change,
         }
     }
 
@@ -414,7 +415,7 @@ fn adopted<'work>(address: &Address, work: &'work Value) -> Option<&'work str> {
     work.get("name").filter(|_| address.kind() == Kind::Database && matches!(origin(work), Some(Origin::Adopt(_))))?.as_str()
 }
 
-fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
+pub(crate) fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
     match (held, work) {
         (Value::Object(held), Value::Object(work)) => held.keys().chain(work.keys()).filter(|field| held.get(*field) != work.get(*field)).cloned().collect(),
         (held, work) => (held != work).then(|| "its settings".to_owned()).into_iter().collect(),
@@ -434,7 +435,7 @@ pub(crate) fn joined(left: Value, right: Value) -> Value {
 pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
     instances: &[&Instance<P>],
-    containers: impl IntoIterator<Item = &'held Container<Supervision<Start, Restart, NonZero<u16>>, On>>,
+    containers: impl IntoIterator<Item = &'held Container<Lifecycle<NonZero<u16>>, On>>,
     record: &Services,
     includes: &impl Fn(&Address) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {

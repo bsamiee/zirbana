@@ -43,6 +43,7 @@ use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest, Reconciled};
+use crate::services::unserved;
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{obtain, unsupported_by};
@@ -144,12 +145,12 @@ impl Change {
 pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<Refusal> {
     let refused = |reason: String| Some(Site::from(instance.address()).refuse(reason));
     match &instance.placed.hosting {
-        Hosting::Machine { .. } => None,
+        Hosting::Machine { engine, .. } => (!engine.is_runnable()).then(|| unserved(instance, *engine)),
         Hosting::Provider(HostedService::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
-            _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", share.owner)),
+            _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL. Leave them out, or serve it from a machine", share.owner)),
         }),
-        Hosting::Provider(offering) => refused(format!("requires hosted provisioning for {offering}")),
+        Hosting::Provider(offering) => refused(format!("needs {offering}, which no deployment can order. Leave it out of `hosted`, and a machine serves {}", instance.category)),
     }
 }
 
@@ -157,7 +158,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts)?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin, sources) = (&step.change.address.clone(), &configuration.origin, admitted(&configuration.provider));
+    let (address, origin, sources) = (&step.change.address, &configuration.origin, admitted(&configuration.provider));
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let wanted = servers::Request {
             name: &configuration.resource,
@@ -169,7 +170,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
+    let (held, _) = obtain(servers, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
         OptionFuture::from(sources.as_ref().map(|wanted| step.change(servers, &held, servers::Change::Admit(wanted), None))).await.transpose()?;
@@ -337,7 +338,7 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
 }
 
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
     step.remove(&configuration.account(accounts)? as &dyn Supplier<Server>, &held).await?;
     Ok(Outputs::default())

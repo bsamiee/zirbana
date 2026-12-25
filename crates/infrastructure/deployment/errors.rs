@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use uuid::Uuid;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
@@ -54,7 +53,12 @@ use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::{Plan, Scope};
+use crate::requests::Advice;
+use crate::requests::backups::BackupList;
+use crate::requests::releases::{self, Destroy};
+use crate::requests::state::{Inspect, Repair, Revisions};
 use crate::retirement::RemovalError;
+use crate::rollback::RestoreError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -187,15 +191,6 @@ pub enum DeploymentError {
     Postgres(#[from] PostgresError),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery {
-    Replan,
-    VerifyBackup,
-    InspectState,
-    RepairState,
-    SettleRequest(Uuid),
-}
-
 impl DeploymentError {
     fn leaves(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
         match self {
@@ -208,33 +203,31 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
+    pub fn advice(&self) -> Option<Advice> { self.advice_within(None) }
+
+    fn advice_within(&self, outer: Option<&Name>) -> Option<Advice> {
+        let named = |text: &str| text.parse::<Name>().ok();
+        let advised = |advice: fn(Name) -> Advice| outer.cloned().map(advice);
         match self {
-            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
-                source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
-            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
-            Self::Shared(source) => source.recovery(),
-            Self::Failed(failures) => failures.iter().find_map(Self::recovery),
-            Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
-            Self::PartialPlan(plan) => {
-                let (recovery, environment) = plan.inventory()?.failures.iter().find_map(Self::recovery)?;
-                Some((recovery, environment.or(Some(plan.environment.as_ref()))))
-            }
-            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::InspectState, Some(environment.as_str()))),
-            Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
-            Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
-            Self::Change(ChangeError { fault: Fault::Stale, .. }) => Some((Recovery::Replan, None)),
-            Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
-            Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => request.map(|request| (Recovery::SettleRequest(request), None)),
-            Self::Retirement(error) => match error.as_ref() {
-                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
-                RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
-                RemovalError::Refused(_) => None,
-            },
+            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.advice_within(Some(name)),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.advice_within(outer),
+            Self::Shared(source) => source.advice_within(outer),
+            Self::Failed(failures) => failures.iter().find_map(|failure| failure.advice_within(outer)),
+            Self::Cleanup { failure, cleanup } => failure.advice_within(outer).or_else(|| cleanup.advice_within(outer)),
+            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
+            Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Advice::of::<Inspect>),
+            Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(Advice::of::<releases::Plan>),
+            Self::Stale { environment, .. } => Some(Advice::of::<releases::Plan>(environment.clone())),
+            Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Revisions>(environment.clone())),
+            Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
+            Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
+            Self::Retirement(RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. }) => advised(Advice::of::<Destroy>),
             Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
             | Self::Unread(_)
             | Self::NoArchive(_)
-            | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            | Self::IncompleteBackup =>
+                advised(Advice::of::<BackupList>),
             _ => None,
         }
     }
@@ -316,9 +309,9 @@ impl DeploymentError {
     pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
 
     pub(crate) fn within(self, environment: Option<Name>) -> Self {
-        match (self.recovery(), environment) {
-            (Some((_, None)), Some(name)) => self.at(Segment::Environment(name)),
-            _ => self,
+        match environment.filter(|name| self.advice() != self.advice_within(Some(name))) {
+            Some(name) => self.at(Segment::Environment(name)),
+            None => self,
         }
     }
 

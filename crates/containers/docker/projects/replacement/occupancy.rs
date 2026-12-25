@@ -5,7 +5,7 @@ use std::path::Path;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, Mount, MountPoint, MountType};
 use itertools::iproduct;
 
-use crate::containers::{auto_removes, is_running, ports};
+use crate::containers::{is_running, ports};
 use crate::devices::{are_apart, mapped, requested};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -74,10 +74,9 @@ impl Occupancy<'_> {
 
     pub(super) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
         let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
-        let is_exclusive = |host: &HostConfig| auto_removes(Some(host)) || shares_namespace(host);
         let borrows_mounts = self.host.and_then(|host| host.volumes_from.as_ref()).is_some_and(|sources| !sources.is_empty());
         let mut hosts = [self.host, held.host_config.as_ref()].into_iter().flatten();
-        is_running(held) && !borrows_mounts && !hosts.any(is_exclusive) && !self.conflicts(held)
+        is_running(held) && !borrows_mounts && !hosts.any(shares_namespace) && !self.conflicts(held)
     }
 
     fn shares_device(&self, held: &Occupancy<'_>) -> bool {
@@ -89,6 +88,12 @@ impl Occupancy<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn stops_first(held: &ContainerInspectResponse, change: impl FnOnce(HostConfig) -> HostConfig) -> bool {
+    let next = ContainerInspectResponse { host_config: held.host_config.clone().map(change), network_settings: None, ..held.clone() };
+    is_running(held) && !Occupancy::from(&next).can_run_beside(held)
+}
 
 fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(&str, String)> {
     let normal = |address: &str| address.parse::<IpAddr>().map_or_else(|_| address.to_ascii_lowercase(), |address| address.to_canonical().to_string());

@@ -68,7 +68,7 @@
             "id": "environment:unlocated",
             "zone": { "digitalocean.zone": { "id": "zone:example.dev" } },
             "machines": [{ "id": "machine:named", "capacity": { "ssh": { "host": "box.internal" } } }],
-            "ingress": { "refused": { "refused": { "machine": "machine:named" } } },
+            "ingress": { "refused": { "machine": "machine:named" } },
             "routes": [{ "target": "app:shop/process:web", "visibility": "private" }, { "target": "app:shop/process:web", "subdomain": "shop" }]
         },
         {
