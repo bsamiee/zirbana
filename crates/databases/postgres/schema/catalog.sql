@@ -131,16 +131,17 @@ with recursive managers(query) as (
         jsonb_build_object('parent', coalesce('column ' || c.name, k.relation, 'domain ' || k.subject), 'is_inline', c.oid is not null, 'origin', case when k.is_inherited then 'inherited' end, 'follows_column', true, 'definition', k.rule || k.validity, 'shape', k.rule,
         'create', format('%s ADD CONSTRAINT %I %s%s', k.target, k.conname, k.rule, k.validity), 'alter', case when k.validity = '' and k.conenforced then format('%s VALIDATE CONSTRAINT %I', k.target, k.conname) end,
         'drop', format('%s DROP CONSTRAINT %I', k.target, k.conname), 'needs', case k.contype when 'p' then l.required end,
-        'online', case when not k.is_online then null when k.contype in ('p', 'u') then array[regexp_replace(pg_get_indexdef(k.conindid), ' INDEX ', ' INDEX CONCURRENTLY '),
-                format('%s ADD CONSTRAINT %I %s USING INDEX %I%s%s', k.target, k.conname, case k.contype when 'p' then 'PRIMARY KEY' else 'UNIQUE' end, k.conname, case when k.condeferrable then ' DEFERRABLE' end, case when k.condeferred then ' INITIALLY DEFERRED' end)]
-            else array[format('%s VALIDATE CONSTRAINT %I', k.target, k.conname)] end,
+        'online', case when not k.is_online then null when k.contype in ('p', 'u') then regexp_replace(pg_get_indexdef(k.conindid), ' INDEX ', ' INDEX CONCURRENTLY ')
+            else format('%s VALIDATE CONSTRAINT %I', k.target, k.conname) end,
+        'attach', case when k.is_online and k.contype in ('p', 'u')
+            then format('%s ADD CONSTRAINT %I %s USING INDEX %I%s%s', k.target, k.conname, case k.contype when 'p' then 'PRIMARY KEY' else 'UNIQUE' end, k.conname, case when k.condeferrable then ' DEFERRABLE' end, case when k.condeferred then ' INITIALLY DEFERRED' end) end,
         'pending', case when k.is_online and k.contype not in ('p', 'u') then format('%s ADD CONSTRAINT %I %s NOT VALID', k.target, k.conname, k.rule) end,
         'index', case when k.contype in ('p', 'u', 'x') then 'index ' || k.conindid::regclass end)
     from constraints k left join columns c on c.oid = k.conrelid and k.contype = 'n' and k.conkey[1] = c.attnum left join lists l on l.oid = k.conrelid
 
     union all
     select 'pg_class'::regclass, x.oid, 0, 'index ' || x.name, x.path, jsonb_build_object('parent', x.relation, 'origin', case when x.is_inherited then 'inherited' end, 'follows_column', true, 'definition', x.definition || case when x.is_usable then '' else ' INVALID' end, 'create', x.definition, 'drop', 'DROP INDEX ' || x.name)
-        || case x.relkind when 'i' then jsonb_build_object('online', array[regexp_replace(x.definition, ' INDEX ', ' INDEX CONCURRENTLY ')], 'retire', 'DROP INDEX CONCURRENTLY ' || x.name,
+        || case x.relkind when 'i' then jsonb_build_object('online', regexp_replace(x.definition, ' INDEX ', ' INDEX CONCURRENTLY '), 'retire', 'DROP INDEX CONCURRENTLY ' || x.name,
             'aside', array[format('ALTER INDEX %s RENAME TO %I', x.name, x.former), format('DROP INDEX CONCURRENTLY %I.%I', x.nspname, x.former)]) else '{}' end
     from products x where not x.is_constraint
 
@@ -205,7 +206,7 @@ with recursive managers(query) as (
     from pg_rewrite w join relations r on r.oid = w.ev_class and not r.is_managed left join firing f on f.code = w.ev_enabled where w.rulename <> '_RETURN'
 
     union all
-    select 'pg_policy'::regclass, p.oid, 0, format('policy %I on %s', p.polname, r.rel), concat_ws('.', r.path, p.polname), jsonb_build_object('parent', r.id, 'drop', format('DROP POLICY %I ON %s', p.polname, r.rel),
+    select 'pg_policy'::regclass, p.oid, 0, format('policy %I on %s', p.polname, r.rel), concat_ws('.', r.path, p.polname), jsonb_build_object('parent', r.id, 'exposes', case when not p.polpermissive then 'expose-rows' end, 'drop', format('DROP POLICY %I ON %s', p.polname, r.rel),
         'create', concat_ws(' ', format('CREATE POLICY %I ON %s AS %s FOR %s TO %s', p.polname, r.rel, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
             case p.polcmd when '*' then 'ALL' when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' else 'DELETE' end, (select string_agg(case role when 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(role)) end, ', ') from unnest(p.polroles) role)),
             'USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', 'WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')'))
@@ -217,7 +218,7 @@ with recursive managers(query) as (
     from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace join relations r on r.oid = s.stxrelid and not r.is_managed
 
     union all
-    select null, null, null, s.name, r.path, jsonb_build_object('parent', r.id, 'is_inline', s.is_inline, 'follows_column', true, 'shape', case when not starts_with(s.name, 'partition ') then '' end, 'create', s.set, 'alter', s.set, 'drop', s.reset, 'needs', s.needs)
+    select null, null, null, s.name, r.path, jsonb_build_object('parent', r.id, 'is_inline', s.is_inline, 'follows_column', true, 'exposes', case when s.name ~ '^(forced )?row security of ' then 'expose-rows' end, 'shape', case when not starts_with(s.name, 'partition ') then '' end, 'create', s.set, 'alter', s.set, 'drop', s.reset, 'needs', s.needs)
     from relations r join settings s on s.oid = r.oid where not r.is_managed
 ), keys(classid, objid, subid, id) as materialized (
     select classid, objid, subid, id from objects where classid is not null
