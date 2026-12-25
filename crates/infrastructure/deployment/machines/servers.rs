@@ -218,5 +218,5 @@ pub(crate) async fn initialized(machine: &Machine, connection: zirbana_ssh::Clie
     if let CloudInit::Degraded { detail } = wait(&mut host, within).await? {
         tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings");
     }
-    Ok(host.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?)
+    Ok(host.into_client()?)
 }

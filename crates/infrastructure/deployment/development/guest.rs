@@ -93,7 +93,7 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
             }
             let installation = Installation::observe(&Machine::Local, GROUP).await?;
             let release = installation.release.clone().unwrap_or(RELEASE);
-            let fetch = async || INSTALLER.read(&reqwest::Client::new()).await;
+            let fetch = async || INSTALLER.read().await;
             prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await?;
             match (installation.membership, connect(home).await) {
                 (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
@@ -173,7 +173,7 @@ async fn provisioned(settings: &zirbana::machine::Docker, held: Option<&Instance
     let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
     let installer = match kept {
         Some(content) => content.to_owned(),
-        None => String::from_utf8_lossy_owned(INSTALLER.read(&reqwest::Client::new()).await?),
+        None => String::from_utf8_lossy_owned(INSTALLER.read().await?),
     };
     Ok(Configuration { provision: provision(installer), ..configuration(settings) })
 }
@@ -208,7 +208,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
     let found = needed(document, client, needs).await?;
     if found.is_changing() {
         services.apply(&agent(client, None).await?, bound).await?;
-        Lima::install(&reqwest::Client::new(), &home.path(Location::LimaRelease)).await?;
+        Lima::install(&home.path(Location::LimaRelease)).await?;
     }
     let change = if found.needs_tools { needed(document, client, needs).await?.change } else { found.change };
     if let Some(change) = change.filter(|change| !matches!(change, Change::Unchanged)) {

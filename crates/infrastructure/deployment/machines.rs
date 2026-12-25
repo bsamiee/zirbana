@@ -61,8 +61,8 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                             let daemon = docker.daemon().await.map_err(|_| error)?;
                             Ok((connection, docker, daemon))
                         } else {
-                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read(&reqwest::Client::new()).await).await?;
-                            let client = machine.into_client().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
+                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read().await).await?;
+                            let client = machine.into_client()?;
                             let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
                             let daemon = prepared.daemon().await?;
                             Ok((client, prepared, daemon))

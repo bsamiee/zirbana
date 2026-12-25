@@ -12,7 +12,7 @@ use zirbana_lima::{Configuration, Lima, LimaError};
 
 async fn start(root: &Path) -> Result<(), LimaError> {
     let release = root.join("release");
-    Lima::install(&reqwest::Client::new(), &release).await?;
+    Lima::install(&release).await?;
     let lima = Lima::new(release.join(Lima::PROGRAM), root.join("machines"), OsStr::new("/usr/bin:/bin"))?;
     let configuration = Configuration { images: DEBIAN_13.to_vec(), cpus: NonZero::new(4), ..Configuration::default() };
     let change = configuration.change("linux", lima.instance("linux").await?.as_ref())?;
