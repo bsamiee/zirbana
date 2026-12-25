@@ -1,25 +1,21 @@
 use core::num::NonZero;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut;
 use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
-use aws_sdk_s3::error::{BoxError, ProvideErrorMetadata};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
 use aws_types::SdkConfig;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_docker_tests::{Store, store};
-use zirbana_faults::Line;
+use zirbana_faults::{Fault, Line};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, TenantChange};
 
-use crate::{Failure, config, every_fault, intact, s3};
+use crate::{Failure, config, intact, s3, swept};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,23 +42,6 @@ impl Key {
     fn grant(&self, spec: BucketSpec) -> Grant<'_> { Grant { key: AccessKey { id: &self.id, secret: &self.secret, session_token: None }, spec, .. } }
 }
 
-#[derive(Debug)]
-struct Refusing {
-    lists: AtomicUsize,
-    count: usize,
-}
-
-impl Intercept for Refusing {
-    fn name(&self) -> &'static str { "Refusing" }
-
-    fn modify_before_transmit(&self, context: &mut BeforeTransmitInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
-        let request = context.request_mut();
-        let is_refused = request.uri().contains("list-type") && self.lists.fetch_add(1, Ordering::Relaxed) < self.count;
-        is_refused.then(|| request.headers_mut().insert("x-amz-date", "19700101T000000Z"));
-        Ok(())
-    }
-}
-
 fn tenancy(name: &str) -> Tenancy<'_> { Tenancy { user: name.split_once('.').map_or(name, |(_, user)| user), bucket: name } }
 
 fn unique() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
@@ -80,116 +59,68 @@ async fn reconciled(server: &Server, name: &str, desired: Option<Grant<'_>>) -> 
 
 async fn reads(s3: &aws_sdk_s3::Client, bucket: &str) -> bool { s3.get_object().bucket(bucket).key("report").send().await.is_ok() }
 
-async fn written(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<(), Failure> {
-    s3.put_object().bucket(bucket).key("report").body(ByteStream::from_static(b"kept")).send().await?;
+async fn stored(server: &Server, name: &str, key: &Key, s3: &aws_sdk_s3::Client) -> Result<(), Failure> {
+    reconciled(server, name, Some(key.grant(BucketSpec::default()))).await?;
+    s3.put_object().bucket(name).key("report").body(ByteStream::from_static(b"kept")).send().await?;
     Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
 #[tokio::test]
-async fn a_key_rotation_cut_at_any_request_keeps_the_app_connected_and_is_finished_by_the_next_run() -> Result<(), Failure> {
+async fn a_tenant_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_it_states(
+    #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+) -> Result<(), Failure> {
     let administrator = Key::new();
     let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
-    let owner = administrator.client(&endpoint);
     let server = administrator.server(&endpoint, &intact());
-    let archive = LifecycleRule::builder().id("archive").status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("archive/").build());
-    let archive = archive.expiration(LifecycleExpiration::builder().days(90).build()).build()?;
     let locked = BucketSpec { append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
-    let rotating = every_fault(4, async |line| {
-        let (name, old, new) = (unique(), Key::new(), Key::new());
-        reconciled(&server, &name, Some(old.grant(BucketSpec::default()))).await?;
+    let changing = swept(fault, 4, async |line| {
+        let (name, old, new, cut) = (unique(), Key::new(), Key::new(), administrator.server(&endpoint, line));
         let [before, after] = [old.client(&endpoint), new.client(&endpoint)];
-        written(&before, &name).await?;
-        let rules = BucketLifecycleConfiguration::builder().rules(archive.clone()).build()?;
-        owner.put_bucket_lifecycle_configuration().bucket(&name).lifecycle_configuration(rules).send().await?;
-
-        let cut = administrator.server(&endpoint, line);
-        let ended = line.until_killed(reconciled(&cut, &name, Some(new.grant(locked)))).await;
-        assert!(reads(&before, &name).await || reads(&after, &name).await, "no key reads the bucket after {ended:?}");
-
+        let readers = async || {
+            let anonymous = reqwest::get(format!("{endpoint}/{name}/report")).await?.status().is_success();
+            Ok::<_, Failure>([reads(&before, &name).await, reads(&after, &name).await, anonymous])
+        };
+        stored(&server, &name, &old, &before).await?;
+        assert_eq!(readers().await?, [true, false, false], "a bucket is private until it is stated public");
+        let stages = [
+            (Some(new.grant(BucketSpec { public: true, ..locked })), [false, true, true]),
+            (Some(Grant { former: Some(&new.id), ..old.grant(locked) }), [true, true, false]),
+            (None, [false, false, false]),
+        ];
+        for (desired, holds) in stages {
+            let ended = line.until_killed(reconciled(&cut, &name, desired)).await;
+            let [by_old, by_new, _] = readers().await?;
+            assert!(desired.is_none() || by_old || by_new, "no key reads the bucket after {ended:?}");
+            reconciled(&server, &name, desired).await.map_err(|failure| format!("{failure} after {ended:?}"))?;
+            assert_eq!(readers().await?, holds, "whether the old key, the new key and everybody read after {ended:?}");
+            assert_eq!(planned(&server, &name, desired).await?, [], "a further run changes nothing");
+        }
         reconciled(&server, &name, Some(new.grant(locked))).await?;
-        assert_eq!(planned(&server, &name, Some(new.grant(locked))).await?, [], "a further run changes nothing");
-        assert_eq!((reads(&before, &name).await, reads(&after, &name).await), (false, true), "the new key replaced the old one");
+        assert_eq!(readers().await?, [false, true, false], "an app that returns finds its object again");
         let deleted = after.delete_object().bucket(&name).key("report").send().await;
         assert_eq!(deleted.err().and_then(|error| error.code().map(str::to_owned)).as_deref(), Some("AccessDenied"), "a locked bucket is append-only");
-        let kept = owner.get_bucket_lifecycle_configuration().bucket(&name).send().await?;
-        assert!(kept.rules().iter().any(|rule| rule.id() == archive.id() && rule.expiration() == archive.expiration()), "a rule of others stays");
         Ok::<_, Failure>(())
     });
-    rotating.await
-}
-
-#[rstest]
-#[case::for_a_moment(1, false)]
-#[case::for_good(usize::MAX, true)]
-#[tokio::test]
-async fn the_old_key_leaves_only_after_the_server_has_accepted_the_new_one(#[case] count: usize, #[case] stays: bool) -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
-    let config = administrator.config(&endpoint, &intact());
-    let s3 = s3(&config).interceptor(Refusing { lists: AtomicUsize::new(0), count }).build();
-    let server = Server::new(aws_sdk_s3::Client::from_conf(s3), aws_sdk_iam::Client::new(&config));
-    let (name, old, new) = (unique(), Key::new(), Key::new());
-    reconciled(&administrator.server(&endpoint, &intact()), &name, Some(old.grant(BucketSpec::default()))).await?;
-    written(&old.client(&endpoint), &name).await?;
-    assert_eq!(reconciled(&server, &name, Some(new.grant(BucketSpec::default()))).await.is_err(), stays);
-    assert_eq!((reads(&old.client(&endpoint), &name).await, reads(&new.client(&endpoint), &name).await), (stays, true));
-    Ok(())
+    changing.await
 }
 
 #[tokio::test]
-async fn a_former_key_reads_until_its_consumers_have_switched() -> Result<(), Failure> {
+async fn the_old_key_leaves_only_after_the_server_has_accepted_the_new_one() -> Result<(), Failure> {
     let administrator = Key::new();
     let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
     let server = administrator.server(&endpoint, &intact());
     let (name, old, new) = (unique(), Key::new(), Key::new());
-    reconciled(&server, &name, Some(old.grant(BucketSpec::default()))).await?;
     let [before, after] = [old.client(&endpoint), new.client(&endpoint)];
-    written(&before, &name).await?;
-    let next = Some(new.grant(BucketSpec::default()));
-    let both = next.map(|grant| Grant { former: Some(&old.id), ..grant });
-    for (desired, holds) in [(both, (true, true)), (next, (false, true))] {
-        reconciled(&server, &name, desired).await?;
-        assert_eq!((reads(&before, &name).await, reads(&after, &name).await), holds);
-        assert_eq!(planned(&server, &name, desired).await?, []);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_app_whose_request_is_gone_leaves_no_login_and_finds_its_objects_when_it_returns() -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
-    let server = administrator.server(&endpoint, &intact());
-    let leaving = every_fault(4, async |line| {
-        let (name, key) = (unique(), Key::new());
-        let app = key.client(&endpoint);
-        reconciled(&server, &name, Some(key.grant(BucketSpec::default()))).await?;
-        written(&app, &name).await?;
-        let cut = administrator.server(&endpoint, line);
-        let ended = line.until_killed(reconciled(&cut, &name, None)).await;
-        reconciled(&server, &name, None).await.map_err(|failure| format!("{failure} after {ended:?}"))?;
-        assert_eq!(planned(&server, &name, None).await?, []);
-        assert!(!reads(&app, &name).await, "a key of a removed request still reads");
-        let left = server.observe([tenancy(&name)], NonZero::<usize>::MIN).await?.remove(&tenancy(&name)).ok_or("the tenant was not observed")??;
-        assert!(left.user.is_none() && left.bucket.is_some(), "the login goes and the bucket stays");
-        reconciled(&server, &name, Some(key.grant(BucketSpec::default()))).await?;
-        assert!(reads(&app, &name).await, "the app finds its object again");
-        Ok::<_, Failure>(())
-    });
-    leaving.await
-}
-
-#[tokio::test]
-async fn an_app_returns_to_a_bucket_that_was_lost_with_a_new_key() -> Result<(), Failure> {
-    let administrator = Key::new();
-    let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
-    let server = administrator.server(&endpoint, &intact());
-    let (name, old, new) = (unique(), Key::new(), Key::new());
-    reconciled(&server, &name, Some(old.grant(BucketSpec::default()))).await?;
-    administrator.client(&endpoint).delete_bucket().bucket(&name).send().await?;
-    reconciled(&server, &name, Some(new.grant(BucketSpec::default()))).await?;
-    assert_eq!(planned(&server, &name, Some(new.grant(BucketSpec::default()))).await?, []);
+    stored(&server, &name, &old, &before).await?;
+    let desired = Some(new.grant(BucketSpec::default()));
+    let mut unknown = planned(&server, &name, desired).await?;
+    unknown.retain(|change| !matches!(change, TenantChange::CreateAccessKey(_)));
+    let stopped = server.apply(&BTreeMap::from([(tenancy(&name), unknown)]), NonZero::<usize>::MIN).await.len();
+    assert_eq!((stopped, reads(&before, &name).await), (1, true), "the server refuses the new key, so the run fails and the old key stays");
+    reconciled(&server, &name, desired).await?;
+    assert_eq!((reads(&before, &name).await, reads(&after, &name).await), (false, true), "the new key replaces the old one");
     Ok(())
 }

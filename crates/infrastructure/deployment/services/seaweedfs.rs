@@ -64,7 +64,7 @@ pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) ->
     connected(target, async |server| Ok(server.storage().bucket_names().await?.into_iter().filter(|bucket| !known.contains(bucket.as_str())).collect())).await
 }
 
-pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
+pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> {
     let deleting = connected(target, async |server| {
         let storage: &dyn Supplier<Bucket> = server.storage();
         match storage.find(Lookup::Id(name)).await? {

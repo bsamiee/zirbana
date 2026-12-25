@@ -7,6 +7,7 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{ObjectIdentifier, ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::TryStreamExt;
+use http::StatusCode;
 use jiff::Timestamp;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_object_storage::ObjectStorage;
@@ -71,6 +72,12 @@ impl Store for S3 {
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         let object = ObjectIdentifier::builder().key(key).set_version_id(version.map(str::to_owned)).build();
         let object = object.map_err(ProviderError::sdk(self.storage.provider(), "name the archive to delete"))?;
-        self.storage.delete_object(&self.bucket, &object).await
+        match self.storage.delete_object(&self.bucket, &object).await {
+            Err(refused) if refused.status() == Some(StatusCode::FORBIDDEN) => match self.find(key).await {
+                Ok(Some(held)) if held.hold > Some(Hold::Until(Timestamp::now())) => Err(self.storage.provider().refuse(key, Refusal::State("a lock keeps it"))),
+                _ => Err(refused),
+            },
+            answer => answer,
+        }
     }
 }
