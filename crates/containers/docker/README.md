@@ -89,7 +89,7 @@ When a running container fails its probe later, the next plan reports it and lea
 - Files outside volumes go with the old container
 - Named volumes stay until you call `remove_volume` or remove their session
 - Paths that an image declares as volumes get named volumes, which the next version finds again
-- Containers without a predecessor get new volumes for these paths. Mount a volume by name to give one back its files, and record that name, as nothing else leads to it
+- Containers without a predecessor get new volumes for these paths. To give one back its files, record the volume's name and mount it by name
 - In containers of a session, with a deadline or with `AutoRemove`, these volumes are anonymous and go with the container
 - `Observation::storage` says which volumes a removal keeps
 - Old containers with `AutoRemove` go when they stop. A copy takes their place if the new version fails, unless a warning says that Docker refused it

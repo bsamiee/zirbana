@@ -77,8 +77,8 @@ impl Inputs<'_> {
             let runtime = machines.get(name);
             let helpers = runtime.into_iter().flat_map(|runtime| &runtime.view.helpers);
             let gone = containers.flatten().chain(helpers).chain(emptied).map(String::as_str).collect::<BTreeSet<_>>();
-            let stored = state.stored().filter(|(_, on)| *on == name).map(|(instance, _)| self.operator.project.container_name(instance)).filter(|volume| !emptied.contains(volume));
-            let stored = stored.filter_map(|volume| state.owners(&volume)).flatten().collect::<BTreeSet<_>>();
+            let stored = state.stored().filter(|(instance, on)| *on == name && !emptied.contains(&self.operator.project.container_name(instance)));
+            let stored = stored.filter_map(|(instance, _)| Some(state.services.instances.get(instance)?.data(instance))).flatten().collect::<BTreeSet<_>>();
             match staying.as_slice() {
                 [] => match Emptying::observe(services, &self.operator.project, runtime.map(|runtime| &runtime.docker), &gone).await {
                     Ok(found) if found.is_done() && !stored.is_empty() => Err(Outcome::kept(changes::machine(name, None), Reason::Data(stored))),

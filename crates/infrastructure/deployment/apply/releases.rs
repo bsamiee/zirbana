@@ -6,13 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Itertools, iproduct};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::sleep;
-use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana::names::{Domain, Name};
@@ -38,8 +37,8 @@ use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
 use crate::application::{AppHost, Runtime, launching};
 use crate::ingress::{self, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
-use crate::record::{MountPoint, stamp};
-use crate::release::{Contents, Replica, Running};
+use crate::record::{Replica, stamp};
+use crate::release::{Contents, Running};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
 use crate::suppliers::Identities;
@@ -149,12 +148,7 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<Replica, String>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let released = Running {
-            images: self.images(),
-            containers,
-            routes: running.routes.clone().filter(|held| !held.is_empty()),
-            last_runs: claim.state().runs_of(&self.name),
-        };
+        let released = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) };
         let outputs = released.outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_same = |standing: &Request<Address>| standing.work == self.work && Running::read(standing).is_ok_and(|recorded| recorded.as_ref() == Some(&released));
@@ -257,16 +251,17 @@ impl<'run> Deploying<'run> {
         let (runtime, image, configuration) = (host.ready()?, held.runnable(on.name())?, self.configured(held, host).await?);
         let origin = if self.placement.is_routed(&reference.into()) { self.paths(|paths| origin(paths, on))? } else { None };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
-        let drawing = self.claim.update(|next| {
-            let drawn = iproduct!(&replicas, &image.volumes).map(|(&copy, path)| {
-                let point = MountPoint { owner: reference.into(), machine: Some(on.name().clone()), copy, path: path.clone() };
-                let volume = next.volumes.keep(point.clone(), || self.operator.project.container_name(Uuid::new_v4().simple())).volume.clone();
-                (point, volume)
-            });
-            Ok::<_, DeploymentError>(drawn.collect::<BTreeMap<_, _>>())
+        let drawing = (!image.volumes.is_empty()).then(|| {
+            self.claim.update(|next| {
+                let mounted = replicas.iter().map(|&number| {
+                    let replica = Replica { owner: reference.into(), machine: Some(on.name().clone()), number };
+                    (number, next.volumes.mount(&self.operator.project, &replica, image.volumes.iter().cloned()))
+                });
+                Ok::<_, DeploymentError>(mounted.collect::<BTreeMap<_, _>>())
+            })
         });
-        let mounted = drawing.await?;
-        let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
+        let mounts = OptionFuture::from(drawing).await.transpose()?.unwrap_or_default();
+        let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, mounts: &mounts };
         let mode = Mode::Release(&running);
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
         let process = self.named.sized(reference, process);
@@ -490,5 +485,5 @@ pub(super) async fn outlast(step: &mut Step<'_, Address, DeploymentError>, remai
 fn here<'run>(launched: &'run [(Name, Launch)], on: &Name) -> Vec<&'run Launch> { launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect() }
 
 fn replica(machine: &Name, Launch { reference, replica, id, .. }: &Launch) -> Option<(Replica, String)> {
-    Some((Replica { machine: machine.clone(), process: reference.clone(), number: *replica }, id.clone()?))
+    Some((Replica { owner: reference.into(), machine: Some(machine.clone()), number: *replica }, id.clone()?))
 }

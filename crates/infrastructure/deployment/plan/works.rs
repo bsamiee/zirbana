@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
 use zirbana::app::{App, Setting};
+use zirbana::container::Lifetime;
 use zirbana::daemon::{BACKUP, Binary, OUTBOX_RELAY};
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
@@ -31,6 +32,8 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
+use crate::record::Replica;
+use crate::release::Running;
 use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
@@ -120,26 +123,32 @@ fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result
 }
 
 pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
-    let (instances, held) = (&placement.resources.instances, placed(placement));
-    let moved = state.volumes.stranded(&held).map(|(owner, reason)| {
-        let subject = match owner.segments() {
-            [app @ Segment::App(_), Segment::Process(_)] => Address::from(app.clone()).child(Segment::Release),
-            _ => owner.clone(),
-        };
-        (subject, DeploymentError::Reported(reason))
-    });
+    let (instances, placed) = (&placement.resources.instances, placed(placement));
+    let release = |owner: &Address| match owner.segments() {
+        [app @ Segment::App(_), Segment::Process(_)] => Some(Address::from(app.clone()).child(Segment::Release)),
+        _ => None,
+    };
+    let runs = |replica: &Replica| match release(&replica.owner) {
+        Some(release) => {
+            let released = state.record(&release).and_then(|record| Running::read(record.requests().next()?).ok().flatten());
+            released.is_some_and(|running| running.containers.contains_key(replica))
+        }
+        None => state.record(&replica.owner).is_some_and(|record| !record.is_vacant()) || state.services.server(&replica.owner).is_some(),
+    };
+    let moved = state.volumes.stranded(&placed, runs).map(|(owner, reason)| (release(owner).unwrap_or_else(|| owner.clone()), DeploymentError::Reported(reason)));
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
     let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 
-pub(crate) fn placed(placement: &Placement) -> BTreeSet<(Address, Name, Option<NonZero<usize>>)> {
+pub(crate) fn placed(placement: &Placement) -> BTreeSet<Replica> {
+    let replica = |owner: Address, on: &Name, number: Option<NonZero<usize>>| Replica { owner, machine: Some(on.clone()), number };
     let serving = placement.processes.iter().filter(|run| !run.trigger.is_task());
-    let copies = serving.flat_map(|run| run.on.iter().flat_map(move |(on, copies)| (1..=copies.get()).map(move |copy| (Address::from(&run.process), on.name().clone(), NonZero::new(copy)))));
-    let servers = placement.resources.instances.iter().filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone(), None)));
-    let containers = placement.resources.containers.iter().map(|container| (Address::from(&container.id), container.on.name().clone(), None));
-    copies.chain(servers).chain(containers).collect()
+    let copies = serving.flat_map(|run| run.on.iter().flat_map(move |(on, copies)| (1..=copies.get()).map(move |number| replica((&run.process).into(), on.name(), NonZero::new(number)))));
+    let servers = placement.resources.instances.iter().filter_map(|instance| Some(replica(instance.address(), instance.placed.machine()?.name(), None)));
+    let lasting = placement.resources.containers.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable));
+    copies.chain(servers).chain(lasting.map(|container| replica((&container.id).into(), container.on.name(), None))).collect()
 }
 
 pub(crate) fn owned(placement: &Placement) -> impl Iterator<Item = (&Instance<InstancePlacement>, ServiceEngine)> {

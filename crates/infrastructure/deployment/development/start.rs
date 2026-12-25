@@ -33,11 +33,11 @@ use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
 use crate::machines::daemons::supervise;
+use crate::record::stamp;
 use crate::rollout::Outcome;
 use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::record::stamp;
 use crate::state::{Claim, sealed};
 use crate::worker::{Relays, awaited};
 
@@ -189,8 +189,8 @@ impl<'run> Starting<'run> {
         let created = OptionFuture::from(is_absent.then(|| docker.ensure_network(&project.namespace, network.clone()))).await.transpose()?;
         let joined = created.map(|id| Network { id: Some(id), name: Some(network.name), labels: network.labels, ..Network::default() });
         let observed = Observation { networks: observed.networks.into_iter().chain(joined).collect(), ..observed };
-        let forgetting = self.claim.update(|state| Ok::<_, DeploymentError>(state.forget_gone(&observed, |point| point.machine.is_none())));
-        forgetting.await?.into_iter().for_each(|volume| tracing::warn!(volume, "the volume is gone with its data, so its server starts empty"));
+        let forgetting = self.claim.update(|state| Ok::<_, DeploymentError>(state.forget_gone(&observed, |_| true)));
+        forgetting.await?.into_iter().for_each(|volume| tracing::warn!(volume, "the volume is gone with its data, so what kept it there starts empty"));
         let settled = launching(observed.clone(), BTreeSet::new());
         drop(self.engine.set(Engine { docker, daemon, observed, settled }));
         Ok(())
@@ -217,9 +217,7 @@ impl<'run> Starting<'run> {
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
             let drawing = self.claim.update(|next| {
-                operations.kept(None).for_each(|(point, volume)| {
-                    next.volumes.keep(point, || volume.to_owned());
-                });
+                operations.record(self.claim, None, &mut next.volumes);
                 next.services.instances.extend(drawn);
                 Ok::<_, DeploymentError>(())
             });

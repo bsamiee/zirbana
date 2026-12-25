@@ -1,5 +1,5 @@
 use core::error::Error;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 
 use jiff::Timestamp;
@@ -13,8 +13,8 @@ use zirbana::project::Project;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::record::{MountPoint, Retained, Volumes};
 use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::record::{MountPoint, Replica, Retained};
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_deployment::retirement::{Applied, Selection, plan};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -95,6 +95,12 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
 
 fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner }) }
 
+fn volume_on(state: &mut Snapshot, machine: &str, owner: &str) -> Result<(), Box<dyn Error>> {
+    let replica = Replica { owner: owner.parse()?, machine: Some(machine.parse()?), number: None };
+    state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: "store".to_owned(), created: None });
+    Ok(())
+}
+
 fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Option<&str>)) -> Result<(), Box<dyn Error>> {
     let (category, engine) = if address == BUCKET { ("bucket", "seaweedfs") } else { ("postgres", "postgres") };
     let held = json!({ "store": {
@@ -103,8 +109,7 @@ fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Opt
     } });
     state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
     let owner = if protected == Some(SERVER) { SERVER } else { "instance:store" };
-    let point = MountPoint { owner: owner.parse()?, machine: Some(machine.parse()?), copy: None, path: "/data".to_owned() };
-    state.volumes = Volumes(BTreeMap::from([(point, Retained { volume: "store".to_owned(), created: None })]));
+    volume_on(state, machine, owner)?;
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
     record(state, address, protected == Some(address), (json!({ "name": "shop" }), &[]))?;
     record(state, &format!("{SERVER}/runtime"), protected == Some(SERVER), (Value::Null, &[]))
@@ -168,14 +173,16 @@ async fn a_server_of_the_team_that_left_the_definition_stays_recorded_until_it_a
     let studio = Studio::holding(|state| {
         state.declared = former.document().environments.first().cloned().map(Box::new);
         state.hosts.insert(literal!(Name, "old"), "ssh-ed25519 AAAA".to_owned());
-        Ok(())
+        volume_on(state, "old", "container:store")?;
+        volume_on(state, "old", "app:shop/process:serve")
     });
     let studio = studio.await?;
     let planned = studio.apply(&project).await?;
     assert!(planned.contains("undeclared: machine:old stays as it is until `destroy` empties it"), "{planned}");
     for (named, is_partial, left) in [(&[][..], true, 1), (&["machine:old"], false, 0)] {
         let applied = studio.destroy(&project, named).await?;
-        assert_eq!((applied.is_partial(), studio.state().await?.hosts.len()), (is_partial, left), "after {named:?} was named: {applied}");
+        let state = studio.state().await?;
+        assert_eq!((applied.is_partial(), state.hosts.len(), state.volumes.0.len()), (is_partial, left, 2 * left), "after {named:?} was named: {applied}");
     }
     Ok(())
 }

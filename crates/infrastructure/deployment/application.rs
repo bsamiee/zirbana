@@ -2,7 +2,7 @@ use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bollard::models::{ContainerSummary, DeviceRequest};
+use bollard::models::{ContainerSummary, DeviceRequest, Mount};
 use futures::future::join_all;
 use futures::{StreamExt, stream};
 use uuid::Uuid;
@@ -19,7 +19,6 @@ use zirbana_state::records::Revision;
 use self::process::Launch;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
-use crate::record::MountPoint;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -49,7 +48,7 @@ pub(crate) struct Runtime<'deployment> {
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub release: Revision,
-    pub volumes: &'deployment BTreeMap<MountPoint, String>,
+    pub mounts: &'deployment BTreeMap<Option<NonZero<usize>>, Vec<Mount>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

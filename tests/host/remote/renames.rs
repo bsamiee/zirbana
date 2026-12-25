@@ -1,5 +1,6 @@
 use core::error::Error;
 use std::collections::BTreeSet;
+use std::io;
 use std::process::Output;
 
 use bollard::models::ExecConfig;
@@ -42,6 +43,38 @@ async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<Str
 async fn run(machine: &Machine, name: &str, script: &str) -> Result<String, Box<dyn Error>> {
     let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
     Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Keeper {
+    Container,
+    App,
+}
+
+impl Keeper {
+    fn declare(self, machine: &Machine, owners: &[(&str, Value)]) -> io::Result<()> {
+        match self {
+            Self::Container => machine.define(&json!([]), &storing(owners)),
+            Self::App => {
+                let apps = owners.iter().map(|(name, stated)| keeping(name, stated)).collect::<Vec<_>>();
+                machine.define(&json!(apps), &json!({ "place": owners.iter().map(|(name, _)| copies(name, "machine:web", 1)).collect::<Vec<_>>() }))
+            }
+        }
+    }
+
+    fn unit(self, name: &str) -> String {
+        match self {
+            Self::Container => name.to_owned(),
+            Self::App => format!("app.{name}.serve.1"),
+        }
+    }
+
+    fn owner(self, name: &str) -> String {
+        match self {
+            Self::Container => format!("container:{name}"),
+            Self::App => format!("app:{name}"),
+        }
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -164,32 +197,87 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
 }
 
 #[tokio::test]
-async fn what_a_renamed_container_left_stays_its_own_when_another_takes_its_first_name() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("container-return").await?;
-    let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
-    declare(&[("store", json!({}))])?;
+async fn a_container_starts_empty_on_another_machine_only_after_an_apply_without_it() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("container-move").await?;
+    let on = |name: &str, containers: &[(&str, Value)]| machine.define(&json!([]), &with(storing(containers), &json!({ "machines": [machine.named(name)] })));
+    on("machine:web", &[("store", json!({}))])?;
     machine.converge().await?;
     run(&machine, "store", "printf kept > /data/mark").await?;
-    declare(&[("archive", json!({ "aliases": ["container:store"] }))])?;
+
+    on("machine:edge", &[("store", json!({}))])?;
+    let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
+    let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    assert!(!status.success() && printed.lines().any(|line| line.contains("container:store") && line.contains("requires a volume transfer")), "a move leaves the volume behind: {printed}");
+
+    on("machine:web", &[])?;
     machine.converge().await?;
-    let mounts = machine.docker.container(&machine.project.container_name("archive")).await?.and_then(|held| held.mounts).unwrap_or_default();
+    for volume in machine.volumes().await? {
+        machine.docker.remove_volume(&volume).await?;
+    }
+    on("machine:edge", &[("store", json!({}))])?;
+    machine.converge().await?;
+    let homes = machine.state().await?.volumes.0.into_keys().filter_map(|point| point.replica.machine).map(|name| name.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!((run(&machine, "store", "ls /data").await?.contains("mark"), homes), (false, BTreeSet::from(["edge".to_owned()])), "what it left on the first machine holds nothing back");
+    Ok(())
+}
+
+#[rstest]
+#[case::a_declared_container(Keeper::Container)]
+#[case::an_app(Keeper::App)]
+#[tokio::test]
+async fn what_a_renamed_owner_left_stays_its_own_when_another_takes_its_first_name(#[case] keeper: Keeper) -> Result<(), Box<dyn Error>> {
+    const MARK: &str = "test -s /data/mark || hostname > /data/mark; cat /data/mark";
+    let machine = Machine::start("owner-return").await?;
+    let mark = async |name: &str| run(&machine, &keeper.unit(name), MARK).await;
+    keeper.declare(&machine, &[("store", json!({}))])?;
+    machine.converge().await?;
+    let kept = mark("store").await?;
+    keeper.declare(&machine, &[("archive", json!({ "aliases": [keeper.owner("store")] }))])?;
+    machine.converge().await?;
+    let mounts = machine.docker.container(&machine.project.container_name(keeper.unit("archive"))).await?.and_then(|held| held.mounts).unwrap_or_default();
     let volumes = mounts.into_iter().filter_map(|mount| mount.name).collect::<Vec<_>>();
-    assert_ne!(volumes, Vec::<String>::new(), "the image declares a volume");
-    declare(&[])?;
+    assert_eq!((mark("archive").await?, volumes.is_empty()), (kept.clone(), false), "the renamed one finds what it wrote, in a volume the image declares");
+    keeper.declare(&machine, &[])?;
     machine.converge().await?;
 
-    declare(&[("store", json!({}))])?;
+    keeper.declare(&machine, &[("store", json!({}))])?;
     let Output { stdout, stderr, .. } = machine.engine(&["plan", "production"]).output().await?;
     let (printed, failed) = (String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    let is_told = |volume: &String| printed.lines().any(|line| line.contains("container:archive") && line.contains(volume.as_str()));
-    assert!(volumes.iter().all(is_told), "the plan names what the undeclared container left, {volumes:?}: {printed}{failed}");
+    let is_told = |volume: &String| printed.lines().any(|line| line.contains(&keeper.owner("archive")) && line.contains(volume.as_str()));
+    assert!(volumes.iter().all(is_told), "the plan names what the one that left keeps, {volumes:?}: {printed}{failed}");
     machine.converge().await?;
-    declare(&[("store", json!({})), ("archive", json!({}))])?;
+    keeper.declare(&machine, &[("store", json!({})), ("archive", json!({}))])?;
     machine.converge().await?;
+    assert_eq!((mark("store").await? == kept, mark("archive").await?), (false, kept), "the one under the first name starts empty, and the renamed one that returns finds what it wrote");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_under_the_first_name_of_a_renamed_one_is_refused_and_the_renamed_one_keeps_its_rows() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("server-return").await?;
+    let blog = |resources: Value| app("blog", &resources, &json!({ "serve": answering("blog") }));
+    let serving = |name: &str, aliases: Value| json!({ "instances": [with(json!({ "service": "postgres", "id": format!("instance:{name}"), "serves": ["app:blog"] }), &aliases)] });
+    let stored = json!({ "db": { "postgres": {} } });
+    let rows = async || -> Result<Vec<String>, Box<dyn Error>> { Ok(sqlx::query_scalar("SELECT word FROM kept").fetch_all(&mut machine.postgres("blog_db").await?).await?) };
+    machine.define(&json!([blog(stored.clone())]), &serving("store", json!({})))?;
+    machine.converge().await?;
+    sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("blog_db").await?).await?;
+    machine.define(&json!([blog(stored.clone())]), &serving("archive", json!({ "aliases": ["instance:store"] })))?;
+    machine.converge().await?;
+    let held = (rows().await?, machine.volumes().await?);
+    machine.define(&json!([blog(json!({}))]), &json!({}))?;
+    machine.converge().await?;
+
+    machine.define(&json!([blog(stored.clone())]), &serving("store", json!({})))?;
+    let refused = machine.engine(&["apply", "production"]).output().await?;
     assert_eq!(
-        (run(&machine, "store", "ls /data").await?.contains("mark"), run(&machine, "archive", "cat /data/mark").await?.as_str()),
-        (false, "kept"),
-        "the container under the first name starts empty, and the renamed one that returns finds what it wrote"
+        (refused.status.success(), machine.volumes().await?),
+        (false, held.1.clone()),
+        "a server under the first name gets no volume beside the renamed one: {}",
+        String::from_utf8_lossy(&refused.stderr)
     );
+    machine.define(&json!([blog(stored)]), &serving("archive", json!({})))?;
+    machine.converge().await?;
+    assert_eq!((rows().await?, machine.volumes().await?), held, "the renamed server that returns finds its rows");
     Ok(())
 }

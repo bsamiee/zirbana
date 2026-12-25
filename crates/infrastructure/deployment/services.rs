@@ -225,13 +225,13 @@ impl<'definition> Services<'definition> {
 
     // --- [CREDENTIALS]
 
-    pub(crate) fn credentials(&self, mut record: Record, volumes: &Volumes, observed: &Observation) -> (Record, Vec<(Address, DeploymentError)>) {
-        let (drawn, failures) = attributed(self.entries.iter().map(|plan| (plan.source.address(), self.drawn(plan, &record, volumes, observed))));
+    pub(crate) fn credentials(&self, mut record: Record, volumes: &Volumes, machine: Option<&Name>, observed: &Observation) -> (Record, Vec<(Address, DeploymentError)>) {
+        let (drawn, failures) = attributed(self.entries.iter().map(|plan| (plan.source.address(), self.drawn(plan, &record, volumes, machine, observed))));
         record.instances.extend(drawn.into_iter().flat_map(|own| own.instances));
         (record, failures)
     }
 
-    fn drawn(&self, plan: &ServicePlan<'_>, record: &Record, volumes: &Volumes, observed: &Observation) -> Result<Record, DeploymentError> {
+    fn drawn(&self, plan: &ServicePlan<'_>, record: &Record, volumes: &Volumes, machine: Option<&Name>, observed: &Observation) -> Result<Record, DeploymentError> {
         let (instance, former) = (plan.source.name(), zirbana_placement::catalog::instance(plan.source.category));
         let (unit, displaced) = (self.project.container_name(instance), self.project.container_name(&former));
         let volume = interface(plan.source.category).keeps_data.then_some(unit.as_str());
@@ -240,7 +240,8 @@ impl<'definition> Services<'definition> {
         let is_displaced = volume.is_some() && former != *instance && !record.instances.contains_key(&former) && find(&displaced).is_some();
         let displaced = is_displaced.then(|| format!("existing state or volume `{displaced}` may hold data for `{instance}`. Move that data explicitly before creating a new instance"));
         let owner = plan.source.address();
-        RecordError::retained(displaced.into_iter().chain(volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason)))?;
+        let lost = volumes.lost(observed, machine).filter(|(replica, _)| replica.owner == owner).map(|(_, reason)| reason);
+        RecordError::retained(displaced.into_iter().chain(lost))?;
         let own = Record { instances: known.map(|(name, held)| (name.clone(), held.clone())).into_iter().collect() };
         let wanted = CredentialRequest { instance: instance.clone(), volume, secrets: plan.requirements.secrets };
         let mut drawn = draw_secrets(own, core::slice::from_ref(&wanted), &standing.map(|held| held.name.clone()).into_iter().collect(), UnwrapErr(SysRng))?;

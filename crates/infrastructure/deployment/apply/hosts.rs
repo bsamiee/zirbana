@@ -44,7 +44,7 @@ use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::units;
 use crate::plan::works;
-use crate::record::{MountPoint, assign_ports, stamp};
+use crate::record::{Replica, assign_ports, stamp};
 use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
@@ -265,7 +265,7 @@ impl<'run> Deploying<'run> {
         observed.serving.extend(observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()));
         observed.retain_others = !self.is_complete();
         let state = self.claim.state();
-        let (record, refused) = services.credentials(state.services.clone(), &state.volumes, &observed);
+        let (record, refused) = services.credentials(state.services.clone(), &state.volumes, Some(id.name()), &observed);
         let is_drawn = |instance: &Name| {
             let address = services.address(instance);
             self.claim.writes(&address) && owners.is_none_or(|owners| owners.contains(&address)) && refused.iter().all(|(owner, _)| *owner != address)
@@ -279,10 +279,13 @@ impl<'run> Deploying<'run> {
         let closed = join_all(reserved.into_iter().map(Forward::close)).await;
         DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
         let (declared, private) = (host.target.containers.as_slice(), connectivity.publications.get(id));
-        let held = works::placed(&self.placement);
-        let is_left = |point: &MountPoint| point.machine.as_ref() == Some(id.name()) && self.claim.writes(&point.owner) && !point.is_placed(&held);
+        let placed = works::placed(&self.placement);
+        let is_left = |replica: &Replica| {
+            let is_unplaced = self.placement.refused.is_empty() && !placed.contains(replica);
+            is_unplaced && replica.machine.as_ref() == Some(id.name()) && self.claim.writes(&replica.owner) && state.services.server(&replica.owner).is_none()
+        };
         let keeping = self.claim.update(|next| {
-            next.forget_gone(&observed, |point| is_left(point) && state.services.instances.iter().all(|(name, server)| server.address(name) != point.owner));
+            next.forget_gone(&observed, is_left);
             next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
             Ok::<_, DeploymentError>(())
         });
@@ -290,13 +293,11 @@ impl<'run> Deploying<'run> {
         let serving = retained_backends(&state)?.remove(id.name()).unwrap_or_default();
         let routed = Routed { origin: self.paths(|paths| ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
         let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
-        let stored = containers::kept(Some(self.claim), &state.volumes, (docker, project, &observed), Some(id.name()), declared, &image).await?;
-        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, kept: stored, lifetime: ServiceLifetime::Durable };
+        let mounts = containers::mounts(Some(self.claim), &state.volumes, (docker, project, &observed), Some(id.name()), declared, &image).await?;
+        let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, mounts, lifetime: ServiceLifetime::Durable };
         let operations = services.changes(&machine, &record, refused, observed, image).await?;
         let recording = self.claim.update(|next| {
-            operations.kept(Some(id.name())).filter(|(point, _)| self.claim.writes(&point.owner)).for_each(|(point, volume)| {
-                next.volumes.keep(point, || volume.to_owned());
-            });
+            operations.record(self.claim, Some(id.name()), &mut next.volumes);
             Ok::<_, DeploymentError>(())
         });
         recording.await.map(|()| operations)

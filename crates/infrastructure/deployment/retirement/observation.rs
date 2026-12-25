@@ -199,8 +199,11 @@ impl<'run> Observing<'run> {
     fn volumes(&self, judged: &[Judged<'_>]) -> Vec<Outcome> {
         let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (volume.name.as_str(), labelled(Some(&volume.labels), Label::Name)));
         let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.storage(held.container).removed.into_iter().map(|volume| (volume, Some(held.name))));
-        let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| {
-            let reason = self.state.owners(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
+        let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, label)| {
+            let owner = self.state.volumes.owner(name);
+            let reason = owner
+                .and_then(|owner| self.state.services.server(owner))
+                .map_or_else(|| Reason::Stored(owner.map(ToString::to_string).or_else(|| label.map(str::to_owned))), |(server, held)| Reason::Data(held.data(server)));
             Outcome::kept(Target::Volume { machine: self.machine.clone(), name: name.to_owned() }, reason)
         });
         kept.collect()

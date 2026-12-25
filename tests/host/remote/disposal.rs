@@ -171,7 +171,8 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
     assert!(given_up.status.success() && printed(&given_up).contains("forgot app:web/database:db"), "{}", printed(&given_up));
     machine.converge().await?;
     let state = machine.state().await?;
-    let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.0.keys().filter_map(|point| point.machine.as_ref()).collect()].map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
+    let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.0.keys().filter_map(|point| point.replica.machine.as_ref()).collect()]
+        .map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
     assert_eq!((on, machine.volumes().await?.len()), ([vec!["edge".to_owned()], vec!["edge".to_owned()]], 1), "the app has an empty database on the next machine, and the lost one is forgotten");
     succeeded(removal(&machine, &[]).output().await?)?;
     Ok(())
@@ -476,7 +477,8 @@ async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Resul
         let plan = printed(&machine.engine(planning).output().await?);
         let removed = printed(&machine.engine(removing).output().await?);
         assert_eq!((machine.docker.container(&unit).await?.is_some(), machine.volumes().await?), (false, whole.clone()), "{name} goes and both volumes stay: {removed}");
-        assert!(plan.contains(&volume), "{planning:?} names volume {volume}: {plan}");
+        let named = plan.lines().find(|line| line.contains(&volume) && line.contains(&format!("container:{name}")));
+        assert_eq!(named.map(|line| line.contains("destroy --delete")), Some(false), "{planning:?} names volume {volume} with its owner, and no command that cannot delete it: {plan}");
     }
     declare(&["first"])?;
     machine.converge().await?;

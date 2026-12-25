@@ -6,7 +6,7 @@ use std::error::Report;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, NetworkingConfig};
 use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
@@ -14,7 +14,6 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use uuid::Uuid;
 use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime};
@@ -26,19 +25,20 @@ use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
+use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_registry::{Client, PinnedImage, RegistryError};
 use zirbana_service_manager::supervision::{Logs, Stop};
 
+use crate::application::image::Runnable;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::network::connectivity::Publications;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::record::{MountPoint, Volumes};
+use crate::record::{Replica, Volumes};
 use crate::services::containers::ServiceLifetime;
 use crate::state::Claim;
 use crate::{DeploymentError, RecordError};
@@ -52,7 +52,7 @@ pub(crate) struct ContainerHost<'run> {
     pub declared: &'run [Container<Lifecycle<NonZero<u16>>>],
     pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
-    pub kept: BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>,
+    pub mounts: BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>,
     pub lifetime: ServiceLifetime<'run>,
 }
 
@@ -131,7 +131,7 @@ pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifet
 
 pub(crate) async fn planned(
     project: &Project,
-    ContainerHost { files, docker, daemon, declared: containers, ingress, kept, .. }: &ContainerHost<'_>,
+    ContainerHost { files, docker, daemon, declared: containers, ingress, mounts, .. }: &ContainerHost<'_>,
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
@@ -160,7 +160,7 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let storage = kept.get(&Address::from(&container.id)).cloned().transpose()?.unwrap_or_default();
+        let storage = mounts.get(&Address::from(&container.id)).cloned().transpose()?.unwrap_or_default();
         let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines), storage)?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.iter().any(|former| *former == container.id || container.options.aliases.contains(&former.into())) {
@@ -177,7 +177,7 @@ pub(crate) async fn planned(
     Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
 }
 
-pub(crate) async fn kept(
+pub(crate) async fn mounts(
     claim: Option<&Claim>,
     volumes: &Volumes,
     (docker, project, observed): (&Docker, &Project, &Observation),
@@ -185,27 +185,26 @@ pub(crate) async fn kept(
     declared: &[Container<Lifecycle<NonZero<u16>>>],
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
 ) -> Result<BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>, DeploymentError> {
-    let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable)).map(|container| (Address::from(&container.id), container));
-    let reading = lasting.filter(|(owner, _)| claim.is_none_or(|claim| claim.writes(owner))).map(async |(owner, container)| {
+    let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable));
+    let lasting = lasting.map(|container| (Replica { owner: (&container.id).into(), machine: machine.cloned(), number: None }, container));
+    let reading = lasting.filter(|(replica, _)| claim.is_none_or(|claim| claim.writes(&replica.owner))).map(async |(replica, container)| {
         let stored = async {
-            RecordError::retained(volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason))?;
-            Ok::<_, DeploymentError>(docker.acquire(&images(container.image.as_ref())?, None).await?.config.and_then(|config| config.volumes).unwrap_or_default())
+            RecordError::retained(volumes.lost(observed, machine).filter(|(lost, _)| **lost == replica).map(|(_, reason)| reason))?;
+            let pinned = images(container.image.as_ref())?;
+            let held = match claim {
+                Some(_) => Some(docker.acquire(&pinned, None).await?),
+                None => docker.image(pinned.digest.as_ref(), None).await?,
+            };
+            Ok::<_, DeploymentError>(held.map_or_default(|image| Runnable::from(image).volumes))
         };
         let paths = stored.await;
-        (owner, paths)
+        (replica, paths)
     });
     let read = join_all(reading).await;
     let draw = |held: &mut Volumes| {
-        let mounted = read.into_iter().map(|(owner, paths)| {
-            let mounts = paths.map_err(Arc::new).map(|paths| {
-                let stored = paths.into_iter().map(|path| {
-                    let point = MountPoint { owner: owner.clone(), machine: machine.cloned(), copy: None, path: path.clone() };
-                    let volume = held.keep(point, || project.container_name(Uuid::new_v4().simple())).volume.clone();
-                    Mount { typ: Some(MountType::VOLUME), source: Some(volume), target: Some(path), ..Mount::default() }
-                });
-                stored.collect()
-            });
-            (owner, mounts)
+        let mounted = read.into_iter().map(|(replica, paths)| {
+            let mounts = paths.map(|paths| held.mount(project, &replica, paths)).map_err(Arc::new);
+            (replica.owner, mounts)
         });
         mounted.collect()
     };

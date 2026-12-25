@@ -184,6 +184,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 - `unresolved:` -> something could not be read or placed. `apply` still runs what does not depend on it
 - `is protected` -> declare `protect: false` and apply that first. [Protection](../docs/design/definition.md#022-protection)
 - `requires a volume transfer`, `is stored on` -> undo the edit, as [no command moves data](../docs/design/backup-and-movement.md#06-moves)
+- Same message for an app copy or a container -> [`apply` once without it](../docs/design/processes.md#01-declarations)
 
 ### [04.5]-[BAD_RELEASE]
 
@@ -242,6 +243,7 @@ zirbana destroy production --delete app:shop/database:db --apply
 Read the first report before you run the second command. `destroy` removes everything on its list, not only what you named, and makes no copy of data.
 
 - Data that nobody recorded, such as a database made by hand, keeps the volume of its server. `--delete instance:rows/runtime` deletes all of it
+- Volumes that app copies and declared containers kept stay, and `docker volume rm` on their machine deletes them
 - Ordered servers run on and cost money until [`retireMachine`](../docs/design/machines.md#08-retirement) names them
 - Servers you own run on, and `destroy` [empties them](../docs/design/machines.md#09-servers_you_keep) once they left the definition
 - While a release is unfinished, `destroy` refuses. Complete it with `apply` first
@@ -256,4 +258,4 @@ While a machine does not answer, `plan` lists it as `unresolved:` and `apply` ru
 - Reinstalled at the same address -> the new host key is refused. Make sure that it is yours, state it as `connection.host` and apply
 - No longer at its provider -> name it in `retireMachine` and run `destroy production --apply`. Then declare it again under the same name
 
-Services that lost their volume do not start empty, and the error says `retained volume ... is missing`. [Loss](../docs/design/machines.md#07-loss) shows how to give the data up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive.
+Services, app copies and containers that lost a volume do not start empty, and the error says `retained volume ... is missing` with its owner, path and machine. [Loss](../docs/design/machines.md#07-loss) shows how to give the data of a service up, and [recovery](../docs/design/backup-and-movement.md#05-recovery) how to load an archive. An app copy or a container starts empty after one `apply` without it.

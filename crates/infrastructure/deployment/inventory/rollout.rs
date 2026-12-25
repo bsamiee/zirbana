@@ -21,6 +21,7 @@ use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 
 use super::{Inventory, Reached, each};
+use crate::DeploymentError;
 use crate::changes::Live;
 use crate::containers::pinned;
 use crate::plan::Planner;
@@ -29,7 +30,6 @@ use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{self, Review, invalid};
 use crate::state::Snapshot;
-use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

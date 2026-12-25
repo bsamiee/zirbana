@@ -25,7 +25,7 @@ use zirbana_accounts_tests::{Shelf, connected};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
-use zirbana_deployment::record::{MountPoint, Retained};
+use zirbana_deployment::record::{MountPoint, Replica, Retained};
 use zirbana_deployment::retirement::{self, Difference, RemovalError, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
@@ -77,7 +77,8 @@ impl Edit {
             Self::Added | Self::Replaced => replace(state, &address),
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => {
-                state.volumes.0.insert(MountPoint { owner: address.clone(), machine: Some(machine), copy: None, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None });
+                let replica = Replica { owner: address.clone(), machine: Some(machine), number: None };
+                state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None });
             }
             Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running()),
             Self::Forgotten => state.records.retain(|held, _| *held != address),

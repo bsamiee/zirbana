@@ -15,7 +15,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::ServiceTarget;
 use crate::DeploymentError;
-use crate::record::MountPoint;
+use crate::record::{MountPoint, Replica, Retained, Volumes};
 use crate::state::Claim;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,7 +23,7 @@ use crate::state::Claim;
 pub(crate) struct Installing {
     pub(super) name: Name,
     pub(super) postgres: Option<(docker::Configuration, Installation)>,
-    pub(super) volumes: Vec<(String, String)>,
+    pub(super) volumes: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -39,9 +39,12 @@ pub(crate) struct Operations {
 // --- [PLANS]
 
 impl Operations {
-    pub(crate) fn kept(&self, machine: Option<&Name>) -> impl Iterator<Item = (MountPoint, &str)> {
-        let stored = self.instances.iter().flat_map(|(owner, held)| held.volumes.iter().map(move |(path, volume)| (owner, path, volume)));
-        stored.map(move |(owner, path, volume)| (MountPoint { owner: owner.clone(), machine: machine.cloned(), copy: None, path: path.clone() }, volume.as_str()))
+    pub(crate) fn record(&self, claim: &Claim, machine: Option<&Name>, volumes: &mut Volumes) {
+        let mounted = self.instances.iter().filter(|(owner, _)| claim.writes(owner)).flat_map(|(owner, held)| held.volumes.iter().map(move |(path, volume)| (owner, path, volume)));
+        mounted.for_each(|(owner, path, volume)| {
+            let replica = Replica { owner: owner.clone(), machine: machine.cloned(), number: None };
+            volumes.0.entry(MountPoint { replica, path: path.clone() }).or_insert_with(|| Retained { volume: volume.clone(), created: None });
+        });
     }
 
     pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {

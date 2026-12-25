@@ -184,7 +184,7 @@ impl<'definition> Inputs<'definition> {
             Ok::<_, DeploymentError>(match address.segments() {
                 [app @ Segment::App(_), Segment::Release] => {
                     let replicas = Running::read(request)?.into_iter().flat_map(|running| running.containers.into_keys());
-                    replicas.map(|replica| (changes::machine(&replica.machine, None), [Address::from(app.clone())])).collect::<Vec<_>>()
+                    replicas.filter_map(|replica| Some((changes::machine(&replica.machine?, None), [Address::from(app.clone())]))).collect::<Vec<_>>()
                 }
                 [Segment::Container(_) | Segment::Daemon(_)] => request.work.get("on").and_then(|on| on.as_str()?.parse().ok()).map(|on| (on, [address.clone()])).into_iter().collect(),
                 _ => Vec::new(),

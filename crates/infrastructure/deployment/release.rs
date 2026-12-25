@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -11,7 +10,7 @@ use zirbana::app::{App, Setting};
 use zirbana::environment::{Environment, Override};
 use zirbana::hosting::{Place, Workload};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
+use zirbana::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use zirbana::route::{Route, Target};
 use zirbana_docker::DockerError;
 use zirbana_placement::placement::Placement;
@@ -24,6 +23,7 @@ use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::ingress::Publication;
+use crate::record::Replica;
 use crate::report::Schema;
 use crate::state::Snapshot;
 
@@ -42,16 +42,6 @@ pub(crate) struct Contents {
     pub routes: Vec<Route>,
     pub schemas: Vec<Schema>,
     pub identity: Fingerprint,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Replica {
-    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
-    pub machine: Name,
-    pub process: ProcessReference,
-    pub number: Option<NonZero<usize>>,
 }
 
 #[serde_as]
@@ -122,7 +112,7 @@ impl Running {
     pub(crate) fn outputs(&self) -> Result<Outputs, serde_json::Error> { Outputs::default().with(RELEASE, self) }
 
     pub(crate) fn on<'running>(&'running self, machine: &Name) -> impl Iterator<Item = &'running str> {
-        self.containers.iter().filter(move |(replica, _)| replica.machine == *machine).map(|(_, id)| id.as_str())
+        self.containers.iter().filter(move |(replica, _)| replica.machine.as_ref() == Some(machine)).map(|(_, id)| id.as_str())
     }
 }
 

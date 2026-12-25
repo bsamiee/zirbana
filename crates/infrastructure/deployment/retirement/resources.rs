@@ -240,7 +240,7 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
     state.protection(&machine.into()).map_or(Ok(()), |held| Err(RemovalError::refused(protected(held))))?;
     let target = owned(request, state)?;
     let provider = provider(capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
-    let volumes = state.volumes.0.iter().filter(|(point, _)| point.machine.as_ref() == Some(machine.name())).map(|(point, _)| point.owner.clone()).collect::<BTreeSet<_>>();
+    let volumes = state.volumes.on(machine.name()).cloned().collect::<BTreeSet<_>>();
     let account = accounts.compute(capacity, None).await?;
     let (found, disposition) = (standing(account.machines(), &target).await?, retention(*storage));
     if let Some(server) = found.as_ref().filter(|found| found.observed.power != PowerState::Deleting) {

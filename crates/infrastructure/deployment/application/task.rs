@@ -165,7 +165,7 @@ pub(crate) async fn data_identity<'held, P: 'held>(
             }
             None => serde_json::to_value(held.shares.get(&share.native_name)),
         };
-        Ok((made?, state.volumes.0.iter().filter(|(point, _)| point.owner == instance.address()).find_map(|(_, kept)| kept.created)))
+        Ok((made?, state.volumes.of(&instance.address()).find_map(|(_, kept)| kept.created)))
     }));
     Ok(Fingerprint::of(&identities.await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?)?)
 }

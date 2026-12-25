@@ -95,7 +95,7 @@ Done when an app with a private package, `ffmpeg` and its own Dockerfile deploys
 
 Ledger, analytics and every team with a growing database need data on a disk of stated size. AI product keeps model files beside a process, and media pipeline keeps scratch space.
 
-Works: declared disks are ordered, grown, captured and attached (`deployment/storage.rs`) and stay blank devices. All data lives on the root disk, whose size cannot be stated. Deployed processes keep files only in folders that their image declares as volumes. Each service reserves a fixed amount of memory (`infrastructure/placement/catalog.rs`). Containers have no limit, and placement does not count them.
+Works: declared disks are ordered, grown, captured and attached (`deployment/storage.rs`) and stay blank devices. All data lives on the root disk, whose size cannot be stated. Deployed processes keep files only in folders that their image declares as volumes, and the state records which process copy, container or service owns each of these volumes on which machine (`deployment/record.rs`). Each service reserves a fixed amount of memory (`infrastructure/placement/catalog.rs`). Containers have no limit, and placement does not count them.
 
 Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` in `cloud/compute` holds size, type and throughput, and orders leave it at its defaults. `containers/docker` mounts volumes and limits memory and processors.
 
@@ -104,7 +104,7 @@ Missing:
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
 - Memory, processors, settings and volume per service instance
 - Limits for containers, counted by placement
-- Plans that name the files a container loses when it moves to another machine
+- `destroy` that deletes the volumes of a declared container or of an app copy by name, which today only `docker volume rm` on their machine does
 
 Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
 
@@ -453,6 +453,7 @@ Missing:
 - Detection by the controller from more than one place, and copies started elsewhere
 - Drain, replacement and resize of one machine after another, with capacity ready first
 - Replacement under the same name, with its disks
+- Volumes of app copies and containers on a declared machine that never answers again, given up by name
 - Returning machines that serve nothing before they match the last release
 
 Needs the [controller](#022-controller), [storage](#015-storage) and [entrances](#042-entrances).

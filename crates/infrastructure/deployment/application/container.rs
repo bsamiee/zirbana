@@ -4,7 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use nonempty_collections::nev;
 use url::Host;
 use zirbana::app::App;
@@ -84,8 +84,7 @@ impl Workload<'_> {
         let device_requests = device.transpose()?.map(|device| vec![device]);
         let (address, name) = (reference.hostname().to_string(), process_name(project, app.id.name(), process, replica));
         let release = if let Mode::Release(runtime) = mode { Some(runtime) } else { None };
-        let mounted = release.iter().flat_map(|runtime| runtime.volumes).filter(|(point, _)| point.copy == replica);
-        let mounts = mounted.map(|(point, volume)| Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some(point.path.clone()), ..Mount::default() }).collect::<Vec<_>>();
+        let mounts = release.and_then(|runtime| runtime.mounts.get(&replica)).cloned();
         let origin = release.and_then(|runtime| runtime.origin);
         let published = release.map_or(run.published, |runtime| runtime.published).filter(|_| replica.is_none_or(|replica| replica == FIRST));
         let addresses = iter::once((Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| (ip, None)));
@@ -106,7 +105,7 @@ impl Workload<'_> {
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
             exposed_ports: port.map(|port| vec![ContainerPort::tcp(port).to_string()]),
             env: Some(stated_env.chain(described(&identity).map(|(key, value)| format!("{key}={value}"))).collect()),
-            host_config: Some(HostConfig { restart_policy, memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
+            host_config: Some(HostConfig { restart_policy, memory, nano_cpus, device_requests, port_bindings, mounts, ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let container = Container { id: Id::try_from(process.clone())?, image: (), keep: run.keep, port, logs: Logs::default(), on: (), .. };

@@ -96,7 +96,6 @@ Images decide how far you can go back. Each machine keeps the containers and ima
 
 Each `apply` that completes, and each `rollback --apply`, forgets the releases of its apps that have no image left. `rollback --to` then answers that the state holds no such release. Nothing else ends a release, neither its age nor the number of later ones. In doubt, it stays:
 - Machine of the release was not reached, or the registry gave no answer. The next `apply` asks again
-- Release alone names a volume of a container, which the app gets back on its return to that machine
 - App runs a declared image, and its registry still has that image
 
 Without `registry` in the definition, only the images on the machines count. Copy releases with `telemetry releases` before they are forgotten if you want their record for longer.

@@ -102,7 +102,7 @@ pub enum Reason {
     #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
     Data(BTreeSet<Address>),
     #[display("{}, so `docker volume rm` alone deletes it", _0.as_ref().map_or_else(|| "no record names an owner of its data".to_owned(), |owner| format!("it holds what {owner} stored")))]
-    Unrecorded(Option<String>),
+    Stored(Option<String>),
     #[display("owned by a development session")]
     Session,
     #[display("an ingress controller owns its traffic. Apply a definition without its route first")]

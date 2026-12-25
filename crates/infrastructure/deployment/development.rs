@@ -385,7 +385,7 @@ impl<'run> LocalEnvironment<'run> {
         let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), &host.registry(document, None)?, *bound).await?;
         let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = state.services.clone().place(resources.instances.iter().map(|instance| (instance, instance.placed)));
-        let (drawn, undrawn) = services.credentials(placed, &state.volumes, &observed);
+        let (drawn, undrawn) = services.credentials(placed, &state.volumes, None, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
         let reserve = async |port: Option<NonZero<u16>>| match port {
             Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
@@ -402,11 +402,10 @@ impl<'run> LocalEnvironment<'run> {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
             Ok(resolved.clone()?)
         };
-        let stored = match self.lifetime {
-            Lifetime::Kept => containers::kept(claim, &state.volumes, (docker, &self.project, &observed), None, &resources.containers, &image).await?,
-            Lifetime::Session | Lifetime::Command => BTreeMap::new(),
-        };
-        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept: stored, lifetime }, &record, unusable, observed, image).await?;
+        let mounts = containers::mounts(claim, &state.volumes, (docker, project, &observed), None, &resources.containers, &image).await?;
+        let operations = services
+            .changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, mounts, lifetime }, &record, unusable, observed, image)
+            .await?;
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }
