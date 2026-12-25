@@ -99,7 +99,9 @@ fn mounted_at(folder: &Path) -> io::Result<Option<OsString>> {
     Ok(within.last().filter(|top| top.parent().is_some()).map(|top| top.as_os_str().to_owned()))
 }
 
-pub(crate) async fn locked(home: &Path, project: &str) -> io::Result<Lock> { Lock::acquire_async(EngineHome::User(home).path(Location::CheckoutLock { project }), Access::Exclusive).await }
+fn lock(home: &Path, project: &str) -> PathBuf { EngineHome::User(home).path(Location::CheckoutLock { project }) }
+
+pub(crate) async fn locked(home: &Path, project: &str) -> io::Result<Lock> { Lock::acquire_async(lock(home, project), Access::Exclusive).await }
 
 async fn opened(store: &ClaimStore, _holding: &Lock, holder: &Holder) -> Result<Claim, StateFailure> {
     let (local, scope) = (literal!(Name, LOCAL), Scope::everything());
@@ -114,9 +116,14 @@ async fn opened(store: &ClaimStore, _holding: &Lock, holder: &Holder) -> Result<
 
 pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = locked(&host.home, &project.name).await?;
+    let claim = entered(host, &holding, store).await?;
+    Ok((holding, claim))
+}
+
+async fn entered(host: &Host, holding: &Lock, store: ClaimStore) -> Result<Claim, DeploymentError> {
     let root = host.root.clone();
     let disk = task::spawn_blocking(move || mounted_at(&root)).await.map_err(io::Error::from)??;
-    let claim = opened(&store, &holding, &host.claimant("run the local environment")).await?;
+    let claim = opened(&store, holding, &host.claimant("run the local environment")).await?;
     let held = claim.state().checkout.clone();
     let checkout = Checkout { folder: host.root.clone().into_os_string(), disk, docker: held.as_ref().and_then(|held| held.docker.clone()) };
     if held.as_ref() != Some(&checkout) {
@@ -126,14 +133,15 @@ pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -
         });
         registering.await?;
     }
-    Ok((holding, claim))
+    Ok(claim)
 }
 
 pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
     if registered(&host.home, &project.name).await?.is_some() {
         return Ok(());
     }
-    let (_holding, claim) = claimed(host, project, ClaimStore::checkout(&host.home, &project.name)).await?;
+    let Some(holding) = vacant(lock(&host.home, &project.name)).await? else { return Ok(()) };
+    let claim = entered(host, &holding, ClaimStore::checkout(&host.home, &project.name)).await?;
     released(claim, Ok(())).await
 }
 
@@ -167,7 +175,7 @@ pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZe
 }
 
 async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
-    let Some(holding) = vacant(EngineHome::User(folder).path(Location::CheckoutLock { project: &project.name })).await? else { return Ok(None) };
+    let Some(holding) = vacant(lock(folder, &project.name)).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
     if !checkout.is_gone().await? {
         return Ok(None);

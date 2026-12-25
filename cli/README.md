@@ -22,7 +22,7 @@ zirbana backup list production --instance postgres --database app
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01
 ```
 
-Name a declaration by its address (`app:api/process:web`, `app:api/database:db`, `container:proxy`). For `connect` and `logs`, put `machine:<name>/` before it to select a host. `logs app:api` reads every replica of every process and starts each line with its address.
+Name a declaration by its address (`app:api/process:web`, `app:api/database:db`, `container:proxy`). For `connect` and `logs`, put `machine:<name>/` before it to select a host. `logs app:api` reads every replica of every process, and a task while it runs and after it failed. Each line starts with its address.
 
 Name one or more apps after the environment to change those alone. Their processes, routes, databases, queues and other dependencies come with them. Everything else keeps running as it is, on shared servers too. The plan lists who else is affected and why, such as apps on the same database server and senders of a queue. Local plans always cover the services of every app.
 
@@ -46,9 +46,10 @@ Every change of a named environment can be saved, including machines, networks, 
 `apply --plan` also runs the plans `rollback --out` and `destroy --out` save. Run the same command to resume a deployment, which continues when everything left of a change was reviewed. If an input, recorded state or a live resource changed independently, the command names the address that changed and does nothing. A plan for chosen apps compares what those apps use, so a release of another app leaves it valid. Repeating a completed plan verifies that its containers keep their IDs and remain running, then returns its release.
 
 - Reports print as text, or as JSON with `--json`. `up --json` prints the ports and endpoints of a session once it runs
-- `-C <folder>` or `ZIRBANA_DIR` selects another project. File arguments and the command of `exec` start from that folder
+- `-C <folder>` or `ZIRBANA_DIR` selects another project. File arguments start from that folder
 - `--timeout <duration>` or `ZIRBANA_TIMEOUT` bounds a project operation. An open `connect`, `exec` or `up` session outlives it
 - Failures print causes and recovery commands on standard error and return the exit status below
+- `exec` runs in the app's folder with the app's settings and connections, and with its `PORT` when one process of the app serves
 - `connect` and `exec` return the status of the command they ran
 - In a Python virtual environment, the engine runs `backend.py` with the environment's Python, also before you activate it
 - `-v` to `-vvv` show what the engine does. `ZIRBANA_LOG` takes filter directives instead, such as `zirbana=debug`

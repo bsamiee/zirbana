@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::{env, process};
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use secrecy::ExposeSecret;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
@@ -16,6 +17,7 @@ use zirbana_terminal::process::{ExitStatus, Group, Output};
 use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
+use crate::application::container::listening;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
 use crate::observation::{EXPORT_PREFIX, instrumentation};
@@ -94,9 +96,10 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     });
     spawned
         .args(arguments)
-        .current_dir(&host.root)
+        .current_dir(app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder)))
         .env("PATH", &host.path)
         .envs(instrumentation(&identity, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(listening(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().ok()))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
     Ok((spawned, session))

@@ -33,7 +33,7 @@ Sessions can reuse compatible durable resources while holding their dependencies
 
 Planned source synchronization starts with a development image containing the app's dependencies. A source edit reloads or restarts the processes that read it. A dependency or build input change produces a new image. A failed rebuild preserves the prior runnable process where possible and prints the build result. Changes to the definition use the same resolution and dependency relationships as apply.
 
-`zirbana exec app:<name> -- <command>` runs on the laptop with the app's connection values and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
+`zirbana exec app:<name> -- <command>` runs on the laptop in the app's folder, with the settings, the connection values and the `PORT` its process gets, and holds missing dependencies for the command's lifetime. Stdout and stderr retain their separate streams. The exit status comes from the command, and completion closes its session even when descendants keep a descriptor open.
 
 ## [03]-[CHECKOUTS]
 

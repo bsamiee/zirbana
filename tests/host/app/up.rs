@@ -165,7 +165,7 @@ createServer(async ({ url }, response) => {
                 "--input-type=module",
                 "-e",
                 "
-import { resources } from './portfolio/zirbana/resources.ts';
+import { resources } from './zirbana/resources.ts';
 const { db, logLevel } = resources();
 process.stdout.write(JSON.stringify([db.url, db.poolUrl, db.readUrl, logLevel]));
 process.stderr.write('portfolio command reached');
