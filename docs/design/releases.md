@@ -34,7 +34,7 @@ Apps are released in this order:
 4. Proxies switch to the new copies. Connections to the old ones get `keep.stop.within` to finish, 10 seconds by default
 5. State records the release. Old containers stop and stay on their machine for a rollback
 
-Machines need memory for both versions, and databases need connections for both. Processes that cannot run beside their old copy are away during the change, which the plan shows as interruption `service`. [Handover](processes.md#03-handover) says which ones that are.
+Machines need memory for both versions, and databases need connections for both. Processes that cannot run beside their old copy are away during the change. [Handover](processes.md#03-handover) says which ones that are, as the plan prints interruption `service` for others too.
 
 Until step 4, the old version runs on the new schema, and it stays there if a later step fails. Make each schema change work with both versions. Drop a column in the release after the one that stopped reading it.
 
@@ -133,6 +133,7 @@ Definitions come from the production branch, and the app files and schemas from 
 - Nothing limits how many previews share a machine
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
 - Its database volumes stay on the machine, where a reopened pull request finds them. `docker volume ls --filter name=.pr-` lists them
+- Images built for it stay too, and fill the disk until you delete them. `docker image ls 'zirbana/*.pr-*/*'` lists them
 
 ## [07]-[REMOVAL]
 
@@ -153,13 +154,15 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 
 Objects that something else needs stay, and `destroy` names what needs it. `--delete` is final, as Zirbana makes no copy first.
 
-To remove a provider machine, add `retireMachine(host, capacity, id, { storage: 'delete' })` to the environment in place of the machine and run `destroy`. It is refused while an app or the proxy uses the machine, and with `delete` also while a recorded database volume is on it. Without `storage`, the disks stay. DigitalOcean and Incus always delete the root disk, so they need `delete`.
+To remove a provider machine, add `retireMachine(host, capacity, id, { storage: 'delete' })` to the environment in place of the machine and run `destroy`. It is refused while an app, container, daemon or the proxy is recorded on the machine, and with `delete` also while a recorded database volume is on it. Before the server goes, `destroy` waits until the TTL of the DNS records that led to it has passed. Without `storage`, the disks stay. DigitalOcean and Incus always delete the root disk, so they need `delete`.
 
 `destroy --workloads` removes all containers, their networks, the daemons and the public DNS names of an environment, declared or not. Machines, managed servers and volumes stay, and the next `apply` starts everything again on the same data.
 
+Keep a machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
+
 To close an environment for good, take out its apps, delete their data and retire its machines, in this order. Take `environment(...)` itself out last. No command can reach an environment that the definition does not name, and nothing reports what still runs there.
 
-`destroy` refuses while a release is unfinished, so finish that with `apply` first. After an interruption, run the same `destroy` command again. It reports what is already gone and removes the rest.
+`destroy` refuses while a release is unfinished, so finish that with `apply` first. With `--workloads` it gives that release up. After an interruption, run the same `destroy` command again. It reports what is already gone and removes the rest.
 
 ## [08]-[NOT_BUILT]
 
