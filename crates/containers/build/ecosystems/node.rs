@@ -6,6 +6,7 @@ mod yarn;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use nodejs_semver::{Range, Version};
@@ -23,6 +24,31 @@ const CONFIGURATION: [&str; 8] = [MANIFEST, "pnpm-workspace.yaml", ".pnpmfile.",
 const WITHOUT_SCRIPTS: &str = "{ npm pkg delete scripts --include-workspace-root --workspaces 2>/dev/null || npm pkg delete scripts; }";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum PackageManager {
+    Pnpm,
+    Bun,
+    Yarn,
+    Npm,
+}
+
+impl PackageManager {
+    pub fn of(folder: &Path) -> io::Result<Option<Self>> {
+        let present = LOCKS.into_iter().map(|lockfile| Ok(fs_err::exists(folder.join(lockfile))?.then(|| Self::writing(lockfile))));
+        { present }.find_map(Result::transpose).transpose()
+    }
+
+    fn writing(lockfile: &str) -> Self {
+        match lockfile {
+            pnpm::LOCK => Self::Pnpm,
+            bun::LOCK => Self::Bun,
+            yarn::LOCK => Self::Yarn,
+            _ => Self::Npm,
+        }
+    }
+}
 
 #[serde_as]
 #[derive(Default, Deserialize)]
@@ -185,11 +211,11 @@ pub(super) fn is_input(path: &Path) -> bool {
 
 pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Result<BuildInputs, EcosystemError> {
     let (lockfile, locked) = workspace.lock(&LOCKS)?;
-    let read = match lockfile {
-        pnpm::LOCK => pnpm::read,
-        bun::LOCK => bun::read,
-        yarn::LOCK => yarn::read,
-        _ => npm::read,
+    let read = match PackageManager::writing(lockfile) {
+        PackageManager::Pnpm => pnpm::read,
+        PackageManager::Bun => bun::read,
+        PackageManager::Yarn => yarn::read,
+        PackageManager::Npm => npm::read,
     };
     read(application, workspace, &join(&workspace.root, lockfile), locked)
 }

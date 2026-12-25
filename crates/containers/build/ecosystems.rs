@@ -4,6 +4,8 @@ mod node;
 mod python;
 pub(crate) mod rust;
 
+pub use self::node::PackageManager;
+
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;

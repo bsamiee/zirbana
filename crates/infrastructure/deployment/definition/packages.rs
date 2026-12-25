@@ -3,9 +3,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 
-use itertools::Itertools;
 use tempfile::TempDir;
 use tokio::process::Command;
+use zirbana_build::ecosystems::PackageManager;
 use zirbana_terminal::process::Group;
 
 use super::Language;
@@ -23,7 +23,7 @@ pub(crate) struct Installed {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, DeploymentError> {
-    let run = async |program: &'static str, arguments: &[&str], environment: Option<&Path>| {
+    let run = async |program: &str, arguments: &[&str], environment: Option<&Path>| {
         let mut command = Command::new(program);
         command
             .current_dir(root)
@@ -43,20 +43,13 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
     };
     match Language::detect(root).await? {
         Language::TypeScript => {
-            let managers: [(&str, &str, &[&str]); 4] = [
-                ("pnpm-lock.yaml", "pnpm", &["install", "--frozen-lockfile"]),
-                ("package-lock.json", "npm", &["ci"]),
-                ("bun.lock", "bun", &["install", "--frozen-lockfile"]),
-                ("yarn.lock", "yarn", &["install", "--immutable"]),
-            ];
-            let present = managers.into_iter().map(|manager| Ok::<_, std::io::Error>(fs_err::exists(root.join(manager.0))?.then_some(manager))).filter_map(Result::transpose);
-            match present.collect::<Result<Vec<_>, _>>()?.as_slice() {
-                [] => (),
-                [(_, program, arguments)] => run(program, arguments, None).await?,
-                several => {
-                    let reason = format!("lockfiles name several, {}", several.iter().map(|(file, ..)| file).format(", "));
-                    return Err(DeploymentError::Destination { name: "package manager".to_owned(), reason });
-                }
+            if let Some(manager) = PackageManager::of(root)? {
+                let arguments: &[&str] = match manager {
+                    PackageManager::Pnpm | PackageManager::Bun => &["install", "--frozen-lockfile"],
+                    PackageManager::Yarn => &["install", "--immutable"],
+                    PackageManager::Npm => &["ci"],
+                };
+                run(&manager.to_string(), arguments, None).await?;
             }
             Ok(Installed { path: host.path.clone(), _environment: None })
         }
