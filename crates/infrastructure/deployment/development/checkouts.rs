@@ -15,7 +15,7 @@ use zirbana_machine::Machine;
 use zirbana_state::{Holder, Scope};
 
 use super::cleanup::entries;
-use crate::application::image::is_built_for;
+use crate::application::image::built_app;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -112,19 +112,6 @@ pub(super) async fn reclaimed(home: &Path, project: &str, holder: &Holder) -> Re
 
 pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> { Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.checkout) }
 
-async fn is_abandoned(folder: &Path, backend: &str) -> Result<bool, DeploymentError> {
-    let listed = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
-    let projects = listed.iter().filter_map(|(path, _)| path.file_name()?.to_str()).filter(|project| project.split_once('.').is_some_and(|(held, _)| held == backend));
-    for project in projects {
-        if let Some(checkout) = registered(folder, project).await?
-            && fs_err::tokio::try_exists(&checkout.folder).await?
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 // --- [REMOVAL]
 
 pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(), DeploymentError> {
@@ -154,11 +141,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            if let Some((backend, _)) = project.name.split_once('.')
-                && is_abandoned(folder, backend).await?
-            {
-                docker.prune_images(|held| !is_built_for(backend, held), bound).await?;
-            }
+            docker.prune_images(|_, image| built_app(project, image).is_none(), bound).await?;
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;

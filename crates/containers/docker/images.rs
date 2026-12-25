@@ -8,7 +8,6 @@ use bollard::models::{ImageConfig, ImageInspect};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
@@ -38,7 +37,6 @@ pub struct Image {
     pub manifest: Option<Digest>,
     pub config: Option<ImageConfig>,
     pub names: Vec<String>,
-    pub tagged: Option<Timestamp>,
 }
 
 impl Image {
@@ -61,7 +59,6 @@ impl Docker {
         let digest = |held: &ImageInspect| held.id.as_deref().unwrap_or_default().parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
         let Some(held) = found(self.api().inspect_image(name, None::<InspectImageOptions>).await)? else { return Ok(None) };
         let id = digest(&held)?;
-        let tagged = held.metadata.as_ref().and_then(|metadata| metadata.last_tag_time.as_deref()?.parse().ok());
         let names = held.repo_tags.clone().unwrap_or_default();
         let (manifest, config) = match platform.map(serde_json::to_string).transpose()? {
             None => (None, held.config),
@@ -70,7 +67,7 @@ impl Docker {
                 None => return Ok(None),
             },
         };
-        Ok(Some(Image { id, manifest, config, names, tagged }))
+        Ok(Some(Image { id, manifest, config, names }))
     }
 }
 
@@ -188,19 +185,17 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
+    pub async fn prune_images(&self, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
         let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
         let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
-            let held = self.image(&listed, None).await?.filter(|held| !keep(held));
-            let Some(Image { id, names, .. }) = held else { return Ok(None) };
-            let names = if names.is_empty() { vec![id.to_string()] } else { names };
-            for name in names {
-                match found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
-                    Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => return Ok(None),
-                    removed => removed.map(drop)?,
-                }
-            }
-            Ok::<_, DockerError>(Some(id))
+            let Some(held) = self.image(&listed, None).await? else { return Ok(Vec::new()) };
+            let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
+            let unneeded = stream::iter(names.into_iter().filter(|name| !keep(&held, name))).map(Ok::<_, DockerError>);
+            let removed = unneeded.try_filter_map(async |name| match found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
+                Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(None),
+                removed => removed.map(|_| Some(name)),
+            });
+            removed.try_collect::<Vec<_>>().await
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         all(failed).map(|()| removed.into_iter().flatten().collect())

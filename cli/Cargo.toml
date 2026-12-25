@@ -37,6 +37,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysexits.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "net", "rt", "signal"] }
 tracing.workspace = true
@@ -83,7 +84,6 @@ semver.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
-tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }

@@ -17,7 +17,6 @@ use tokio::task;
 use validated::Validated;
 use zirbana_build::WorkingTree;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::images::Image;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, DockerError};
 use zirbana_filesystem::locks::{Access, Lock};
@@ -32,7 +31,7 @@ use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSI
 use crate::host::processors;
 use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
-use crate::ownership::{NAMESPACE, WorkloadLabel, home_identity};
+use crate::ownership::{NAMESPACE, home_identity};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -106,14 +105,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await;
-    let pruning = async {
-        let EngineHome::User(_) = home else { return Ok(()) };
-        let (built, recent) = (NAMESPACE.key(WorkloadLabel::Build), now - CLEANUP_INTERVAL);
-        let is_needed = |held: &Image| held.label(&built).is_none() || !held.names.is_empty() || held.tagged.is_some_and(|tagged| tagged >= recent);
-        Ok(docker.prune_images(is_needed, bound).await.map(drop)?)
-    };
-    DeploymentError::all(expired.err().map(DeploymentError::from).into_iter().chain(pruning.await.err()))
+    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await?)
 }
 
 pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {

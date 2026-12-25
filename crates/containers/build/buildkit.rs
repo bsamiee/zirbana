@@ -122,7 +122,7 @@ impl Builder {
         let pushed = matches!(build.destination, Destination::Registry(_));
         let repository = [build.repository.registry(), build.repository.repository()].join("/");
         let exporter = [("oci-mediatypes", "true"), ("rewrite-timestamp", "true"), ("unpack", "false"), ("push", flag(pushed)), ("push-by-digest", flag(pushed)), ("store", flag(!pushed))];
-        let exporter = exporter.into_iter().chain(pushed.then_some(("name", &*repository)));
+        let exporter = exporter.into_iter().chain([("name", if pushed { &*repository } else { name })]);
         let named = [("build-arg", &definition.arguments), ("label", &definition.labels)];
         let named = named.into_iter().flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
         let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform.clone())];

@@ -187,7 +187,6 @@ impl Capture {
             None => {
                 let builder = *engines.first();
                 let digest = Builder::docker(builder).await?.image(&name, &self.definition, FileTree::read(&self.source).await?, build).await?;
-                builder.tag_image(digest.as_ref(), &name).await?;
                 (builder, digest)
             }
         };

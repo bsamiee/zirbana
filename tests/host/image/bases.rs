@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::{interval, timeout};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, BuildInputs, Capture, Content, Destination, Ecosystem, EcosystemError, Image, SourceError, WorkingTree};
-use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::{Limits, Output};
 use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
 use zirbana_docker::{Docker, DockerError, Label, Namespace, Project};
@@ -139,7 +139,7 @@ pub(crate) async fn served(docker: &Docker, case: &str, files: &[&str], content:
     let working = WorkingTree::read(&root.path().join("snapshots"), &repository).await?;
     own(docker, &[Object::Image(images.repository())])?;
     let daemon = docker.daemon().await?;
-    let labels = BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), images.repository().to_owned())]);
+    let labels = BTreeMap::from([("zirbana.build".to_owned(), images.repository().to_owned())]);
     let generated = generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect();
     let request = Image { content, platforms: NEVec::new(daemon.platform.clone()), generated, labels: labels.clone() };
     let captured = working.capture(&request, evaluating(docker, &daemon.platform)?).await?;

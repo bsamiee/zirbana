@@ -31,7 +31,7 @@ use crate::DeploymentError;
 use crate::containers::resolve_images;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::ownership::{NAMESPACE, WorkloadLabel};
+use crate::ownership::NAMESPACE;
 use crate::release::Contents;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -118,7 +118,7 @@ impl Sources {
             content,
             platforms: distinct(engines),
             generated: self.generated(app).await?.cloned().into_iter().collect(),
-            labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Build), app.id.name().to_string())]),
+            ..
         };
         let (docker, platform) = engines.first();
         self.working.capture(&request, async |evaluation| self.evaluator.run(docker, platform, evaluation).await.map_err(DeploymentError::from)).await
@@ -150,7 +150,6 @@ impl Planned {
 pub(crate) struct Builds<'definition> {
     pub registry: Client,
     pub repository: Option<&'definition Reference>,
-    pub backend: &'definition Name,
     pub project: Project,
     pub sources: Option<Sources>,
     pub planned: BTreeMap<Name, Option<Planned>>,
@@ -236,7 +235,7 @@ impl Builds<'_> {
         for (machine, engine) in engines {
             let digest = images.get(machine).or_else(|| images.values().next()).ok_or_else(|| missing(app))?;
             let held = PinnedImage { reference: digest.to_string(), digest: digest.clone(), credential: None };
-            let places = [Some(held), Some(named(&local(self.backend, app), digest)), self.repository.map(|repository| named(repository, digest))];
+            let places = [Some(held), Some(named(&local(&self.project, app), digest)), self.repository.map(|repository| named(repository, digest))];
             let searching = stream::iter(places.into_iter().flatten().filter_map(|place| Some((place, engine?)))).map(Ok::<_, DeploymentError>);
             let searching =
                 searching.try_filter_map(async |(place, (docker, platform))| Ok(docker.image(&place.reference, Some(platform)).await?.filter(|image| image.has_digest(digest)).map(|_| place)));
@@ -269,7 +268,7 @@ impl Builds<'_> {
                 let builders = stream::iter(builders).then(|engine| Builder::docker(engine.docker)).try_collect::<Vec<_>>().await?;
                 Ok(Box::pin(capture.build(&Build { registry: &self.registry, repository, destination: Destination::Registry(&builders), .. })).await?)
             }
-            None => loaded(&capture, &self.registry, (self.backend, app), &engines.nonempty_iter().map(|engine| engine.docker).collect()).await,
+            None => loaded(&capture, &self.registry, (&self.project, app), &engines.nonempty_iter().map(|engine| engine.docker).collect()).await,
         }
     }
 }
@@ -325,10 +324,10 @@ fn application(project: &Project, base: &Base) -> Application {
     }
 }
 
-pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (backend, app): (&Name, &App), capture: Option<Capture>, bound: NonZero<usize>) -> Result<Runnable, DeploymentError> {
+pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (project, app): (&Project, &App), capture: Option<Capture>, bound: NonZero<usize>) -> Result<Runnable, DeploymentError> {
     let platform = &daemon.platform;
     let image = match (&app.source, capture) {
-        (_, Some(capture)) => loaded(&capture, &Client::new(host.registries(None)), (backend, app), &nev![docker]).await?,
+        (_, Some(capture)) => loaded(&capture, &Client::new(host.registries(None)), (project, app), &nev![docker]).await?,
         (Source::Image(source), None) => {
             let reference = source.reference();
             resolve_images((docker, platform), [reference], host, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
@@ -338,19 +337,18 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (ba
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
-fn local(backend: &Name, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{backend}/{app}"), String::new()) }
+fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
 
-pub(crate) fn is_built_for(backend: &str, held: &Image) -> bool {
-    let repository = format!("{NAMESPACE}/{backend}/");
-    let is_ours = |name: &String| name.parse::<Reference>().is_ok_and(|name| name.repository().starts_with(&repository));
-    held.label(&NAMESPACE.key(WorkloadLabel::Build)).is_some() && held.names.iter().all(is_ours)
+pub(crate) fn built_app(project: &Project, image: &str) -> Option<Name> {
+    let image = image.parse::<Reference>().ok()?;
+    image.repository().strip_prefix(&format!("{NAMESPACE}/{}/", project.name))?.parse().ok()
 }
 
 fn unkept(app: &Name, machine: &Name, digest: &Digest, reason: &dyn core::fmt::Display) -> DeploymentError {
     DeploymentError::Unsupported { target: app.clone(), reason: format!("{machine} no longer holds the image {digest} of this release: {reason}") }
 }
 
-async fn loaded(capture: &Capture, registry: &Client, (backend, app): (&Name, &App), engines: &NEVec<&Docker>) -> Result<PinnedImage, DeploymentError> {
-    let repository = local(backend, app.id.name());
+async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project, &App), engines: &NEVec<&Docker>) -> Result<PinnedImage, DeploymentError> {
+    let repository = local(project, app.id.name());
     Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), .. })).await?)
 }

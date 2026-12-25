@@ -1,5 +1,6 @@
 use core::iter;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
@@ -56,11 +57,18 @@ impl Project {
 
 pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, CliError> {
     log(verbosity.tracing_level_filter(), directives.as_deref())?;
+    stage_on_disk();
     let started = project.started.unwrap_or_else(Timestamp::now);
     match dispatch(command, Project { started: Some(started), ..project }) {
         Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::during("restart under the Docker group")(regroup(started))),
         finished => finished,
     }
+}
+
+fn stage_on_disk() {
+    const DISK: &str = "/var/tmp";
+    let is_memory = cfg!(target_os = "linux") && env::var_os("TMPDIR").is_none();
+    Some(Path::new(DISK)).filter(|disk| is_memory && disk.is_dir()).into_iter().for_each(|disk| drop(tempfile::env::override_temp_dir(disk)));
 }
 
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {

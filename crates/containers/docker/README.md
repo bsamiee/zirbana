@@ -51,7 +51,7 @@ Requests wait for the engine to answer. A deadline of the caller ends them, or `
 
 Images live in the containerd store. `Docker::daemon` refuses an engine that still uses a graph driver and names the setting that moves it.
 
-`export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes the images with a label that no container uses and its caller does not keep.
+`export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes each name its caller does not keep from the images no container uses, and the image with its last name.
 
 - `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement

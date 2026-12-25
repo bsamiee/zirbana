@@ -14,6 +14,7 @@ use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
+use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_leases::Client;
@@ -26,7 +27,7 @@ use zirbana_state::records::Fingerprint;
 use super::{Lifetime, LocalEnvironment, Session, cleanup, guest};
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
-use crate::application::image::{Runnable, Sources, image};
+use crate::application::image::{Runnable, Sources, built_app, image};
 use crate::application::process::Launch;
 use crate::application::seeds::{Contents, database_identity};
 use crate::application::task::{Task, settle_interrupted};
@@ -242,7 +243,7 @@ impl<'run> Starting<'run> {
                     Some(sources.capture(&self.project, app, &nev![(docker, &daemon.platform)]).await?)
                 }
             };
-            image((docker, daemon), host, (&document.backend, app), capture, *bound).await
+            image((docker, daemon), host, (&self.project, app), capture, *bound).await
         };
         let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
         let (image, ()) = both(acquired, settled)?;
@@ -313,7 +314,11 @@ impl<'run> Starting<'run> {
         }
         let host = self.host()?;
         let listed = host.docker.project_containers(&self.project).await?;
-        host.retire(&[], listed.iter().filter(|held| application(held).is_some_and(|app| !self.images.contains_key(&app))), false).await
+        let retired = host.retire(&[], listed.iter().filter(|held| application(held).is_some_and(|app| !self.images.contains_key(&app))), false).await;
+        let is_needed = |held: &Image, image: &str| {
+            built_app(&self.project, image).is_none_or(|app| self.images.get(&app).is_some_and(|(_, current)| current.get().is_none_or(|current| held.has_digest(&current.reference.digest))))
+        };
+        DeploymentError::cleaned(retired, host.docker.prune_images(is_needed, host.bound).await.map(drop).map_err(DeploymentError::from))
     }
 }
 
