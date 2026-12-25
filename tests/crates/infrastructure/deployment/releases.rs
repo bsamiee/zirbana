@@ -26,7 +26,7 @@ use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
 
 use crate::Failure;
-use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, runtime};
+use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ impl Edit {
             Self::Added | Self::Replaced => replace(state, &address),
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => state.volumes.extend([(instance, machine)]),
-            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), json!({ "images": {}, "containers": {}, "last_runs": {} })),
+            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running()),
             Self::Forgotten => state.records.retain(|held, _| *held != address),
             Self::Protected => state.records.entry(address.clone()).or_default().protect(true),
         }
