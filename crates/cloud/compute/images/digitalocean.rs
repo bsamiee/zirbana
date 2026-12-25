@@ -2,8 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Owner, ProviderError, Replay, Submission};
+use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Replay, Submission};
 
 use super::Image;
 use crate::disks::bytes;
@@ -15,6 +14,8 @@ use crate::machines::digitalocean::PROVIDER;
 
 #[async_trait]
 impl Kind<Team> for Image {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "droplet")])], tagged_as: Some("image") };
     const REPLAY: Replay = Replay::Mark;
 

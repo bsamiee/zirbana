@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import { postgres } from 'zirbana';
-import { Engine } from 'zirbana/engine';
+import { type Child, Engine } from 'zirbana/engine';
 import { fixture } from 'zirbana/testing';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -35,10 +35,10 @@ const scripted = async (context: TestContext, ...turns: readonly string[]) => {
     const engine = new Engine({ directory: path, executable });
     const start = context.mock.method(engine, 'start');
     const ended = async () => {
-        const child = start.mock.calls.at(-1)?.result;
+        const child = start.mock.calls.at(-1)?.result as Child | undefined;
         assert.ok(child);
         child.ref();
-        child.stdin?.destroy();
+        child.stdin.destroy();
         if (child.exitCode === null) await once(child, 'exit');
     };
     context.after(async () => {
@@ -92,6 +92,14 @@ await test('a refused release can be repeated, and releases once however often i
     await assert.rejects(async () => { await database[Symbol.asyncDispose](); }, { name: 'FixtureError', ...refusal });
     await Promise.all([database[Symbol.asyncDispose](), database[Symbol.asyncDispose]()]);
     assert.deepEqual((await requests()).slice(1), [{ handle: 19 }, { handle: 19 }, 'closed']);
+});
+
+await test('every request of a crowd is answered by an engine that reads late', limit, async (context) => {
+    const answer = JSON.stringify({ jsonrpc: '2.0', id: 0, ...lease(19, 'studio') }).replace('"id":0', '"id":\\1');
+    const { engine } = await scripted(context, `${held}; sleep 0.3; exec sed -u 's/.*"id":\\([0-9]*\\).*/${answer}/'`);
+    const source = postgres({ settings: { application_name: 'x'.repeat(4096) } });
+    const databases = await Promise.all(Array.from({ length: 200 }, () => fixture(source, { engine })));
+    await Promise.all(databases.map((database) => database[Symbol.asyncDispose]()));
 });
 
 await test('a leased database prints without its password', limit, async (context) => {

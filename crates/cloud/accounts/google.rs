@@ -16,6 +16,8 @@ use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
+#[cfg(feature = "google-dns")]
+use crate::cloud_dns;
 #[cfg(feature = "google-sql")]
 use crate::cloud_sql;
 #[cfg(feature = "google-compute")]
@@ -87,9 +89,11 @@ impl Client {
         match service {
             #[cfg(feature = "google-compute")]
             Service::Compute(location) => compute_engine::progress(self, &project, location, &name).await,
+            #[cfg(feature = "google-dns")]
+            Service::Dns { zone } => cloud_dns::progress(self, &project, &zone, &name).await,
             #[cfg(feature = "google-sql")]
             Service::Sql => cloud_sql::progress(self, &project, &name).await,
-            #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
+            #[cfg(not(all(feature = "google-compute", feature = "google-dns", feature = "google-sql")))]
             Service::Other => {
                 let refused = Provider::Google.refuse(format!("{name} in {project}"), "following it needs the feature of its service");
                 core::future::ready(Err(refused)).await
@@ -103,9 +107,11 @@ impl Client {
 pub(crate) enum Service {
     #[cfg(feature = "google-compute")]
     Compute(compute_engine::Location),
+    #[cfg(feature = "google-dns")]
+    Dns { zone: String },
     #[cfg(feature = "google-sql")]
     Sql,
-    #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
+    #[cfg(not(all(feature = "google-compute", feature = "google-dns", feature = "google-sql")))]
     #[serde(other)]
     Other,
 }
@@ -124,6 +130,8 @@ impl Scope for Project {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -137,7 +145,7 @@ where Page: PageableResponse {
 
 pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }
 
-#[cfg(any(feature = "google-compute", feature = "google-sql"))]
+#[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-sql"))]
 pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) -> Result<Operation, ProviderError> {
     let missing = || ProviderError::sdk(Provider::Google, "follow the operation")("the answer omitted its name").unconfirmed();
     name.filter(|name| !name.is_empty()).map(|name| Operation::new(Provider::Google, serde_json::json!((project, service, name)))).ok_or_else(missing)

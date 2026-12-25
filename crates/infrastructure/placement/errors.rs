@@ -1,8 +1,9 @@
 use core::fmt;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
@@ -61,12 +62,14 @@ pub enum PlacementConflict {
     #[display("no open path joins {workload} on {machine} and {destination}")]
     Unreachable { workload: Address, machine: Name, destination: String },
     #[display(
-        "{machine} is short of {resource}: {} needed, {} held by its other workloads, {} observed",
-        resource.amount(Some(*required)),
-        resource.amount(Some(*held)),
+        "{machine} is short of {resource}: {} needed{}, {} held by its other workloads{}, {} observed",
+        resource.amount(Some(needed.values().sum())),
+        resource.shares(needed),
+        resource.amount(Some(held.values().sum())),
+        resource.shares(held),
         resource.amount(observed.map(u128::from))
     )]
-    Capacity { machine: Name, resource: Resource, required: u128, held: u128, observed: Option<u64> },
+    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
     #[display("{machine} can publish TCP port {port} for one workload, and each of these states it: {}", workloads.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
     #[display("quota {name} in {scope} has {remaining} left, and the machines need {required}")]
@@ -102,6 +105,15 @@ const fn limit(reason: TerminationReason) -> &'static str {
 }
 
 impl Resource {
+    fn shares(self, held: &BTreeMap<Address, u128>) -> impl fmt::Display {
+        let share = move |amount: u128| match self {
+            Self::Memory | Self::Disk => Either::Left(ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
+            Self::Cpu | Self::Gpu => Either::Right(amount),
+        };
+        let listed = held.iter().map(move |(workload, &amount)| format!("{workload} {}", share(amount))).join(", ");
+        fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
+    }
+
     fn amount(self, amount: Option<u128>) -> impl fmt::Display {
         fmt::from_fn(move |out| match (self, amount) {
             (_, None) => out.write_str("none"),
