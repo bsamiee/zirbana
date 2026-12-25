@@ -153,11 +153,13 @@ After each retry, sleep and wait, the handler starts again from its first line. 
 
 Steps are recorded by name, and calls of one name by their order. So they run side by side, as in `await Promise.all([job.step('label', print), job.step('invoice', draw)])`, and inside the effect of another step, where the inner one needs a name that no other step of its job has. A sleep or wait begins once the steps called before it are recorded, and is refused inside an effect.
 
+When a step fails, the ones beside it are still recorded, and later calls of `step`, `sleep` and `wait` in that attempt fail too. An outer step fails with its inner one. Handlers that catch the failure and complete are retried, and after the last attempt the dead letter names that step with its reason.
+
 Deployments with other steps meet jobs that started with the old ones. Each step finds its record wherever it now stands. A job that completes while a record is left that its run never read becomes a dead letter without a retry.
 
 - Code inside steps can change, and steps can be added or change their order
 - Renamed steps run again. Before you rename or remove one, give `work` a new `version`, and keep a worker of the old one until its jobs ended
-- Records made while another step was open are not counted, so a removed step that ran beside another goes unnoticed
+- Records of a step inside another are not counted, as a recorded outer step never runs its effect again. So a removed inner step goes unnoticed
 - After an accident, deploy the former names and replay the dead letters. They continue after their recorded steps
 
 New jobs go to the newest `version` that has a worker, so in a rolling release its first replica takes them all until the others follow. A started job stays with its own version. About 30 seconds after the last old worker stopped, the newest version takes its jobs and reads their steps.

@@ -5,7 +5,7 @@ use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::tz::TimeZone;
-use jiff::{Span, SpanRelativeTo, Timestamp};
+use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::{DeserializeAs, DeserializeFromStr, SerializeDisplay};
@@ -40,7 +40,7 @@ impl PositiveDuration {
 impl TryFrom<Span> for PositiveDuration {
     type Error = DurationError;
 
-    fn try_from(span: Span) -> Result<Self, Self::Error> { fixed(span).ok().and_then(Self::new).ok_or(DurationError(span)) }
+    fn try_from(span: Span) -> Result<Self, Self::Error> { fixed(span).and_then(Duration::try_from).ok().and_then(Self::new).ok_or(DurationError(span)) }
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
@@ -50,10 +50,12 @@ pub struct DurationError(pub Span);
 pub(crate) struct FixedLength;
 
 impl<'de> DeserializeAs<'de, Duration> for FixedLength {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> { fixed(Span::deserialize(deserializer)?).map_err(D::Error::custom) }
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        fixed(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
+    }
 }
 
-fn fixed(span: Span) -> Result<Duration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()).and_then(Duration::try_from) }
+fn fixed(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }
 
 // --- [TIMES]
 

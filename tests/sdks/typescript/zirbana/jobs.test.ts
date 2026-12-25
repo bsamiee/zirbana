@@ -7,7 +7,7 @@ import { Engine } from 'zirbana/engine';
 import { send, signal, subscribe, work, type Job, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
 import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
-import { asked, delivered, exchanged, outcomes, played, queue, quiet, scripted, type Exchange } from './exchange.ts';
+import { asked, delivered, exchanged, outcomes, played, queue, quiet, replied, scripted, type Exchange } from './exchange.ts';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -21,15 +21,15 @@ interface Row extends Exchange {
 
 type Word =
     | 'stop' | 'fail' | 'hold' | 'absorb'
-    | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean }
+    | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean; readonly asks?: readonly Word[] }
     | { readonly sleep: string }
     | { readonly wait: string; readonly timeout: string }
     | { readonly answers: 'postponed' | 'rejected' | 'explained' };
 
 const settled = (answer: unknown) => {
-    if (typeof answer !== 'object' || answer === null || !('outcome' in answer)) return answer;
-    const { outcome, ...lease } = answer as { readonly outcome: keyof typeof outcomes };
-    return { complete: { ...lease, outcome: outcomes[outcome] } };
+    const { outcome, failed, ...lease } = { ...answer as { readonly outcome?: keyof typeof outcomes; readonly failed?: { readonly reason: 'failed' | 'refused' } } };
+    if (failed !== undefined) return { failed: { ...failed, reason: outcomes[failed.reason].retry.reason } };
+    return outcome === undefined ? answer : { complete: { ...lease, outcome: outcomes[outcome] } };
 };
 
 const rows: readonly Row[] = [...contract.served, ...contract.faulted, ...contract.asked];
@@ -41,10 +41,7 @@ const rows: readonly Row[] = [...contract.served, ...contract.faulted, ...contra
 await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fails = false, ...exchange }) => test(name, { timeout: 10_000 }, async (context) => {
     const report = context.mock.method(console, 'error', () => null);
     const observed: { readonly reasons: unknown[]; readonly effects: string[]; readonly results: unknown[]; readonly raised: unknown[] } = { reasons: [], effects: [], results: [], raised: [] };
-    const fail = (): never => {
-        observed.raised.push(new RangeError(contract.failure));
-        throw observed.raised.at(-1);
-    };
+    const fail = (): never => { throw new RangeError(contract.failure); };
     const follow = async (word: Word, job: Job, over: AbortSignal, stop: AbortController): Promise<Outcome | undefined> => {
         if (word === 'stop') stop.abort();
         else if (word === 'fail') fail();
@@ -53,10 +50,11 @@ await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fa
             observed.reasons.push(over.reason);
             if (word === 'hold') over.throwIfAborted();
         } else if ('step' in word) {
-            observed.results.push(await job.step(word.step, () => {
+            observed.results.push(await job.step(word.step, async () => {
                 observed.effects.push(word.step);
+                await Array.fromAsync(word.asks ?? [], (asked) => follow(asked, job, over, stop));
                 return word.fails === true ? fail() : word.returns;
-            }).finally(() => { if (over.aborted) observed.reasons.push(over.reason); }));
+            }));
         } else if ('sleep' in word) await job.sleep(word.sleep);
         else if ('wait' in word) observed.results.push(await job.wait(word.wait, { timeout: word.timeout }));
         else return outcomes[word.answers];
@@ -64,7 +62,12 @@ await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fa
     };
     const { failure, answers } = await exchanged(context, exchange, async (job, over, { stop }) => {
         const words = (job.payload as readonly (readonly Word[])[])[job.attempt - 1] ?? [];
-        return (await Array.fromAsync(words, (word) => follow(word, job, over, stop))).at(-1);
+        try {
+            return (await Array.fromAsync(words, (word) => follow(word, job, over, stop))).at(-1);
+        } catch (error) {
+            if (Error.isError(error)) observed.raised.push(error);
+            throw error;
+        }
     });
     const expected = exchange.turns.map(({ worker }) => worker.map((answer) => settled(answer))).filter((worker) => worker.length > 0);
     assert.deepEqual(answers.map((turn) => new Set(turn)), [[{ protocol, ...contract.opening }], ...expected].map((turn) => new Set<unknown>(turn)));
@@ -96,27 +99,25 @@ await test('a worker names the line that ended it, and a queue whose engine cann
 
 // --- [WORKFLOWS]
 
-await test('steps run side by side and inside one another, and a sleep and the end of the job come after them', { timeout: 10_000 }, async (context) => {
+await test('each call is asked for as the handler makes it, and the end of the job waits for all of them', { timeout: 10_000 }, async (context) => {
     const paid = new Date(0);
     const { answers } = await exchanged(context, played(
-        { engine: [], worker: [null, null] },
-        { engine: [asked('recorded', {})], worker: [null, null] },
-        { engine: [asked('recorded', { request: 5 })], worker: [null] },
-        { engine: [asked('recorded', { request: 4 }), asked('recorded', { request: 2 })], worker: [null, null] },
-        { engine: [5, 4, 2].map((request) => asked('recorded', { request, result: null })), worker: [null] },
-        { engine: [asked('recorded', { result: null })], worker: [null] },
-        { engine: [asked('recorded', { request: 3, result: true })], worker: [null] },
+        { engine: [], worker: [null, null, null] },
+        { engine: [replied('recorded', {})], worker: [null, null] },
+        { engine: [replied('recorded', { request: 5 })], worker: [null] },
+        { engine: [replied('recorded', { request: 4 }), replied('recorded', { request: 2 })], worker: [null, null] },
+        { engine: [5, 4, 2].map((request) => replied('recorded', { request, result: null })), worker: [null] },
+        { engine: [replied('recorded', { result: null }), replied('recorded', { request: 3, result: true })], worker: [null] },
     ), ({ step, sleep }) => {
         const order = () => Promise.all([step('mail', () => null), step('charge', () => ({ id: 9_007_199_254_740_993n, paid }))]);
         void Promise.all([step('order', order), step('audit', () => setImmediate()), sleep('1h')]);
     });
     assert.deepEqual(answers.slice(1).map((turn) => new Set(turn)), [
-        [asked('step', { name: 'order' }), asked('step', { request: 2, name: 'audit' })],
-        [asked('step', { request: 4, name: 'mail' }), asked('step', { request: 5, name: 'charge' })],
-        [asked('step', { request: 5, name: 'charge', result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } })],
-        [asked('step', { request: 4, name: 'mail', result: null }), asked('step', { request: 2, name: 'audit', result: null })],
-        [asked('step', { name: 'order', result: [null, null] })],
-        [asked('sleep', { request: 3, duration: '1h' })],
+        [asked('step', 'order'), asked('step', 'audit', { request: 2 }), asked('sleep', 'sleep', { request: 3, delay: '1h' })],
+        [asked('step', 'mail', { request: 4, within: 1 }), asked('step', 'charge', { request: 5, within: 1 })],
+        [asked('step', 'charge', { request: 5, within: 1, result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } })],
+        [asked('step', 'mail', { request: 4, within: 1, result: null }), asked('step', 'audit', { request: 2, result: null })],
+        [asked('step', 'order', { result: [null, null] })],
         [{ complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }],
     ].map((turn) => new Set<unknown>(turn)));
 });
@@ -125,41 +126,28 @@ await test('a step that fails leaves the one beside it time to be recorded', { t
     context.mock.method(console, 'error', () => null);
     const { answers } = await exchanged(context, played(
         { engine: [], worker: [null, null] },
-        { engine: [asked('recorded', {}), asked('recorded', { request: 2 })], worker: [null] },
-        { engine: [asked('recorded', { request: 2, result: null })], worker: [null] },
+        { engine: [replied('recorded', {}), replied('recorded', { request: 2 })], worker: [null, null] },
+        { engine: [replied('recorded', { request: 2, result: null })], worker: [null] },
     ), async ({ step }) => {
         await Promise.all([step('charge', () => { throw new RangeError(contract.failure); }), step('mail', () => setImmediate())]);
     });
-    assert.deepEqual(answers.slice(2), [[asked('step', { request: 2, name: 'mail', result: null })], [{ complete: { id: 'a', delivery: 'a1', outcome: outcomes.failed } }]]);
+    assert.deepEqual(answers.slice(2), [
+        [replied('failed', { reason: contract.failure }), asked('step', 'mail', { request: 2, result: null })],
+        [{ complete: { id: 'a', delivery: 'a1', outcome: outcomes.failed } }],
+    ]);
 });
 
-await test('a handler that catches a failed step can fail the job but neither pass the step nor complete', async (context) => {
-    await Promise.all([
-        { name: 'passes', next: ({ step }: Job) => step('mail', () => null).then(() => 'failed' as const), outcome: outcomes.failed },
-        { name: 'completes', next: () => Promise.resolve(), outcome: outcomes.failed },
-        { name: 'answers something of its own', next: () => Promise.resolve({ status: 200 } as never), outcome: outcomes.failed },
-        { name: 'fails', next: () => Promise.resolve('failed' as const), outcome: outcomes.rejected },
-    ].map(({ name, next, outcome }) => context.test(name, { timeout: 10_000 }, async (row) => {
-        row.mock.method(console, 'error', () => null);
-        const { answers } = await exchanged(row, played({ engine: [], worker: [null] }, { engine: [asked('recorded', {})], worker: [null] }), async (job) => {
-            await job.step('charge', () => { throw new RangeError(contract.failure); }).catch(() => null);
-            return next(job);
-        });
-        assert.deepEqual(answers.at(-1), [{ complete: { id: 'a', delivery: 'a1', outcome } }]);
-    })));
-});
-
-await test('an effect that asks for a sleep is refused, as the suspension would cut it off', { timeout: 10_000 }, async (context) => {
-    context.mock.method(console, 'error', () => null);
-    const { answers } = await exchanged(context, played({ engine: [], worker: [null] }, { engine: [asked('recorded', {})], worker: [null] }), async ({ step, sleep }) => {
-        await step('mail', () => sleep('1h'));
+await test('a handler that passes over a failed step, or answers something of its own, leaves the verdict to the engine', { timeout: 10_000 }, async (context) => {
+    const { answers } = await exchanged(context, played({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null, null] }), async ({ step }) => {
+        await step('charge', () => { throw new RangeError(contract.failure); }).catch(() => null);
+        return { status: 200 } as never;
     });
-    assert.match(inspect(answers.at(-1), { depth: null }), /effect of step mail asks for sleep 1h/u);
+    assert.deepEqual(answers.at(-1), [replied('failed', { reason: contract.failure }), { complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]);
 });
 
 await test('a suspended handler reaches no catch, and its signal tells it to let go', { timeout: 10_000 }, async (context) => {
     const reached: unknown[] = [];
-    await exchanged(context, played({ engine: [], worker: [null] }, { engine: [asked('recorded', {})], worker: [] }), async (job, over) => {
+    await exchanged(context, played({ engine: [], worker: [null] }, { engine: [{ cancel: { id: 'a', delivery: 'a1', attempt: 1, reason: 'suspended' } }], worker: [] }), async (job, over) => {
         over.addEventListener('abort', () => { reached.push(over.reason); });
         reached.push(await job.sleep('1h').catch(() => 'caught'));
     });

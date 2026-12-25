@@ -58,79 +58,83 @@ try
         {
             foreach (JsonElement word in job.Payload[job.Attempt - 1].EnumerateArray())
             {
-                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("step", out JsonElement step))
-                {
-                    try
-                    {
-                        JsonElement result = await job.StepAsync(step.GetString()!, async () =>
-                        {
-                            lock (seen) seen.Add($"effect {step}");
-                            await Task.Yield();
-                            return word.TryGetProperty("returns", out JsonElement returned) ? returned : throw new IOException(failure);
-                        });
-                        lock (seen) seen.Add($"result {JsonSerializer.Serialize(result)}");
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        lock (seen) seen.Add("cancelled");
-                        throw;
-                    }
-
-                    continue;
-                }
-
-                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("sleep", out JsonElement duration))
-                {
-                    await job.SleepAsync(Span(duration));
-                    continue;
-                }
-
-                if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("wait", out JsonElement name))
-                {
-                    string answer;
-                    try
-                    {
-                        answer = JsonSerializer.Serialize(new { signal = await job.WaitAsync<JsonElement>(name.GetString()!, Span(word.GetProperty("timeout"))) });
-                    }
-                    catch (TimeoutException)
-                    {
-                        answer = "\\"timeout\\"";
-                    }
-
-                    lock (seen) seen.Add($"result {answer}");
-                    continue;
-                }
-
-                if (word.ValueKind is JsonValueKind.Object)
-                {
-                    JsonElement stated = outcomes.GetProperty(word.GetProperty("answers").GetString()!);
-                    return stated.TryGetProperty("retry", out JsonElement again)
-                        ? Outcome.Retry(Span(again.GetProperty("delay")))
-                        : Outcome.Failed(stated.GetProperty("failed").TryGetProperty("reason", out JsonElement reason) ? reason.GetString() : null);
-                }
-
-                switch (word.GetString())
-                {
-                    case "stop": stop.Cancel(); break;
-                    case "fail": throw new IOException(failure);
-                    case var held and ("hold" or "absorb"):
-                        try
-                        {
-                            await Task.Delay(Timeout.Infinite, cancelled);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            lock (seen) seen.Add("cancelled");
-                            if (held == "hold") throw;
-                        }
-
-                        break;
-                    case var unknown: throw new InvalidDataException(unknown);
-                }
+                if (await FollowAsync(word, job, cancelled) is { } answer) return answer;
             }
 
             return Outcome.Completed;
         }, options, stop.Token);
+
+        async Task<Outcome?> FollowAsync(JsonElement word, Job<JsonElement> job, CancellationToken cancelled)
+        {
+            if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("step", out JsonElement step))
+            {
+                JsonElement result = await job.StepAsync(step.GetString()!, async () =>
+                {
+                    lock (seen) seen.Add($"effect {step}");
+                    await Task.Yield();
+                    foreach (JsonElement asked in word.TryGetProperty("asks", out JsonElement asks) ? asks.EnumerateArray() : default)
+                    {
+                        await FollowAsync(asked, job, cancelled);
+                    }
+
+                    return word.TryGetProperty("returns", out JsonElement returned) ? returned : throw new IOException(failure);
+                });
+                lock (seen) seen.Add($"result {JsonSerializer.Serialize(result)}");
+                return null;
+            }
+
+            if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("sleep", out JsonElement duration))
+            {
+                await job.SleepAsync(Span(duration));
+                return null;
+            }
+
+            if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("wait", out JsonElement name))
+            {
+                string answer;
+                try
+                {
+                    answer = JsonSerializer.Serialize(new { signal = await job.WaitAsync<JsonElement>(name.GetString()!, Span(word.GetProperty("timeout"))) });
+                }
+                catch (TimeoutException)
+                {
+                    answer = "\\"timeout\\"";
+                }
+
+                lock (seen) seen.Add($"result {answer}");
+                return null;
+            }
+
+            if (word.ValueKind is JsonValueKind.Object)
+            {
+                JsonElement stated = outcomes.GetProperty(word.GetProperty("answers").GetString()!);
+                return stated.TryGetProperty("retry", out JsonElement again)
+                    ? Outcome.Retry(Span(again.GetProperty("delay")))
+                    : Outcome.Failed(stated.GetProperty("failed").TryGetProperty("reason", out JsonElement reason) ? reason.GetString() : null);
+            }
+
+            switch (word.GetString())
+            {
+                case "stop": stop.Cancel(); break;
+                case "fail": throw new IOException(failure);
+                case var held and ("hold" or "absorb"):
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, cancelled);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        lock (seen) seen.Add("cancelled");
+                        if (held == "hold") throw;
+                    }
+
+                    break;
+                case var unknown: throw new InvalidDataException(unknown);
+            }
+
+            return null;
+        }
+
         static TimeSpan Span(JsonElement text) => TimeSpan.FromMicroseconds(long.Parse(text.GetString()!.AsSpan()[..^2]));
     }
     else if (args[1] is "schedule" or "subscribe" or "decode")
@@ -176,7 +180,7 @@ try
                 {
                     await job.SleepAsync(TimeSpan.FromHours(1));
                 }
-                catch (InvalidOperationException error)
+                catch (EngineException error)
                 {
                     lock (seen) seen.Add(error.Message);
                 }
@@ -303,26 +307,31 @@ def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mappin
     """Follow the words of each payload, one list for each attempt."""
     (tmp_path / "internal").write_bytes((ROOT / "tests/sdks/engine.js").read_bytes())
     (tmp_path / "work").write_text(json.dumps(row), encoding="utf-8")
-    raised = {"retry": {"delay": None, "reason": f"System.IO.IOException: {CONTRACT['failure']}"}}
-    outcomes = CONTRACT["outcomes"] | {"failed": raised}
+    raised = {"failed": f"System.IO.IOException: {CONTRACT['failure']}", "refused": f"Zirbana.EngineException: {CONTRACT['failure']}"}
+    outcomes = CONTRACT["outcomes"] | {name: {"retry": {"delay": None, "reason": reason}} for name, reason in raised.items()}
+
+    def stated(answer: Any) -> object:
+        match answer:
+            case {"outcome": outcome, **lease}:
+                return {"complete": {**lease, "outcome": outcomes[outcome]}}
+            case {"failed": {"reason": reason, **call}}:
+                return {"failed": {**call, "reason": raised.get(reason, reason)}}
+            case _:
+                return answer
 
     def told(turn: list[Any]) -> list[str]:
-        settled = [{"complete": {**answer, "outcome": outcomes[answer["outcome"]]}} if "outcome" in answer else answer for answer in turn]
-        return sorted(json.dumps(answer, sort_keys=True) for answer in settled)
+        return sorted(json.dumps(stated(answer), sort_keys=True) for answer in turn)
 
     printed = subprocess.run(("dotnet", client, tmp_path, "contract", ROOT / "tests/sdks/jobs.json"), stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=40).stdout
     seen = json.loads(printed)
     answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
 
-    failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] == "failed"]
-    refusals = [event["refused"] for turn in row["turns"] for event in turn["engine"] if isinstance(event, dict) and "refused" in event]
-    delivered = {event["work"]["delivery"]: event["work"]["id"] for turn in row["turns"] for event in turn["engine"] if isinstance(event, dict) and "work" in event}
+    failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] in raised]
     failure = seen.pop() if "fails" in row else "EngineException"
     assert failure.startswith("EngineException")
     assert str(row.get("status") or "") in failure
     assert sorted(seen) == sorted((
         *(f"{job} {CONTRACT['failure']}" for job in failures),
-        *(f"{delivered[refused['delivery']]} The engine refused an operation of the job: {refused['code']}" for refused in refusals),
         *("cancelled" for _ in row.get("reasons", [])),
         *(f"effect {name}" for name in row.get("effects", [])),
         *(f"result {json.dumps(result, separators=(',', ':'))}" for result in row.get("results", [])),
@@ -453,24 +462,32 @@ def test_a_typed_connection_opens_its_worker_and_hands_over_its_type(
     assert (received[1]["complete"]["outcome"] == "completed") == (seen == ["7 4242"])
 
 
-def test_steps_run_side_by_side_and_a_sleep_waits_for_them(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+def test_calls_run_side_by_side_and_name_the_step_around_them(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
     """Let one step wait for the other and take a step of its own, and refuse a sleep in the effect of a step."""
     seen, received = exchange(
         "together",
         """\
         read()
         deliver("a")
-        while (line := json.loads(read())) and "sleep" not in line:
-            step = line["step"]
-            emit({"recorded": {name: step[name] for name in ("delivery", "request", "result") if name in step}})
-        emit({"recorded": {"delivery": "a", "request": line["sleep"]["request"]}})
+        while True:
+            call = json.loads(read()).get("ask")
+            if call is None:
+                continue
+            if call["operation"]["kind"] == "step":
+                emit({"recorded": {name: call[name] for name in ("delivery", "request", "result") if name in call}})
+            elif "within" in call:
+                emit({"refused": {"delivery": "a", "request": call["request"], "reason": "no sleep in an effect"}})
+            else:
+                break
+        emit({"cancel": {"id": "a", "delivery": "a", "attempt": 1, "reason": "suspended"}})
         emit("shutdown")
         read()
         """,
     )
 
-    steps = [line["step"] for line in received if isinstance(line, dict) and "step" in line]
-    assert seen == ["nested", "passed", "The effect of step mail asks for sleep 3600000000us. Ask for it after the step"]
-    assert [(step["request"], step["name"]) for step in steps if "result" not in step] == [(1, "outer"), (2, "beside"), (3, "inner"), (4, "mail")]
-    assert {step["name"]: step["result"] for step in steps if "result" in step} == {"beside": "passed", "inner": "nested", "outer": "nested", "mail": None}
-    assert received[-2:] == [{"sleep": {"delivery": "a", "request": 5, "duration": "3600000000us"}}, "closed"]
+    calls = [line["ask"] for line in received if isinstance(line, dict) and "ask" in line]
+    steps = [(call["request"], call.get("within"), call["operation"]["name"]) for call in calls if "result" not in call]
+    assert seen == ["nested", "passed", "no sleep in an effect"]
+    assert steps == [(1, None, "outer"), (2, None, "beside"), (3, 1, "inner"), (4, None, "mail"), (5, 4, "sleep"), (6, None, "sleep")]
+    assert {call["operation"]["name"]: call["result"] for call in calls if "result" in call} == {"beside": "passed", "inner": "nested", "outer": "nested", "mail": None}
+    assert received[-2:] == [{"ask": {"delivery": "a", "request": 6, "operation": {"kind": "sleep", "name": "sleep"}, "delay": "3600000000us"}}, "closed"]

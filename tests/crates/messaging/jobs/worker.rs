@@ -332,6 +332,70 @@ async fn a_failed_step_refuses_the_later_calls_of_its_attempt_and_the_next_attem
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_sleep_waits_for_the_step_beside_it_and_is_refused_in_the_effect_of_one() -> Result<(), Failed> {
+    let (queue, stop, seen, effects) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let _id = queue.send(NewJob::new(&1)?);
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        let charging = delivery.step("charge", async || {
+            let paused = delivery.sleep(Duration::from_secs(1)).await;
+            sleep(Duration::from_secs(3)).await;
+            effects.borrow_mut().push(paused.is_err_and(|refusal| matches!(refusal, JobsError::PauseInStep { step, .. } if step == "charge")));
+            Ok::<_, JobsError>(41)
+        });
+        let (charged, woke) = tokio::join!(charging, delivery.sleep(Duration::from_secs(30)));
+        let woke = woke.ok();
+        seen.borrow_mut().push((charged.ok(), woke));
+        (woke == Some(true)).then(|| stop.notify_one());
+        Outcome::Completed
+    });
+    run.await?;
+    assert_eq!(seen.into_inner(), [(Some(41), Some(false)), (Some(41), Some(true))], "the charge and the sleep of each run");
+    assert_eq!((effects.into_inner(), queue.dead_letters().len()), (vec![true], 0), "one whole effect, whose own sleep was refused");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outer_step_fails_with_an_inner_one_its_effect_passed_over() -> Result<(), Failed> {
+    let (queue, stop, seen) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()));
+    let _id = queue.send(NewJob::new(&1)?);
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        let attempt = delivery.envelope().lease.attempt.get();
+        let packed = delivery.step("pack", async || {
+            let label = async || if attempt == 1 { Err(JobsError::UnsupportedOperation { operation: "print" }) } else { Ok(7) };
+            drop(delivery.step("label", label).await);
+            Ok::<_, JobsError>(8)
+        });
+        let packed = packed.await;
+        let refused = packed.as_ref().is_err_and(|failure| matches!(failure, StepError::Worker(JobsError::UnfinishedStep { step, .. }) if step == "label"));
+        seen.borrow_mut().push((packed.ok(), refused));
+        (attempt > 1).then(|| stop.notify_one());
+        Outcome::Completed
+    });
+    run.await?;
+    assert_eq!((seen.into_inner(), queue.dead_letters().len()), (vec![(None, true), (Some(8), false)], 0), "the outer step of each attempt");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_ran_beside_another_and_is_gone_diverges_its_job() -> Result<(), Failed> {
+    let (queue, stop) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
+    let id = queue.send(NewJob::new(&1)?);
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        let step = async |name: &str| delivery.step(name, async || Ok::<_, JobsError>(1)).await.map(drop);
+        if delivery.envelope().lease.attempt.get() == 1 {
+            let _recorded = tokio::join!(step("charge"), step("mail"));
+            return Outcome::Retry { delay: None, reason: None };
+        }
+        let _charged = step("charge").await;
+        stop.notify_one();
+        Outcome::Completed
+    });
+    run.await?;
+    assert_eq!(queue.dead_letters().iter().map(|letter| (letter.id, letter.cause)).collect::<Vec<_>>(), [(id, DeadLetterCause::Diverged)]);
+    Ok(())
+}
+
 // --- [TRACES]
 
 #[tokio::test(start_paused = true)]

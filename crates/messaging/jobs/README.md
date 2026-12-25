@@ -117,9 +117,9 @@ Steps can run side by side through `tokio::join!`, and one step can call another
 
 - Steps of one name are counted in the order of their calls. Call them in the same order in each attempt, as a loop over stored items does
 - Give an inner step a name of its own. Its call is skipped once the outer step is recorded, and a later step of that name would read its result
-- Start a sleep or a wait after the steps beside it finished
+- Sleeps and waits begin once the steps called before them are recorded. Inside an effect they fail with `PauseInStep`
 
-Before you rename or remove a step, or reorder steps of one name, let started jobs finish with the old code. A job that completes without reading a record becomes a dead letter with the cause `Diverged`. Records made while another step was unfinished are left out of this check, so a removed one goes unnoticed there.
+Before you rename or remove a step, or reorder steps of one name, let started jobs finish with the old code. A job that completes without reading a record becomes a dead letter with the cause `Diverged`. Records of inner steps are left out of this check, as a recorded outer step does not call them again.
 
 For such [changes](../../../docs/design/jobs-and-streams.md#05-workflows), state a new `WorkerConfig::version` and keep a worker of the old one until its runs ended. New jobs go to the newest version present, and started runs stay with theirs while a worker of it is present. One `lease` after the last one stopped, they go to the newest version present. This query counts what each version has left:
 
@@ -228,20 +228,20 @@ async fn main() -> Result<(), ServeError> {
 }
 ```
 
-| [INDEX] | [LINE]                                                               | [FROM] | [EFFECT]                                                |
-| :-----: | :------------------------------------------------------------------- | :----- | :------------------------------------------------------ |
-|  [01]   | `{"protocol":…,"source":{"url":…,"name":…},"slots":8,"worker":{…}}`  | Client | Opens the worker with `WorkerConfig` under `worker`     |
-|  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}` | Worker | Starts a handler                                        |
-|  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`    | Worker | Cancels that handler, for `timeout`, `shutdown`, `lost` |
-|  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Ends the delivery                                       |
-|  [05]   | `{"step":{"delivery":…,"request":1,"name":…}}`                       | Client | Asks for the recorded result of a step                  |
-|  [06]   | `{"step":{"delivery":…,"request":1,"name":…,"result":…}}`            | Client | Records one. `null` is a result                         |
-|  [07]   | `{"sleep":{"delivery":…,"request":2,"duration":"PT1H"}}`             | Client | Suspends the job, unless the time is over or zero       |
-|  [08]   | `{"wait":{"delivery":…,"request":3,"name":…,"timeout":"PT1H"}}`      | Client | Waits for a signal                                      |
-|  [09]   | `{"recorded":{"delivery":…,"request":1,"result":…}}`                 | Worker | Answers lines 05 to 08                                  |
-|  [10]   | `{"refused":{"delivery":…,"code":"invalid-argument"}}`               | Worker | Ends the handler, with a code of 04.3 in kebab case     |
-|  [11]   | `"shutdown"`                                                         | Client | Takes no new jobs and starts the grace period           |
-|  [12]   | `"shutdown"`                                                         | Worker | Ends the exchange                                       |
+| [INDEX] | [LINE]                                                                    | [FROM] | [EFFECT]                                            |
+| :-----: | :------------------------------------------------------------------------ | :----- | :-------------------------------------------------- |
+|  [01]   | `{"protocol":…,"source":{"url":…,"name":…},"slots":8,"worker":{…}}`       | Client | Opens the worker with `WorkerConfig` under `worker` |
+|  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}`      | Worker | Starts a handler                                    |
+|  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`         | Worker | Cancels that handler                                |
+|  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`                | Client | Ends the delivery                                   |
+|  [05]   | `{"ask":{"delivery":…,"request":1,"operation":{"kind":"step","name":…}}}` | Client | Asks for the recorded result of a step              |
+|  [06]   | `{"ask":{"delivery":…,"request":1,"operation":{…},"result":…}}`           | Client | Records the result of that step. `null` is one      |
+|  [07]   | `{"ask":{"delivery":…,"request":2,"operation":{…},"delay":"PT1H"}}`       | Client | Suspends the job, for the kinds `sleep` and `wait`  |
+|  [08]   | `{"recorded":{"delivery":…,"request":1,"result":…}}`                      | Worker | Answers lines 05 to 07                              |
+|  [09]   | `{"refused":{"delivery":…,"request":1,"reason":…}}`                       | Worker | Refuses that call                                   |
+|  [10]   | `{"failed":{"delivery":…,"request":1,"reason":…}}`                        | Client | States that the call threw, or its effect           |
+|  [11]   | `"shutdown"`                                                              | Client | Takes no new jobs and starts the grace period       |
+|  [12]   | `"shutdown"`                                                              | Worker | Ends the exchange                                   |
 
 `protocol` is a fingerprint of these messages. Print `bindings::protocol()` when you build the client, and store the value in it. Clients with another value are refused before the worker connects.
 
@@ -250,11 +250,14 @@ async fn main() -> Result<(), ServeError> {
 - Find the handler of a line by `delivery`. Lines for an ended delivery are ignored
 - `outcome` is `"completed"`, `{"retry":{"delay":"10m","reason":…}}` or `{"failed":{"reason":…}}`. Delay and reasons are optional
 - `recorded` without `result` lets a step run its effect. Send the result as line 06, and wait for the answer
-- `request` is a number you choose for each step, sleep and wait of a delivery. `recorded` repeats it, and lines 05 and 06 of a step share it
-- Any number of steps can be open at once. Send line 05 when the handler calls the step, as steps of one name are counted in that order
-- To run a failed effect again in the same attempt, send line 05 again with the same `request`
-- Send `sleep` and `wait` once all open steps are recorded. Earlier ones are refused with `invalid-argument`
-- After `sleep` or `wait` it means that the job is suspended. End the handler and send no `complete`
+- `request` is a number you choose for each step, sleep and wait of a delivery. `recorded` and `refused` repeat it, and lines 05 and 06 of a step share it
+- Send lines 05 and 07 when the handler makes the call, as steps of one name are counted in that order. The worker holds back a call that has to wait for others
+- Inside the effect of a step, add `"within":1` with the `request` of that step to lines 05 to 07
+- Throw the reason of `refused` where the handler made the call. After a failed step the worker refuses the later calls beside it, the result of the step around it and the completion
+- Send line 10 for every call that throws, also for a refused one. Reasons are optional
+- `cancel` states `timeout`, `shutdown`, `lost`, or `suspended` after a `sleep` or `wait`. End the handler, and send no `complete` after `suspended`
+- Send `complete` once all calls of the handler have ended
+- State `"kind":"sleep","name":"sleep"` for a sleep, and the signal as `name` of a wait. A `delay` that is over passes a sleep and ends a wait
 - `result` is `true` after `sleep`, and `{"signal":…}` or `"timeout"` after `wait`
 - After `timeout`, `complete` still counts within the grace period. Answer `lost` too, which frees the slot. `shutdown` needs no answer
 - Unreadable lines make their job a dead letter. If they name no delivery, they end the worker

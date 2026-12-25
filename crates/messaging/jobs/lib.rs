@@ -23,4 +23,4 @@ pub use memory::MemoryQueue;
 pub use postgres::Postgres;
 pub use schedule::{Cron, DstRule, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};
 pub use worker::{RetryPolicy, Worker, WorkerConfig, WorkerEvent};
-pub use workflow::{Delivery, Operation, OperationKind, SignalResult};
+pub use workflow::{Ask, Delivery, Operation, OperationKind, SignalResult};

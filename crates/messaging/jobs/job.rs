@@ -157,6 +157,7 @@ pub enum CancellationReason {
     Timeout,
     Shutdown,
     Lost,
+    Suspended,
 }
 
 // --- [RESULTS]

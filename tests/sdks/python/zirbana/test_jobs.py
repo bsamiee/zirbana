@@ -19,7 +19,8 @@ from zirbana.jobs import Failed, Job, PROTOCOL, Retry, subscribe, work
 
 SDKS: Final = Path(__file__).parents[2]
 CONTRACT: Final[Mapping[str, Any]] = json.loads((SDKS / "jobs.json").read_text(encoding="utf-8"))
-OUTCOMES: Final = {**CONTRACT["outcomes"], "failed": {"retry": {"delay": None, "reason": f"ConnectionRefusedError: {CONTRACT['failure']}"}}}
+RAISED: Final = {"failed": f"ConnectionRefusedError: {CONTRACT['failure']}", "refused": f"RuntimeError: {CONTRACT['failure']}"}
+OUTCOMES: Final = {**CONTRACT["outcomes"], **{name: {"retry": {"delay": None, "reason": reason}} for name, reason in RAISED.items()}}
 DELIVERED: Final = {"work": {"id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": None}}
 
 
@@ -100,8 +101,7 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
     observed: dict[str, list[object]] = {"reasons": [], "effects": [], "results": []}
 
     def fail() -> Never:
-        raised.append(ConnectionRefusedError(CONTRACT["failure"]))
-        raise raised[-1]
+        raise ConnectionRefusedError(CONTRACT["failure"])
 
     async def follow(word: object, job: Job) -> Retry | Failed | None:
         match word:
@@ -121,13 +121,11 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
                 async def run() -> object:
                     observed["effects"].append(name)
                     await asyncio.sleep(0)
+                    for asked in effect.get("asks", []):
+                        await follow(asked, job)
                     return fail() if "fails" in effect else effect["returns"]
 
-                try:
-                    observed["results"].append(await job.step(name, run))
-                except asyncio.CancelledError as cancelled:
-                    observed["reasons"].append(str(cancelled))
-                    raise
+                observed["results"].append(await job.step(name, run))
             case {"sleep": str(duration)}:
                 await job.sleep(span(duration))
             case {"wait": str(name), "timeout": str(timeout)}:
@@ -145,14 +143,26 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
 
     async def handler(job: Job) -> Retry | Failed | None:
         payload: Any = job.payload
-        for word in payload[job.attempt - 1]:
-            if outcome := await follow(word, job):
-                return outcome
+        try:
+            for word in payload[job.attempt - 1]:
+                if outcome := await follow(word, job):
+                    return outcome
+        except Exception as failure:
+            raised.append(failure)
+            raise
         return None
 
+    def stated(answer: Any) -> object:
+        match answer:
+            case {"outcome": outcome, **lease}:
+                return {"complete": {**lease, "outcome": OUTCOMES[outcome]}}
+            case {"failed": {"reason": reason, **call}}:
+                return {"failed": {**call, "reason": RAISED.get(reason, reason)}}
+            case _:
+                return answer
+
     def told(turn: list[Any]) -> list[str]:
-        settled = [{"complete": {**answer, "outcome": OUTCOMES[answer["outcome"]]}} if "outcome" in answer else answer for answer in turn]
-        return sorted(json.dumps(answer, sort_keys=True) for answer in settled)
+        return sorted(json.dumps(stated(answer), sort_keys=True) for answer in turn)
 
     with asyncio.Runner() as runner, pytest.raises(RuntimeError, match="Last read") if "fails" in row else nullcontext():
         runner.get_loop().set_task_factory(factory)
@@ -218,10 +228,10 @@ def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path:
     assert [len(turn) for turn in answers(tmp_path)] == [1, 2]
 
 
-@pytest.mark.parametrize(("outcome", "sent"), [pytest.param(None, OUTCOMES["failed"], id="completes"), pytest.param(Failed(), OUTCOMES["rejected"], id="fails")])
-def test_a_handler_that_catches_a_failed_step_can_fail_its_job_and_not_complete_it(tmp_path: Path, outcome: Failed | None, sent: object) -> None:
+@pytest.mark.parametrize(("outcome", "sent"), [pytest.param(None, "completed", id="completes"), pytest.param(Failed(), OUTCOMES["rejected"], id="fails")])
+def test_a_handler_that_passes_over_a_failed_step_leaves_the_verdict_to_the_engine(tmp_path: Path, outcome: Failed | None, sent: object) -> None:
     """Return from a handler as if the step had passed."""
-    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None]}, {"engine": ["shutdown"], "worker": []}]
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
 
     async def charge() -> None:
         await asyncio.sleep(0)
@@ -234,26 +244,38 @@ def test_a_handler_that_catches_a_failed_step_can_fail_its_job_and_not_complete_
 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
-    assert answers(tmp_path)[-1] == [{"complete": {"id": "a", "delivery": "a1", "outcome": sent}}]
+    assert answers(tmp_path)[-1] == [{"failed": {"delivery": "a1", "request": 1, "reason": RAISED["failed"]}}, {"complete": {"id": "a", "delivery": "a1", "outcome": sent}}]
 
 
-def test_steps_run_side_by_side_and_inside_one_another_before_a_sleep(tmp_path: Path) -> None:
-    """Gather an outer step with two inner ones, a step beside it, and a sleep that waits for all of them."""
+def test_a_call_the_handler_gives_up_is_a_failed_one(tmp_path: Path) -> None:
+    """Time out one step of a handler that then returns."""
+    turns = [{"engine": [DELIVERED], "worker": [None, None, None]}, {"engine": ["shutdown"], "worker": []}]
+
+    async def handler(job: Job) -> None:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(job.step("charge", partial(asyncio.sleep, 0)), 0.01)
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    assert answers(tmp_path)[-1][1:] == [{"failed": {"delivery": "a1", "request": 1}}, {"complete": {"id": "a", "delivery": "a1", "outcome": "completed"}}]
+
+
+def test_each_call_is_asked_for_as_the_handler_makes_it_and_the_end_waits_for_all(tmp_path: Path) -> None:
+    """Gather an outer step with two inner ones, a step beside it, and a sleep."""
 
     def recorded(*requests: int, **result: object) -> list[object]:
         return [{"recorded": {"delivery": "a1", "request": request, **result}} for request in requests]
 
-    def asked(request: int, name: str, **result: object) -> object:
-        return {"step": {"delivery": "a1", "request": request, "name": name, **result}}
+    def asked(request: int, name: str, **terms: object) -> object:
+        return {"ask": {"delivery": "a1", "request": request, "operation": {"kind": "step", "name": name}, **terms}}
 
     turns: list[tuple[list[object], list[object]]] = [
-        ([DELIVERED], [asked(1, "order"), asked(2, "audit")]),
-        (recorded(1), [asked(4, "mail"), asked(5, "charge")]),
-        (recorded(5), [asked(5, "charge", result="charge")]),
-        (recorded(4, 2), [asked(4, "mail", result="mail"), asked(2, "audit", result="audit")]),
+        ([DELIVERED], [asked(1, "order"), asked(2, "audit"), {"ask": {"delivery": "a1", "request": 3, "operation": {"kind": "sleep", "name": "sleep"}, "delay": "1000000us"}}]),
+        (recorded(1), [asked(4, "mail", within=1), asked(5, "charge", within=1)]),
+        (recorded(5), [asked(5, "charge", within=1, result="charge")]),
+        (recorded(4, 2), [asked(4, "mail", within=1, result="mail"), asked(2, "audit", result="audit")]),
         (recorded(5, 4, 2, result=7), [asked(1, "order", result=[7, 7])]),
-        (recorded(1, result=7), [{"sleep": {"delivery": "a1", "request": 3, "duration": "1000000us"}}]),
-        (recorded(3, result=True), [{"complete": {"id": "a", "delivery": "a1", "outcome": "completed"}}]),
+        (recorded(1, 3, result=True), [{"complete": {"id": "a", "delivery": "a1", "outcome": "completed"}}]),
         (["shutdown"], []),
     ]
 
@@ -270,32 +292,32 @@ def test_steps_run_side_by_side_and_inside_one_another_before_a_sleep(tmp_path: 
     engine = scripted(tmp_path, turns=[{"engine": lines, "worker": requests} for lines, requests in turns])
     asyncio.run(working(engine, handler, asyncio.Event()))
 
-    told = [sorted(map(json.dumps, turn)) for turn in answers(tmp_path)[1:]]
-    assert told == [sorted(map(json.dumps, requests)) for _, requests in turns if requests]
+    told = [sorted(json.dumps(line, sort_keys=True) for line in turn) for turn in answers(tmp_path)[1:]]
+    assert told == [sorted(json.dumps(line, sort_keys=True) for line in requests) for _, requests in turns if requests]
 
 
-@pytest.mark.parametrize("is_suspending", [pytest.param(False, id="step"), pytest.param(True, id="sleep")])
-def test_a_failure_leaves_the_step_beside_it_time_to_be_recorded(tmp_path: Path, *, is_suspending: bool) -> None:
-    """Fail one of two steps by its effect, or by a sleep inside that effect."""
+def test_a_failure_leaves_the_step_beside_it_time_to_be_recorded(tmp_path: Path) -> None:
+    """Fail one of two steps while the other still runs."""
     turns = [
         {"engine": [DELIVERED], "worker": [None, None]},
-        {"engine": [{"recorded": {"delivery": "a1", "request": request}} for request in (1, 2)], "worker": [None]},
+        {"engine": [{"recorded": {"delivery": "a1", "request": request}} for request in (1, 2)], "worker": [None, None]},
         {"engine": [{"recorded": {"delivery": "a1", "request": 2, "result": None}}], "worker": [None]},
         {"engine": ["shutdown"], "worker": []},
     ]
 
     async def handler(job: Job) -> None:
         async def charge() -> None:
-            await (job.sleep(timedelta(seconds=1)) if is_suspending else asyncio.sleep(0))
+            await asyncio.sleep(0)
             raise ConnectionRefusedError(CONTRACT["failure"])
 
         await asyncio.gather(job.step("charge", charge), job.step("mail", partial(asyncio.sleep, 0.01)))
 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
-    record, complete = (turn[0] for turn in answers(tmp_path)[2:])
-    assert record == {"step": {"delivery": "a1", "request": 2, "name": "mail", "result": None}}
-    assert ("effect of step charge asks for sleep" if is_suspending else CONTRACT["failure"]) in complete["complete"]["outcome"]["retry"]["reason"]
+    assert answers(tmp_path)[2:] == [
+        [{"failed": {"delivery": "a1", "request": 1, "reason": RAISED["failed"]}}, {"ask": {"delivery": "a1", "request": 2, "operation": {"kind": "step", "name": "mail"}, "result": None}}],
+        [{"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["failed"]}}],
+    ]
 
 
 @pytest.mark.parametrize(("position", "sent"), [(12, {"at": 12}), ("end", "end")])

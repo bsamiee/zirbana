@@ -73,7 +73,7 @@ create table jobs.workflow_step (
     name          text not null,
     number        bigint not null,
     delivery      uuid not null,
-    is_concurrent boolean not null,
+    within        text,
     deadline      timestamptz,
     result        jsonb,
     primary key (job, kind, name, number),

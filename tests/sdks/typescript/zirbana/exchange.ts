@@ -19,7 +19,7 @@ interface App {
 }
 
 const { opening: { source: { pool_url: poolUrl, ...source }, slots, worker: options } } = contract;
-export const outcomes = { ...contract.outcomes, failed: { retry: { delay: null, reason: contract.failure } } } as const;
+export const outcomes = { ...contract.outcomes, failed: { retry: { delay: null, reason: contract.failure } }, refused: { retry: { delay: null, reason: contract.failure } } } as const;
 export const queue = { ...source, poolUrl, store: 'postgres', role: 'receiver' } as const;
 export const quiet = { engine: ['shutdown'], worker: [] };
 
@@ -49,7 +49,9 @@ export const exchanged = async (context: TestContext, exchange: Exchange, handle
 export const delivered = (payload: string, attempt = 1, headers = '{}') =>
     Buffer.from(`{"work":{"id":"a","delivery":"a${attempt}","attempt":${attempt},"enqueued":"2026-12-24T08:00:01Z","headers":${headers},"payload":${payload}}}\n`);
 
-export const asked = (kind: 'step' | 'sleep' | 'wait' | 'recorded', line: object) => ({ [kind]: { delivery: 'a1', request: 1, ...line } });
+export const replied = (kind: 'recorded' | 'failed', line: object) => ({ [kind]: { delivery: 'a1', request: 1, ...line } });
+
+export const asked = (kind: 'step' | 'sleep', name: string, line: object = {}) => ({ ask: { delivery: 'a1', request: 1, operation: { kind, name }, ...line } });
 
 export const played = (first: Exchange['turns'][number], ...rest: Exchange['turns']): Exchange =>
     ({ turns: [{ ...first, raw: delivered('null').toString('latin1') }, ...rest, quiet] });
