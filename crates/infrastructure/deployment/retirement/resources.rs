@@ -184,7 +184,7 @@ impl Inputs<'_> {
         let retiring = self.named.retire_machines.iter().map(|request| Ok(provider(&request.capacity).zip(state.held(&(&request.machine).into())?)));
         let retiring = retiring.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
         let described = found.map(|found| {
-            let stays = |machine: &str| !retiring.iter().any(|(supplier, held)| is_same(*supplier, &held.identity.id, machine));
+            let stays = |machine: &str| !retiring.iter().any(|(supplier, retired)| is_same(*supplier, &retired.identity.id, machine));
             match (&found.observed, found.observed.attachments().iter().find(|attached| stays(&attached.machine))) {
                 (AssetDetails::Address(_), _) if found.owner.is_none() && found.identity.id == found.identity.immutable =>
                     Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned())),
