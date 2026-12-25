@@ -38,16 +38,22 @@ export type Image = {
     };
 };
 
-/** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
+/** Image and network of a virtual machine to create. */
+export type Launch = {
+    readonly image: Image;
+    /** The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine. */
+    readonly networkInterface?: string;
+};
+
+/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
 export type VirtualMachine = {
     /** Credential variable prefix for Azure. */
     readonly credential?: string;
-    readonly image?: Image;
-    /** The ARM resource ID of an existing network interface. Omit it to create one in the machine's network. */
-    readonly networkInterface?: string;
+    /** Image and network of the virtual machine to create. */
+    readonly launch?: Launch;
     /** The Azure location name. */
     readonly region: string;
-    /** Resource group for the machine and the objects created with it. Required with `image`. */
+    /** Resource group for the machine and the objects created with it. Required with `launch`. */
     readonly resourceGroup?: string;
     /** The virtual machine SKU name. */
     readonly size: string;
@@ -73,7 +79,7 @@ export type Zone = {
     readonly subscription: string;
 };
 
-/** An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing. */
+/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
 function virtualMachine(options: VirtualMachine): {
     readonly "azure.virtualMachine": VirtualMachine;
 };
@@ -89,6 +95,7 @@ function flexibleServer(...stated: unknown[]): unknown {
     return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
+/** Azure virtual network in one region of a resource group. */
 function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: {
     readonly credential?: string;
 }): {

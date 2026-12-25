@@ -38,7 +38,13 @@ export const getDatabase = (values: Values = process.env): RelationalDatabase =>
 export const fixtures = {
     database: {
         request: {
-          "postgres": {}
+          "postgres": {
+            "extensions": [],
+            "limits": {
+              "reservedConnections": 1
+            },
+            "settings": {}
+          }
         },
         read: (values: Values): RelationalDatabase => read("fixture", values, ["", relationalDatabaseFields]),
     },
