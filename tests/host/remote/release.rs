@@ -62,15 +62,15 @@ const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd /var/lib/docker
 ";
 const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
-const WITHIN: Duration = Duration::from_mins(2);
+pub(super) const WITHIN: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINE]
 
-struct Machine {
-    writes: UnboundedReceiver<String>,
-    holding: watch::Sender<fn(&str) -> bool>,
+pub(super) struct Machine {
+    pub(super) writes: UnboundedReceiver<String>,
+    pub(super) holding: watch::Sender<fn(&str) -> bool>,
     cutting: watch::Sender<fn(&str) -> bool>,
     port: u16,
 }
@@ -109,7 +109,7 @@ impl Machine {
         Ok(())
     }
 
-    fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
+    pub(super) fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
 }
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
@@ -196,15 +196,15 @@ enum Role {
     Pooler,
 }
 
-struct Trial {
-    docker: Docker,
-    machine: Machine,
+pub(super) struct Trial {
+    pub(super) docker: Docker,
+    pub(super) machine: Machine,
     project: Project,
     environment: Name,
     store: ClaimStore,
-    folder: TempDir,
-    author: TempDir,
-    runner: TempDir,
+    pub(super) folder: TempDir,
+    pub(super) author: TempDir,
+    pub(super) runner: TempDir,
     key: String,
 }
 
@@ -217,7 +217,7 @@ impl Trial {
         command
     }
 
-    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+    pub(super) fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command
             .env_clear()
@@ -353,7 +353,7 @@ async fn native(arguments: &[&str], input: &str) -> Result<(), Box<dyn Error>> {
     succeeded(child.wait_with_output().await?).map(drop)
 }
 
-fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(super) fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
     let Output { status, stdout, stderr } = output;
     status.success().ok_or_else(|| format!("{status}\n{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))?;
     Ok(stdout)
@@ -371,7 +371,7 @@ fn source() -> Value { json!({ "image": { "reference": ServiceEngine::Traefik.im
 
 fn web() -> Value { json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } }) }
 
-async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+pub(super) async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
     let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
