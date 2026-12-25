@@ -9336,6 +9336,7 @@ dependencies = [
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-filesystem",
+ "zirbana-jobs",
  "zirbana-registry",
 ]
 
@@ -10203,6 +10204,7 @@ dependencies = [
  "opentelemetry_sdk",
  "proptest",
  "rstest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10318,7 +10320,6 @@ dependencies = [
  "aws-sdk-rds",
  "aws-sdk-secretsmanager",
  "aws-smithy-types-convert",
- "axum",
  "azure_core",
  "base64 0.23.1",
  "bytesize",
@@ -10336,10 +10337,11 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-costs",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
