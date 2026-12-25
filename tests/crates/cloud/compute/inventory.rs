@@ -1,129 +1,107 @@
+#![cfg(target_os = "linux")]
 #![feature(default_field_values)]
 
-use core::error::Error;
-use core::future::ready;
-use core::num::NonZero;
-
-use axum::Router;
-use axum::http::{StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use reqwest::Url;
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use itertools::Itertools;
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{Declaration, Holder, Provider, Recorded, Records, Refusal, Resource, Standing, Survey, http};
+use zirbana_accounts::{Declaration, Holder, Identity, Recorded, Records, Refusal, Standing, Survey};
+use zirbana_accounts_tests::{Internet, Outcome, Shelf, online, swept};
 use zirbana_compute::disks::Attachment;
 use zirbana_compute::inventory::{Compute, Declared, Inventory, Placed};
 use zirbana_compute::machines::{Change, Size};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const GIBIBYTE: u64 = 1 << 30;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Kind {
+    resources: Vec<(String, Holder, Vec<(&'static str, Standing)>)>,
+    absent: Vec<String>,
+    unread: usize,
+}
+
+impl Kind {
+    fn new<T>(survey: Survey<T>) -> Self {
+        let rows = survey.resources.into_iter().map(|held| (held.found.identity.id, held.holder, held.declared));
+        Self { resources: rows.sorted_by(|(left, ..), (right, ..)| left.cmp(right)).collect(), absent: survey.absent, unread: survey.failures.len() }
+    }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn droplet(id: u32, region: &str, tags: &[String]) -> Value {
-    json!({
-        "id": id, "name": format!("web-{id}"), "status": "active", "region": { "slug": region }, "size_slug": "s-1vcpu-1gb", "size": {}, "vcpus": 1, "memory": 1024,
-        "networks": { "v4": [{ "type": "public", "ip_address": "203.0.113.7" }] }, "volume_ids": [], "tags": tags,
-    })
+fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.publish("droplets", &json!({ "status": "off", "region": { "slug": "nyc1" } }));
+        objects.publish("reserved_ips", &json!({ "project_id": "shop", "region": { "slug": "nyc1" } }));
+        for (id, owner) in [(1, Uuid::from_u128(1).to_string()), (2, Uuid::from_u128(2).to_string()), (3, Uuid::from_u128(3).to_string()), (4, "payments".to_owned())] {
+            objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "tags": [format!("owning-request:{owner}")] }));
+        }
+        objects.stock("droplets", "droplets/5", &json!({ "id": 5 }));
+        objects.stock("droplets", "droplets/6", &json!({ "id": 6, "region": { "slug": "nyc3" } }));
+        objects.stock("volumes", "volumes/data", &json!({ "id": "data" }));
+        objects.stock("snapshots", "snapshots/nightly", &json!({ "id": "nightly" }));
+        objects.stock("snapshots", "snapshots/golden", &json!({ "id": "golden", "resource_type": "droplet" }));
+        ["192.0.2.1", "192.0.2.2"].into_iter().for_each(|ip| objects.stock("reserved_ips", &format!("reserved_ips/{ip}"), &json!({ "ip": ip })));
+        objects.stock("reserved_ipv6", "reserved_ipv6/2001:db8::1", &json!({ "ip": "2001:db8::1", "region_slug": "nyc1" }));
+    });
+    online(shelf, async |internet| run(internet, &Team::new(Client::connect("token")?, Some("nyc1".to_owned()))).await)
 }
 
-fn volume(id: &str, droplets: &[u32], tags: &[String]) -> Value { json!({ "id": id, "name": id, "size_gigabytes": 10, "region": { "slug": "fra1" }, "droplet_ids": droplets, "tags": tags }) }
-
-fn mark(owner: impl core::fmt::Display) -> Vec<String> { vec![format!("owning-request:{owner}")] }
-
-async fn team(answer: impl Fn(&str, bool) -> Option<Value> + Clone + Send + Sync + 'static) -> Result<Team, Box<dyn Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = Url::parse(&format!("http://{}/v2/", listener.local_addr()?))?;
-    let respond = move |uri: Uri| {
-        let found = answer(uri.path().trim_start_matches("/v2/"), uri.query().is_some_and(|query| query.contains("type=gpus")));
-        ready(found.map_or_else(|| Response::into_response(StatusCode::NOT_FOUND.into_response()), |body| body.to_string().into_response()))
+async fn surveyed(compute: &dyn Compute) -> [Kind; 5] {
+    let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1@shop", None), ("192.0.2.2", "192.0.2.2@sold", None)];
+    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner });
+    let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), interface: None });
+    let wanted = Declared {
+        machines: ["4", "5"].map(|id| Declaration { id, changes: vec![Change::Resize(&size)] }).into(),
+        disks: vec![(Placed { id: "data", attachment: Some(&web) }, None), (Placed { id: "gone", .. }, None)],
+        snapshots: vec!["nightly"],
+        images: vec!["golden"],
+        addresses: vec![Placed { id: "192.0.2.1", attachment: Some(&web) }],
     };
-    drop(tokio::spawn(axum::serve(listener, Router::new().fallback(respond)).into_future()));
-    Ok(Team::new(Client::from(http::Client::new(Provider::Digitalocean, reqwest::Client::new(), address)?), Some("fra1".to_owned())))
-}
-
-fn holder<'survey, T>(survey: &'survey Survey<T>, id: &str) -> Option<&'survey Holder> { survey.resources.iter().find(|held| held.found.identity.id == id).map(|held| &held.holder) }
-
-fn declared<T>(survey: &Survey<T>, id: &str) -> Vec<(&'static str, Standing)> { survey.resources.iter().find(|held| held.found.identity.id == id).map_or_default(|held| held.declared.clone()) }
-
-fn assert_manages<T: Resource + serde::Serialize>(survey: &Survey<T>) -> Result<(), Box<dyn Error>> {
-    let observed = serde_json::to_value(&survey.resources.first().ok_or("nothing was surveyed")?.found.observed)?;
-    assert!(!T::MANAGED.is_empty() && T::MANAGED.iter().all(|field| observed.get(field).is_some()), "{:?} of {observed}", T::MANAGED);
-    Ok(())
+    let Inventory { machines, disks, snapshots, images, addresses } = compute.survey(&Records { objects: objects.into(), requests: [Uuid::from_u128(2)].into() }, &wanted).await;
+    [Kind::new(machines), disks.map_or_default(Kind::new), snapshots.map_or_default(Kind::new), images.map_or_default(Kind::new), addresses.map_or_default(Kind::new)]
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_meets() -> Result<(), Box<dyn Error>> {
-    let (own, sent, stranger) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let account = team(move |path, is_gpu| {
-        let droplets = [droplet(1, "fra1", &mark(own)), droplet(2, "fra1", &mark(stranger)), droplet(3, "fra1", &[]), droplet(4, "nyc3", &[])];
-        let volumes = [volume("data", &[2], &[]), volume("logs", &[], &mark("payments")), volume("new", &[], &mark(sent))];
-        let address = json!({ "ip": "198.51.100.4", "region_slug": "fra1", "project_id": "p", "droplet": null });
-        match path {
-            "droplets" if is_gpu => Some(json!({ "droplets": [], "links": {}, "meta": { "total": 0 } })),
-            "droplets" => Some(json!({ "droplets": droplets, "links": {}, "meta": { "total": 4 } })),
-            "droplets/3" => Some(json!({ "droplet": droplets.get(2) })),
-            "volumes" => Some(json!({ "volumes": volumes, "links": {}, "meta": { "total": 3 } })),
-            "volumes/data" => Some(json!({ "volume": volumes.first() })),
-            "volumes/logs" => Some(json!({ "volume": volumes.get(1) })),
-            "snapshots" => Some(json!({ "snapshots": [], "links": {}, "meta": { "total": 0 } })),
-            "reserved_ips" => Some(json!({ "reserved_ips": [address], "links": {}, "meta": { "total": 1 } })),
-            "reserved_ipv6" => Some(json!({ "reserved_ipv6s": [], "links": {}, "meta": { "total": 0 } })),
-            _ => None,
-        }
-    });
-    let account = account.await?;
-    let compute: &dyn Compute = &account;
-    let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "3".to_owned(), interface: None });
-    let wanted = Declared {
-        machines: vec![Declaration { id: "3", changes: vec![Change::Resize(&size)] }],
-        disks: vec![(Placed { id: "data", attachment: Some(&web) }, NonZero::new(GIBIBYTE)), (Placed { id: "logs", .. }, NonZero::new(20 * GIBIBYTE)), (Placed { id: "gone", .. }, None)],
-        ..Declared::default()
-    };
-    let records = Records { objects: vec![Recorded { identity: zirbana_accounts::Identity { id: "1".to_owned(), immutable: "1".to_owned() }, owner: Some(own) }], requests: [sent].into() };
-    let inventory = compute.survey(&records, &wanted).await;
-    let report = inventory.to_string();
-    let Inventory { machines, disks, addresses, .. } = &inventory;
-    let (disks, addresses) = (disks.as_ref().ok_or("no disks")?, addresses.as_ref().ok_or("no addresses")?);
-
-    let holders = ["1", "2", "3", "4"].map(|id| holder(machines, id));
-    assert_eq!(holders, [Some(&Holder::Project), Some(&Holder::Another(stranger)), Some(&Holder::Nobody), None], "a machine of another region is outside the location");
-    assert_eq!(["data", "logs", "new"].map(|id| holder(disks, id)), [Some(&Holder::Nobody), Some(&Holder::Other("payments".to_owned())), Some(&Holder::Project)]);
-    assert_eq!(holder(addresses, "198.51.100.4"), Some(&Holder::Unrecorded));
-
-    assert_eq!(declared(machines, "3"), [("owner", Standing::Differs), ("size", Standing::Refused(Refusal::State("it changes size while stopped")))]);
-    let shrink = Standing::Refused(Refusal::Unsupported("a disk cannot shrink"));
-    let elsewhere = Standing::Refused(Refusal::State("it is attached to another machine or interface"));
-    assert_eq!(declared(disks, "data"), [("owner", Standing::Differs), ("bytes", shrink), ("attached", elsewhere)]);
-    assert_eq!(declared(disks, "logs"), [("owner", Standing::Refused(Refusal::Foreign)), ("bytes", Standing::Differs)]);
-    assert_eq!((disks.absent.as_slice(), disks.failures.len(), machines.failures.len()), (&["gone".to_owned()][..], 0, 0));
-    let lines =
-        ["machine fields an owner manages: disks, power, size", "machine 3 (web-3) in fra1 belongs to nobody, owner changes, size conflicts: it changes size while stopped", "disk gone is absent"];
-    assert!(lines.iter().all(|line| report.lines().any(|held| held == *line)), "{report}");
-    assert_manages(machines)?;
-    assert_manages(disks)?;
-    assert_manages(addresses)
+#[test]
+fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_changes_or_conflicts_with() -> Outcome {
+    account(async |_, team| {
+        let row = |id: &str, holder, declared: &[_]| (id.to_owned(), holder, declared.to_vec());
+        let [owner, size, attached, assigned] = ["owner", "size", "attached", "assigned"].map(|field| (field, Standing::Differs));
+        let machines = vec![
+            row("1", Holder::Project, &[]),
+            row("2", Holder::Project, &[]),
+            row("3", Holder::Another(Uuid::from_u128(3)), &[]),
+            row("4", Holder::Other("payments".to_owned()), &[("owner", Standing::Refused(Refusal::Foreign)), size]),
+            row("5", Holder::Nobody, &[owner, size]),
+        ];
+        let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", Standing::Settled), assigned]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
+        let others = [row("data", Holder::Nobody, &[owner, attached]), row("nightly", Holder::Nobody, &[owner]), row("golden", Holder::Nobody, &[owner])];
+        let [disks, snapshots, images] = others.map(|held| vec![held]);
+        let want = [(machines, vec![]), (disks, vec!["gone".to_owned()]), (snapshots, vec![]), (images, vec![]), (addresses, vec![])];
+        assert_eq!(surveyed(team).await, want.map(|(resources, absent)| Kind { resources, absent, unread: 0 }));
+        Ok(())
+    })
 }
 
-#[tokio::test]
-async fn an_unread_kind_leaves_its_resources_unknown_and_the_others_listed() -> Result<(), Box<dyn Error>> {
-    let account = team(|path, _| match path {
-        "droplets" => Some(json!({ "droplets": [{ "id": 1 }], "links": {} })),
-        "volumes" => Some(json!({ "volumes": [volume("data", &[], &[])], "links": {} })),
-        _ => None,
-    });
-    let account = account.await?;
-    let compute: &dyn Compute = &account;
-    let web = Attachment { machine: "1".to_owned(), interface: None };
-    let wanted = Declared { disks: vec![(Placed { id: "data", attachment: Some(&web) }, None)], ..Declared::default() };
-    let found = compute.survey(&Records::default(), &wanted).await;
-    let disks = found.disks.as_ref().ok_or("no disks")?;
-    assert!(found.machines.resources.is_empty() && !found.machines.failures.is_empty() && found.machines.absent.is_empty(), "{found:?}");
-    assert_eq!((holder(disks, "data"), disks.absent.len(), disks.failures.len()), (Some(&Holder::Nobody), 1, 1), "a volume that answers 404 is absent, and its machine was not read");
-    Ok(())
+#[test]
+fn a_kind_that_could_not_be_read_is_unread_and_never_absent_while_the_others_stay_listed() -> Outcome {
+    account(async |internet, team| {
+        let intact = &surveyed(team).await;
+        for &(fault, loss) in internet.losses() {
+            swept(fault, async |line| {
+                let found = internet.losing(line, loss, surveyed(team)).await;
+                for (cut, whole) in found.iter().zip(intact) {
+                    assert!(cut == whole || cut.unread > 0, "{line} {loss} goes unsaid: {cut:?}");
+                    assert!(cut.absent.iter().all(|id| whole.absent.contains(id)), "{line} {loss} counts as absence: {cut:?}");
+                }
+                let shortened = found.iter().zip(intact).filter(|(cut, whole)| cut.resources.len() != whole.resources.len()).count();
+                assert!(shortened <= 1, "{line} {loss} reaches the other kinds: {found:?}");
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    })
 }

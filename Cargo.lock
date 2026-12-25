@@ -9799,7 +9799,6 @@ dependencies = [
  "aws-sdk-servicequotas",
  "aws-smithy-types",
  "aws-smithy-types-convert",
- "axum",
  "azure_core",
  "base64 0.23.1",
  "bytesize",
