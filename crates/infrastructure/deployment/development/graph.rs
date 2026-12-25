@@ -15,7 +15,6 @@ use zirbana_docker::projects::plan::Change;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Resources, runs};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_service_manager::supervision::Start;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;

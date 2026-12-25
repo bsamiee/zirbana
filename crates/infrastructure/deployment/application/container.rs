@@ -21,7 +21,7 @@ use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
-use zirbana_service_manager::supervision::{Logs, Start};
+use zirbana_service_manager::supervision::Logs;
 use zirbana_state::records::Fingerprint;
 use zirbana_telemetry::ServiceIdentity;
 

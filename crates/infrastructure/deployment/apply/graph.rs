@@ -28,7 +28,6 @@ use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
-use zirbana_service_manager::supervision::Start;
 use zirbana_state::Scope;
 
 use crate::DeploymentError;

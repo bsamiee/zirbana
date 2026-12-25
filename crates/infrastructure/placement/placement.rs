@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_service_manager::supervision::{Scope, Start};
+use zirbana_service_manager::supervision::Scope;
 pub use zirbana::route::Addressed;
 
 use crate::catalog::{ServiceEngine, service_memory};

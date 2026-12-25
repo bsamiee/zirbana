@@ -28,7 +28,7 @@ use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, 
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_registry::{Client, PinnedImage, RegistryError};
-use zirbana_service_manager::supervision::{Attempts, Logs, Restart, Start, Stop};
+use zirbana_service_manager::supervision::{Logs, Stop};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
