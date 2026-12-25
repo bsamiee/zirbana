@@ -99,7 +99,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         .current_dir(app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder)))
         .env("PATH", &host.path)
         .envs(instrumentation(&identity, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
-        .envs(listening(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().ok()))
+        .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
     Ok((spawned, session))

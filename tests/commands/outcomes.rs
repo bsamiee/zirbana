@@ -6,6 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::process::Stdio;
 
 use rstest::rstest;
+use walkdir::{DirEntry, WalkDir};
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
 use zirbana_state::StateKey;
@@ -83,9 +84,10 @@ fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
 #[test]
 fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
+    let held = || [&project.folder, &project.home].into_iter().flat_map(|folder| WalkDir::new(folder.path()).sort_by_file_name()).map(|entry| entry.map(DirEntry::into_path)).collect::<Result<Vec<_>, _>>();
+    let before = held()?;
     [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| Answer::of(&mut project.engine(arguments)).map(drop))?;
-    let found = [&project.folder, &project.home].map(|folder| fs_err::read_dir(folder.path()).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>()));
-    assert_eq!(found.into_iter().collect::<io::Result<Vec<_>>>()?.concat(), ["backend.ts"]);
+    assert_eq!(held()?, before);
     Ok(())
 }
 
