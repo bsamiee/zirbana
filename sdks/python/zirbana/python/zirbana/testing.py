@@ -14,7 +14,7 @@ from zirbana.engine import Engine
 
 class _Fixture[Resource](Protocol):
     @property
-    def request(self) -> str: ...
+    def request(self) -> Mapping[str, object]: ...
 
     @property
     def read(self) -> Callable[[Mapping[str, str]], Resource]: ...
@@ -56,7 +56,7 @@ def fixture[Resource](source: _Fixture[Resource], *, engine: Engine | None = Non
 @contextmanager
 def fixture(source: RequestPostgres | _Fixture[object], *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> Generator[object]:
     """Lease a fresh database and release it on scope exit, including when reading its settings fails."""
-    request, read = (source, fixtures.database.read) if isinstance(source, Mapping) else (json.loads(source.request), source.read)
+    request, read = (source, fixtures.database.read) if isinstance(source, Mapping) else (source.request, source.read)
     with (engine or Engine()).start("internal", "hold", stdin=PIPE, stdout=PIPE) as child:
         reader, writer = child.stdout, child.stdin
         if reader is None or writer is None:

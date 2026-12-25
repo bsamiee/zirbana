@@ -7,12 +7,16 @@ use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_docker::DockerError;
 use zirbana_jobs::{ErrorCode, JobsError};
+use zirbana_docker::devices::DeviceError;
+use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
 use zirbana_registry::RegistryError;
+use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::export::DeliveryError;
 
 use crate::accounts::AccountError;
 use crate::delivery::ReconcileError;
@@ -86,6 +90,8 @@ impl From<&JobsError> for FailureClass {
 pub(super) fn build(error: &BuildError) -> FailureClass {
     match error {
         BuildError::Io(source) | BuildError::Source(SourceError::Io(source)) => source.into(),
+        BuildError::Registry(source) => registry(source),
+        BuildError::Docker(source) => docker(source),
         BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
@@ -96,6 +102,43 @@ pub(super) fn machine(error: &MachineError) -> FailureClass {
         MachineError::Io(source) => source.into(),
         MachineError::Ssh(source) => ssh(source),
         MachineError::Timeout { .. } => FailureClass::Retry,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn service(error: &ServiceError) -> FailureClass {
+    match error {
+        ServiceError::Machine(source) => machine(source),
+        ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::Overridden { .. } | ServiceError::Unowned { .. } | ServiceError::Unsupported { .. } =>
+            FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn lima(error: &LimaError) -> FailureClass {
+    match error {
+        LimaError::Io(source) => source.into(),
+        LimaError::Machine(source) => machine(source),
+        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::UnsupportedPlatform => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn device(error: &DeviceError) -> FailureClass {
+    match error {
+        DeviceError::Machine(source) => machine(source),
+        DeviceError::Docker(source) => docker(source),
+        DeviceError::Capacity { .. } => FailureClass::Refused,
+        DeviceError::Assignments { .. } | DeviceError::Inventory { .. } => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn export(error: &DeliveryError) -> FailureClass {
+    match error {
+        DeliveryError::Encode(source) => source.into(),
+        DeliveryError::Status { status, .. } => Some(*status).into(),
+        DeliveryError::RequestSize { .. } | DeliveryError::Setting { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -112,19 +155,18 @@ pub(super) fn removal(error: &RemovalError) -> FailureClass {
 pub(super) fn account(error: &AccountError) -> FailureClass {
     match error {
         AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => FailureClass::Forbidden,
-        AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
-            Refusal::State(_) => FailureClass::Retry,
-            Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
-        },
+        AccountError::Provider(source) => provider(source),
         AccountError::Unavailable { .. } | AccountError::Unusable { .. } => FailureClass::Refused,
-        _ => error.status().into(),
+        AccountError::Dns(source) => source.status().into(),
     }
 }
 
-pub(super) const fn delivery(error: &ReconcileError) -> FailureClass {
+pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
         ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
-        ReconcileError::GitHub(GitHubError::Origin) => FailureClass::Refused,
+        ReconcileError::GitHub(GitHubError::GitHub(source)) => provider(source),
+        ReconcileError::GitHub(GitHubError::Io(source)) => source.into(),
+        ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => FailureClass::Refused,
         ReconcileError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     }
@@ -141,7 +183,13 @@ pub(super) fn state(error: &StateFailure) -> FailureClass {
     }
 }
 
-pub(super) fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
+pub(super) fn provider(error: &ProviderError) -> FailureClass {
+    match error.refusal() {
+        Some(Refusal::State(_)) => FailureClass::Retry,
+        Some(Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_)) => FailureClass::Refused,
+        None => error.status().into(),
+    }
+}
 
 pub(super) const fn ssh(error: &SshError) -> FailureClass {
     match error {

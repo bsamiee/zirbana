@@ -1,6 +1,7 @@
 use core::fmt::Display;
 use core::future::pending;
 use core::num::NonZero;
+use std::error::Report;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -197,5 +198,11 @@ pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
 }
 
 pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    DeploymentError::cleaned(result, claim.release().await.map_err(DeploymentError::from))
+    match (result, claim.release().await) {
+        (Err(source), Err(unreleased)) => Err(source.cleanup(unreleased)),
+        (result, released) => {
+            released.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the claim. Its addresses are free once this program ends"));
+            result
+        }
+    }
 }

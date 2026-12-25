@@ -21,6 +21,7 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::Exposed;
 
 use crate::RecordError;
+use crate::services::postgres::role_names;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -140,6 +141,14 @@ impl Unrecorded {
 
 impl Instance {
     pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+
+    pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
+
+    pub(crate) fn release(&mut self, share: &str) {
+        let roles = role_names(share);
+        self.ownership.iter_mut().for_each(|held| drop(held.shares.remove(share)));
+        self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
+    }
 
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
