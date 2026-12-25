@@ -196,7 +196,7 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 
 | [INDEX] | [LINE]                                                               | [FROM] | [EFFECT]                                                |
 | :-----: | :------------------------------------------------------------------- | :----- | :------------------------------------------------------ |
-|  [01]   | `{"source":{"url":…,"pool_url":…,"name":…},"slots":8,"worker":{…}}`  | Client | Opens the worker with `WorkerConfig` under `worker`     |
+|  [01]   | `{"protocol":…,"source":{"url":…,"name":…},"slots":8,"worker":{…}}` | Client | Opens the worker with `WorkerConfig` under `worker`     |
 |  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}` | Worker | Starts a handler                                        |
 |  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`    | Worker | Cancels that handler, for `timeout`, `shutdown`, `lost` |
 |  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Settles the delivery, cancelled ones included           |
@@ -209,6 +209,7 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 |  [11]   | `"shutdown"`                                                         | Client | Stops leasing and starts the grace period               |
 |  [12]   | `"shutdown"`                                                         | Worker | Ends the exchange                                       |
 
+- `protocol` is the fingerprint of all these lines, which `bindings::protocol` returns and `cargo xtask generate` writes into each SDK. A client with another one is refused before the worker connects, with both fingerprints and the path of the engine
 - Match every line to a handler by `delivery`. Lines of different deliveries mix in any order. A line for a delivery that has ended is ignored
 - Send as `outcome` `"completed"`, `{"retry":{"delay":…,"reason":…}}` or `{"failed":{"reason":…}}`. Dead letters keep the reason
 - `recorded` without `result` lets a step run its effect
