@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns, error_reporter, exit_status_error)]
+#![feature(default_field_values, deref_patterns, error_reporter, exit_status_error, nonpoison_mutex, sync_nonpoison)]
 
 mod account;
 mod app;

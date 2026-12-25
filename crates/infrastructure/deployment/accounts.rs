@@ -1,7 +1,8 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::{Arc, OnceLock};
 
 use aws_types::SdkConfig;
 use reqwest::StatusCode;
@@ -97,7 +98,7 @@ impl Accounts {
     }
 
     pub(crate) fn scope(&self, prefix: Option<&VariableName>) -> Self {
-        let clients = Arc::clone(self.scopes.lock().unwrap_or_else(PoisonError::into_inner).entry(prefix.cloned()).or_default());
+        let clients = Arc::clone(self.scopes.lock().entry(prefix.cloned()).or_default());
         Self { prefix: prefix.cloned(), clients, ..self.clone() }
     }
 
@@ -112,7 +113,7 @@ impl Accounts {
     pub(crate) async fn aws(&self, region: &str, target: impl fmt::Display) -> Result<SdkConfig, AccountError> { self.aws_in(Some(region), target).await }
 
     async fn aws_in(&self, region: Option<&str>, target: impl fmt::Display) -> Result<SdkConfig, AccountError> {
-        let slot = Arc::clone(self.clients.aws.lock().unwrap_or_else(PoisonError::into_inner).entry(region.map(str::to_owned)).or_default());
+        let slot = Arc::clone(self.clients.aws.lock().entry(region.map(str::to_owned)).or_default());
         slot.get_or_try_init(async || {
             let credential =
                 match [credentials::AWS_ACCESS_KEY_ID, credentials::AWS_SECRET_ACCESS_KEY, credentials::AWS_ROLE_ARN, credentials::AWS_WEB_IDENTITY_TOKEN_FILE].map(|name| self.value(name)) {
@@ -175,7 +176,7 @@ impl Accounts {
     }
 
     pub(crate) fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
-        let slot = Arc::clone(self.clients.incus.lock().unwrap_or_else(PoisonError::into_inner).entry((spec.endpoint.clone(), spec.project.clone())).or_default());
+        let slot = Arc::clone(self.clients.incus.lock().entry((spec.endpoint.clone(), spec.project.clone())).or_default());
         slot.get_or_try_init(|| match &spec.endpoint {
             Endpoint::Unix(socket) => Ok(incus::Client::unix(socket, &spec.project)?),
             Endpoint::Https(url) => {

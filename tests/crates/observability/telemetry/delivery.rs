@@ -4,7 +4,8 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -58,7 +59,7 @@ fn throttled() -> Response { Status::with_error_details(Code::ResourceExhausted,
 type Answers = Arc<Mutex<Vec<Response>>>;
 
 async fn answering(first: Response) -> io::Result<(String, JoinSet<io::Result<()>>)> {
-    let answer = async |State(answers): State<Answers>| answers.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
+    let answer = async |State(answers): State<Answers>| answers.lock().pop().unwrap_or_default();
     served(Router::new().fallback(answer).with_state(Arc::new(Mutex::new(vec![first])))).await
 }
 
@@ -188,7 +189,7 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
         let seen = Arc::clone(&seen);
         Router::new().fallback(async move |request: Request| {
             let token = request.headers().get(AUTHORIZATION).and_then(|held| held.to_str().ok()).map(str::to_owned);
-            seen.lock().unwrap_or_else(PoisonError::into_inner).push((name, request.uri().path().to_owned(), token));
+            seen.lock().push((name, request.uri().path().to_owned(), token));
         })
     };
     let ((stated, _stated), (inherited, _inherited)) = (served(recording("stated")).await?, served(recording("inherited")).await?);
@@ -206,7 +207,7 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
     }
     let token = Some("a token".to_owned());
     let expected = [("stated", "/base/v1/logs"), ("stated", "/base/v1/metrics"), ("inherited", "/own"), ("inherited", "/shared/v1/metrics")];
-    assert_eq!(*seen.lock().unwrap_or_else(PoisonError::into_inner), expected.map(|(name, path)| (name, path.to_owned(), token.clone())));
+    assert_eq!(*seen.lock(), expected.map(|(name, path)| (name, path.to_owned(), token.clone())));
     Ok(())
 }
 

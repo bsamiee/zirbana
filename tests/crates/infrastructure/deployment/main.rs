@@ -1,3 +1,5 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
 use core::{assert_matches, iter, slice};

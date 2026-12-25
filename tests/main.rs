@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns, type_changing_struct_update)]
+#![feature(default_field_values, deref_patterns, nonpoison_mutex, sync_nonpoison, type_changing_struct_update)]
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
