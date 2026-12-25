@@ -99,19 +99,17 @@ public readonly record struct Secret
 
 // --- [JOBS]
 
-public interface IJobSender
+public interface IJobQueue
 {
     string Store { get; }
 
     string Name { get; }
 }
 
-public interface IJobReceiver
+public interface IJobSender : IJobQueue;
+
+public interface IJobReceiver : IJobQueue
 {
-    string Store { get; }
-
-    string Name { get; }
-
     Secret Url { get; }
 
     Secret PoolUrl { get; }

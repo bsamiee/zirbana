@@ -63,6 +63,11 @@ pub enum PlacementConflict {
     Unsuitable { workload: Address, machine: Name, reason: String },
     #[display("no open path joins {workload} on {machine} and {destination}")]
     Unreachable { workload: Address, machine: Name, destination: String },
+    #[display(
+        "{sender} stays on {machine} and sends to {queue}, whose home would be {after}{}, not on that machine. Keep the home on {machine}, or move the sender with it",
+        fmt::from_fn(|out| before.iter().try_for_each(|before| write!(out, " in place of {before}")))
+    )]
+    Parted { queue: Address, sender: Address, machine: Name, before: Option<Address>, after: Address },
     #[display("{}", fmt::from_fn(|out| {
         let (wanted, shares) = (resource.amount(needed.values().sum()), resource.shares(needed));
         match observed {
@@ -92,7 +97,7 @@ impl PlacementConflict {
     pub const fn machine(&self) -> Option<&Name> {
         match self {
             Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) | Self::Untried(_) => None,
-            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } | Self::Taken { machine, .. } => Some(machine),
+            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Parted { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } | Self::Taken { machine, .. } => Some(machine),
         }
     }
 }

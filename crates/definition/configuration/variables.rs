@@ -11,6 +11,7 @@ use zirbana::resource::Request;
 use zirbana::resource::connection::{Encoding, Interface, Property};
 
 use crate::location::Library;
+use crate::messages::{Definition, Messages, Type};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -63,6 +64,7 @@ pub(crate) struct Entry<'app> {
     pub(crate) key: &'app Key,
     pub(crate) variable: VariableName,
     pub(crate) typed: Typed,
+    pub(crate) message: Option<Type<'app>>,
     pub(crate) fixture: Option<String>,
 }
 
@@ -71,18 +73,23 @@ pub(crate) struct Variables<'app> {
     pub(crate) browser: bool,
     pub(crate) entries: Vec<Entry<'app>>,
     pub(crate) records: BTreeSet<Record>,
+    pub(crate) definitions: Vec<Definition<'app>>,
 }
 
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
         let browser = matches!(app.source, Source::Files(_));
         let record = |interface| Record { interface, is_public: browser };
+        let mut messages = Messages::default();
         let connections = app.connections().map(|(key, connection)| {
             let fixture = if let (Request::Postgres(postgres), false) = (connection.request, browser) { Some(format!("{:#}", json!(Request::Postgres(app.fixture(postgres))))) } else { None };
-            Entry { key, variable: connection.variable, typed: Typed::Record(record(connection.interface)), fixture }
+            let message = connection.request.message().filter(|_| !browser).map(|message| messages.define(key, message));
+            Entry { key, variable: connection.variable, typed: Typed::Record(record(connection.interface)), message, fixture }
         });
-        let settings = app.settings.iter().map(|(key, setting)| Entry { key, variable: VariableName::from(key), typed: Typed::Value(Encoding::from(setting)), fixture: None });
-        Self { app: app.id.name(), browser, entries: connections.chain(settings).collect(), records: app.connections().map(|(_, connection)| record(connection.interface)).collect() }
+        let settings = app.settings.iter().map(|(key, setting)| Entry { key, variable: VariableName::from(key), typed: Typed::Value(Encoding::from(setting)), message: None, fixture: None });
+        let entries = connections.chain(settings).collect();
+        let records = app.connections().map(|(_, connection)| record(connection.interface)).collect();
+        Self { app: app.id.name(), browser, entries, records, definitions: messages.definitions }
     }
 }
 

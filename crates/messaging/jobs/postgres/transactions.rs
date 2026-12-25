@@ -17,13 +17,14 @@ use crate::workflow::Delivery;
 impl Delivery<'_> {
     pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
         let lease = &self.envelope.lease;
-        self.once(name, async || {
+        self.once(name, async |number| {
             let (postgres, mut transaction) = self.begin().await?;
             let result = effect(&mut transaction).await.map_err(StepError::Handler)?;
             let text = to_raw_value(&result).map_err(JobsError::from)?;
-            bounded(postgres.schema().step(&mut *transaction, lease, name, Some(&text))).await?;
+            let is_concurrent = self.steps.lock().unfinished().count() > 1;
+            bounded(postgres.schema().step(&mut *transaction, lease, (name, number), is_concurrent, Some(&text))).await?;
             let committed = within(REQUEST_LIMIT, transaction.commit()).await;
-            let recorded = self.worker.step(lease, name, None).await;
+            let recorded = self.worker.step(lease, name, number, None).await;
             confirmed(committed, recorded.map(|recorded| recorded.is_some()))?;
             Ok(result)
         })
@@ -32,11 +33,8 @@ impl Delivery<'_> {
 
     pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
         let lease = &self.envelope.lease;
-        let turn = self.turn.lock().await;
-        let _turn = match turn.clone() {
-            Some(step) => Err(JobsError::UnfinishedStep { id: lease.id, step }),
-            None => Ok(turn),
-        }?;
+        let unfinished = self.steps.lock().unfinished().next().map(str::to_owned);
+        unfinished.map_or(Ok(()), |step| Err(JobsError::UnfinishedStep { id: lease.id, step }))?;
         let (postgres, mut transaction) = self.begin().await?;
         effect(&mut transaction).await.map_err(StepError::Handler)?;
         match bounded(postgres.schema().complete(&mut *transaction, lease)).await {

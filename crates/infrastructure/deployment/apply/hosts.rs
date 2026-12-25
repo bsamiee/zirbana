@@ -358,7 +358,7 @@ impl<'run> Deploying<'run> {
             }
         };
         let relaying = async {
-            let mut relays = worker::routes(&host.target.instances, name)?;
+            let mut relays = worker::Relays::new(&host.target.instances);
             relays.retain((&runtime.docker, project), &state.services, self.awaited(host).await?, self.bound).await?;
             Ok(runtime.installed.as_ref().map(|(_, version)| relays.daemon(&state.services, version)).transpose()?.flatten())
         };

@@ -10,14 +10,19 @@ import { protocol } from '#protocol';
 
 // --- [CONNECTIONS]
 
-/** A queue this app sends to, as its generated reader returns it. */
-export interface QueueProducer {
+declare const sent: unique symbol;
+declare const received: unique symbol;
+
+/** A queue this app sends to, as its generated reader returns it. `Message` is the type its definition declares, and stands in the type alone. */
+export interface QueueProducer<Message = Payload> {
+    readonly [sent]?: (message: Message) => void;
     readonly name: string;
     readonly role: 'sender' | 'private';
 }
 
 /** A queue this app receives from, as its generated reader returns it. */
-export interface QueueReceiver {
+export interface QueueReceiver<Message = Payload> {
+    readonly [received]?: Message;
     readonly name: string;
     readonly role: 'receiver' | 'private';
     readonly url: string;
@@ -25,7 +30,9 @@ export interface QueueReceiver {
 }
 
 /** A stream this app both appends to and reads, as its generated reader returns it. */
-export interface Stream {
+export interface Stream<Message = Payload> {
+    readonly [sent]?: (message: Message) => void;
+    readonly [received]?: Message;
     readonly app: string;
     readonly name: string;
     readonly url: string;
@@ -68,7 +75,7 @@ export type Recorded<Value> =
     : Value;
 
 /** One attempt at a job of a queue or a record of a stream. Its log form leaves out the headers and the payload. */
-export interface Job {
+export interface Job<Message = Payload> {
     /** Stays the same on every attempt, so it can make an outside effect safe to repeat. */
     readonly id: string;
     /** Names this attempt alone. */
@@ -80,12 +87,12 @@ export interface Job {
     readonly position?: number;
     /** What the sender stated, and `schedule` with the name of the schedule that sent the job. */
     readonly headers: Readonly<Record<string, string>>;
-    readonly payload: unknown;
-    /** Run the effect and record its result, which every later attempt gets back without running it. An attempt lost before the record runs the effect again. A job cannot pass a step whose effect threw, so return a failure you expect. */
+    readonly payload: Message;
+    /** Run the effect and record its result, which every later attempt gets back without running it. An attempt lost before the record runs the effect again. A job cannot pass a step whose effect threw, so return a failure you expect. Steps run side by side under `Promise.all`, and an effect can take steps of its own. */
     step<Result>(name: string, effect: () => Result | PromiseLike<Result>): Promise<Recorded<Result>>;
-    /** Suspend the job and free its slot. The handler runs again from its start after the duration and then passes this call. */
+    /** Suspend the job and free its slot, once the steps called before are recorded. The handler runs again from its start after the duration and then passes this call. The effect of a step can neither sleep nor wait. */
     sleep(duration: Duration): Promise<void>;
-    /** Suspend the job until `signal` sends this name to its queue, before or after this call, or until the timeout. */
+    /** Suspend the job as `sleep` does, until `signal` sends this name to its queue, before or after this call, or until the timeout. */
     wait(name: string, options: { readonly timeout: Duration }): Promise<{ readonly signal: unknown } | 'timeout'>;
 }
 
@@ -96,7 +103,7 @@ export type Outcome =
     | { readonly retry: { readonly delay?: Duration | undefined; readonly reason?: string | undefined } };
 
 /** Handles one job. Returning nothing completes it and a throw retries it. The signal aborts with `timeout`, `shutdown`, `lost`, `suspended` or the code of a refused step when the attempt is over. */
-export type Handler = (job: Job, signal: AbortSignal) => void | Outcome | Promise<void | Outcome>;
+export type Handler<Message = Payload> = (job: Job<Message>, signal: AbortSignal) => void | Outcome | Promise<void | Outcome>;
 
 // --- [WORKERS]
 
@@ -148,12 +155,13 @@ export interface SubscribeOptions extends WorkerOptions {
 
 // --- [LINES]
 
-interface Delivered extends Pick<Job, 'id' | 'delivery' | 'attempt' | 'position' | 'headers' | 'payload'> {
+interface Delivered extends Pick<Job<never>, 'id' | 'delivery' | 'attempt' | 'position' | 'headers' | 'payload'> {
     readonly enqueued: string;
 }
 
 interface Answer {
     readonly delivery: string;
+    readonly request: number;
     readonly result?: unknown;
 }
 
@@ -200,7 +208,7 @@ let loaded: ReturnType<typeof load> | undefined;
 
 const telemetry = () => (loaded ??= load());
 
-const traced = async (handler: Handler): Promise<Handler> => {
+const traced = async (handler: Handler<never>): Promise<Handler<never>> => {
     const found = await telemetry();
     if (found === null) return handler;
     const { context, propagation, ROOT_CONTEXT } = found;
@@ -218,7 +226,12 @@ const selected = async (transaction: Transaction, text: string, parameters: (str
 };
 
 /** Send a job to a queue or a record to a stream in the transaction that records the change, so both commit or neither does. */
-export const send = async (transaction: Transaction, queue: QueueProducer | Stream, payload: Payload, { key, delay, headers }: SendOptions = {}): Promise<SendReceipt> => {
+export const send = async <Message extends Payload = Payload>(
+    transaction: Transaction,
+    queue: QueueProducer<Message> | Stream<Message>,
+    payload: NoInfer<Message>,
+    { key, delay, headers }: SendOptions = {},
+): Promise<SendReceipt> => {
     const message = JSON.stringify(payload, exact);
     const trace = {};
     const found = await telemetry();
@@ -230,12 +243,18 @@ export const send = async (transaction: Transaction, queue: QueueProducer | Stre
 };
 
 /** Resume the jobs of a queue that wait for this name, now or later, and return how many woke. The first signal of a name stands, and a queue in another database counts none. */
-export const signal = async (transaction: Transaction, queue: QueueProducer | QueueReceiver, name: string, payload: Payload = null): Promise<number> =>
+export const signal = async (transaction: Transaction, queue: QueueProducer<never> | QueueReceiver<unknown>, name: string, payload: Payload = null): Promise<number> =>
     Number(await selected(transaction, 'SELECT jobs.signal($1, $2, $3::text::json)', [queue.name, name, JSON.stringify(payload, exact)]));
 
 // --- [ATTEMPTS]
 
-const performing = new AsyncLocalStorage<string>();
+interface Scope {
+    readonly step?: string;
+    readonly unfinished: Set<Promise<unknown>>;
+    ready: Promise<unknown>;
+}
+
+const performing = new AsyncLocalStorage<Scope>();
 
 const settlement = (answer: unknown) => {
     const { failed, retry }: { failed?: { reason?: string }; retry?: { delay?: Duration; reason?: string } } = answer === 'failed' ? { failed: {} } : { ...answer as object };
@@ -244,7 +263,7 @@ const settlement = (answer: unknown) => {
         : undefined;
 };
 
-const attempted = (queue: string, delivered: Delivered, handler: Handler, write: (message: unknown) => void) => {
+const attempted = (queue: string, delivered: Delivered, handler: Handler<never>, write: (message: unknown) => void) => {
     const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
     const { id, delivery, attempt } = entry;
     const subject = `Job ${id} attempt ${attempt} of ${queue}`;
@@ -252,25 +271,38 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
     const { signal: over } = controller;
     const { promise: suspended, resolve: suspend } = Promise.withResolvers<void>();
     const replies = new EventTarget();
-    let turn: Promise<unknown> = Promise.resolve();
+    const handling: Scope = { unfinished: new Set(), ready: Promise.resolve() };
+    let requests = 0;
 
-    const perform = (kind: 'step' | 'sleep' | 'wait', request: { name: string; timeout?: Duration } | { duration: Duration }, effect: () => unknown): Promise<unknown> => {
-        const outer = performing.getStore();
-        if (outer !== undefined) return Promise.reject(new TypeError(`The effect of step ${outer} asks for ${kind} ${'name' in request ? request.name : request.duration}. Ask for it after the step`));
+    const perform = (kind: 'step' | 'sleep' | 'wait', terms: { name: string; timeout?: Duration } | { duration: Duration }, effect: () => unknown): Promise<unknown> => {
+        const scope = performing.getStore() ?? handling;
+        const isStep = kind === 'step';
+        if (!isStep && scope.step !== undefined) return Promise.reject(new TypeError(`The effect of step ${scope.step} asks for ${kind} ${'name' in terms ? terms.name : terms.duration}. Ask for it after the step`));
+        requests += 1;
+        const request = requests;
         const ask = async (result?: { readonly result: unknown }): Promise<Answer> => {
-            write({ [kind]: { delivery, ...request, ...result } });
-            const [{ detail }] = await once(replies, 'recorded', { signal: over }) as [CustomEvent<Answer>];
+            write({ [kind]: { delivery, request, ...terms, ...result } });
+            const [{ detail }] = await once(replies, String(request), { signal: over }) as [CustomEvent<Answer>];
             return detail;
         };
-        const taken = turn.then(async () => {
+        const taken = (isStep ? scope.ready : Promise.all(scope.unfinished)).then(async () => {
             over.throwIfAborted();
             const replayed = await ask();
             const { result } = 'result' in replayed ? replayed : await ask({ result: recordable(await effect()) });
             return result;
         });
-        taken.catch(() => {});
-        turn = taken;
+        scope.unfinished.add(taken);
+        if (!isStep) scope.ready = taken;
+        void taken.then(() => scope.unfinished.delete(taken), () => { scope.ready = taken; });
         return taken;
+    };
+    const performed = async <Result>(step: string, effect: () => Result | PromiseLike<Result>) => {
+        const scope: Scope = { step, unfinished: new Set(), ready: Promise.resolve() };
+        const running = performing.run(scope, async () => effect());
+        await Promise.allSettled([running]);
+        await Promise.allSettled(scope.unfinished);
+        await Promise.all([running, ...scope.unfinished]);
+        return running;
     };
     const pause = (): Promise<never> => {
         controller.abort('suspended');
@@ -278,19 +310,20 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
         return Promise.withResolvers<never>().promise;
     };
     const methods = {
-        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => perform('step', { name }, () => performing.run(name, effect)) as Promise<Recorded<Result>>,
+        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => perform('step', { name }, () => performed(name, effect)) as Promise<Recorded<Result>>,
         sleep: async (duration: Duration) => { await perform('sleep', { duration }, pause); },
         wait: (name: string, { timeout }: { readonly timeout: Duration }) => perform('wait', { name, timeout }, pause) as ReturnType<Job['wait']>,
         toJSON: () => entry,
         [inspect.custom]: () => entry,
     };
-    const job: Job = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
+    const job: Job<never> = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
 
     const handled = async () => {
         try {
             const outcome = settlement(await handler(job, over));
             if (outcome !== undefined) return outcome;
-            await turn;
+            await Promise.allSettled(handling.unfinished);
+            await Promise.all(handling.unfinished);
             over.throwIfAborted();
             return 'completed';
         } catch (error) {
@@ -301,12 +334,12 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
     };
     const settle = async (): Promise<void> => {
         const outcome = await handled();
-        await Promise.allSettled([turn]);
+        await Promise.allSettled(handling.unfinished);
         write({ complete: { id, delivery, outcome } });
     };
     return {
         settled: Promise.race([suspended, settle()]),
-        answer: (detail: Answer): void => { replies.dispatchEvent(new CustomEvent('recorded', { detail })); },
+        answer: (detail: Answer): void => { replies.dispatchEvent(new CustomEvent(String(detail.request), { detail })); },
         cancel: (reason: string): void => { controller.abort(reason); },
         refuse: (code: string): void => {
             console.error(`${subject} was refused: ${code}`);
@@ -346,7 +379,7 @@ const signalled = (drain: () => void): Disposable => {
 
 const run = async (
     { url, poolUrl, name }: Pick<QueueReceiver, 'url' | 'poolUrl' | 'name'>,
-    handler: Handler,
+    handler: Handler<never>,
     { engine = new Engine(), signal: stop, slots, grace, ...worker }: WorkOptions,
     group?: object,
 ): Promise<void> => {
@@ -391,8 +424,8 @@ const run = async (
 };
 
 /** Run the handler for each job of a queue, at least once, until a drain, which starts no further job and waits for the running ones. */
-export const work = (queue: QueueReceiver, handler: Handler, options: WorkOptions = {}): Promise<void> => run(queue, handler, options);
+export const work = <Message = Payload>(queue: QueueReceiver<Message>, handler: Handler<NoInfer<Message>>, options: WorkOptions = {}): Promise<void> => run(queue, handler, options);
 
 /** Run the handler for each record of a stream, as `work` does for a queue. Workers of one name share the records, and each name gets all of them. */
-export const subscribe = (stream: Stream, name: string, handler: Handler, { from, ...options }: SubscribeOptions = {}): Promise<void> =>
+export const subscribe = <Message = Payload>(stream: Stream<Message>, name: string, handler: Handler<NoInfer<Message>>, { from, ...options }: SubscribeOptions = {}): Promise<void> =>
     run(stream, handler, options, { name: `${stream.app}/${name}`, from: typeof from === 'number' ? { at: from } : from });

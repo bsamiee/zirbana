@@ -4,6 +4,7 @@ pub mod csharp;
 mod errors;
 mod files;
 mod location;
+mod messages;
 mod python;
 #[cfg(feature = "postgres")]
 pub mod queries;

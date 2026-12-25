@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::sync::Arc;
+use std::sync::{Arc, nonpoison};
 
 use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -162,7 +162,7 @@ impl Worker {
     }
 
     async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
-        let delivery = Delivery { worker: self, envelope, cancelled, turn: Mutex::default(), released: AtomicBool::default(), cooperative: AtomicBool::default() };
+        let delivery = Delivery { worker: self, envelope, cancelled, steps: nonpoison::Mutex::default(), released: AtomicBool::default(), cooperative: AtomicBool::default() };
         let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",
