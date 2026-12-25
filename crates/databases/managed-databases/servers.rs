@@ -31,19 +31,17 @@ mod google;
 #[serde(rename_all = "camelCase")]
 pub struct Server {
     pub engine: Engine,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edition: Option<String>,
     pub version: Option<String>,
     pub capacity: Option<Capacity>,
     pub state: Option<State>,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
+    pub zone: Option<String> = None,
     pub network: Option<String>,
     pub sources: Option<BTreeSet<Source>>,
     pub endpoints: Vec<Endpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection_name: Option<String>,
+    pub connection_name: Option<String> = None,
 }
 
 impl Server {
@@ -85,6 +83,22 @@ pub enum State {
     Deleting,
     #[serde(untagged)]
     Native(String),
+}
+
+#[cfg(any(feature = "aws", feature = "azure"))]
+struct States {
+    ready: &'static [&'static str],
+    ended: &'static [&'static str],
+    deleting: &'static [&'static str],
+}
+
+#[cfg(any(feature = "aws", feature = "azure"))]
+impl States {
+    fn read(&self, status: Option<&str>) -> (Option<State>, bool, Option<String>) {
+        let is_among = |states: &[&str]| status.is_some_and(|status| states.contains(&status));
+        let state = status.map(|native| if is_among(self.deleting) { State::Deleting } else { State::Native(native.to_owned()) });
+        (state, is_among(self.ready), status.filter(|_| is_among(self.ended)).map(|native| format!("the server is {native}")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -142,7 +156,7 @@ pub struct Endpoint {
     pub port: u16,
     pub role: Role,
     pub private: Option<bool>,
-    pub tls: Option<bool>,
+    pub tls: Option<bool> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -179,7 +193,7 @@ pub struct Request<'input> {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Origin<'input> {
-    Empty { edition: Option<&'input str>, version: Option<&'input str>, administrator: Option<&'input Login> },
+    Empty { version: Option<&'input str>, administrator: Option<&'input Login> },
     Backup { server: &'input str, backup: &'input str },
     Time { server: &'input str, at: Timestamp },
 }
@@ -237,7 +251,7 @@ pub struct Backup {
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn check_engine(request: &Request<'_>, provider: Provider) -> Result<(), ProviderError> {
-    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(&request.engine, Refusal::Unsupported("the server it creates there runs PostgreSQL alone")))
+    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(&request.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]

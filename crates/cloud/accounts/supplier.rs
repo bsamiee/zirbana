@@ -110,10 +110,9 @@ impl<T: Resource> dyn Supplier<T> + '_ {
 
     pub async fn adopt(&self, held: &Recorded) -> Result<Submission, ProviderError> {
         let owner = self.owner(held)?;
-        let found = self.read(Lookup::Id(&held.identity.id)).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent))?;
+        let found = self.require(&Recorded { identity: held.identity.clone(), owner: None }).await?;
         let records = Records { requests: [owner].into(), ..Records::default() };
-        let standing = if found.is(self.provider(), &held.identity) { self.holder(&found, &records).adoption() } else { Standing::Refused(Refusal::Replaced) };
-        self.submit(held, standing, self.mark(&found, owner)).await
+        self.submit(held, self.holder(&found, &records).adoption(), self.mark(&found, owner)).await
     }
 
     pub async fn change(&self, held: &Recorded, change: &T::Change<'_>, request: Uuid) -> Result<Submission, ProviderError> {

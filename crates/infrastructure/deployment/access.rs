@@ -16,6 +16,7 @@ use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
+use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
@@ -151,7 +152,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
                     containers
                         .into_iter()
                         .filter(|container| intent == Intent::Logs || container.state == Some(ContainerSummaryStateEnum::RUNNING))
-                        .filter_map(|container| candidate(address, subject, project, container, service_matches, task.as_deref()))
+                        .filter_map(|container| candidate(address, subject, project, &container, service_matches, task.as_deref()))
                         .map(|(found, id, service)| Destination::Container(Box::new(Container { machine: machine.clone(), target: found, docker: docker.clone(), id, service })))
                         .collect::<Vec<_>>(),
                 )
@@ -219,14 +220,14 @@ fn candidate(
     address: &Address,
     subject: &[Segment],
     project: &Project,
-    container: ContainerSummary,
+    container: &ContainerSummary,
     services: &BTreeMap<Name, Service>,
     task: Option<&str>,
 ) -> Option<(Address, String, Option<Service>)> {
     let labels = container.labels.as_ref();
-    let actual = container.names.as_deref()?.first()?.trim_start_matches('/');
+    let actual = names(container).next()?;
     let stored = labelled(labels, Label::Name)?;
-    let id = container.id?;
+    let id = container.id.clone()?;
     match labelled(labels, WorkloadLabel::Application) {
         Some(label) => {
             let ProcessReference { app, process } = ProcessReference::from_hostname(label).ok()?;

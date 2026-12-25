@@ -1,10 +1,10 @@
 use core::net::Ipv4Addr;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortBinding, PortSummaryTypeEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortSummaryTypeEnum};
 use itertools::Itertools;
 use zirbana_docker::containers::is_running;
-use zirbana_docker::containers::ports::served;
+use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish, served};
 use zirbana_docker::{ContainerSpec, DockerError, Gateway};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, requirements};
@@ -40,8 +40,7 @@ impl ServiceTarget<'_> {
 
     async fn published<T>(self, running: &ContainerInspectResponse, work: impl AsyncFnOnce(ServiceTarget<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let InstanceRecord { name, instance } = self.stored;
-        let live = served(running).filter(|published| published.container.protocol == PortSummaryTypeEnum::TCP);
-        let live = live.filter_map(|published| Some((published.container.number, published.port?)));
+        let live = served(running).filter_map(|PublishedPort { container, port, .. }| (container.protocol == PortSummaryTypeEnum::TCP).then_some((container.number, port?)));
         let ports = instance.ports.iter().map(|(&inside, &outside)| (inside, outside)).chain(live).collect();
         work(ServiceTarget { stored: InstanceRecord { name, instance: &Instance { ports, ..instance.clone() } }, ..self }).await
     }
@@ -79,15 +78,13 @@ impl ServiceTarget<'_> {
         let recorded = ServiceInstance { name: name.clone(), image, category, engine, volume: requirements.volume, containers, ports: &instance.ports };
         let set = specs(project, vec![recorded], &[], gateway, ServiceLifetime::Durable)?.into_iter().exactly_one().map_err(|_| unsupported())?;
         let ContainerSpec { body, .. } = set.first();
-        let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
-        let target = format!("{port}/tcp");
         let host = HostConfig {
             network_mode: None,
             restart_policy: None,
-            port_bindings: Some(HashMap::from([(target.clone(), Some(vec![binding]))])),
+            port_bindings: Some(publish([PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), None)])),
             ..body.host_config.clone().unwrap_or_default()
         };
-        let body = ContainerCreateBody { exposed_ports: Some(vec![target]), networking_config: None, host_config: Some(host), ..body.clone() };
+        let body = ContainerCreateBody { exposed_ports: Some(vec![ContainerPort::tcp(port).to_string()]), networking_config: None, host_config: Some(host), ..body.clone() };
         Ok(ContainerSpec { body, ..set.first().clone() })
     }
 }

@@ -296,7 +296,7 @@ impl Trial {
 
     async fn insert(&self) -> Result<i64, Box<dyn Error>> {
         let mut database = self.database(PORT).await?;
-        sqlx::query("CREATE TABLE sentinel (project text NOT NULL)").execute(&mut database).await?;
+        sqlx::raw_sql("SET ROLE web_db; CREATE TABLE sentinel (project text NOT NULL); RESET ROLE").execute(&mut database).await?;
         Ok(sqlx::query_scalar("INSERT INTO sentinel VALUES ($1) RETURNING (SELECT system_identifier FROM pg_control_system())").bind(&self.project.name).fetch_one(&mut database).await?)
     }
 
@@ -977,23 +977,6 @@ async fn data_outlasts_its_app_until_a_removal_names_it_and_protection_is_gone(#
         }
         apply(&gone).await
     }))
-    .await
-}
-
-#[tokio::test]
-async fn temporary_second_plan() -> Result<(), Box<dyn Error>> {
-    staged("second-plan", async |trial| {
-        drop(trial.completed().await?);
-        let environment = trial.environment.to_string();
-        let planned = trial.command(&trial.author, &["plan", "--json", &environment]).output().await?;
-        fs_err::write("/tmp/second-plan.json", &planned.stdout)?;
-        fs_err::write("/tmp/second-plan.err", &planned.stderr)?;
-        let mut held = trial.administered("web_db").await?;
-        let marks = sqlx::query_scalar::<_, String>("SELECT string_agg(concat_ws(' ', datname, shobj_description(oid, 'pg_database')), '; ') FROM pg_database").fetch_one(&mut held).await?;
-        let settings = sqlx::query_scalar::<_, String>("SELECT string_agg(concat_ws(' ', setdatabase, setrole::regrole, setconfig::text), '; ') FROM pg_db_role_setting").fetch_one(&mut held).await?;
-        fs_err::write("/tmp/second-plan.marks", format!("{marks}\n{settings}\n"))?;
-        Ok(())
-    })
     .await
 }
 

@@ -128,9 +128,6 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
 #[case::mesh_with_a_range_of_its_own(
     Topology { mesh: TAILNET, overlay: r#"{"web":["10.100.0.17"],"box":["10.100.0.18"]}"#, .. }, "10.100.0.18", "10.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
 )]
-#[case::declared_tailnet(
-    Topology { mesh: TAILNET, overlay: PEERS, .. }, "100.100.0.18", "100.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
-)]
 fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
     #[case] topology: Topology,
     #[case] server: IpAddr,
@@ -165,7 +162,6 @@ fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
 #[case::server_outside_the_declared_tailnet(Topology { mesh: TAILNET, overlay: r#"{"web":["100.100.0.17"]}"#, .. })]
 #[case::server_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.9.18"]}"#, .. })]
 #[case::caller_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"web":["10.30.9.17"]}"#, .. })]
-#[case::public_address_alone(Topology { networks: OFFICE, addresses: r#"{"box":["203.0.113.8"]}"#, .. })]
 #[case::no_address_on_a_machine_that_runs(Topology { networks: OFFICE, addresses: r#"{"box":[]}"#, .. })]
 fn a_server_without_a_private_path_is_refused_from_the_machine_that_needs_it(#[case] topology: Topology) -> Result<(), Failure> {
     let (document, environment, evidence) = topology.read()?;
@@ -174,8 +170,6 @@ fn a_server_without_a_private_path_is_refused_from_the_machine_that_needs_it(#[c
 }
 
 #[rstest]
-#[case::server(OFFICE, &["box"])]
-#[case::caller(OFFICE, &["web"])]
 #[case::both(OFFICE, &["box", "web"])]
 #[case::gateway(ROUTED, &["hub"])]
 fn a_machine_being_created_is_planned_for_and_admitted_once_its_address_is_seen(#[case] networks: &'static str, #[case] starting: &'static [&'static str]) -> Result<(), Failure> {

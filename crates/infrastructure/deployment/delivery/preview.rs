@@ -2,10 +2,10 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use hmac_sha256::Hash;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use zirbana::environment::Scheduling;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -153,8 +153,8 @@ fn scope(document: &mut Document, production: &Name, Active { template, preview,
 }
 
 fn namespace(repository: NonZero<u64>, production: &Name) -> String {
-    let mut scope = Hash::new();
+    let mut scope = Sha256::new();
     scope.update(repository.get().to_be_bytes());
     scope.update(production.as_ref().as_bytes());
-    hex::encode(&scope.finalize()[..16])
+    hex::encode(&scope.finalize().0[..16])
 }
