@@ -38,6 +38,7 @@ impl CapturedSchema {
             SchemaRisk::DropType => HazardKind::DropType,
             SchemaRisk::AlterColumnType => HazardKind::AlterColumnType,
             SchemaRisk::RestartSequence => HazardKind::RestartSequence,
+            SchemaRisk::ExposeRows => HazardKind::ExposeRows,
         });
         Self { files, source: structure.clone(), allowed_hazards: allowed_hazards.collect() }
     }

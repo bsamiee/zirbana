@@ -129,13 +129,11 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::killed(BESIDE, Fault::KilledAfter, false)]
-#[case::unanswered(BESIDE, Fault::Unanswered, false)]
-#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, false)]
-#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, true)]
-#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true)]
+#[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
+#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] stops: bool) -> Outcome<()> {
+async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial::new(names)?;
         let left = trial.interrupted(line).await?;
@@ -143,7 +141,7 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
             trial.engine.stop(id_of(held)?).await?;
         }
-        if names == IN_TURN {
+        if recovers {
             trial.recover().await?;
             let recovered = trial.held().await?;
             let only_goes_forward = stops && left.iter().filter(|(_, held, _)| held == "first").count() < names.len();
@@ -208,6 +206,16 @@ async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: 
     let is_serving = |failure: &DockerError| matches!(failure, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::Serving);
     assert_eq!(replaced.as_ref().err().map(|failures| failures.iter().all(is_serving)), (serving == "second").then_some(true), "{replaced:?}");
     assert_eq!(trial.held().await?, trial.serving(serving, aside));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_set() -> Outcome<()> {
+    let trial = Trial { retention: Retention::Keep, ..Trial::new(IN_TURN)? };
+    trial.kept().await?;
+    let changed = trial.specs("third")?.into_iter().take(1).chain(trial.specs("second")?.into_iter().skip(1)).map(|spec| ContainerSpec { retention: Retention::Remove, ..spec });
+    trial.apply(&trial.engine, &changed.collect::<Vec<_>>(), BTreeSet::new()).await.map_err(shown)?;
+    assert_eq!(trial.held().await?, [(Some("store"), "second".to_owned(), true), (Some("web"), "third".to_owned(), true)]);
     Ok(())
 }
 

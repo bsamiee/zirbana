@@ -69,7 +69,7 @@ pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Ok(None),
+        Err(failure) if failure.is_stopped() => Ok(None),
         reached => observed(reached?).await.map(Some),
     }
 }
@@ -81,7 +81,7 @@ async fn observed(docker: Docker) -> Result<(Docker, Daemon), DockerError> {
 
 pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), DeploymentError> {
     let reach = async || observed(connect(home).await?).await;
-    let is_booting = |failure: &DockerError| matches!(failure, DockerError::Stopped { .. } | DockerError::Unreachable { .. } | DockerError::Engine(_));
+    let is_booting = |failure: &DockerError| matches!(failure, DockerError::Unreachable { .. } | DockerError::Engine(_));
     Ok(match (endpoint(home)?, SYSTEM) {
         (Some(_), _) => reach().await?,
         (None, Os::Macos) => reach.retry(waits()).when(is_booting).await?,
@@ -105,7 +105,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
 
 async fn connected(home: EngineHome<'_>, otherwise: impl Future<Output = Result<Docker, DeploymentError>>) -> Result<Docker, DeploymentError> {
     match connect(home).await {
-        Err(refused) if matches!(refused, DockerError::Stopped { .. }) || is_denied(&refused) => otherwise.await,
+        Err(refused) if refused.is_stopped() || is_denied(&refused) => otherwise.await,
         reached => Ok(reached?),
     }
 }
@@ -233,7 +233,7 @@ pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> 
         return Ok(Vec::new());
     }
     let listed = match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Vec::new(),
+        Err(refused) if refused.is_stopped() => Vec::new(),
         reached => reached?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
     };
     Ok(listed.iter().flat_map(names).map(str::to_owned).collect())

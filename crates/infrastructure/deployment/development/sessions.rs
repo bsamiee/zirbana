@@ -123,5 +123,5 @@ async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), Dep
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {
-    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session, project: None }
+    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session }
 }

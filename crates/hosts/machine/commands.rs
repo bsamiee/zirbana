@@ -57,6 +57,17 @@ impl Machine {
         }
     }
 
+    pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
+        match self {
+            Self::Local => self.open(command, privilege).await,
+            #[cfg(feature = "ssh")]
+            Self::Ssh(client) => {
+                let command = self.elevation(privilege).iter().map(OsString::from).chain(command.into_iter().map(|word| word.as_ref().to_owned()));
+                Ok(client.hold(command).await?.map_err(MachineError::from))
+            }
+        }
+    }
+
     pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: &[u8], privilege: Privilege) -> Result<CommandOutput, MachineError> {
         self.open(command, privilege).await?.output(input).await
     }
@@ -66,7 +77,7 @@ impl Machine {
     }
 
     pub async fn lines(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<BoxStream<'static, Result<Vec<u8>, MachineError>>, MachineError> {
-        let mut process = self.open(command, privilege).await?.fail_on_exit_status();
+        let mut process = self.hold(command, privilege).await?.fail_on_exit_status();
         drop(process.shutdown().await);
         Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
     }
