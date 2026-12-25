@@ -78,27 +78,33 @@ impl Tunnels {
 
         let mut looks = Looks::default();
         loop {
-            let (current, unserved) = self.look(id, routes, version).await?;
-            let wait = looks.after(None).min(within.saturating_sub(started.elapsed()));
-            match unserved {
-                None => break Ok(found.observed.hostname),
-                Some(unserved) if wait.is_zero() => break Err(unserved.into()),
-                Some(_) => sleep(wait).await,
+            let (current, evidence) = match self.look(id, routes, version).await {
+                Ok((_, None)) => break Ok(found.observed.hostname),
+                Ok((current, Some(unserved))) => (current, unserved),
+                Err(error) if error.refusal().is_some() => break Err(error.into()),
+                Err(unread) => (version, unread),
+            };
+            match looks.after(evidence.retry_after()).min(within.saturating_sub(started.elapsed())) {
+                wait if wait.is_zero() => break Err(evidence.unconfirmed().into()),
+                wait => sleep(wait).await,
             }
             version = current;
         }
     }
 
     async fn look(&self, id: &str, routes: &BTreeMap<String, Option<Url>>, version: i64) -> Result<(i64, Option<ProviderError>), ProviderError> {
-        let replicas = self.client.read::<Vec<Replica>>(self.request(Method::GET, &[id, "connections"])?).await?;
-        let connected = replicas.into_iter().filter(Replica::is_connected).collect::<Vec<_>>();
+        let replicas = self.client.find::<Vec<Replica>>(["accounts", &self.account, "cfd_tunnel", id, "connections"]).await?;
+        let connected = replicas.into_iter().flatten().filter(Replica::is_connected).collect::<Vec<_>>();
         let version = match connected.iter().filter_map(|replica| replica.config_version).max() {
             Some(newest) if newest > version => self.settle(id, routes).await?,
             _ => version,
         };
         let behind = connected.iter().filter(|replica| replica.config_version != Some(version)).collect::<Vec<_>>();
         let unserved = match (connected.as_slice(), behind.as_slice()) {
-            ([], _) => Some(PROVIDER.refuse(id, Refusal::State("no connector is connected to it"))),
+            ([], _) => {
+                self.native(id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+                Some(PROVIDER.refuse(id, Refusal::State("no connector is connected to it")))
+            }
             (_, []) => None,
             (_, behind) => {
                 let held = |replica: &Replica| replica.config_version.map_or_else(|| "no configuration".to_owned(), |held| format!("configuration {held}"));
@@ -106,7 +112,7 @@ impl Tunnels {
                 Some(PROVIDER.refuse(format_args!("tunnel {id} with connector {behind}"), Refusal::State("the connector does not run its current routes")))
             }
         };
-        Ok((version, unserved.map(ProviderError::unconfirmed)))
+        Ok((version, unserved))
     }
 
     async fn settle(&self, id: &str, routes: &BTreeMap<String, Option<Url>>) -> Result<i64, ProviderError> {
@@ -205,7 +211,7 @@ impl Supplier<Tunnel> for Tunnels {
         let path = ["accounts", &self.account, "cfd_tunnel", id];
         let deleting = async {
             self.client.delete(path.into_iter().chain(["connections"])).await?;
-            self.client.delete(path).await
+            self.client.delete(path).await.map_err(ProviderError::unconfirmed)
         };
         match deleting.await {
             Err(_) if matches!(self.native(id).await, Ok(None)) => Ok(None),
@@ -243,7 +249,7 @@ impl Configuration {
     fn routes(&self) -> BTreeMap<String, String> {
         let route = |rule: &Ingress| {
             let host = rule.hostname.as_deref()?;
-            let first = self.ingress.iter().find(|rule| rule.answers(host)).filter(|first| first.hostname.as_deref() == Some(host))?;
+            let first = self.ingress.iter().find(|earlier| earlier.answers(host)).filter(|first| first.hostname.as_deref() == Some(host))?;
             Some((host.to_owned(), first.service.clone()))
         };
         self.ingress.iter().filter_map(route).collect()

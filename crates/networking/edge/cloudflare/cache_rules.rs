@@ -47,8 +47,8 @@ impl CacheRules {
         };
         match request {
             Some((method, path, body)) => {
-                let request = self.client.request(method, ["zones", &self.zone, "rulesets"].into_iter().chain(path))?.json(&body);
-                self.client.write::<IgnoredAny>(request).await.map(drop)
+                let stated = self.client.request(method, ["zones", &self.zone, "rulesets"].into_iter().chain(path))?.json(&body);
+                self.client.write::<IgnoredAny>(stated).await.map(drop)
             }
             None => Ok(()),
         }

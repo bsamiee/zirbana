@@ -43,7 +43,6 @@ google-cloud-dns-v1 = { workspace = true, optional = true }
 google-cloud-gax = { workspace = true, optional = true }
 
 async-trait.workspace = true
-backon.workspace = true
 base64 = { workspace = true, features = ["std"] }
 derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["async-await", "std"] }

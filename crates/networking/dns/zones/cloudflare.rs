@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
 use serde::Deserialize;
@@ -13,12 +13,12 @@ use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Scope, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, unused};
+use super::{Visibility, Zone, ZoneProvider, apex, unused};
 use crate::changes::{Capabilities, Record, RecordChange, batched, row_changes, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
 use crate::records::presentation::TextForm;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute};
+use crate::records::{RecordKey, RecordSet, Ttl};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -63,7 +63,7 @@ impl Native {
         };
         let is_served = self.status.as_deref() != Some("initializing");
         let name_servers = [self.name_servers, self.vanity_name_servers].into_iter().flatten().flatten();
-        let zone = Zone::new(&TextForm::ZONE.name(&zone_name(&self.name)?), Some(PROVIDER), name_servers);
+        let zone = Zone::new(&TextForm::ZONE.name(&apex(PROVIDER, &self.name)?), Some(PROVIDER), name_servers);
         Ok(Observation::new(&self.id, &self.id, None, is_served, Zone { account: Some(self.account.id), status: self.status, visibility: Some(visibility), ..zone }))
     }
 }
@@ -141,7 +141,7 @@ impl Supplier<Zone> for Zones {
 
     async fn create(&self, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
         let account = self.account.as_deref().ok_or_else(|| PROVIDER.refuse(domain, "creating a zone needs the account ID"))?;
-        let name = TextForm::BARE.name(&zone_name(domain)?);
+        let name = TextForm::BARE.name(&apex(PROVIDER, domain)?);
         let body = json!({ "name": bare(&name), "account": { "id": account }, "type": "full" });
         self.client.write::<Native>(self.client.request(Method::POST, ["zones"])?.json(&body)).await.map(|zone| Submission::new(zone.id, None))
     }
@@ -165,8 +165,6 @@ fn observed<'zones>(zones: impl Future<Output = Result<Vec<Native>, ProviderErro
     stream::once(zones).map_ok(|zones| stream::iter(zones.into_iter().map(Native::observe))).try_flatten().boxed()
 }
 
-fn zone_name(domain: &str) -> Result<Name, ProviderError> { absolute(domain).map_err(ProviderError::sdk(PROVIDER, "read the domain")) }
-
 // --- [RECORDS]
 
 #[async_trait]
@@ -175,7 +173,7 @@ impl ZoneProvider for Zones {
 
     fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
         observed(async move {
-            let name = zone_name(domain)?.to_utf8();
+            let name = apex(PROVIDER, domain)?.to_utf8();
             let zones = self.native(Some(bare(&name)), "full").await?;
             Ok(zones.into_iter().max_set_by_key(|zone| zone.status.as_deref() == Some("active")))
         })
@@ -184,8 +182,9 @@ impl ZoneProvider for Zones {
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;
         let names = keys.map(|keys| keys.iter().map(|key| &key.name).dedup().collect_vec()).filter(|names| names.len() <= QUERY_NAMES).unwrap_or_default();
-        let named = names.into_iter().map(|name| ("name", bare(&TextForm::BARE.name(name)).to_owned())).collect_vec();
-        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", PAGE_RECORDS), ("match", "any")]).query(&named));
+        let any = (!names.is_empty()).then(|| ("match", "any".to_owned()));
+        let filter = names.into_iter().map(|name| ("name", bare(&TextForm::BARE.name(name)).to_owned())).chain(any).collect_vec();
+        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", PAGE_RECORDS)]).query(&filter));
         let observe = |row: NativeRecord| {
             let key = RecordKey::within(&apex, &format!("{}.", row.name), &row.kind, TextForm::BARE)?;
             let value = row.decode(&key);

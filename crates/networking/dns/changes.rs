@@ -1,8 +1,6 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google"))]
-use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 use hickory_resolver::proto::rr::Name;
 #[cfg(any(feature = "cloudflare", feature = "digitalocean"))]
@@ -14,19 +12,12 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Observation, Operation};
 
 use crate::errors::DnsError;
 use crate::publications::Publication;
 use crate::records::{RecordKey, RecordSet, Ttl};
 use crate::zones::ZoneClient;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google"))]
-const CONCURRENT_READS: usize = 8;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -71,9 +62,9 @@ impl Capabilities {
     }
 
     fn fit(self, publication: &Publication, rows: &[Observation<Record>]) -> Result<(), DnsError> {
-        let (apex, own) = (publication.zone.observed.apex()?, publication.keys());
+        let (apex, keys) = (publication.zone.observed.apex()?, publication.keys());
         let wanted = publication.desired.iter().map(|set| (set.key(), Some(set)));
-        let others = rows.iter().map(|row| (&row.observed.key, row.observed.value.as_ref())).filter(|(key, _)| !own.contains(*key));
+        let others = rows.iter().map(|row| (&row.observed.key, row.observed.value.as_ref())).filter(|(key, _)| !keys.contains(*key));
         let standing = others.chain(wanted.clone()).into_group_map_by(|(key, _)| &key.name);
         let excludes = |(alias, set): (&RecordKey, Option<&RecordSet>), other: &RecordKey| match (alias.kind, other.kind) {
             (RecordType::CNAME, RecordType::A | RecordType::AAAA) => true,
@@ -318,15 +309,6 @@ fn differing<'rows>(before: &'rows [Observation<Record>], now: &'rows [Observati
 }
 
 // --- [REQUESTS]
-
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google"))]
-pub(crate) async fn at_names<'key, T, Rows>(keys: Option<&'key BTreeSet<RecordKey>>, read: impl Fn(Option<&'key Name>) -> Rows) -> Result<Vec<T>, ProviderError>
-where Rows: Future<Output = Result<Vec<T>, ProviderError>> {
-    let names = keys.map_or_else(|| BTreeSet::from([None]), |keys| keys.iter().map(|key| Some(&key.name)).collect());
-    let reads = names.into_iter().map(read).collect::<Vec<_>>();
-    let rows = stream::iter(reads).buffered(CONCURRENT_READS).try_collect::<Vec<_>>().await?;
-    Ok(rows.into_iter().flatten().collect())
-}
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 pub(crate) async fn sequence(requests: Vec<impl Future<Output = Result<Option<Operation>, DnsError>>>) -> Result<Vec<Operation>, DnsError> {

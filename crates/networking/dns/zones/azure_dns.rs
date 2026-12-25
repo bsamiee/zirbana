@@ -201,9 +201,7 @@ impl ZoneProvider for Subscription {
     }
 }
 
-fn zone_name(domain: &str) -> Result<String, ProviderError> {
-    apex(PROVIDER, domain).map(|name| TextForm::BARE.name(&name).trim_end_matches('.').to_owned())
-}
+fn zone_name(domain: &str) -> Result<String, ProviderError> { apex(PROVIDER, domain).map(|name| TextForm::BARE.name(&name).trim_end_matches('.').to_owned()) }
 
 fn url(account: &Subscription, zone: &str, record: &[&str]) -> Result<Url, ProviderError> {
     let mut url = account.url(ZONES, zone)?;

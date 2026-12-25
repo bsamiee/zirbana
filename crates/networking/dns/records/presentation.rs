@@ -222,7 +222,7 @@ fn bytes(octets: &[Octet]) -> Vec<u8> {
     octets.iter().map(byte).collect()
 }
 
-const fn is_reserved(byte: u8) -> bool { matches!(byte, ..=b' ' | b'"' | b'$' | b'(' | b')' | b'.' | b';' | b'@' | b'\\' | 0x7F) }
+const fn is_reserved(byte: u8) -> bool { matches!(byte, 0..=b' ' | b'"' | b'$' | b'(' | b')' | b'.' | b';' | b'@' | b'\\' | 0x7F) }
 
 // --- [ENCODING]
 
