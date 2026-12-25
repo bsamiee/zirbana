@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use zirbana_accounts::azure::{Subscription, resource_url};
 use zirbana_accounts::http::gather;
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
 
 use super::{Catalog, Offer, Terms};

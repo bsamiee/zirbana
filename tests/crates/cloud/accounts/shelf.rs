@@ -23,7 +23,7 @@ mod incus;
 pub(crate) struct Call {
     pub method: Method,
     pub path: Vec<String>,
-    pub query: BTreeMap<String, String>,
+    pub query: Vec<(String, String)>,
     pub headers: HeaderMap,
     pub body: Value,
 }
@@ -31,7 +31,9 @@ pub(crate) struct Call {
 impl Call {
     fn route(&self) -> (&str, Vec<&str>) { (self.method.as_str(), self.path.iter().map(String::as_str).collect()) }
 
-    fn asks(&self, field: &str) -> Option<&str> { self.query.get(field).map(String::as_str) }
+    fn asks(&self, field: &str) -> Option<&str> { self.every(field).next() }
+
+    fn every(&self, field: &str) -> impl Iterator<Item = &str> { self.query.iter().filter(move |(name, _)| name == field).map(|(_, value)| value.as_str()) }
 }
 
 #[derive(Debug, Default)]
