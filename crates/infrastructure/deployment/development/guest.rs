@@ -12,7 +12,7 @@ use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
-use zirbana_docker::{Daemon, Docker, DockerError, Host};
+use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
@@ -66,13 +66,7 @@ pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
     })
 }
 
-pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> {
-    let host = host(home)?;
-    host.clone().answer().await?.ok_or_else(|| match host {
-        Host::Socket(socket) | Host::VirtualMachine(socket) => DockerError::Stopped { socket: socket.to_path_buf() },
-        _ => DockerError::Missing { subject: "a local socket".to_owned() },
-    })
-}
+pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host(home)?.answer().await }
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
@@ -113,7 +107,7 @@ async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
     }
 }
 
-fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied) }
+fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied) }
 
 // --- [VIRTUAL_MACHINE]
 

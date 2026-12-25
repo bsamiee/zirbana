@@ -7604,19 +7604,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "smol-tar"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc9872e718e16c2a3963501f3261e2c98b7ad49ce654a8d77f7dfe6b0362d11b"
-dependencies = [
- "futures-core",
- "futures-sink",
- "pin-project-lite",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9762,6 +9749,7 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "aws-sdk-iam",
  "aws-sdk-s3",
  "aws-smithy-http-client",
@@ -9900,7 +9888,6 @@ dependencies = [
  "aws-sdk-servicequotas",
  "aws-smithy-types",
  "aws-smithy-types-convert",
- "axum",
  "azure_core",
  "base64 0.23.1",
  "bytesize",
@@ -10111,11 +10098,10 @@ dependencies = [
  "axum",
  "backon",
  "bollard",
+ "bytesize",
  "derive_more",
  "fs-err",
  "futures",
- "hex",
- "hmac-sha256",
  "http",
  "hyper-util",
  "ipnet",
@@ -10134,10 +10120,8 @@ dependencies = [
  "rustix",
  "secrecy",
  "serde",
- "serde_jcs",
  "serde_json",
  "serde_path_to_error",
- "smol-tar",
  "strum 0.28.0",
  "tar",
  "tempfile",
@@ -10155,8 +10139,10 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
+ "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -10208,10 +10194,12 @@ dependencies = [
  "backon",
  "flate2",
  "fs-err",
+ "futures",
  "hex",
  "itertools 0.16.0",
  "proptest",
  "reqwest",
+ "rstest",
  "rustix",
  "sha2",
  "tar",
@@ -10285,8 +10273,9 @@ dependencies = [
  "futures",
  "jiff 1.1.1",
  "jsonrpsee-types",
- "nix 0.32.0",
+ "proptest",
  "rstest",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10300,6 +10289,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "zirbana-faults",
  "zirbana-filesystem",
 ]
 
@@ -10310,6 +10300,7 @@ dependencies = [
  "base64 0.23.1",
  "fs-err",
  "hex-literal",
+ "proptest",
  "rstest",
  "serde",
  "serde-saphyr",
@@ -10318,6 +10309,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zirbana-filesystem",
+ "zirbana-machine",
  "zirbana-terminal",
 ]
 
@@ -10341,6 +10333,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
  "procfs-core",
+ "proptest",
  "rstest",
  "rustix",
  "semver",
@@ -10356,6 +10349,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "uuid",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-ssh",
  "zirbana-ssh-tests",
