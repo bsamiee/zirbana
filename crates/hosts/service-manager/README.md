@@ -57,16 +57,7 @@ Scope decides when a service starts. `Scope::System` starts it at boot, as `root
 
 Services get the variables they state and a default `PATH`, nothing of your shell. Values lie in a file that its owner alone can read. Create the `working` folder, in which a service without a schedule runs unless it states another.
 
-`plan` refuses every setting the supervisor has no form for, all in one answer. `Manager::honors` tells most of them before.
-
-| [INDEX] | [SUPERVISOR] | [REFUSED]                                                                                                          |
-| :-----: | :----------- | :----------------------------------------------------------------------------------------------------------------- |
-|  [01]   | launchd      | Limits of memory and processors, `after`, counted attempts, `Readiness::Notify`, signals beside `TERM`, time zones |
-|  [02]   | launchd      | Working folder in `Desktop`, `Documents` or `Downloads`                                                            |
-|  [03]   | launchd      | `limits.files` in system scope, where it changes the limit of the whole Mac                                        |
-|  [04]   | systemd      | `logs`, as its journal has no limit for one service                                                                |
-|  [05]   | systemd      | `limits.files` in user scope above the limit of the user's manager                                                 |
-|  [06]   | Both         | `user` in user scope, `after` with a service of the prefix that the list lacks                                     |
+`plan` refuses every setting the supervisor has no form for, all in one answer.
 
 ## [02]-[CHANGES]
 
@@ -150,14 +141,13 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Times that come during a run start no second one. `within` ends a run that takes longer, so one that hangs holds no later run back
 - Under systemd, `stop` states how a run past `within` is ended
 - Under launchd, the program starts through `/usr/bin/perl`, whose alarm sends `ALRM`. It has to leave that signal alone
-- `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
-- launchd knows whole minutes. Patterns it cannot follow exactly are refused, such as every day of February, and so are more than 1,000 entries
+- `Restart::OnFailure` repeats a failed run until it succeeds
 
 ## [07]-[CONTROL_AND_LOGS]
 
 `control` starts, restarts, stops, enables, disables or signals one service at once. Your list still decides, so the next plan starts a service that you stopped. For a timer, `Control::Start` runs the program now, and under systemd returns after the run, with its failure. `Control::Stop` also ends a run under way.
 
-`status` returns `None` when no supervisor runs in that scope. Under systemd it holds the state, restarts, and the next and last time of a timer. Under launchd it holds the process or its last exit, and whether the service is disabled.
+`status` returns `None` when no supervisor runs in that scope.
 
 `logs` streams entries from the last lines, a time or a cursor. The journal of systemd gives each a time, a severity and a cursor, with which a reader continues after a lost connection. Under launchd, entries are lines of text and start at the last lines alone.
 
