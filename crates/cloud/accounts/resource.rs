@@ -36,6 +36,8 @@ pub enum Owner {
 impl Owner {
     pub const KEY: &str = "owning-request";
 
+    pub const NOBODY: Uuid = Uuid::nil();
+
     #[must_use]
     pub fn among<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>) -> Option<Self> {
         marks.into_iter().find(|(key, _)| key.as_ref() == Self::KEY).map(|(_, mark)| mark.as_ref().to_owned().into())
@@ -55,6 +57,9 @@ impl Owner {
 
     #[must_use]
     pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
+
+    #[must_use]
+    pub fn is_nobody(&self) -> bool { *self == Self::Request(Self::NOBODY) }
 
     #[must_use]
     pub const fn request(&self) -> Option<Uuid> { if let Self::Request(owner) = self { Some(*owner) } else { None } }
@@ -135,6 +140,9 @@ impl<T> Observation<T> {
 
     #[must_use]
     pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> { Observation { observed: describe(self.observed), ..self } }
+
+    #[must_use]
+    pub fn without_released_mark(self) -> Self { Self { owner: self.owner.filter(|owner| !owner.is_nobody()), ..self } }
 
     #[must_use]
     pub fn is(&self, provider: Provider, held: &Identity) -> bool { is_same(provider, &self.identity.id, &held.id) && is_same(provider, &self.identity.immutable, &held.immutable) }

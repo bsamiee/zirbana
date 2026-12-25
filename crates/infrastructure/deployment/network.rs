@@ -40,8 +40,6 @@ pub mod internet_access;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const ADOPTED: &str = "adopted";
-
 const PROVIDER: &str = "provider";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -291,18 +289,21 @@ impl<'deployment> Topology<'deployment> {
         let group = self.group(native, address, Goal::Stated)?;
         let supplier: &dyn Supplier<Members> = &group;
         if matches!(stated, Origin::Existing(_)) {
+            if state.held(address)?.is_some_and(|held| held.owner.is_some()) {
+                let releasing = self.group(native, address, Goal::Released)?;
+                step.change(&releasing as &dyn Supplier<Members>, &releasing.recorded(None, step.request.id), (), None).await?;
+            }
             let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.ready);
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
-            return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?.with(PROVIDER, &group.provider())?);
+            return Ok(object(step, &Recorded { identity: found.identity, owner: None }, stated)?.with(PROVIDER, &group.provider())?);
         }
-        let is_created = acquired.is_none()
-            && origin == Some(&Origin::Create)
-            && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
-        let created = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
+        let is_new = acquired.is_none() && origin == Some(&Origin::Create);
+        let is_found = is_new && supplier.read(Lookup::Owner(step.request.id)).await?.is_some_and(|found| step.request.receipt.is_none() || found.observed.is_default());
+        let created = if is_new && !is_found { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
         let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
         let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
-        let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
-        Ok(object(&made, stated)?.with(PROVIDER, &group.provider())?.with(ADOPTED, &is_adopted)?)
+        let acquisition = if is_found { &Origin::Adopt(made.identity.id.clone()) } else { stated };
+        Ok(object(step, &made, acquisition)?.with(PROVIDER, &group.provider())?)
     }
 
     // --- [REMOVAL]

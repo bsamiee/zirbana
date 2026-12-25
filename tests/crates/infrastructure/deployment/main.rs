@@ -31,6 +31,7 @@ use zirbana_state::StateFailure;
 
 mod environments;
 mod incus;
+mod ownership;
 mod peering;
 mod provisioning;
 mod releases;

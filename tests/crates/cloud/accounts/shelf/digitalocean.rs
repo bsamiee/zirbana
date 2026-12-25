@@ -23,6 +23,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             at(&call.body, "/resources").as_array().into_iter().flatten().for_each(|named| tagged(objects, named, tag));
             reply(StatusCode::NO_CONTENT, "")
         }
+        ("DELETE", ["tags", tag]) => {
+            objects.held.values_mut().filter_map(|held| held.get_mut("tags")?.as_array_mut()).for_each(|tags| tags.retain(|held| held.as_str() != Some(tag)));
+            reply(StatusCode::NO_CONTENT, "")
+        }
         ("POST", ["droplets", id, "actions"]) if text(&call.body, "/type") == "snapshot" => {
             drop(created(objects, "snapshots", &json!({ "name": at(&call.body, "/name"), "resource_id": id, "resource_type": "droplet" })));
             answered(StatusCode::CREATED, &json!({ "action": acted(objects) }))

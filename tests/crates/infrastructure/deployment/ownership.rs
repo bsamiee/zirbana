@@ -1,0 +1,166 @@
+use core::error::Error;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+
+use jiff::Timestamp;
+use rstest::rstest;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use uuid::Uuid;
+use zirbana::literal;
+use zirbana::names::Name;
+use zirbana::project::Project;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::retirement::report::{Settlement, Target};
+use zirbana_deployment::retirement::{Applied, Selection, plan};
+use zirbana_deployment::state::{ClaimStore, Snapshot};
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::{Record, Request};
+use zirbana_state::{Files, Holder, Scope};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DATABASE: &str = "app:shop/database:db";
+
+const ZONE: &str = "zone:example.com";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+struct Studio {
+    home: TempDir,
+    host: Host,
+    environment: Name,
+    store: ClaimStore,
+}
+
+impl Studio {
+    async fn holding(change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<Self, Box<dyn Error>> {
+        let (home, environment, started) = (tempfile::tempdir()?, literal!(Name, "production"), Timestamp::now());
+        let root = home.path().to_owned();
+        let host = Host { root: root.clone(), home: root, path: env::var_os("PATH").unwrap_or_default(), engine: Engine::read(env::current_exe()?)?, auth_config: None, doppler_token: None, started };
+        let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), &literal!(Name, "tools"), None);
+        let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
+        let claim = store.open(&environment, Scope::everything(), &holder).await?;
+        claim.update(change).await?;
+        claim.release().await?;
+        Ok(Self { home, host, environment, store })
+    }
+
+    fn run(&self, command: &'static str) -> Run { Run::new(command, self.host.started) }
+
+    async fn destroy(&self, project: &Project, data: &[&str]) -> Result<Applied, DeploymentError> {
+        let selection = Selection::Obsolete { data: data.iter().map(|&named| named.to_owned()).collect() };
+        let planned = Box::pin(plan(&self.run("destroy"), project.document(), &self.environment, &self.host, selection)).await?;
+        Box::pin(planned.apply(&self.run("destroy"), project.document(), &self.host)).await
+    }
+
+    async fn apply(&self, project: &Project) -> Result<String, DeploymentError> {
+        let proposal = Proposal::prepare(&self.run("plan"), project.document(), &self.environment, &BTreeSet::new(), &self.host).await?;
+        let applied = Box::pin(proposal.apply(&self.run("apply"), None)).await?;
+        Ok(applied.plan.to_string())
+    }
+
+    async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
+}
+
+fn declaring(apps: Value, environment: Value) -> Result<Project, Box<dyn Error>> {
+    let environment = [json!({ "id": "environment:production" }), environment].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
+    Ok(Project::from_json(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "apps": apps, "environments": [environment] }).to_string().as_bytes())?)
+}
+
+fn shop(protect: bool) -> Value {
+    let image = format!("127.0.0.1:1/shop@sha256:{}", "0".repeat(64));
+    json!([{ "id": "app:shop", "source": { "image": { "reference": image } }, "resources": { "db": { "postgres": { "protect": protect } } }, "processes": { "serve": {} } }])
+}
+
+fn on(machine: &str) -> Value { json!({ "machines": [{ "id": format!("machine:{machine}"), "capacity": { "ssh": { "host": "127.0.0.1", "port": 1 } } }] }) }
+
+fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs): (Value, &[(&str, Value)])) -> Result<(), Box<dyn Error>> {
+    let (id, at) = (Uuid::new_v4(), Timestamp::now());
+    let outputs = Outputs { values: outputs.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect(), ..Outputs::default() };
+    let (inputs, dependencies, outcome) = (Outputs::default(), BTreeSet::new(), Some(Ok(outputs)));
+    let standing = Request { id, at, action: Action::Create, work, inputs, dependencies, scope: None, protected, basis: None, receipt: None, outcome, ended: Some(at) };
+    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None });
+    Ok(())
+}
+
+fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner }) }
+
+fn data_on(state: &mut Snapshot, machine: &str, is_protected: bool) -> Result<(), Box<dyn Error>> {
+    let held = json!({ "shop-db": {
+        "secrets": {}, "ports": {}, "shares": {}, "system_identifier": 7,
+        "ownership": { "category": "relational-database", "engine": "postgres", "declared": null, "shares": { "shop_db": DATABASE } },
+    } });
+    state.services = serde_json::from_value(json!({ "instances": held }))?;
+    state.volumes = BTreeMap::from([(literal!(Name, "shop-db"), machine.parse()?)]);
+    state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
+    record(state, DATABASE, is_protected, (json!({ "name": "shop_db" }), &[]))
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::with_adopt_left_out(json!({}))]
+#[case::under_existing(json!({ "existing": "example.com" }))]
+#[tokio::test]
+async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origin: Value) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| {
+        let adopted = [("object", object("example.com", Some(Uuid::new_v4()))), ("origin", json!({ "adopt": "example.com" }))];
+        record(state, ZONE, false, (json!({ "digitalocean.zone": { "id": ZONE, "adopt": "example.com" } }), &adopted))
+    });
+    let studio = studio.await?;
+    let zone = [json!({ "id": ZONE }), origin].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
+    let project = declaring(json!([]), json!({ "zone": { "digitalocean.zone": zone } }))?;
+    let named = studio.destroy(&project, &[ZONE]).await;
+    assert!(matches!(&named, Err(DeploymentError::Destination { name, .. }) if name == ZONE), "{named:?}");
+    let planned = studio.apply(&project).await?;
+    assert!(!planned.contains("undeclared"), "{planned}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds_data_or_was_made_here() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| {
+        data_on(state, "store", false)?;
+        for name in ["old", "read", "made"] {
+            state.hosts.insert(name.parse()?, "ssh-ed25519 AAAA".to_owned());
+        }
+        record(state, "machine:read", false, (Value::Null, &[("object", object("1", None)), ("origin", json!({ "existing": "1" }))]))?;
+        record(state, "machine:made", false, (Value::Null, &[("object", object("2", Some(Uuid::new_v4()))), ("origin", json!({}))]))
+    });
+    let (studio, project) = (studio.await?, declaring(json!([]), json!({}))?);
+    let planned = studio.apply(&project).await?;
+    let state = studio.state().await?;
+    let left = (state.hosts.keys().map(AsRef::as_ref).collect::<Vec<&str>>(), state.record(&"machine:read".parse()?).is_some(), state.record(&"machine:made".parse()?).is_some());
+    assert_eq!(left, (vec!["made", "store"], false, true), "{planned}");
+    assert!(["machine:old", "machine:read"].into_iter().all(|machine| planned.contains(&format!("undeclared: {machine} stays as it is"))), "{planned}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| data_on(state, "old", true)).await?;
+    let protected = declaring(shop(true), on("new"))?;
+    let released = declaring(shop(false), on("new"))?;
+    let reached = studio.destroy(&declaring(shop(false), on("old"))?, &[]).await?;
+    assert!(reached.outcomes.iter().all(|outcome| outcome.settlement != Settlement::Forgotten), "a declared machine that does not answer keeps its data: {reached}");
+    for guarded in [&protected, &released] {
+        let kept = studio.destroy(guarded, &[DATABASE]).await;
+        assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == DATABASE), "{kept:?}");
+    }
+    studio.apply(&protected).await?;
+    let is_guarded = async || -> Result<bool, Box<dyn Error>> { Ok(studio.state().await?.record(&DATABASE.parse()?).is_some_and(Record::is_protected)) };
+    assert!(is_guarded().await?, "a declared protection stays");
+    studio.apply(&released).await?;
+    assert!(!is_guarded().await?, "an apply lifts the protection of data it cannot reach");
+    let applied = studio.destroy(&released, &[DATABASE]).await?;
+    let database = Target::Resource(DATABASE.parse()?);
+    assert!(applied.outcomes.iter().any(|outcome| outcome.target == database && outcome.settlement == Settlement::Forgotten), "{applied}");
+    let state = studio.state().await?;
+    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&DATABASE.parse()?).is_some_and(|record| record.standing.is_some())), (0, true, false), "{}", studio.home.path().display());
+    Ok(())
+}

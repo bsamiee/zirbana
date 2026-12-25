@@ -17,7 +17,7 @@ use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::prices::{self, Measure, Period, Price};
-use zirbana_placement::catalog::{Routing, interface};
+use zirbana_placement::catalog::{Generated, Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{DeliveryMode, Instance, ShareKind};
@@ -249,9 +249,13 @@ impl Decisions<'_> {
             Goal::Withdrawn | Goal::Step(Action::Remove) => (Action::Remove, Reason::Undeclared),
             Goal::Step(action) => (action, Reason::Requested),
             Goal::Task { is_due: true } => (Action::Run, Reason::Required(address.parent().as_ref().unwrap_or(address).to_string())),
-            Goal::Workload if let Some(login) = taken_over(address, standing.map(|request| &request.work), &work) => (Action::Adopt, Reason::Adopted(login)),
+            Goal::Workload if let Some(login) = self.renewed(address, part_of.as_ref(), &work) => (Action::Adopt, Reason::Adopted(login)),
             Goal::Supplied(_) | Goal::Workload | Goal::Recorded => {
-                let first = if let Goal::Supplied(first) = *goal { first } else { Action::Create };
+                let first = match *goal {
+                    Goal::Supplied(first) => first,
+                    _ if adopted(address, &work).is_some() => Action::Adopt,
+                    _ => Action::Create,
+                };
                 let revision = if first == Action::Read { Action::Read } else { Action::Update };
                 let live = self.live.get(address).map(|live| &live.standing);
                 let changed = standing.map(|request| fields(&request.work, &work)).map(|changed| if live == Some(&Standing::Same) { BTreeSet::new() } else { changed });
@@ -280,6 +284,12 @@ impl Decisions<'_> {
             part_of: part_of.clone(),
             ..planned
         }
+    }
+
+    fn renewed(&self, address: &Address, server: Option<&Address>, work: &Value) -> Option<String> {
+        let login = adopted(address, work)?;
+        let is_known = self.state.services.instances.iter().any(|(name, held)| Some(&held.address(name)) == server && held.share_secret(login, Generated::Password).is_some());
+        (!is_known).then(|| format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
     }
 
     fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, (is_reconciled, stays): (bool, bool)) -> Change<Address, Value> {
@@ -332,11 +342,9 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
     Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
 }
 
-fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<String> {
-    let origin = |stated: &Value| Origin::deserialize(stated.get("origin")?).ok();
-    let is_adopted = address.kind() == Kind::Database && matches!((held.and_then(origin), origin(work)), (None | Some(Origin::Existing(_)), Some(Origin::Adopt(_))));
-    let login = work.get("name").filter(|_| is_adopted)?.as_str()?;
-    Some(format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
+fn adopted<'work>(address: &Address, work: &'work Value) -> Option<&'work str> {
+    let origin = Origin::deserialize(work.get("origin").filter(|_| address.kind() == Kind::Database)?).ok()?;
+    work.get("name").filter(|_| matches!(origin, Origin::Adopt(_)))?.as_str()
 }
 
 fn fields(held: &Value, work: &Value) -> BTreeSet<String> {

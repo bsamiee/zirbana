@@ -31,6 +31,7 @@ pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as R
 enum Wanted<'input, T: Resource> {
     Created(T::Request<'input>),
     Adopted(&'input Identity),
+    Released(&'input Recorded),
     Changed { held: &'input Recorded, change: T::Change<'input>, forced: Option<T::Change<'input>> },
     Removed(&'input Recorded),
 }
@@ -50,6 +51,11 @@ impl<T: Native> Wanted<'_, T> {
                 let found = supplier.read(Lookup::Id(&identity.id)).await?;
                 let is_owned = found.as_ref().is_some_and(|found| found.is(supplier.provider(), identity) && supplier.owns(found, Some(request)));
                 (found, if is_owned { Standing::Settled } else { Standing::Differs })
+            }
+            Self::Released(held) => {
+                let found = supplier.read(Lookup::Id(&held.identity.id)).await?;
+                let is_marked = found.as_ref().is_some_and(|found| supplier.is_marked(found, held));
+                (found, if is_marked { Standing::Differs } else { Standing::Settled })
             }
             Self::Changed { held, change, .. } => {
                 let found = supplier.require(held).await?;
@@ -71,6 +77,7 @@ impl<T: Native> Wanted<'_, T> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
             Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request) }).await,
+            Self::Released(held) => supplier.release(held).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
         }
@@ -94,6 +101,10 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub async fn adopt<T: Native>(&mut self, supplier: &dyn Supplier<T>, identity: &Identity) -> Result<Observation<T>, Failure<Address, ProviderError>> {
         self.found(supplier, Wanted::Adopted(identity)).await
+    }
+
+    pub async fn release<T: Native>(&mut self, supplier: &dyn Supplier<T>, held: &Recorded) -> Result<(), Failure<Address, ProviderError>> {
+        self.converge(supplier, Wanted::Released(held)).await.map(drop)
     }
 
     pub async fn change<'input, T: Native>(

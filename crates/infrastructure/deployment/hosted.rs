@@ -168,7 +168,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
     }
-    Ok(object(&held, origin)?)
+    object(step, &held, origin)
 }
 
 pub(crate) struct Shared {

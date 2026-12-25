@@ -256,6 +256,40 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn a_protected_database_of_a_lost_machine_is_given_up_and_its_app_starts_on_the_next_one() -> Result<(), Box<dyn Error>> {
+    let app = |protect: bool| json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "protect": protect } } }, "processes": { "serve": { "entry": ENTRY } } });
+    Box::pin(prepared("remove-lost", (json!([app(true)]), json!([]), None), async |trial| {
+        let data = ["app:web/database:db".to_owned()];
+        trial.converge().await?;
+        let volumes = trial.volumes().await?;
+        for unit in trial.workloads().await?.into_keys() {
+            trial.docker.remove(&unit).await?;
+        }
+        for volume in &volumes {
+            native(&["volume", "rm", volume], "").await?;
+        }
+        let path = trial.author.path().join("backend.ts");
+        fs_err::write(&path, fs_err::read_to_string(&path)?.replace("machine:web", "machine:edge"))?;
+        let refused = trial.destroy(&data).await?;
+        assert!(!refused.status.success() && trial.holds(&data[0]).await?, "protected data stays, also on a machine that is gone: {}", String::from_utf8_lossy(&refused.stderr));
+        trial.define(&[app(false)], &[], &[])?;
+        trial.run(&["apply", trial.environment.as_ref()]).await?;
+        let given_up = trial.destroy(&data).await?;
+        let state = trial.state().await?;
+        let report = [&given_up.stdout, &given_up.stderr].map(|text| String::from_utf8_lossy(text).into_owned()).concat();
+        assert!(report.contains("forgot app:web/database:db") && state.volumes.is_empty() && !trial.holds(&data[0]).await?, "{report}");
+        trial.converge().await?;
+        let state = trial.state().await?;
+        let on = (state.hosts.keys().map(ToString::to_string).collect::<Vec<_>>(), state.volumes.values().map(ToString::to_string).collect::<Vec<_>>(), trial.volumes().await?.len());
+        assert_eq!(on, (vec!["edge".to_owned()], vec!["edge".to_owned()], 1), "the app and an empty database run on the next machine, and the lost one is forgotten");
+        let settled = trial.destroy(&[]).await?;
+        assert!(settled.status.success(), "{}{}", String::from_utf8_lossy(&settled.stdout), String::from_utf8_lossy(&settled.stderr));
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
 async fn a_removal_stopped_between_two_servers_is_finished_by_the_next_and_its_app_can_return() -> Result<(), Box<dyn Error>> {
     let app = |name: &str| json!({ "id": format!("app:{name}"), "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
     let plain = json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } });

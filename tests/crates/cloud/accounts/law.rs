@@ -172,6 +172,16 @@ where
         supplier.adopt(&held).await?;
         let taken = supplier.require(&held).await?;
         assert_eq!((taken.is_owned_by(owner), taken.observed == unmarked.observed, self.internet.written()), (true, true, 0), "{case}, then twice more");
+        let next = Recorded { owner: Some(Uuid::new_v4()), ..held.clone() };
+        let foreign = supplier.adopt(&next).await.err().and_then(|error| error.refusal());
+        assert_eq!((foreign, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} by another owner as well");
+        self.is_followed(&supplier.release(&held).await).await?;
+        self.internet.written();
+        supplier.release(&held).await?;
+        let free = supplier.require(&Recorded { owner: None, ..held }).await?;
+        assert_eq!((free.owner, free.observed == unmarked.observed, self.internet.written()), (None, true, 0), "{case}, then let go of twice");
+        self.is_followed(&supplier.adopt(&next).await).await?;
+        assert!(supplier.require(&next).await?.is_owned_by(next.owner.unwrap_or_default()), "{case}, let go of and adopted by the next owner");
         Ok(())
     }
 

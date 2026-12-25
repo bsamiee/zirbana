@@ -9,7 +9,9 @@ use zirbana_provisioning::execution::Outputs;
 
 use super::discovery::Inputs;
 use super::observation::Runtime;
+use super::report::Effect;
 use super::{RemovalError, in_use};
+use crate::changes;
 use crate::DeploymentError;
 use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
@@ -64,28 +66,36 @@ impl Inputs<'_> {
 
 // --- [REMOVAL]
 
-impl Server<'_> {
+impl<'held> Server<'held> {
     pub(super) fn whole(&self) -> Address { self.address.child(Segment::Runtime) }
 
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
 
+    pub(super) fn abandoned(&self) -> Option<&'held Name> { self.machine.filter(|name| self.inputs.is_abandoned(name)) }
+
     fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
-        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached")))).transpose()
+        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))).transpose()
     }
 
-    pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Option<String>, RemovalError> {
+    pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
+        if let Some(machine) = self.abandoned() {
+            return Ok(Effect::Abandoned(changes::machine(machine, None)));
+        }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
         let is_missing = leaving.is_some_and(|runtime| runtime.view.volumes_complete && runtime.view.volumes.iter().all(|held| held.name != volume));
         let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
-        Ok((!is_missing).then(|| match held {
+        Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
             Some(held) => held,
             None => format!("volume {volume} with everything on it"),
-        }))
+        })))
     }
 
     pub(super) async fn clear(&self, named: &BTreeSet<&Address>, machines: &BTreeMap<Name, Runtime>, is_blocked: bool, bound: NonZero<usize>) -> Result<Cleared, DeploymentError> {
+        if self.abandoned().is_some() {
+            return self.given_up(named);
+        }
         let project = &self.inputs.operator.project;
         let target = self.runtime(machines)?.map(|Runtime { docker, .. }| ServiceTarget { docker, project, stored: InstanceRecord { name: self.name, instance: self.stored }, bound });
         match target {
@@ -93,6 +103,13 @@ impl Server<'_> {
             Some(target) if self.is_leaving => Box::pin(self.leave(target, named, is_blocked)).await,
             Some(target) => Ok(self.disposed(named, bound, async |share| target.dispose(share).await).await),
         }
+    }
+
+    fn given_up(&self, named: &BTreeSet<&Address>) -> Result<Cleared, DeploymentError> {
+        let (is_last, whole) = (self.shares().all(|(share, _)| named.contains(share)), self.whole());
+        let outputs = if is_last { Outputs::default().with(VOLUME, self.name)? } else { Outputs::default() };
+        let settled = named.iter().filter(|owner| is_last || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
+        Ok(Cleared { settled: settled.collect(), ..Cleared::default() })
     }
 
     async fn leave(&self, target: ServiceTarget<'_>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {

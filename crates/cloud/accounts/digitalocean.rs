@@ -2,6 +2,7 @@ use core::num::NonZero;
 
 use async_trait::async_trait;
 use derive_more::{Deref, From};
+use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -193,7 +194,9 @@ impl Natives<Value> for Team {
     async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = found.identity.id.as_str();
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
-        self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
+        self.client.tag(&owner_tag(owner), kind, [id]).await?;
+        let former = found.owning_request().filter(|former| *former != owner).map(owner_tag);
+        OptionFuture::from(former.as_deref().map(|former| self.client.delete(["tags", former]))).await.transpose().map(|_| None)
     }
 
     async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -209,7 +212,10 @@ pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }
 #[must_use]
 pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
 
-pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> { Owner::among(tags.into_iter().filter_map(|tag| tag.split_once(':'))) }
+pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> {
+    let marks = tags.into_iter().filter_map(|tag| Owner::among(tag.split_once(':')));
+    marks.max_by_key(|mark| !mark.is_nobody())
+}
 
 fn sole<'wire, D, T>(answer: D) -> Result<T, D::Error>
 where

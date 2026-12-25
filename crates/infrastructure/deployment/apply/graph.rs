@@ -262,7 +262,10 @@ impl<'plan> Planning<'plan> {
     // --- [DECLARATIONS]
 
     fn infrastructure(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let zones = dns::adopted(self.named).map(|(address, zone, origin)| Ok(Wanted::new(address, Goal::Supplied(acquisition(origin)), stated(zone, &["aliases", "protect"])?)));
+        let zones = dns::recorded_zones(self.named, self.state).map(|(address, zone, origin)| {
+            let first = if matches!(origin, Origin::Adopt(_)) { Action::Adopt } else { Action::Read };
+            Ok(Wanted::new(address, Goal::Supplied(first), stated(zone, &["aliases", "protect"])?))
+        });
         let networks = self.topology.declared_parts()?.into_iter().map(|part| {
             let first = if part.address.kind() == Kind::Peering { Action::Create } else { part.origin.map_or(Action::Update, acquisition) };
             Ok(Wanted::new(part.address, Goal::Supplied(first), part.work))

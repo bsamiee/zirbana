@@ -18,6 +18,7 @@ use crate::topology::{Observed, ResourceKey, Topology};
 pub enum Goal {
     Stated,
     Usable,
+    Released,
     Absent,
 }
 
@@ -109,7 +110,7 @@ impl Supplier<Members> for Group<'_> {
         let is_usable = |key: &ResourceKey| around.get(key).is_some_and(|member| member.ready) && matches!(due.get(key), None | Some(Action::Update));
         let ready = match self.goal {
             Goal::Usable => self.keys.iter().all(is_usable),
-            Goal::Stated | Goal::Absent => due.is_empty(),
+            Goal::Stated | Goal::Released | Goal::Absent => due.is_empty(),
         };
         let native = found.iter().filter(|(key, _)| self.keys.contains(key)).exactly_one().ok().filter(|_| asked != self.name()).map(|(_, member)| member.identity.clone());
         let Identity { id, immutable } = native.unwrap_or_else(|| named(asked));

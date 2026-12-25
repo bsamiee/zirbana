@@ -102,7 +102,7 @@ pub enum Stays {
     Data,
     #[display(", as {_0} is protected")]
     Protected(Address),
-    #[display(" at its provider, and the next complete `apply` forgets it")]
+    #[display(" as it is, and the next complete `apply` forgets it")]
     Read,
 }
 
@@ -465,13 +465,14 @@ impl Inventory {
                 None => (),
             }
         }
-        for (address, _, origin) in dns::adopted(named) {
-            let acquired = inventory.settle(address.clone(), held.acquired(&address, origin)).flatten();
-            let is_held = acquired.is_some_and(|acquired| {
-                let is_same = |found: &Observation<Zone>| found.observed.provider.is_some_and(|provider| found.is(provider, &acquired.identity));
-                inventory.zones.iter().any(|found| is_same(found) && found.owning_request().is_none_or(|owner| Some(owner) == acquired.owner))
-            });
-            inventory.standing.extend(is_held.then_some(address));
+        for (address, _, origin) in dns::recorded_zones(named, held) {
+            inventory.settle(address.clone(), held.acquired(&address, origin));
+            let is_held = |found: &Observation<Zone>| {
+                let acquired = held.acquired(&address, &dns::selected(origin, &found.identity)).ok().flatten().zip(found.observed.provider);
+                acquired.is_some_and(|(acquired, provider)| found.is(provider, &acquired.identity) && (acquired.owner.is_none() || found.owning_request().is_none_or(|owner| Some(owner) == acquired.owner)))
+            };
+            let is_standing = inventory.zones.iter().any(is_held);
+            inventory.standing.extend(is_standing.then_some(address));
         }
         inventory.standing.extend(topology.standing(&inventory.connectivity, held)?);
         inventory.holdings = holdings;

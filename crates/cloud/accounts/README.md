@@ -67,11 +67,12 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 |  [02]   | `read`      | One resource by native ID, or by the request that owns it                                                     |
 |  [03]   | `made`      | Resource an earlier `create` made for its owner, also after a lost answer                                     |
 |  [04]   | `adopt`     | Writes the owner mark. Another owner's mark is refused                                                        |
-|  [05]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
-|  [06]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
-|  [07]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
-|  [08]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
-|  [09]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
+|  [05]   | `release`   | Replaces the owner mark with `Owner::NOBODY`, which reads as no owner, so any owner can adopt the resource    |
+|  [06]   | `create`    | Submits one request under its owner. `replay` states how it can be sent again                                 |
+|  [07]   | `change`    | Compares the live resource with the change and submits it only when they differ                               |
+|  [08]   | `remove`    | Deletes the recorded resource, and does nothing when it is gone                                               |
+|  [09]   | `status`    | Reports an operation as pending, awaiting a person, failed, finished or expired                               |
+|  [10]   | `survey`    | Every resource with its holder and, for each one a team declares, what the declaration changes or conflicts with |
 
 - `Recorded` holds the native identity and owner a caller stored. A change is refused when either no longer matches
 - `Observation::owner` is empty on an unmarked resource. It is `Owner::Request` for a UUID and `Owner::Other` for other text under the same key

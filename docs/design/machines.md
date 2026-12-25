@@ -108,13 +108,12 @@ Processes and daemons reserve the memory they state, and each service a fixed am
 
 ## [07]-[LOSS]
 
-When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. No single command replaces the server:
-1. State [`retireMachine`](#08-retirement) in place of the machine and run `destroy production --apply`, which forgets the server
-2. Declare the machine again under the same name, without the apps and instances that had data on it, and apply
-3. Run `destroy production --delete app:shop/database:db --apply` for each database, bucket and key-value store that is lost
-4. Declare the apps and instances again and apply. Their databases are empty
+When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. To replace the server:
+1. Declare the new machine under another name, and state [`retireMachine`](#08-retirement) for the lost one. A server you own only has to leave the definition
+2. Run `destroy production --apply` with `--delete app:shop/database:db` for each database, bucket and key-value store that is lost. State forgets the server and this data. Nothing is deleted on a machine that left the definition, so a volume stays there if the machine still exists
+3. Run `apply`. The apps start on the new machine, and their databases are empty
 
-When it was the only machine, leave out routes, daemons, instances and `place` rules in the first step as well, as `destroy` refuses them without a machine.
+Data under `protect: true` is kept until you set `protect` to `false` and apply. This `apply` lifts the protection also when it cannot reach the data.
 
 Services never start empty by accident. While state records a volume that the machine does not have, the service is refused and the error names the volume.
 

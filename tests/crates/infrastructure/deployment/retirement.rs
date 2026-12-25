@@ -186,7 +186,7 @@ impl Fleet {
 fn assert_report(outcomes: &[Outcome], completed: Option<&Target>, unavailable: &[&str]) {
     let (blocked, settled): (BTreeSet<String>, Vec<_>) = outcomes.iter().partition_map(|Outcome { target, settlement }| match settlement {
         Settlement::Unavailable(_) => Either::Left(target.to_string()),
-        Settlement::Removed | Settlement::Absent => Either::Right(Some(target)),
+        Settlement::Removed | Settlement::Absent | Settlement::Forgotten => Either::Right(Some(target)),
         Settlement::Kept(_) => Either::Right(None),
     });
     let expected = unavailable.iter().map(|machine| format!("machine:{machine}")).collect();

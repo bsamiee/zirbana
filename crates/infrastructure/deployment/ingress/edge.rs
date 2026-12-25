@@ -62,7 +62,7 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
     let (tunnels, _) = accounts.edge(zone, tunnel).await?;
     let origin = &tunnel.origin;
     let (held, _) = obtain(&*tunnels, address, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
-    Ok(object(&held, origin)?)
+    object(step, &held, origin)
 }
 
 pub(super) async fn connected(

@@ -92,7 +92,7 @@ To release an object, keep its declaration, set `protect` to `false` or leave it
 |  [01]   | Object differs from declaration  | Plan refuses it                  | Changed to match, such as a larger disk          |
 |  [02]   | Mark at the supplier             | None                             | Tag, label or key `owning-request`               |
 |  [03]   | Declaration removed              | Next complete `apply` forgets it | Stays recorded until `destroy --delete` names it |
-|  [04]   | Option removed, declaration kept | New object is created            | Object stays managed                             |
+|  [04]   | Option removed, declaration kept | New object is created            | Object stays managed and adopted                 |
 |  [05]   | Another native ID stated         | Next `apply` uses that object    | Refused while the first object is recorded       |
 
 `existing` still uses the object. The engine runs containers on an existing machine, creates subnets in an existing network and databases on an existing server, and writes records into an existing zone.
@@ -101,9 +101,9 @@ Before the first `existing` or `adopt` in an account, `plan` lists what the acco
 
 Objects with the mark of another project are refused, and so are those that another declaration holds. Some suppliers keep no mark, among them Hostinger, Cloudflare, and DigitalOcean for networks and reserved addresses. There nothing stops another project from adopting the same object.
 
-Keep `adopt` in the definition. A machine is found by it, and without it `destroy` removes an undeclared address or tunnel without asking for its name. Machines are never removed by `destroy`. `retireMachine` does that, for adopted ones too.
+State remembers that an object was adopted, also after `adopt` left the definition. A DNS zone is the exception. Without `adopt`, the engine lets go of it and reads the zone that serves the domain. Machines are never removed by `destroy`. `retireMachine` does that, for adopted ones too.
 
-To let go of an adopted object, state its ID as `existing`. Its mark stays at the supplier. Delete `owning-request` there before any environment adopts the object again.
+To let go of an object, state its ID as `existing`. The next `apply` replaces its mark with one that names nobody, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
 
 Containers, daemons and self-hosted servers take neither option, as the engine could not mark them as its own. Docker fixes the labels of a container when it creates it, and service managers record no owner.
 
@@ -125,7 +125,7 @@ export default backend('studio', orders, environment('production', web, primary,
 
 `existing` gives the app a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and the declared `structure`, `extensions` and `settings` are not applied. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
-`adopt` takes the database with its tables. Its login of the same name gets a new password, all tables go to that login, and their former owners lose access. The plan warns of this, as programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
+`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment had adopted it before. All tables go to that login, and their former owners lose access. The plan warns of this, as programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
 
 If you later leave out `existing`, the app gets a new, empty database. If you leave out `adopt`, it keeps the adopted one. An app that already has a database of its own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
 

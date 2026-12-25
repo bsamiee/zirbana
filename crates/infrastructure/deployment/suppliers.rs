@@ -20,7 +20,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::state::Claim;
+use crate::state::{Claim, OBJECT, earlier};
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
@@ -48,16 +48,21 @@ pub(crate) async fn obtain<T: Native>(
 ) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let request = Some(step.request.id);
-    let earlier = step.change.basis.filter(|_| held.is_none() && step.standing().is_none());
-    let left = OptionFuture::from(earlier.map(|earlier| supplier.read(Lookup::Owner(earlier)))).await.transpose()?.flatten();
+    let former = step.change.basis.filter(|_| held.is_none() && step.standing().is_none());
+    let left = OptionFuture::from(former.map(|former| supplier.read(Lookup::Owner(former)))).await.transpose()?.flatten();
     let left = left.filter(|left| T::removal(left) != Standing::Settled).map(|Observation { identity, failure, .. }| {
         let is_stated = origin.id().is_none_or(|id| [&identity.id, &identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match failure.or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
-            None => Ok(Recorded { identity, owner: earlier }),
+            None => Ok(Recorded { identity, owner: former }),
             Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", identity.id))),
         }
     });
+    let managed = earlier::<Recorded, _>(step, OBJECT)?.filter(|managed| managed.owner.is_some());
     let (found, owner) = match (origin, held.or(left.transpose()?)) {
+        (Origin::Existing(id), _) if let Some(managed) = managed => {
+            step.release(supplier, &managed).await?;
+            Ok((stated(id).await?, None))
+        }
         (Origin::Existing(id), _) if step.request.receipt.is_some() => {
             let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
             Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))

@@ -17,7 +17,7 @@ use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_postgres::pgbouncer;
-use zirbana_provisioning::execution::{Exposed, Outputs};
+use zirbana_provisioning::execution::{Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
@@ -39,7 +39,7 @@ pub(crate) use claims::{local, state_key};
 
 pub(crate) const OBJECT: &str = "object";
 
-pub(crate) const ORIGIN: &str = "origin";
+const ORIGIN: &str = "origin";
 
 pub(crate) const VOLUME: &str = "volume";
 
@@ -119,6 +119,8 @@ impl Snapshot {
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
 
+    pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
+
     pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }
 
     pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
@@ -180,9 +182,10 @@ impl Snapshot {
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
     }
 
-    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
-        let guarded = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address) && protected.iter().any(|held| held.contains(address)));
-        guarded.for_each(|(_, record)| record.protect(true));
+    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_stated: impl Fn(&Address) -> bool, is_written: impl Fn(&Address) -> bool) {
+        let written = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address));
+        let guarded = written.map(|(address, record)| (protected.iter().any(|held| held.contains(address)), address, record));
+        guarded.filter(|(is_protected, address, _)| *is_protected || is_stated(address)).for_each(|(is_protected, _, record)| record.protect(is_protected));
     }
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
@@ -225,6 +228,14 @@ impl Snapshot {
         self.records.retain(|address, record| {
             record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some() || has_run(address, record)
         });
+    }
+
+    pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
+        let borrowed = self.records.keys().filter(|address| self.is_borrowed(address)).filter_map(|address| if let [Segment::Machine(name)] = address.segments() { Some(name) } else { None });
+        let known = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Id::name).collect::<BTreeSet<_>>();
+        let left = self.hosts.keys().chain(borrowed).unique().filter(move |name| !known.contains(name) && self.volumes.values().all(|on| on != *name));
+        let left = left.map(|name| Address::from(Segment::Machine(name.clone())));
+        left.filter(|machine| self.is_borrowed(machine) || self.record(machine).is_none_or(Record::is_vacant))
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {
@@ -377,4 +388,11 @@ pub(crate) fn claimed(address: &Address) -> Address {
 
 pub(crate) fn is_released(address: &Address) -> bool { matches!(address.segments(), [Segment::App(_), Segment::Release] | [Segment::Container(_), Segment::Ingress]) }
 
-pub(crate) fn object(held: &Recorded, origin: &Origin) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held)?.with(ORIGIN, origin) }
+pub(crate) fn earlier<T: DeserializeOwned, E>(step: &Step<'_, Address, E>, name: &str) -> Result<Option<T>, DeploymentError> {
+    Ok(step.standing().and_then(|outputs| outputs.values.get(name)).map(serde_path_to_error::deserialize).transpose()?)
+}
+
+pub(crate) fn object<E>(step: &Step<'_, Address, E>, held: &Recorded, stated: &Origin) -> Result<Outputs, DeploymentError> {
+    let adopted = earlier::<Origin, _>(step, ORIGIN)?.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_)));
+    Ok(Outputs::default().with(OBJECT, held)?.with(ORIGIN, adopted.as_ref().unwrap_or(stated))?)
+}
