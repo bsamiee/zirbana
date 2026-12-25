@@ -81,9 +81,10 @@ enum Content {
 
 fn batch(signal: Signal, service: &str, torn: &str, records: &[(u64, Content)]) -> Batch {
     let described = |content: Content| {
-        let ratio = KeyValue { key: "ratio".to_owned(), value: Some(AnyValue { value: Some(any_value::Value::DoubleValue(7.5)) }), ..KeyValue::default() };
+        let double = |key: &str, number| KeyValue { key: key.to_owned(), value: Some(AnyValue { value: Some(any_value::Value::DoubleValue(number)) }), ..KeyValue::default() };
         let text = attributes(&[("text", if content == Content::Torn { torn } else { "whole" })]);
-        text.into_iter().chain((content == Content::Unreadable).then_some(ratio)).collect()
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(|number| double("odd", number));
+        text.into_iter().chain(odd).chain((content == Content::Unreadable).then(|| double("ratio", 7.5))).collect()
     };
     let resource = [("service.name", service)];
     match signal {
@@ -101,7 +102,7 @@ fn batch(signal: Signal, service: &str, torn: &str, records: &[(u64, Content)]) 
 
 fn damaged(protocol: Protocol, body: &[u8]) -> Vec<u8> {
     let (torn, ratio, unreadable) = match protocol {
-        Protocol::HttpJson => (r"caf\ud83d~", "7.5", r#""NaN""#),
+        Protocol::HttpJson => (r"caf\ud83d~", "7.5", r#""7,5""#),
         Protocol::Grpc | Protocol::HttpProtobuf => ("caf\u{ff}~", "\u{21}\0\0\0\0\0\0\u{1e}\u{40}", "\u{27}\0\0\0\0\0\0\u{1e}\u{40}"),
     };
     let text = body.iter().map(|byte| char::from(*byte)).collect::<String>();

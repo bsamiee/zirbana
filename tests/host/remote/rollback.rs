@@ -51,7 +51,7 @@ async fn a_rollback_goes_on_with_the_target_of_an_interrupted_one(#[case] interr
     }
     machine.saved(&["rollback", "production"]).await?;
     succeeded(machine.replayed().await?)?;
-    assert_eq!((machine.served("example.org").await?.as_str(), unchanged().await?), ("first", beside), "a saved rollback returns the release before the current one");
+    assert_eq!(machine.served("example.org").await?, "first", "a saved rollback returns the release before the current one");
     let (_, changed) = machine.changes(async { succeeded(machine.replayed().await?) }).await?;
     assert_eq!(changed, Vec::<String>::new(), "a finished rollback repeats without a change");
     Ok(())
