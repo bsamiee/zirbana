@@ -1,11 +1,18 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use hmac_sha256::HMAC;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use hmac_sha256::{HMAC, Hash};
 use pbkdf2::pbkdf2_hmac_array;
+use rand::RngExt;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection};
+use stringprep::saslprep;
 
 use crate::connection::{execute, identifier, literal};
 use crate::databases::{Acquisition, Claim, SchemaState};
@@ -20,18 +27,17 @@ use crate::roles::RoleNames;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Mark {
     pub(crate) owner: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) schema: Option<SchemaState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) schema_basis: Option<String>,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    #[serde(default)]
     pub(crate) settings_pending: bool,
 }
 
 impl Mark {
     pub(crate) fn decode(comment: Option<&str>, owner: &str) -> (Claim, Option<Self>) {
-        match comment.and_then(|comment| PostgresError::decode::<Self>("comment", comment.as_bytes()).ok()) {
-            Some(mark) if mark.owner == owner => (Claim::Own, Some(mark)),
+        let held = comment.and_then(|comment| comment.parse::<serde_json::Value>().ok());
+        match held.as_ref().and_then(|held| held.get("owner")?.as_str()) {
+            Some(marked) if marked == owner => (Claim::Own, held.as_ref().and_then(|held| Self::deserialize(held).ok())),
             Some(_) => (Claim::Another, None),
             None => (Claim::Nobody, None),
         }
@@ -78,7 +84,7 @@ impl HeldDatabase {
 pub(crate) struct HeldRole {
     comment: Option<String>,
     pub(crate) is_enabled: bool,
-    pub(crate) is_expiring: bool,
+    pub(crate) needs_password: bool,
     pub(crate) is_connected: bool,
     pub(crate) connection_limit: Option<i32>,
     pub(crate) verifier: Option<Verifier>,
@@ -97,11 +103,25 @@ pub(crate) struct Verifier {
 
 impl Verifier {
     pub(crate) fn accepts(&self, password: &SecretString) -> bool {
-        hex::decode(&self.salt).is_ok_and(|salt| {
-            let salted = pbkdf2_hmac_array::<Sha256, 32>(password.expose_secret().as_bytes(), &salt, self.rounds);
-            hex::encode(HMAC::mac("Server Key", salted)) == self.server_key
+        BASE64_STANDARD.decode(&self.salt).is_ok_and(|salt| {
+            let [_, server_key] = keys(password, &salt, self.rounds);
+            server_key == self.server_key
         })
     }
+}
+
+pub(crate) fn verifier(password: &SecretString) -> String {
+    const ROUNDS: u32 = 4096;
+    let salt = UnwrapErr(SysRng).random::<[u8; 16]>();
+    let [stored_key, server_key] = keys(password, &salt, ROUNDS);
+    format!("SCRAM-SHA-256${ROUNDS}:{}${stored_key}:{server_key}", BASE64_STANDARD.encode(salt))
+}
+
+fn keys(password: &SecretString, salt: &[u8], rounds: u32) -> [String; 2] {
+    let stated = password.expose_secret();
+    let prepared = saslprep(stated).unwrap_or(Cow::Borrowed(stated));
+    let salted = pbkdf2_hmac_array::<Sha256, 32>(prepared.as_bytes(), salt, rounds);
+    [Hash::hash(&HMAC::mac("Client Key", salted)), HMAC::mac("Server Key", salted)].map(|key| BASE64_STANDARD.encode(key))
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -114,11 +134,8 @@ impl Cluster {
     }
 
     pub(crate) fn withholds_role(&self, role: &str, owner: &str, adopted: &BTreeSet<&str>) -> bool {
-        self.roles.get(role).is_some_and(|held| match held.claim(owner) {
-            Claim::Own => false,
-            Claim::Nobody => !adopted.contains(role),
-            Claim::Another => true,
-        })
+        let claim = self.roles.get(role).map(|held| held.claim(owner));
+        claim == Some(Claim::Another) || claim == Some(Claim::Nobody) && !adopted.contains(role)
     }
 
     pub(crate) fn withholds_database(&self, (name, roles): (&str, &RoleNames), owner: &str, acquisition: Acquisition) -> bool {

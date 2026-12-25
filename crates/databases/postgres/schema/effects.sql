@@ -33,8 +33,8 @@ CREATE FUNCTION "folder effects".end_file() RETURNS void LANGUAGE sql SECURITY D
     INSERT INTO "folder effects".effects (statement, effect)
         SELECT format('SELECT setval(''%I.%I'', %s)', schemaname, sequencename, last_value), 'rows' FROM pg_sequences
             WHERE sequenceowner = session_user AND last_value IS NOT NULL AND NOT EXISTS (SELECT FROM "folder effects".effects WHERE effect = 'rows')
-        UNION ALL SELECT format('GRANT ON DATABASE %I', datname), 'privileges' FROM pg_database WHERE xmin = pg_current_xact_id()::xid
+        UNION ALL SELECT format('GRANT ON DATABASE %I', datname), 'privileges' FROM pg_database WHERE age(xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')
         UNION ALL SELECT format('ALTER %s SET', concat_ws(' IN ', 'ROLE ' || nullif(setrole, 0)::regrole, 'DATABASE ' || quote_ident(datname))), 'settings'
-            FROM pg_db_role_setting held LEFT JOIN pg_database d ON d.oid = setdatabase WHERE held.xmin = pg_current_xact_id()::xid
+            FROM pg_db_role_setting held LEFT JOIN pg_database d ON d.oid = setdatabase WHERE age(held.xmin) < (SELECT age(xmin) FROM pg_namespace WHERE nspname = 'folder effects')
         EXCEPT SELECT statement, effect FROM "folder effects".effects;
 END;

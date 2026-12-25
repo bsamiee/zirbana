@@ -42,8 +42,8 @@ pub enum ServiceError {
     Duplicate { service: String },
     #[error("`{service}` waits on failed services {}", .dependencies.iter().format(", "))]
     FailedDependencies { service: String, dependencies: NEVec<String> },
-    #[error("recover the interrupted change in `{}` first", journal.display())]
-    Interrupted { journal: PathBuf },
+    #[error("recover the interrupted change of {service} first")]
+    Interrupted { service: ServiceId },
     #[error(transparent)]
     Machine(#[from] MachineError),
 }

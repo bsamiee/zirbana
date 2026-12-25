@@ -5,13 +5,14 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
@@ -143,12 +144,10 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
     }
 }
 
-pub(super) fn removal(error: &RemovalError) -> FailureClass {
+pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-        RemovalError::Account(source) => account(source),
-        RemovalError::Docker(source) => docker(source),
-        _ => FailureClass::Refused,
+        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
 
@@ -236,12 +235,13 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
-        PostgresError::Session { error, .. } | PostgresError::Query(error) => Cause::from(error.as_ref()).into(),
+        PostgresError::Session { error, .. } | PostgresError::Query(error) | PostgresError::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) =>
+            Cause::from(error.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }
         | PostgresError::Restore(_)
-        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        | PostgresError::Statement(DescribeError::Rejected { .. }) => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

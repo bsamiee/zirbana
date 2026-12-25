@@ -23,10 +23,7 @@ END $body$";
 
 pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
     match changes(connection, database, settings).await? {
-        Some(_) if has_custom(settings) => {
-            load_libraries(connection, settings).await?;
-            changes(connection, database, settings).await
-        }
+        Some(_) if load_libraries(connection, settings).await? => changes(connection, database, settings).await,
         settled => Ok(settled),
     }
 }
@@ -36,14 +33,12 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, setting
     let mut savepoint = connection.begin().await?;
     let changes = changes(&mut savepoint, database, settings).await?;
     savepoint.rollback().await?;
-    Ok(OptionFuture::from(changes.map(|statements| execute(connection, statements))).await.unwrap_or(Ok(()))?)
+    Ok(execute(connection, changes.unwrap_or_default()).await?)
 }
 
-fn has_custom(settings: &BTreeMap<String, String>) -> bool { settings.keys().any(|name| name.contains('.')) }
-
-async fn load_libraries(connection: &mut PgConnection, settings: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
-    let loading = has_custom(settings).then(|| sqlx::raw_sql(LOAD_LIBRARIES).execute(connection));
-    OptionFuture::from(loading).await.transpose().map(drop)
+async fn load_libraries(connection: &mut PgConnection, settings: &BTreeMap<String, String>) -> Result<bool, sqlx::Error> {
+    let loading = settings.keys().any(|name| name.contains('.')).then(|| sqlx::raw_sql(LOAD_LIBRARIES).execute(connection));
+    Ok(OptionFuture::from(loading).await.transpose()?.is_some())
 }
 
 async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {

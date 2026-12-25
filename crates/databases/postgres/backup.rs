@@ -25,9 +25,8 @@ pub struct Inventory {
     pub large_objects: LargeObjects,
     pub locale: BTreeMap<String, Option<String>>,
     pub sequences: BTreeMap<String, (i64, bool)>,
-    pub relations: BTreeMap<String, u64>,
     #[serde(default)]
-    pub partitions: BTreeMap<String, String>,
+    pub relations: BTreeMap<String, u64>,
     #[serde(default)]
     pub supplied: BTreeSet<String>,
     pub extensions: BTreeMap<String, (String, Option<String>)>,
@@ -38,7 +37,7 @@ pub struct Inventory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LargeObjects {
     pub count: u64,
-    pub bytes: Option<u64>,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,11 +63,12 @@ pub struct VerifiedRestore {
 
 impl Inventory {
     pub fn verify(&self, restored: &Self) -> Result<VerifiedRestore, PostgresError> {
-        let reached = restored.sequences.iter().map(|(name, &held)| (name.clone(), self.sequences.get(name).copied().filter(|expected| *expected <= held).unwrap_or(held))).collect();
-        let measured = |held: &LargeObjects| BTreeMap::from([("count".to_owned(), Some(held.count)), ("bytes".to_owned(), self.large_objects.bytes.and(held.bytes))]);
-        let ([expected_supplied, expected], [supplied, rows]) = (restored.counted(self), restored.counted(restored));
+        let reached = restored.sequences.iter().map(|(name, &held)| (name.clone(), self.sequences.get(name).map_or(held, |&expected| expected.min(held)))).collect();
+        let [expected_objects, objects] = [self, restored].map(|held| BTreeMap::from([("bytes", held.large_objects.bytes), ("count", held.large_objects.count)]));
+        let is_supplied = |&(name, _): &(&String, &u64)| restored.supplied.contains(name);
+        let [(expected_supplied, expected), (supplied, rows)] = [self, restored].map(|held| held.relations.iter().partition::<BTreeMap<_, _>, _>(is_supplied));
         let lost = [
-            differences("large object", &measured(&self.large_objects), &measured(&restored.large_objects)),
+            differences("large object", &expected_objects, &objects),
             differences("database setting", &self.locale, &restored.locale),
             differences("position of sequence", &self.sequences, &reached),
             differences("rows of", &expected, &rows),
@@ -87,14 +87,9 @@ impl Inventory {
             changed: changed.concat(),
         })
     }
-
-    fn counted(&self, source: &Self) -> [BTreeMap<String, u64>; 2] {
-        let rows = source.relations.iter().map(|(name, &rows)| (self.partitions.get(name).unwrap_or(name), rows)).into_grouping_map().sum();
-        rows.into_iter().map(|(name, rows)| (name.clone(), rows)).partition::<BTreeMap<_, _>, _>(|(name, _)| self.supplied.contains(name)).into()
-    }
 }
 
-fn differences<T: PartialEq + Serialize>(kind: &str, source: &BTreeMap<String, T>, restored: &BTreeMap<String, T>) -> Vec<InventoryDifference> {
+fn differences<K: Ord + fmt::Display, T: PartialEq + Serialize>(kind: &str, source: &BTreeMap<K, T>, restored: &BTreeMap<K, T>) -> Vec<InventoryDifference> {
     let compared = source.keys().merge(restored.keys()).dedup().map(|name| (name, source.get(name), restored.get(name)));
     let differing = compared.filter(|(_, expected, actual)| expected != actual);
     differing.map(|(name, expected, actual)| InventoryDifference { object: format!("{kind} {name}"), expected: json!(expected), actual: json!(actual) }).collect()

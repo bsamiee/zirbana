@@ -1,6 +1,7 @@
 use core::time::Duration;
 
 use serde::Serialize;
+use sqlx::postgres::types::Oid;
 use sqlx::{FromRow, PgConnection};
 
 use crate::connection::{execute, execute_formatted, milliseconds};
@@ -33,7 +34,8 @@ pub struct VacuumPriority {
 
 impl Server<'_> {
     pub async fn extension_indexes(&self, database: &str) -> Result<Vec<ExtensionIndex>, PostgresError> {
-        self.endpoints.with_session(database, async |connection| Ok(extension_indexes(connection).await?)).await
+        let indexes = sqlx::query_as(include_str!("maintenance/extension_indexes.sql"));
+        self.endpoints.with_session(database, async |connection| Ok(indexes.fetch_all(connection).await?)).await
     }
 
     pub async fn vacuum_priorities(&self, database: &str) -> Result<Vec<VacuumPriority>, PostgresError> {
@@ -43,10 +45,6 @@ impl Server<'_> {
         );
         self.endpoints.with_session(database, async |connection| Ok(priorities.fetch_all(connection).await?)).await
     }
-}
-
-pub(crate) async fn extension_indexes(connection: &mut PgConnection) -> Result<Vec<ExtensionIndex>, sqlx::Error> {
-    sqlx::query_as(include_str!("maintenance/extension_indexes.sql")).fetch_all(connection).await
 }
 
 // --- [REBUILDS]
@@ -74,8 +72,13 @@ pub(crate) async fn refresh_collations(connection: &mut PgConnection, database: 
 }
 
 async fn rebuild(connection: &mut PgConnection, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-    for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/rebuild.sql")).bind(indexes).fetch_all(&mut *connection).await? {
-        change(connection, database, statement).await?;
+    const TARGETS: &str = "
+        SELECT coalesce(tree.relid, named.oid)::oid AS target FROM unnest($1::text[]::regclass[]) named(oid) LEFT JOIN LATERAL pg_partition_tree(named.oid) tree ON tree.isleaf
+        LEFT JOIN pg_index i ON i.indexrelid = named.oid GROUP BY target, i.indisexclusion ORDER BY i.indisexclusion IS TRUE DESC, target";
+    for target in sqlx::query_scalar::<_, Oid>(TARGETS).bind(indexes).fetch_all(&mut *connection).await? {
+        for statement in sqlx::query_scalar(include_str!("maintenance/rebuild.sql")).bind(target).fetch_all(&mut *connection).await? {
+            change(connection, database, statement).await?;
+        }
     }
     Ok(())
 }

@@ -242,7 +242,7 @@ class Structure(TypedDict):
     folder: str
     """SQL directory relative to the application source."""
     lockTimeout: NotRequired[zirbana.Duration]
-    """Maximum wait of each statement for a lock that blocks the app, after which the apply fails. The next apply finishes the change. Defaults to 3 seconds."""
+    """Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds."""
 
 
 class Supervision(TypedDict):

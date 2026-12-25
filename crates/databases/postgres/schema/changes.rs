@@ -212,6 +212,10 @@ impl Catalog {
         foreign.into_keys().find(|id| id.starts_with("routine ")).map_or(Ok(Self { objects: kept, ..Self::default() }), Err)
     }
 
+    pub(crate) fn added(&self, known: [&BTreeSet<String>; 2]) -> Option<&str> {
+        self.objects.iter().find(|(id, object)| object.shape.as_deref() != Some("") && known.iter().all(|names| !names.contains(*id))).map(|(id, _)| id.as_str())
+    }
+
     pub(crate) fn created(&self, database: &str) -> Result<Changes, PostgresError> {
         let created = Self { reserved: Vec::new(), unsupported: Vec::new(), ..self.clone() };
         Self::default().changes(&created, database, &BTreeSet::new())
@@ -269,9 +273,9 @@ impl<'schema> Comparison<'schema> {
         let table = held.or(wanted).and_then(|policy| policy.parent.as_ref()).filter(|table| !self.leaves(table));
         let is_guarded = table.and_then(|table| self.live.get(table)).is_some_and(|table| table.guard > Guard::Open);
         let admits = held.is_some_and(|held| held.policy == Some(Policy::Restrictive)) || wanted.is_some_and(|wanted| wanted.policy == Some(Policy::Permissive));
-        let differs = |id: &String| self.live.get(id).map(Object::stated) != self.desired.get(id).map(Object::stated);
+        let differs = |object: &str| self.live.get(object).map(Object::stated) != self.desired.get(object).map(Object::stated);
         let calls_changed = || wanted.is_some_and(|policy| policy.needs.iter().any(|need| need.starts_with("routine ") && differs(need)));
-        is_unguarded || is_guarded && admits && (held.map(Object::stated) != wanted.map(Object::stated) || calls_changed())
+        is_unguarded || is_guarded && admits && (differs(id) || calls_changed())
     }
 
     fn hazards(&self) -> impl Iterator<Item = Hazard> {
