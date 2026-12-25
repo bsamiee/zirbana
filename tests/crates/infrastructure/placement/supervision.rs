@@ -61,7 +61,7 @@ fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] f
     let here = computer(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
     let there = realized(&production(&[], &format!(",{daemons}")))?.resources.daemons;
     let got = iter::chain(here.into_iter().map(|daemon| (daemon.scope, daemon.keep)), there.into_iter().map(|daemon| (daemon.scope, daemon.keep)));
-    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, .. })), "{fields}");
+    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, stop: Stop::default(), .. })), "{fields}");
     Ok(())
 }
 
