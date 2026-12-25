@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "servers"
 path = "../../../tests/crates/databases/managed-databases/servers.rs"
-required-features = ["digitalocean"]
+required-features = ["aws", "digitalocean"]
 
 [features]
 aws = [
@@ -61,6 +61,7 @@ zirbana-costs.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
 uuid = { workspace = true, features = ["v4"] }
 

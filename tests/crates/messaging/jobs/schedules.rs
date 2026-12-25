@@ -14,20 +14,23 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
     const HOUR: i64 = 3_600;
     let now = Timestamp::constant(Timestamp::now().as_second().div_euclid(HOUR) * HOUR, 0);
     let ago = |hours: i64| now - SignedDuration::from_hours(hours);
-    let daily = |hours: &[i64]| {
+    let daily = |name: &str, hours: &[i64]| {
         let hours = hours.iter().map(|&hours| Offset::UTC.to_datetime(ago(hours)).hour().to_string()).collect::<Vec<_>>();
         let cron = format!("0 {} * * *", hours.join(",")).parse::<Cron>()?;
-        Ok::<_, ScheduleError>(WorkerConfig { schedule: Some(Schedule { missed, name: "digest".to_owned(), ..cron.into() }), ..WorkerConfig::default() })
+        Ok::<_, ScheduleError>(WorkerConfig { schedule: Some(Schedule { missed, name: name.to_owned(), ..cron.into() }), ..WorkerConfig::default() })
     };
-    let first = store.worker(daily(&[5])?);
-    if missed != MissedTimes::Skip {
-        let opening = work(&first).await?;
-        assert_eq!(opening.decode::<Timestamp>()?, ago(5), "a schedule opens with its newest time");
-        first.complete(opening.lease.completion(Outcome::Completed)).await?;
-    }
-    first.close().await?;
+    let opened = async |name| {
+        let first = store.worker(daily(name, &[5])?);
+        if missed != MissedTimes::Skip {
+            let opening = work(&first).await?;
+            assert_eq!(opening.decode::<Timestamp>()?, ago(5), "schedule {name} opens with its newest time");
+            first.complete(opening.lease.completion(Outcome::Completed)).await?;
+        }
+        Ok::<_, Failed>(first.close().await?)
+    };
+    opened("digest").await?;
 
-    let config = daily(&[4, 3, 2])?;
+    let config = daily("digest", &[4, 3, 2])?;
     let replicas = [(); 4].map(|()| store.worker(config.clone()));
     let taken = join_all(replicas.iter().map(async |replica| {
         let mut times = Vec::new();
@@ -46,5 +49,5 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
         MissedTimes::Skip => Vec::new(),
     };
     assert_eq!(times, expected, "the times {missed:?} sends across four replicas after the expression changed");
-    Ok(())
+    opened("report").await
 }

@@ -60,8 +60,8 @@ impl Database {
              AND NOT EXISTS (SELECT FROM jobs.queue WHERE name = '{queue}' AND pruned_through > receipts_pruned_through)"
         );
         let outcome = until(&self.admin, settled).await;
-        drop(relays.close().await);
-        outcome
+        let failures = relays.close().await;
+        outcome.map_err(|late| format!("{late}, {failures:?}").into())
     }
 
     async fn expire(&self) -> Result<(), sqlx::Error> { sqlx::raw_sql(EXPIRE).execute(&self.admin).await.map(drop) }

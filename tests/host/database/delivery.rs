@@ -6,7 +6,7 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use rstest::rstest;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -221,7 +221,6 @@ async fn a_listening_worker_sleeps_until_something_frees_a_job() -> Result<(), B
     let sent = woken(&worker, &pool, async || Ok((schema.maintain(&pool).await?, schema.maintain(&pool).await?, schema.maintain(&pool).await?, open.commit().await?))).await?;
     worker.complete(sent.completion(Outcome::Failed)).await?;
     let replayed = woken(&worker, &pool, async || Ok(schema.replay(&pool, &sent.id).await?)).await?;
-
     let mut waiting = pool.begin().await?;
     let wait = sqlx::query("SELECT jobs.record_step($1::uuid, $2::uuid, 'wait', 'paid', delay => '1 hour')").bind(&replayed.id).bind(&replayed.delivery);
     wait.execute(&mut *waiting).await?;
@@ -229,20 +228,17 @@ async fn a_listening_worker_sleeps_until_something_frees_a_job() -> Result<(), B
         until(&pool, CONTENDED).await?;
         Ok::<_, Box<dyn Error>>(waiting.commit().await?)
     };
-    let signalling = async { Ok::<_, Box<dyn Error>>(schema.signal(&pool, ORDERS, "paid", &1).await?) };
     let racing = async || {
-        let (signal, wait) = tokio::join!(signalling, suspending);
-        signal.and(wait)
+        let (signalled, suspended) = tokio::join!(schema.signal(&pool, ORDERS, "paid", &1), suspending);
+        Ok::<_, Box<dyn Error>>((signalled?, suspended?))
     };
-    let signalled = woken(&worker, &pool, racing).await?;
-    worker.complete(signalled.completion(Outcome::Retry { delay: Some(seconds(1)) })).await?;
+    let paid = woken(&worker, &pool, racing).await?;
+    worker.complete(paid.completion(Outcome::Retry { delay: Some(seconds(1)) })).await?;
     worker.complete(work(&worker).await?.lease.completion(Outcome::Failed)).await?;
-
     schema.pause(&pool, ORDERS, true).await?;
     send(&pool, ORDERS, "paused").await?;
     let resumed = woken(&worker, &pool, async || Ok(schema.pause(&pool, ORDERS, false).await?)).await?;
     worker.complete(resumed.completion(Outcome::Completed)).await?;
-
     let jobs = Postgres::new(pool.clone(), Schema::default());
     let [patient, doomed] = [WorkerConfig { lease: seconds(3_600), ..impatient() }, impatient()].map(|config| jobs.queue(ORDERS.to_owned(), config));
     send(&pool, ORDERS, "returned").await?;
@@ -283,7 +279,7 @@ async fn replicas_send_each_missed_time_once() -> Result<(), Box<dyn Error>> {
     let jobs = Postgres::new(pool.clone(), Schema::default());
     let replicas = [(); 4].map(|()| jobs.queue(ORDERS.to_owned(), WorkerConfig { schedule: Some(schedule.clone()), ..WorkerConfig::default() }));
     until(&pool, "(SELECT last_scheduled_at = date_trunc('month', jobs.now(), 'UTC') FROM jobs.schedule)").await?;
-    try_join_all(replicas.map(Worker::close)).await?;
+    join_all(replicas.map(Worker::close)).await.into_iter().collect::<Result<(), _>>()?;
     let sent = sqlx::query_scalar::<_, i32>("SELECT extract(month FROM age(date_trunc('month', jobs.now(), 'UTC'), (message #>> '{}')::timestamptz))::int FROM jobs.job ORDER BY 1 DESC");
     assert_eq!(sent.fetch_all(&pool).await?, [2, 1, 0], "how many months ago each time sent was due");
     Ok(server.dropped(&pool).await?)

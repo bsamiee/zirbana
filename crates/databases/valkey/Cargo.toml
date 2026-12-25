@@ -42,9 +42,7 @@ zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
-rstest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
-tokio-util = { workspace = true, features = ["codec"] }
 
 [lints]
 workspace = true

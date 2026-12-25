@@ -133,6 +133,8 @@ impl Store for Streamed {
 
     async fn complete(&self, lease: &Lease) -> Option<Result<bool, JobsError>> { self.0.complete(lease).await }
 
+    async fn status(&self, id: &str) -> Result<Option<JobStatus>, JobsError> { self.0.status(id).await }
+
     async fn move_group(&self, to: Option<u64>) -> Result<bool, JobsError> {
         let (schema, stream) = (self.0.jobs.schema(), &self.0.name);
         let target = to.map(|position| match position {

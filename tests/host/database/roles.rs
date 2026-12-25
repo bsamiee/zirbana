@@ -213,7 +213,7 @@ async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_aft
             through.reconcile(through.spec()).await?;
             through.dropped().await
         });
-        cut.await.transpose()?;
+        Box::pin(cut).await.transpose()?;
         let unfinished = format!("SELECT FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND (datname = '{0}' OR strpos(query, '{0}') > 0)", declared.name);
         until(&shared.connected("postgres"), format!("NOT EXISTS ({unfinished})")).await?;
         if is_wanted {
@@ -495,7 +495,7 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
         Ok::<_, Box<dyn Error>>(holder.rollback().await?)
     };
     let (interrupted, cut) = tokio::join!(declared.reconcile(declared.spec()), cutting);
-    cut?;
+    cut.map_err(|late| format!("{late}, {interrupted:?}"))?;
     assert!(interrupted.err().is_some(), "a refresh whose session ended reports it");
     assert_ne!(indexes().await?.into_keys().collect::<Vec<_>>(), before.keys().cloned().collect::<Vec<_>>(), "indexes the cut left");
     declared.reconcile(declared.spec()).await?;

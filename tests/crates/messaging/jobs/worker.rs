@@ -2,6 +2,7 @@ use core::cell::{Cell, RefCell};
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::panic::resume_unwind;
 
 use opentelemetry::global::set_text_map_propagator;
@@ -242,9 +243,8 @@ async fn a_completion_dropped_at_any_await_settles_its_job_or_leaves_it_in_hand(
 async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_signal() -> Result<(), Failed> {
     let (queue, stop) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
     let _id = queue.send(NewJob::new(&1)?);
-    let (effects, keys, paid) = (Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None));
+    let (effects, paid) = (Cell::new(0), RefCell::new(None));
     let workflow = async |delivery: &Delivery<'_>| -> Result<Option<Outcome>, JobsError> {
-        keys.borrow_mut().push(delivery.idempotency_key("charge"));
         let charge = async || Ok::<_, JobsError>(effects.replace(effects.get() + 1) + 41);
         let receipt = delivery.step("charge", charge).await?;
         if delivery.envelope().lease.attempt.get() == 1 {
@@ -264,10 +264,24 @@ async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_sign
         outcome.map_or(Outcome::Failed, |outcome| outcome.unwrap_or(Outcome::Completed))
     });
     run.await?;
-    let keys = keys.into_inner();
     assert_eq!((effects.get(), paid.into_inner()), (1, Some((41, r#""in full""#.to_owned()))), "one charge, whose receipt outlives every later attempt");
-    assert!(keys.len() == 3 && keys.iter().all(|key| Some(key) == keys.first()), "each attempt names its outside effect alike: {keys:?}");
     assert!(queue.dead_letters().is_empty(), "{:?}", queue.dead_letters());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_effect_of_each_job_keeps_one_key_through_every_attempt() -> Result<(), Failed> {
+    let (queue, stop, keys) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()));
+    let sent = [queue.send(NewJob::new(&1)?), queue.send(NewJob::new(&2)?)];
+    let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
+        keys.borrow_mut().extend(["charge", "refund"].map(|name| (delivery.envelope().lease.id.clone(), name, delivery.idempotency_key(name))));
+        (keys.borrow().len() == 8).then(|| stop.notify_one());
+        if delivery.envelope().lease.attempt.get() == 1 { Outcome::Retry { delay: None } } else { Outcome::Completed }
+    });
+    run.await?;
+    let named = keys.into_inner().into_iter().collect::<BTreeSet<_>>();
+    let distinct = named.iter().map(|(.., key)| key).collect::<BTreeSet<_>>();
+    assert_eq!((named.len(), distinct.len()), (4, 4), "two effects of each of {sent:?}, tried twice: {named:?}");
     Ok(())
 }
 

@@ -2,11 +2,11 @@ use core::error::Error;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::process::Stdio;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use serde::{Deserialize, Serialize};
@@ -75,8 +75,9 @@ enum Leaving {
 
 #[derive(Serialize, Deserialize)]
 struct Parcel {
-    parcel: String,
-    route: Vec<String>,
+    #[serde(rename = "parcel")]
+    name: String,
+    route: VecDeque<String>,
     cargo: Box<RawValue>,
 }
 
@@ -101,7 +102,7 @@ impl<Answers: AsyncRead + Unpin, Requests: AsyncWrite + Unpin> Client<Answers, R
         }
     }
 
-    async fn next(&mut self) -> Result<Option<Value>, Box<dyn Error>> { Ok(self.answers.next_line().await?.map(|line| serde_json::from_str(&line)).transpose()?) }
+    async fn next(&mut self) -> Result<Option<Value>, Box<dyn Error>> { Ok(self.answers.next_line().await?.map(|line| Value::deserialize(&mut serde_json::Deserializer::from_str(&line))).transpose()?) }
 
     async fn work(&mut self) -> Result<Value, Box<dyn Error>> {
         let line = self.next().await?;
@@ -167,7 +168,7 @@ fn terminate(child: &Child) -> io::Result<()> {
 // --- [CONTRACT]
 
 fn known(names: &BTreeMap<String, String>, line: &Value) -> Result<Value, serde_json::Error> {
-    serde_json::from_str(&names.iter().fold(line.to_string(), |text, (name, held)| text.replace(&format!("{name:?}"), &format!("{held:?}"))))
+    Value::deserialize(&mut serde_json::Deserializer::from_str(&names.iter().fold(line.to_string(), |text, (name, held)| text.replace(&format!("{name:?}"), &format!("{held:?}")))))
 }
 
 async fn replayed(server: &Shared, contract: &Contract, row: &Row) -> Result<(), Box<dyn Error>> {
@@ -224,15 +225,15 @@ async fn replayed(server: &Shared, contract: &Contract, row: &Row) -> Result<(),
 
 async fn carry(delivery: &Delivery<'_>) -> Result<Outcome, JobsError> {
     let (schema, attempt) = (Schema::default(), delivery.envelope().lease.attempt);
-    let Parcel { parcel, mut route, cargo } = delivery.envelope().decode()?;
+    let Parcel { name, mut route, cargo } = delivery.envelope().decode()?;
     let stamping = delivery.step_in_transaction("stamp", async |connection| {
-        Ok::<String, JobsError>(sqlx::query_scalar("INSERT INTO stamp (parcel) VALUES ($1) RETURNING parcel").bind(&parcel).fetch_one(connection).await?)
+        Ok::<String, JobsError>(sqlx::query_scalar("INSERT INTO stamp (parcel) VALUES ($1) RETURNING parcel").bind(&name).fetch_one(connection).await?)
     });
     let stamped = stamping.await?;
     if delivery.wait("cleared", PositiveDuration::week()).await?.is_none() || attempt == NonZero::<u32>::MIN {
         return Ok(Outcome::Retry { delay: None });
     }
-    let next = (!route.is_empty()).then(|| route.remove(0));
+    let next = route.pop_front();
     let archiving = delivery.complete_in_transaction(async |connection| {
         let hour = PositiveDuration::new(Duration::from_hours(1)).unwrap_or(PositiveDuration::MAX);
         let archived = NewJob::new(&Archived { parcel: &stamped, attempt, cargo: &cargo })?;
@@ -242,7 +243,7 @@ async fn carry(delivery: &Delivery<'_>) -> Result<Outcome, JobsError> {
             sqlx::query("INSERT INTO receipt (job) VALUES ($1::uuid)").bind(receipt).execute(&mut *connection).await?;
         }
         if let Some(stop) = next {
-            schema.send(&mut *connection, &stop, &NewJob::new(&Parcel { parcel, route, cargo })?).await?;
+            schema.send(&mut *connection, &stop, &NewJob::new(&Parcel { name, route, cargo })?).await?;
         }
         Ok::<_, JobsError>(())
     });
@@ -262,9 +263,9 @@ fn courier(program: &str, script: &str, url: &str) -> io::Result<Child> {
 
 #[tokio::test]
 async fn the_engine_writes_the_lines_that_the_languages_are_held_to() -> Result<(), Box<dyn Error>> {
-    let contract = serde_json::from_str::<Contract>(include_str!("../../sdks/jobs.json"))?;
+    let contract = Contract::deserialize(&mut serde_json::Deserializer::from_str(include_str!("../../sdks/jobs.json")))?;
     let server = shared::postgres().await?;
-    try_join_all(contract.served.iter().map(|row| replayed(&server, &contract, row))).await.map(drop)
+    join_all(contract.served.iter().map(|row| replayed(&server, &contract, row))).await.into_iter().collect()
 }
 
 #[tokio::test]
@@ -273,10 +274,10 @@ async fn workers_of_three_languages_hand_each_parcel_on_once_and_unchanged() -> 
     let pool = installed(&server, "couriers", &["archive", "python", "rust", "typescript"].map(local)).await?;
     sqlx::raw_sql("CREATE TABLE stamp (parcel text); CREATE TABLE receipt (job uuid)").execute(&pool).await?;
     for (turn, parcel) in COURIERS.into_iter().enumerate() {
-        let mut route = COURIERS.map(str::to_owned).to_vec();
+        let mut route = VecDeque::from(COURIERS.map(str::to_owned));
         route.rotate_left(turn);
-        let first = route.remove(0);
-        schema.send(&pool, &first, &NewJob::new(&Parcel { parcel: parcel.to_owned(), route, cargo: RawValue::from_string(CARGO.to_owned())? })?).await?;
+        let first = route.pop_front().unwrap_or_default();
+        schema.send(&pool, &first, &NewJob::new(&Parcel { name: parcel.to_owned(), route, cargo: RawValue::from_string(CARGO.to_owned())? })?).await?;
     }
 
     let address = url(&pool);
@@ -297,9 +298,9 @@ async fn workers_of_three_languages_hand_each_parcel_on_once_and_unchanged() -> 
         }
         Ok::<_, Box<dyn Error>>(())
     };
-    let (worked, watched) = tokio::join!(working, watching);
+    let (ran, watched) = tokio::join!(working, watching);
     watched?;
-    worked?;
+    ran?;
 
     let carried = sqlx::query_as::<_, (String, i64, bool)>(
         "SELECT queue, count(*), bool_and(outcome IS NOT DISTINCT FROM 'done' AND attempt > 1) FROM jobs.job WHERE queue <> 'archive' GROUP BY queue ORDER BY queue",
@@ -310,7 +311,7 @@ async fn workers_of_three_languages_hand_each_parcel_on_once_and_unchanged() -> 
                 (SELECT count(*) FROM receipt r WHERE r.job = j.id)
          FROM jobs.job j WHERE queue = 'archive' ORDER BY 1, 2",
     );
-    let expected = COURIERS.into_iter().flat_map(|parcel| COURIERS.map(|stop| (parcel.to_owned(), stop.to_owned(), true, 2))).collect::<Vec<_>>();
+    let expected = COURIERS.into_iter().flat_map(|parcel| COURIERS.map(|name| (parcel.to_owned(), name.to_owned(), true, 2))).collect::<Vec<_>>();
     assert_eq!(archived.bind(CARGO).fetch_all(&pool).await?, expected, "each parcel at each stop, whether it is as sent, and the receipts of its two sends");
     let stamps = sqlx::query_scalar::<_, String>("SELECT parcel FROM stamp ORDER BY parcel").fetch_all(&pool).await?;
     assert_eq!(stamps, COURIERS, "a step runs once, whatever its job waits for and however often it is tried");

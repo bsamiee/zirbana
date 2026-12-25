@@ -150,9 +150,8 @@ async fn a_worker_and_a_relay_ride_out_a_restore_of_their_database_which_receive
         until(&target, "(SELECT count(*) = 3 FROM handled)").await?;
         send(&target, ORDERS, "order").await
     };
-    let receiving = async { Ok::<_, Box<dyn Error>>(work(&worker).await?.lease.id) };
-    let (received, sent) = tokio::join!(receiving, restoring);
-    assert_eq!(received?, sent?, "the worker's next job in the restored database");
+    let (received, sent) = tokio::join!(work(&worker), restoring);
+    assert_eq!(received?.lease.id, sent?, "the worker's next job in the restored database");
     assert_eq!(handled(&target).await?, ["finished", "lost", "later"]);
     server.dropped(&source).await?;
     Ok(server.dropped(&target).await?)

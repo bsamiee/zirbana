@@ -4,6 +4,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Holder, Recorded, Records, Resource, Supplier};
@@ -26,7 +27,7 @@ const fn order<'input>(capacity: &'input Capacity, sources: &'input BTreeSet<Sou
 }
 
 fn sources(service: Service) -> Result<BTreeSet<Source>, serde_json::Error> {
-    serde_json::from_value(match service {
+    BTreeSet::deserialize(match service {
         Service::Digitalocean => json!([{ "network": "203.0.113.7/32" }]),
         Service::Rds => json!([{ "securityGroup": "sg-1" }]),
     })
@@ -79,7 +80,7 @@ async fn a_restore_finds_its_cluster_by_the_id_it_was_recorded_under(#[values(fa
     let (small, admits, server) = (capacity("small", NonZero::<u32>::MIN, None), sources(Service::Digitalocean)?, held.identity.id.as_str());
     let origin = if is_point_in_time { Restore::Time { server, at: TAKEN.parse()? } } else { Restore::Backup { server, backup: TAKEN } };
     placed(&*servers, &Request { name: "restored", restore: Some(origin), ..order(&small, &admits) }, Uuid::new_v4()).await?;
-    let restored = cloud.with(|holdings| holdings.named("restored").and_then(|server| server.restored.clone()));
+    let restored = cloud.with(|holdings| holdings.named("restored").and_then(|instance| instance.restored.clone()));
     assert_eq!(restored, Some((NAME.to_owned(), TAKEN.to_owned())), "the provider asks for the name of the cluster");
     Ok(())
 }
@@ -112,7 +113,7 @@ async fn a_resize_never_shrinks_storage(#[case] asked: Option<u64>, #[case] left
 #[tokio::test]
 async fn stated_sources_replace_every_other_one(#[case] service: Service, #[case] asked: Value, #[case] wire: &[&str]) -> Result<(), Box<dyn Error>> {
     let (cloud, servers, held) = opened(service).await?;
-    let (asked, former) = (serde_json::from_value::<BTreeSet<Source>>(asked)?, admitted(&cloud));
+    let (asked, former) = (BTreeSet::<Source>::deserialize(asked)?, admitted(&cloud));
     for _ in 0..2 {
         servers.change(&held, &Change::Admit(&asked), Uuid::new_v4()).await?;
     }
@@ -130,7 +131,7 @@ async fn stated_sources_replace_every_other_one(#[case] service: Service, #[case
 #[tokio::test]
 async fn sources_a_provider_cannot_apply_are_refused_unsent(#[case] service: Service, #[case] asked: Value) -> Result<(), Box<dyn Error>> {
     let (cloud, servers, held) = opened(service).await?;
-    let asked = serde_json::from_value::<BTreeSet<Source>>(asked)?;
+    let asked = BTreeSet::<Source>::deserialize(asked)?;
     let refusal = servers.change(&held, &Change::Admit(&asked), Uuid::new_v4()).await.err().and_then(|refused| refused.refusal());
     assert_eq!((refusal.is_some(), cloud.with(|holdings| holdings.writes.clone())), (true, Vec::new()), "a refusal, and changes sent");
     Ok(())

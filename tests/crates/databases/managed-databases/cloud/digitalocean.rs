@@ -98,7 +98,7 @@ fn written(cloud: &mut Holdings, method: &Method, path: &str, body: &[u8]) -> Re
     }
 }
 
-fn decoded<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refused> { serde_json::from_slice(body).map_err(|_| Refused::Invalid) }
+fn decoded<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refused> { T::deserialize(&mut serde_json::Deserializer::from_slice(body)).map_err(|_| Refused::Invalid) }
 
 const fn gibibytes(mebibytes: u64) -> u64 { mebibytes / 1_024 }
 

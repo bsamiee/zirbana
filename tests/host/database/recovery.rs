@@ -60,7 +60,7 @@ async fn stocked(server: &Shared, name: &str) -> Result<(), Box<dyn Error>> {
     server.administered(roles).await?;
     server.administered(format!("CREATE DATABASE {database} OWNER {owner} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'sv-SE' ICU_RULES '&V << w <<< W' CONNECTION LIMIT 41")).await?;
     let contents = format!(
-        r#"ALTER DATABASE {database} SET log_disconnections = on;
+        r#"ALTER DATABASE {database} SET log_min_duration_statement = '7s';
            ALTER DATABASE {database} SET work_mem = '7MB';
            ALTER ROLE {owner} IN DATABASE {database} SET statement_timeout = '11s';
            COMMENT ON DATABASE {database} IS 'It''s 100% %I';
