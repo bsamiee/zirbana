@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::process::Output;
 
 use bollard::models::ExecConfig;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_placement::catalog::ServiceEngine;
@@ -24,12 +24,11 @@ fn keeping(name: &str, stated: &Value) -> Value {
 }
 
 async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<String>, Box<dyn Error>> {
-    let units = (1..=replicas).map(|replica| machine.project.container_name(format_args!("app.{name}.serve.{replica}")));
-    let read = |unit: String| async move {
-        let command = ExecConfig { cmd: Some(["cat", "/data/mark"].map(str::to_owned).into()), ..ExecConfig::default() };
-        Ok(String::from_utf8(machine.docker.output(&unit, command).await?)?)
-    };
-    try_join_all(units.map(read)).await
+    let reading = (1..=replicas).map(async |replica| {
+        let (unit, command) = (machine.project.container_name(format_args!("app.{name}.serve.{replica}")), ["cat", "/data/mark"].map(str::to_owned));
+        Ok(String::from_utf8(machine.docker.output(&unit, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?)?)
+    });
+    join_all(reading).await.into_iter().collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
