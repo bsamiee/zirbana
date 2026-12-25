@@ -64,9 +64,9 @@ Create `owner` once and keep it, as the tunnel is found by it. After an interrup
 
 Each run starts another connector, so in your own program let `run` leave a running one alone. Store the returned `Publication`, which you need to change or delete the record with [`zirbana-dns`](../dns/README.md).
 
-Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, and `Cache Rules Edit` if you set cache rules. If it lists more than one account, `Tunnels::open` refuses it, unless `Account` states the ID. Zone and tunnel must be in one account, and the record must be proxied.
+Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, `Cache Rules Edit` if you set cache rules, and `SSL and Certificates Read` if you check deeper hostnames. If it lists more than one account, `Tunnels::open` refuses it, unless `Account` states the ID. Zone and tunnel must be in one account, and the record must be proxied.
 
-Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`.
+Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `cloudflare::check_certificate` reads the active certificates of the zone and refuses a hostname that none covers.
 
 ## [02]-[CONNECTOR]
 

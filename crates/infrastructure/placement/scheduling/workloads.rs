@@ -45,7 +45,13 @@ impl Demand {
         Self { copies: machines.values().map(RangeInclusive::end).sum(), machines, ..self }
     }
 
-    pub(super) fn observed(self, evidence: &Evidence) -> Self { Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self } }
+    pub(super) fn observed(self, evidence: &Evidence) -> Self {
+        let observed = Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self };
+        match evidence.reviewed.get(&observed.workload) {
+            Some(hosts) => observed.assigned(hosts.clone()),
+            None => observed,
+        }
+    }
 
     pub(super) fn amount(&self, limits: &Limits, resource: Resource) -> u64 { limits.capacity(resource).map_or(self.stated, |_| self.compute).amount(resource) }
 
@@ -86,7 +92,7 @@ impl Workloads {
         let changing = self.requested.values().flat_map(|demand| running.get(&demand.workload).into_iter().flatten().map(move |(machine, &copies)| (demand, machine, copies)));
         let here = staying.chain(changing).map(|(demand, machine, copies)| (machine, [(demand, u128::from(demand.compute.amount(Resource::Memory)) * copies as u128)]));
         let yielded = grouped::<_, _, Vec<_>>(here).into_iter().filter_map(|(machine, held)| {
-            let capacity = evidence.machines.get(machine.name())?.memory_bytes?;
+            let capacity = evidence.machines.get(machine.name())?.capacity(Resource::Memory)?;
             let (elastic, fixed): (Vec<_>, Vec<_>) = held.into_iter().partition(|(demand, _)| demand.elastic);
             let left = u128::from(capacity).saturating_sub(fixed.iter().map(|(_, bytes)| bytes).sum());
             let wanted = elastic.iter().map(|(_, bytes)| bytes).sum::<u128>();
@@ -143,7 +149,7 @@ impl Intent {
                 let Demand { workload, compute, elastic, .. } = Demand::server(instance.address(), instance.category, *engine);
                 Some(Demand { elastic, ..spread(workload, on, compute) })
             }
-            Hosting::Provider(_) => None,
+            Hosting::Provider(_) | Hosting::Unserved(_) => None,
         });
         processes.chain(containers).chain(daemons).chain(instances)
     }

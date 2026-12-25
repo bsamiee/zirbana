@@ -36,7 +36,7 @@ async fn source(folder: &Path, committed: &str) -> io::Result<()> {
 }
 
 async fn captured(folder: &Path, change: Change) -> Result<Capture, BuildError> {
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into() }, .. };
+    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
     WorkingTree::read(folder).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
 }
 
@@ -119,6 +119,24 @@ async fn a_python_project_keeps_its_folders_for_the_step_that_builds_it(
     let dockerfile = &capture.definition().dockerfile;
     let kept = dockerfile.lines().filter(|line| line.contains("target=$0,")).collect::<Vec<_>>();
     assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
+    Ok(())
+}
+
+#[rstest]
+#[case::left_out_by_default("apps/web", false, 0)]
+#[case::stated_by_the_app("apps/web", true, 2)]
+#[case::app_at_the_root("./", false, 2)]
+#[tokio::test]
+async fn both_steps_of_a_pnpm_install_select_the_root_where_the_app_states_it_or_is_it(#[case] folder: &str, #[case] include_workspace_root: bool, #[case] want: usize) -> Result<(), Box<dyn Error>> {
+    const MEMBER: &str = r#"mkdir -p apps/web
+echo '{"name":"web"}' > apps/web/package.json
+echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.yaml"#;
+    let home = TempDir::new()?;
+    source(home.path(), MEMBER).await?;
+    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: folder.into(), include_workspace_root }, .. };
+    let capture = WorkingTree::read(home.path()).await?.capture(&image(application), async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
+    let dockerfile = &capture.definition().dockerfile;
+    assert_eq!(dockerfile.lines().filter(|line| line.contains("--filter '{.}'")).count(), want, "{dockerfile}");
     Ok(())
 }
 

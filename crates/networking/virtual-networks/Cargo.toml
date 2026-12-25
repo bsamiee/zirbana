@@ -39,7 +39,7 @@ google = ["dep:google-cloud-compute-v1", "uuid/std", "zirbana-accounts/google-co
 [dependencies]
 aws-sdk-ec2 = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
-google-cloud-compute-v1 = { workspace = true, features = ["firewalls", "instances", "networks", "routes", "subnetworks"], optional = true }
+google-cloud-compute-v1 = { workspace = true, features = ["addresses", "firewalls", "instances", "networks", "routers", "routes", "subnetworks"], optional = true }
 
 async-trait.workspace = true
 backon.workspace = true

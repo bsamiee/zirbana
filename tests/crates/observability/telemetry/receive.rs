@@ -34,6 +34,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use zirbana_faults::ran;
 use zirbana_faults::wire::served;
 use zirbana_telemetry::export::{Delivery, Destination, Destinations, Disposition};
@@ -52,11 +53,11 @@ const LIMIT: NonZero<u32> = NonZero::new(4096).unwrap();
 const PROTOBUF: &str = "application/x-protobuf";
 const TORN: &str = "caf~~";
 
-const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
+const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8), delivery_interval: Duration::from_millis(10) } }
 
 async fn receiving(limits: Limits) -> Result<(TempDir, TelemetryStore, String, JoinSet<io::Result<()>>), Failure> {
     let (folder, store) = history()?;
-    let (endpoint, serving) = served(OtlpReceiver::new(store.clone(), limits).router()).await?;
+    let (endpoint, serving) = served(OtlpReceiver::new(store.clone(), limits, []).router()).await?;
     Ok((folder, store, endpoint, serving))
 }
 
@@ -130,7 +131,7 @@ fn a_batch_is_stored_without_the_records_nobody_can_read_and_its_sender_hears_of
         let (readable, unreadable) = records.iter().copied().partition::<Vec<_>, _>(|(_, content)| *content != Content::Unreadable);
         let is_sound = service != TORN && records.iter().all(|(_, content)| *content == Content::Whole);
         let store = emptied().await?;
-        let router = OtlpReceiver::new(store.clone(), Limits::default()).router().layer(map_request_with_state(protocol, damaging));
+        let router = OtlpReceiver::new(store.clone(), Limits::default(), []).router().layer(map_request_with_state(protocol, damaging));
         let (endpoint, _serving) = served(router).await?;
         let exporter = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", if is_sound { compression } else { "none" }))?;
         let reported = match exporter.send(&batch(signal, service, TORN, &records)).await? {
@@ -186,16 +187,16 @@ async fn a_sender_is_asked_to_retry_what_is_not_stored_and_others_wait_for_their
     let body = logs(&[], vec![line(1, "declined")]).encode(Protocol::HttpProtobuf)?;
     let ask = async |endpoint: &str, sent: Body| Ok::<_, Failure>(Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(sent).send().await?.status());
 
-    let (stuck, _stuck) = served(OtlpReceiver::new(TelemetryStore::new(folder.path()), limits()).router()).await?;
+    let (stuck, _stuck) = served(OtlpReceiver::new(TelemetryStore::new(folder.path()), limits(), []).router()).await?;
     assert_eq!(ask(&stuck, body.clone().into()).await?, StatusCode::SERVICE_UNAVAILABLE, "the history is a folder");
 
     let brief = Limits { timeout: Duration::from_millis(300), ..limits() };
-    let (slow, _slow) = served(OtlpReceiver::new(store.clone(), brief).router()).await?;
+    let (slow, _slow) = served(OtlpReceiver::new(store.clone(), brief, []).router()).await?;
     let first = body.iter().take(1).copied().collect::<Vec<_>>();
     let endless = Body::wrap_stream(stream::once(async { Ok::<_, !>(first) }).chain(stream::pending()));
     assert_eq!(ask(&slow, endless).await?, StatusCode::SERVICE_UNAVAILABLE, "the rest of the batch never came");
 
-    let (busy, _busy) = served(OtlpReceiver::new(store.clone(), limits()).router()).await?;
+    let (busy, _busy) = served(OtlpReceiver::new(store.clone(), limits(), []).router()).await?;
     for answer in join_all([(); 8].map(|()| ask(&busy, body.clone().into()))).await {
         assert_eq!(answer?, StatusCode::OK, "one request is in work, and the others wait");
     }
@@ -209,7 +210,7 @@ async fn exports_that_wait_leave_their_connection_to_the_one_in_work() -> Result
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let limits = Limits { body_bytes: Limits::default().body_bytes, ..limits() };
-    let _serving = JoinSet::from_iter([OtlpReceiver::new(store, limits).serve(listener, pending())]);
+    let _serving = JoinSet::from_iter([OtlpReceiver::new(store, limits, []).serve(listener, pending())]);
     let exporter = exporter(&endpoint, Protocol::Grpc, ("OTEL_EXPORTER_OTLP_TIMEOUT", "7000"))?;
     let batch = logs(&[], vec![line(1, &"declined ".repeat(200_000))]);
     for sent in join_all([(); 4].map(|()| exporter.send(&batch))).await {
@@ -227,7 +228,7 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = format!("http://{}/v1/logs", listener.local_addr()?);
     let (stop, stopped) = oneshot::channel::<()>();
-    let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits()).serve(listener, stopped.map(drop))]);
+    let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), []).serve(listener, stopped.map(drop))]);
     let sent = logs(&[], vec![line(1, "declined")]);
     let request = Client::new().post(endpoint).timeout(Duration::from_secs(1)).header(CONTENT_TYPE, PROTOBUF).body(sent.encode(Protocol::HttpProtobuf)?);
     assert!(request.send().await.is_err_and(|left| left.is_timeout()), "another writer holds the history");
@@ -235,6 +236,48 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
     sqlx::raw_sql("COMMIT").execute(&mut writer).await?;
     serving.join_next().await.ok_or("the receiver was never started")???;
     assert_eq!(held(&store).await?, [format!("{sent:?}")]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> Result<(), Failure> {
+    let ((_near, store), (_far, collected)) = (history()?, history()?);
+    let [left, sent] = ["left", "sent"].map(|text| logs(&[], vec![line(1, text)]));
+    store.record(&left, at(9), None, &["collector"]).await?;
+    let (collector, _collecting) = served(OtlpReceiver::new(collected.clone(), limits(), []).router()).await?;
+    let plain = ("OTEL_EXPORTER_OTLP_COMPRESSION", "none");
+    let destination = ("collector".to_owned(), exporter(&collector, Protocol::HttpProtobuf, plain)?);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), [destination]).serve(listener, stopped.map(drop))]);
+    assert_eq!(exporter(&endpoint, Protocol::HttpProtobuf, plain)?.send(&sent).await?, Delivery::Accepted { warning: None });
+    let [left, sent] = [left, sent].map(|batch| format!("{batch:?}"));
+    let expected = (vec![left, sent.clone()], vec![sent]);
+    let mut seen = (Vec::new(), Vec::new());
+    let arriving = async {
+        while seen != expected {
+            sleep(Duration::from_millis(10)).await;
+            seen = (held(&collected).await?, held(&store).await?);
+        }
+        Ok::<_, Failure>(())
+    };
+    let arrived = timeout(Duration::from_secs(8), arriving).await;
+    assert_eq!(seen, expected, "both arrive, and the one past its retention leaves once it is delivered");
+    arrived??;
+    stop.send(()).map_err(|()| "the receiver stopped by itself")?;
+    serving.join_next().await.ok_or("the receiver was never started")???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_receiver_that_is_its_own_destination_does_not_start() -> Result<(), Failure> {
+    let (_folder, store) = history()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://localhost:{}", listener.local_addr()?.port());
+    let itself = ("collector".to_owned(), exporter(&endpoint, Protocol::HttpProtobuf, ("OTEL_EXPORTER_OTLP_COMPRESSION", "none"))?);
+    let ended = timeout(Duration::from_secs(8), OtlpReceiver::new(store, limits(), [itself]).serve(listener, pending())).await?;
+    assert_eq!(ended.map_err(|refused| refused.kind()), Err(io::ErrorKind::InvalidInput));
     Ok(())
 }
 

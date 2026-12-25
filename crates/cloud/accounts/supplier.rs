@@ -73,7 +73,7 @@ pub trait Scope: Debug + Send + Sync {
             match self.status(operation).await.map_err(ProviderError::unconfirmed)? {
                 Progress::Pending { after } => sleep(looks.after(after)).await,
                 Progress::Failed { reason } => break Err(ProviderError::sdk(self.provider(), action)(reason)),
-                Progress::Finished | Progress::Expired | Progress::Awaiting(_) => break Ok(()),
+                Progress::Finished | Progress::Expired | Progress::Awaiting(_) | Progress::Ending { .. } => break Ok(()),
             }
         }
     }
@@ -131,11 +131,14 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         }
     }
 
-    pub async fn adopt(&self, held: &Recorded) -> Result<Submission, ProviderError> {
+    pub async fn adopt(&self, held: &Recorded, lost: Option<Uuid>) -> Result<Submission, ProviderError> {
         let owner = self.owner(held)?;
         let found = self.require(&Recorded { owner: None, ..held.clone() }).await?;
-        let records = Records { requests: [owner].into(), ..Records::default() };
-        self.submit(held, self.holder(&found, &records).adoption(), self.mark(&found, owner)).await
+        let standing = match lost {
+            Some(lost) if found.is_owned_by(lost) => Standing::Differs,
+            _ => self.holder(&found, &Records { requests: [owner].into(), ..Records::default() }).adoption(),
+        };
+        self.submit(held, standing, self.mark(&found, owner)).await
     }
 
     #[must_use]

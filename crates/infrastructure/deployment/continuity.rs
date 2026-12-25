@@ -30,7 +30,7 @@ use zirbana_postgres::docker::rehearse;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_registry::{AuthConfig, Client};
+use zirbana_registry::Client;
 use zirbana_valkey::container::{Dataset, Engine};
 
 use crate::DeploymentError;
@@ -386,7 +386,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let source = found.read_description::<Source>()?;
         let file = NamedTempFile::new()?;
         storage.open(&found, file.reopen()?).await?;
-        let rehearsal = restore(&docker, source, &file, operator.registries()).await?;
+        let rehearsal = restore(&docker, source, &file, &operator.registry()?).await?;
         Ok(Recovery { database: database.clone(), archive: Some(found.id), machine: machine.cloned(), rehearsal })
     })
     .await
@@ -404,7 +404,7 @@ pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Hos
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let (source, file) = capture(ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel }, &database.name).await?;
-        let rehearsal = restore(&docker, source, &file, operator.registries()).await?;
+        let rehearsal = restore(&docker, source, &file, &operator.registry()?).await?;
         Ok(Recovery { database, archive: None, machine: machine.cloned(), rehearsal })
     })
     .await
@@ -437,11 +437,11 @@ async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Source, N
     Ok((source, file))
 }
 
-async fn restore(docker: &Docker, source: Source, file: &NamedTempFile, credentials: AuthConfig) -> Result<Rehearsal, DeploymentError> {
+async fn restore(docker: &Docker, source: Source, file: &NamedTempFile, registry: &Client) -> Result<Rehearsal, DeploymentError> {
     let (reference, platform, file) = (source.portable()?, docker.daemon().await?.platform, tokio::fs::File::from_std(file.reopen()?));
     let image = match docker.image(&reference.to_string(), Some(&platform)).await? {
         Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
+        None => docker.acquire(&registry.resolve(&reference).await?.0, Some(&platform)).await?,
     };
     let image: &str = image.id.as_ref();
     Ok(match source {

@@ -1,4 +1,5 @@
-use core::{assert_matches, iter};
+use core::{assert_matches, iter, slice};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain};
+use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain, Written};
 
 use super::{Failure, ROOT, passed};
 
@@ -304,10 +305,61 @@ async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failu
 async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &str)], #[case] is_written: bool) -> Result<(), Failure> {
     let (_temp, root) = tree(files)?;
     let (root, app, path) = (root.join(FOLDER), app("portfolio", &source(""))?, "zirbana/resources.ts");
-    let written = source_tree(&root).write([(app.id.name(), path, "export {};\n".to_owned())]).await;
-    let refused = written.as_ref().is_err_and(|(name, error)| name == app.id.name() && matches!(error, ProjectError::Taken { .. }));
+    let written = source_tree(&root).write(slice::from_ref(&app), [(app.id.name(), path, "export {};\n".to_owned())]).await;
+    let refused = written.as_ref().is_err_and(|(name, error)| name.as_ref() == Some(app.id.name()) && matches!(error, ProjectError::Taken { .. }));
     let is_new = fs_err::read_to_string(root.join(path)).is_ok_and(|text| text == "export {};\n");
     assert_eq!((is_new, refused), (is_written, !is_written), "{files:?}: {written:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::untouched(&[], &["resources.ts"], &[], &[])]
+#[case::compiled_code_beside_it(&[("__pycache__/resources.pyc", "")], &["resources.ts"], &[], &[])]
+#[case::other_file_beside_it(&[("helper.ts", "")], &["resources.ts"], &[""], &["helper.ts"])]
+#[case::text_the_team_changed(&[("resources.ts", "changed")], &[], &["resources.ts"], &[".gitignore", "resources.ts"])]
+#[tokio::test]
+async fn a_file_no_app_needs_goes_and_what_the_team_changed_or_added_stays(
+    #[case] edits: &[(&str, &str)],
+    #[case] removed: &[&str],
+    #[case] kept: &[&str],
+    #[case] left: &[&str],
+    #[values("removed", "moved", "an_image")] change: &str,
+) -> Result<(), Failure> {
+    let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
+    let (tree, folder, text) = (source_tree(&root), root.join("former"), "export {};\n".to_owned());
+    tree.write(slice::from_ref(&app), [(app.id.name(), "former/resources.ts", text.clone())]).await.map_err(|(_, error)| error)?;
+    edits.iter().try_for_each(|(path, edited)| {
+        fs_err::create_dir_all(folder.join(path).with_file_name(""))?;
+        fs_err::write(folder.join(path), edited)
+    })?;
+    let (apps, file) = match change {
+        "moved" => (vec![app.clone()], Some((app.id.name(), "present/resources.ts", text))),
+        "an_image" => (vec![self::app("portfolio", &json!({ "image": { "reference": format!("ghcr.io/acme/portfolio@sha256:{}", "0".repeat(64)) } }))?], None),
+        _ => (Vec::new(), None),
+    };
+    let files = file.iter().map(|(_, path, _)| root.join(path)).collect();
+    let written = tree.write(&apps, file.clone()).await.map_err(|(_, error)| error)?;
+    let within = |paths: &[&str]| paths.iter().map(|path| if path.is_empty() { folder.clone() } else { folder.join(path) }).collect::<Vec<_>>();
+    let stands = [".gitignore", "helper.ts", "resources.ts", "__pycache__"].into_iter().filter_map(|path| fs_err::exists(folder.join(path)).map(|stands| stands.then_some(path)).transpose());
+    assert_eq!(
+        (written, stands.collect::<io::Result<Vec<_>>>()?.as_slice(), fs_err::exists(&folder)?),
+        (Written { files, removed: within(removed), kept: within(kept) }, left, !left.is_empty()),
+        "{edits:?}, {change}"
+    );
+    let again = tree.write(&apps, file).await.map_err(|(_, error)| error)?;
+    assert_eq!((again.removed, again.kept), (Vec::new(), Vec::new()), "a path is forgotten once it is settled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_app_keeps_its_file_when_its_former_folder_links_to_the_new_one() -> Result<(), Failure> {
+    let ((_temp, root), app) = (tree(&[])?, app("portfolio", &source(""))?);
+    let write = async |path: &str| source_tree(&root).write(slice::from_ref(&app), [(app.id.name(), path, "export {};\n".to_owned())]).await.map_err(|(_, error)| error);
+    write("former/resources.ts").await?;
+    fs_err::rename(root.join("former"), root.join("present"))?;
+    fs_err::os::unix::fs::symlink("present", root.join("former"))?;
+    let file = root.join("present/resources.ts");
+    assert_eq!((write("present/resources.ts").await?, fs_err::exists(&file)?), (Written { files: vec![file], removed: Vec::new(), kept: Vec::new() }, true));
     Ok(())
 }
 
@@ -325,11 +377,15 @@ async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Fa
 #[tokio::test]
 async fn runs_that_write_new_files_at_once_all_succeed_and_leave_each_whole() -> Result<(), Failure> {
     let (_temp, root) = tree(&[])?;
-    let (app, text) = (app("portfolio", &source(""))?, "whole ".repeat(2_000));
-    let (tree, files) = (source_tree(&root), (0..256).map(|folder| format!("{folder}/resources.ts")).collect::<Vec<_>>());
-    let runs = (0..4).flat_map(|_| &files).map(|file| tree.write([(app.id.name(), file, text.clone())]));
+    let (tree, text) = (source_tree(&root), "whole ".repeat(2_000));
+    let apps = (0..256).map(|index| app(&format!("app-{index}"), &source(""))).collect::<Result<Vec<_>, _>>()?;
+    let file = |app: &App| format!("{}/resources.ts", app.id.name());
+    let runs = (0..4).flat_map(|_| &apps).map(|app| tree.write(&apps, [(app.id.name(), file(app), text.clone())]));
     let refused = join_all(runs).await.into_iter().filter_map(Result::err).map(|(_, error)| error.to_string()).collect::<Vec<_>>();
-    let torn = files.iter().filter(|file| fs_err::read_to_string(root.join(file)).ok().as_ref() != Some(&text)).collect::<Vec<_>>();
+    let torn = apps.iter().map(file).filter(|file| fs_err::read_to_string(root.join(file)).ok().as_ref() != Some(&text)).collect::<Vec<_>>();
     assert_eq!((refused, torn), (Vec::new(), Vec::new()));
+    let last = tree.write(&[], iter::empty::<(_, &str, _)>()).await.map_err(|(_, error)| error)?;
+    let recorded = last.removed.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(recorded, apps.iter().map(|app| root.join(file(app))).collect(), "files that runs at once recorded");
     Ok(())
 }

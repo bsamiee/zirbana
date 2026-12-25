@@ -48,12 +48,9 @@ impl<'copy, S: Content> Transfer<'copy, S> {
 
     fn manifest<'part>(&'part self, descriptor: &'part Descriptor) -> BoxFuture<'part, Result<(), RegistryError>> {
         let placing = async {
-            if !is_index(descriptor.media_type()) && self.target.holds(descriptor.digest()).await? {
-                return Ok(());
-            }
             let document = self.source.manifest(descriptor).await?;
             self.parts(&document).await?;
-            self.target.write(None, &document).await
+            if is_index(descriptor.media_type()) || !self.target.holds(descriptor.digest()).await? { self.target.write(None, &document).await } else { Ok(()) }
         };
         future::join(placing, self.referrers(descriptor.digest())).map(|(placed, referred)| placed.and(referred)).boxed()
     }

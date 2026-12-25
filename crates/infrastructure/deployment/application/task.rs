@@ -1,4 +1,5 @@
 use core::borrow::Borrow;
+use core::fmt;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::error::Report;
@@ -10,6 +11,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_with::skip_serializing_none;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::app::App;
@@ -35,8 +37,13 @@ use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, Workload};
 use super::image::Runnable;
 use crate::DeploymentError;
+use crate::accounts::requirements::Scope;
+use crate::host::{Host, Run};
+use crate::operator::Operator;
+use crate::plan::Target;
 use crate::record::Record;
-use crate::state::Claim;
+use crate::rollout::Applied;
+use crate::state::{Claim, environment};
 use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -58,6 +65,7 @@ pub(crate) struct TaskRun {
     pub(crate) purpose: Purpose,
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) container: String,
+    pub(crate) at: Timestamp,
     pub(crate) timeout: Option<quantities::Duration>,
     pub(crate) exit: Option<u32>,
     pub(crate) cause: Option<String>,
@@ -68,6 +76,8 @@ impl TaskRun {
         let Some(request) = &record.latest else { return Self::deserialize(record.outputs()?.values.get(ATTEMPT)?).ok() };
         if let Attempt::Started(run) = Attempt::read(request).ok()?? { Some(run) } else { None }
     }
+
+    fn ended(self, Exit { status, cause }: Exit) -> Self { Self { exit: Some(status), cause: cause.map(|cause| cause.to_string()), ..self } }
 
     const fn has_succeeded(&self) -> bool { matches!(self, Self { exit: Some(0), cause: None, .. }) }
 
@@ -89,6 +99,36 @@ impl Attempt {
             Self::Due(database) | Self::Started(TaskRun { purpose: Purpose::Seed(database), .. }) => Some(database),
             Self::Started(TaskRun { purpose: Purpose::Release { .. }, .. }) => None,
         }
+    }
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Repetition {
+    pub(crate) environment: Name,
+    pub(crate) task: ProcessReference,
+    pub(crate) last: TaskRun,
+    pub(crate) output: Option<String>,
+}
+
+impl fmt::Display for Repetition {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, task, last: TaskRun { machine, at, exit, cause, .. }, output } = self;
+        write!(out, "{task} started in {environment}")?;
+        machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
+        match exit {
+            Some(status) => write!(out, " at {at} and {}", ExitStatus::Exited(*status)),
+            None => write!(out, " at {at}, and nobody knows how it ended"),
+        }?;
+        cause.iter().try_for_each(|cause| write!(out, ", as {cause}"))?;
+        writeln!(out)?;
+        match output.as_deref() {
+            None => writeln!(out, "Its output is gone with its container, or its machine does not answer"),
+            Some("") => writeln!(out, "It printed nothing"),
+            Some(output) => writeln!(out, "{output}"),
+        }?;
+        writeln!(out, "What it did stays. Another run starts from the beginning.")
     }
 }
 
@@ -175,7 +215,7 @@ impl Task<'_> {
         step.remaining()?;
         let container = docker.create(&spec).await?;
         docker.upload(&container, &spec.uploads).await?;
-        let run = TaskRun { purpose, machine: self.machine, container, timeout: self.process.timeout, exit: None, cause: None };
+        let run = TaskRun { purpose, machine: self.machine, container, at: Timestamp::now(), timeout: self.process.timeout, exit: None, cause: None };
         step.submit(&Attempt::Started(run.clone())).await?;
         docker.launch(&run.container).await?;
         let limit = run.timeout.map(Duration::from);
@@ -240,7 +280,7 @@ async fn finish_earlier(docker: &Docker, earlier: TaskRun, step: &mut Step<'_, A
 }
 
 async fn state(docker: &Docker, address: &Address, run: &TaskRun) -> Result<ContainerState, DeploymentError> {
-    let held = docker.container(&run.container).await?.ok_or_else(|| refused(address, "was started, and its container is gone. Its effects are unknown"))?;
+    let held = docker.container(&run.container).await?.ok_or_else(|| refused(address, "was started, and its container is gone. Its effects are unknown. `repeat` runs it again"))?;
     Ok(held.state.unwrap_or_default())
 }
 
@@ -262,7 +302,7 @@ async fn awaited(docker: &Docker, run: TaskRun, limit: Option<Duration>, step: &
         Some(limit) => timeout(limit, ending).await.ok(),
         None => Some(ending.await),
     };
-    let Exit { status, cause } = match ended {
+    let exit = match ended {
         Some(exit) => exit?,
         None => {
             kill(docker, &run.container).await?;
@@ -270,7 +310,7 @@ async fn awaited(docker: &Docker, run: TaskRun, limit: Option<Duration>, step: &
             Exit { status, cause: (status != 0).then(|| ExitCause::Engine("it passed its `timeout`".to_owned())) }
         }
     };
-    let run = TaskRun { exit: Some(status), cause: cause.map(|cause| cause.to_string()), ..run };
+    let run = run.ended(exit);
     step.submit(&Attempt::Started(run.clone())).await?;
     Ok(run)
 }
@@ -289,13 +329,71 @@ async fn ended(docker: &Docker, address: &Address, run: &TaskRun) -> Result<Outp
         return Ok(Outputs::default().with(ATTEMPT, run)?);
     }
     let container = docker.container(id).await?.as_ref().and_then(name_of).unwrap_or(id).to_owned();
-    let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
+    let logs = printed(docker, id, 10).await.unwrap_or_default();
     let diagnostic = run.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
     let status = ExitStatus::Exited(run.exit.unwrap_or_default());
     Err(DockerError::exited(&container)(CommandError { command: address.to_string(), status, diagnostic }).into())
 }
 
+async fn printed(docker: &Docker, id: &str, lines: usize) -> Result<String, DockerError> {
+    docker.tail_logs(id, lines, Limits { within: Duration::from(Ready::within()) / 16, bytes: lines << 10 }).await
+}
+
 // --- [REPETITION]
+
+pub(crate) async fn repetition(run: &Run, document: &Document, environment: &Name, host: &Host, task: ProcessReference) -> Result<Repetition, DeploymentError> {
+    let (named, address) = (crate::plan::environment(document, environment)?, Address::from(&task));
+    let is_task = document.app(task.app.name()).is_some_and(|app| app.processes().any(|(name, process)| *name == task.process && process.run.is_task()));
+    is_task.ok_or_else(|| refused(&address, "is no task of the definition"))?;
+    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
+    let reading = run.bounded(async || {
+        let state = operator.state().await?;
+        let idle = || refused(&address, "has no failed or lost run to repeat. `apply` runs a task that is due, and waits for one that runs");
+        let last = state.record(&address).filter(|record| record.open().is_some()).and_then(TaskRun::latest).ok_or_else(idle)?;
+        let observing = async {
+            let docker = operator.docker(last.machine.as_ref().map(Id::name), &state).await?;
+            let held = docker.container(&last.container).await?;
+            let output = OptionFuture::from(held.as_ref().map(|_| printed(&docker, &last.container, 100))).await.transpose()?;
+            Ok::<_, DeploymentError>((held.and_then(|held| held.state), output))
+        };
+        let (container, output) = match observing.await {
+            Err(error) if last.exit.is_some() => {
+                tracing::warn!(%address, error = %Report::new(error), "could not read what the task printed");
+                (None, None)
+            }
+            observed => observed.map_err(|error| error.at(address.clone()))?,
+        };
+        let last = match container.filter(|container| last.exit.is_none() && container.status == Some(ContainerStateStatusEnum::EXITED)) {
+            Some(container) => last.ended(Exit::from(&container)),
+            None => last,
+        };
+        let is_over = last.exit.is_some() || output.is_none();
+        (is_over && !last.has_succeeded()).ok_or_else(idle)?;
+        Ok::<_, DeploymentError>((last, output))
+    });
+    let (last, output) = reading.await?;
+    Ok(Repetition { environment: environment.clone(), task, last, output })
+}
+
+impl Repetition {
+    pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
+        let Self { environment: name, task, last, .. } = self;
+        let address = Address::from(&task);
+        let operator = Operator::open(run, document, Some(crate::plan::environment(document, &name)?), host, Scope::Access).await?;
+        let scope = zirbana_state::Scope::write([Address::from(&task.app)]).reading([environment()]);
+        let closing = operator.claimed(run, scope, format!("repeat {task} {name}"), async |claim| {
+            let state = claim.state();
+            let open = state.record(&address).and_then(zirbana_provisioning::record::Record::open);
+            let attempt = open.map(Attempt::read).transpose()?.flatten();
+            match (open, &attempt) {
+                (Some(request), Some(Attempt::Started(held))) if held.container == last.container => run_again(claim, &address, request, attempt.as_ref(), Some(&document.apps)).await,
+                _ => Err(DeploymentError::Stale { environment: name.clone(), reason: format!("{address} was repeated or released since") }),
+            }
+        });
+        closing.await?;
+        Box::pin(crate::rollout::apply(run, document, (&Target::Named(name), &BTreeSet::from([task.app])), host)).await
+    }
+}
 
 pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, apps: Option<&[App]>, is_over: bool) -> Result<(), DeploymentError> {
     let state = claim.state();

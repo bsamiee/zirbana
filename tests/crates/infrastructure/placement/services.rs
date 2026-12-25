@@ -10,13 +10,13 @@ use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind, Workload};
 use zirbana::project::Document;
 use zirbana::provider::{aws, digitalocean};
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Kind};
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::services::{DeliveryMode, Hosting, Instance, ServicePlacement};
+use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -164,8 +164,9 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 #[case::object_storage_that_was_selected(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), ServiceEngine::Rustfs)]
 fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: String, #[case] engine: ServiceEngine) -> Result<(), Failure> {
     let placement = realized(&text)?;
-    let servers = placement.resources.instances.iter().map(|instance| (instance.placed.engine(), instance.placed.machine())).collect::<Vec<_>>();
-    assert_eq!((servers, placement.processes.len()), (vec![(Some(engine), None)], 1), "{text}");
+    let servers = placement.resources.instances.iter().map(|instance| &instance.placed.hosting).collect::<Vec<_>>();
+    let placed = placement.choices.keys().map(Address::kind).collect::<Vec<_>>();
+    assert_eq!((servers, placed), (vec![&Hosting::Unserved(engine)], vec![Kind::Process]), "{text}");
     Ok(())
 }
 

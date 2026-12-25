@@ -1,6 +1,6 @@
+use core::fmt;
 use core::num::NonZero;
 use core::ops::Range;
-use core::{fmt, iter};
 use std::collections::BTreeSet;
 use std::io;
 
@@ -17,6 +17,7 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::charges::Statement;
+use zirbana_costs::prices::Price;
 use zirbana_managed_databases::offers::Offer;
 use zirbana_placement::services::ServicePlacement;
 
@@ -36,6 +37,7 @@ pub struct Report<'document> {
     pub backend: &'document Name,
     pub environment: &'document Name,
     pub machines: Vec<Quote<Offering>>,
+    pub disks: Vec<Quote<Price>>,
     pub databases: Vec<Quote<Offer>>,
     pub unpriced: BTreeSet<Address>,
     pub unrecorded: BTreeSet<Address>,
@@ -74,6 +76,7 @@ impl Report<'_> {
     #[must_use]
     pub fn is_partial(&self) -> bool {
         self.machines.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offering| !offering.offer.price_warnings.is_empty()))
+            || self.disks.iter().any(|quote| quote.evidence.is_err())
             || self.databases.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offer| offer.prices.is_empty()))
             || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.as_ref().map_or(true, |statement| !statement.warnings.is_empty()))
     }
@@ -83,6 +86,7 @@ impl fmt::Display for Report<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "{}/{} · catalog prices of the declared sizes at {}", self.backend, self.environment, self.at)?;
         self.machines.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
+        self.disks.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
         self.databases.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
         [(&self.unpriced, "price unknown"), (&self.unrecorded, "not created yet"), (&self.existing, "existing, managed elsewhere")]
             .into_iter()
@@ -136,8 +140,9 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
     let hosted = placed.resources.instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?)));
     let priced = standing.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
     let capacities = grouped::<_, _, BTreeSet<_>>(priced.map(|machine| (&machine.capacity, [Address::from(&machine.id)])));
-    let (machines, databases, billing) = tokio::join!(
+    let (machines, disks, databases, billing) = tokio::join!(
         each(capacities, run.parallel, async |(capacity, resources)| Quote::new(resources, capacity, capacity.credential_scope(), accounts.offering(capacity, at).await)),
+        accounts.disk_prices(&standing, at, run.parallel),
         each(hosted.clone(), run.parallel, async |(instance, service)| {
             let answer = accounts.database_offer(service, instance.placed.major, at).await;
             Quote::new(BTreeSet::from([instance.address()]), service, service.credential_scope(), answer)
@@ -145,6 +150,11 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
         OptionFuture::from(billed.map(|dates| bill(accounts, named, &standing, dates, at, run.parallel))),
     );
     let (machines, databases) = (machines.into_iter().flatten().collect::<Vec<_>>(), databases.into_iter().flatten().collect::<Vec<_>>());
+    let disks = disks.into_iter().filter_map(|(disk, price)| {
+        let product = disk.size.iter().map(ToString::to_string).chain(disk.kind.iter().map(|kind| kind.name.to_string())).join(" ");
+        Quote::new([Address::from(&disk.id)].into(), &product, disk.credential.as_ref(), price)
+    });
+    let disks = disks.collect::<Vec<_>>();
     let (existing, managed): (BTreeSet<_>, Vec<_>) = supplied(&standing).partition_map(|(address, origin)| match origin {
         Origin::Existing(_) => Either::Left(address),
         Origin::Create | Origin::Adopt(_) => Either::Right(address),
@@ -152,11 +162,11 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
     let stated = managed.into_iter().chain(hosted.map(|(instance, _)| instance.address())).collect::<BTreeSet<_>>();
     let owned = state.standing().map(|address| Ok::<_, DeploymentError>(state.held(address)?.and_then(|held| held.owner).map(|_| address.clone())));
     let owned = owned.filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
-    let quoted = iter::chain(machines.iter().flat_map(|quote| &quote.resources), databases.iter().flat_map(|quote| &quote.resources)).collect::<Vec<_>>();
+    let quoted = machines.iter().map(|quote| &quote.resources).chain(disks.iter().map(|quote| &quote.resources)).chain(databases.iter().map(|quote| &quote.resources)).flatten().collect::<Vec<_>>();
     let is_unpriced = |address: &&Address| is_metered(address) && !quoted.iter().any(|whole| whole.contains(address));
     let unpriced = stated.iter().chain(&owned).filter(is_unpriced).cloned().collect();
     let unrecorded = stated.iter().filter(|address| !state.standing().any(|held| address.contains(held))).cloned().collect();
-    Ok(Report { at, backend: &document.backend, environment: named.id.name(), machines, databases, unpriced, unrecorded, existing, billing })
+    Ok(Report { at, backend: &document.backend, environment: named.id.name(), machines, disks, databases, unpriced, unrecorded, existing, billing })
 }
 
 fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin)> {
@@ -173,8 +183,8 @@ fn is_metered(address: &Address) -> bool { !matches!(address.kind(), Kind::Netwo
 async fn bill<'document>(accounts: &Accounts, named: &'document Environment, standing: &Environment, dates: Range<Date>, at: Timestamp, bound: NonZero<usize>) -> Billing<'document> {
     let machines = named.machines.iter().map(|machine| (&machine.id, &machine.capacity));
     let machines = machines.chain(named.retire_machines.iter().map(|retired| (&retired.machine, &retired.capacity)));
-    let asked = grouped::<_, _, BTreeSet<_>>(machines.filter_map(|(machine, capacity)| Some((BillingScope::of(capacity)?, [machine.name()]))));
-    let is_unread = |capacity: &Capacity| BillingScope::of(capacity).is_none_or(|scope| !asked.contains_key(&scope));
+    let asked = grouped::<_, _, BTreeSet<_>>(machines.filter_map(|(machine, capacity)| Some((BillingScope::of(capacity, named)?, [machine.name()]))));
+    let is_unread = |capacity: &Capacity| BillingScope::of(capacity, named).is_none_or(|scope| !asked.contains_key(&scope));
     let unread = standing.machines.iter().filter(|machine| is_unread(&machine.capacity)).map(|machine| machine.id.name());
     let unread = unread.chain(named.retire_machines.iter().filter(|retired| is_unread(&retired.capacity)).map(|retired| retired.machine.name())).cloned().collect();
     let statements = each(asked, bound, async |(scope, environment_machines)| Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone(), at).await }).await;

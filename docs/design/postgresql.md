@@ -118,7 +118,7 @@ All schema changes of one server have 45 minutes together, after which the apply
 
 ### [04.1]-[MEMORY]
 
-On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it.
+On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it. Memory that other projects or programs of the machine hold is not taken off, as each change of it would restart the server. State `shared_buffers` where projects share a machine.
 
 Shares change when a workload or server joins or leaves the machine. They are rounded down in steps of 6 to 12%, so most small changes restart nothing. Settings you state take precedence. Local servers keep PostgreSQL's own defaults.
 

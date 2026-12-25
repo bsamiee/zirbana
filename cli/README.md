@@ -31,13 +31,14 @@ zirbana rollback production
 
 ### [01.2]-[RELEASES]
 
-| [INDEX] | [COMMAND]             | [CHANGES]                                                         | [KEEPS]                                |
-| :-----: | :-------------------- | :---------------------------------------------------------------- | :------------------------------------- |
-|  [01]   | `plan production`     | Nothing                                                           |                                        |
-|  [02]   | `apply production`    | Makes the environment match the definition                        | Data and servers you stopped declaring |
-|  [03]   | `rollback production` | Nothing until `--apply`, which returns apps to an earlier release | Data, schemas, effects of tasks        |
-|  [04]   | `destroy production`  | Nothing until `--apply`, which removes what is not declared       | Data that no `--delete` names          |
-|  [05]   | `delivery`            | Applies a GitHub branch, or the preview of a pull request         | Data                                   |
+| [INDEX] | [COMMAND]                  | [CHANGES]                                                         | [KEEPS]                                |
+| :-----: | :------------------------- | :---------------------------------------------------------------- | :------------------------------------- |
+|  [01]   | `plan production`          | Nothing                                                           |                                        |
+|  [02]   | `apply production`         | Makes the environment match the definition                        | Data and servers you stopped declaring |
+|  [03]   | `rollback production`      | Nothing until `--apply`, which returns apps to an earlier release | Data, schemas, effects of tasks        |
+|  [04]   | `repeat <task> production` | Nothing until `--apply`, which runs a failed task again           | What the failed run did                |
+|  [05]   | `destroy production`       | Nothing until `--apply`, which removes what is not declared       | Data that no `--delete` names          |
+|  [06]   | `delivery`                 | Applies a GitHub branch, or the preview of a pull request         | Data                                   |
 
 [Delivery](../docs/design/releases.md#06-delivery) shows the GitHub workflow.
 
@@ -53,7 +54,8 @@ zirbana apply --plan release.json
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback --out`, `destroy --out`, `backup remove --out` and `backup restore --out` save such a file too. After an interruption, plan the rollback again
+- `rollback`, `repeat`, `destroy`, `backup remove` and `backup restore` save such a file with `--out` too
+- After an interruption, plan a rollback again, and finish a `repeat` with `apply`
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -139,14 +141,14 @@ Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It c
 - `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
 - You want to go back -> `rollback production --apply`. If it refuses because a `release` task ran, restore the former definition and apply it
 
-`release` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. Look at what it did to your data. To run it again without a change to the app, find its request with `state inspect production` and declare it undone:
+`release` and `seed` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. The first command shows the failed run with its output. Look at what it did to your data, then run it again with the second:
 
 ```sh
-zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
-zirbana apply production
+zirbana repeat app:shop/process:migrate production
+zirbana repeat app:shop/process:migrate production --apply
 ```
 
-To run a failed `seed` task again, use the same command. [Tasks](../docs/design/processes.md#04-tasks) explains both.
+[Tasks](../docs/design/processes.md#04-tasks) says which tasks it refuses.
 
 ### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
@@ -174,6 +176,7 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 
 - `--id` continues with that object and manages it from then on, removal included
 - `--absent` lets the next `apply` order again. Objects you overlooked stay and are billed
+- Task whose machine is gone for good -> `--absent`, and the next `apply` runs it
 
 ### [04.4]-[PLAN_REFUSED]
 

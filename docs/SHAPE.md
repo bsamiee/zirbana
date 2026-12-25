@@ -65,6 +65,7 @@ Without `processes`, an app runs one process named `web` with that command and, 
 
 - `postgres()`, `cache()`, `kv()` and `stream()` belong to the app that states them. The same request in another app is another database
 - `bucket('media')` and `queue('orders')` are shared by all apps that state the name, with the same options. Without a name they belong to the app
+- `bucket({ origins: ['https://shop.example.com'] })` answers uploads and reads from pages of that [origin](design/object-storage.md#01-options)
 - Exactly one app states `receive(orders)`. The others send, and [messages](design/jobs-and-streams.md) are stored in the database of the receiver
 - Another app, such as `shop` above, gives its address as `getShop().url`. Both run on one machine, and the plan refuses placement that parts them
 
@@ -72,9 +73,11 @@ Without `processes`, an app runs one process named `web` with that command and, 
 
 `node('./shop', { env: { MODE: 'standard' } })` sets a variable during the build. Its value stands in the image, which all environments share, so state secrets and values that differ between environments as settings.
 
+`node('./shop', { secrets: ['NPM_TOKEN'] })` gives the build a token for a private package registry. The definition holds the name, and the value comes from the same place as that of a `secret()`, under this name. In a pnpm monorepo, `includeWorkspaceRoot: true` installs the tools of the root for the [build](design/builds.md) too.
+
 ### [01.2]-[ENVIRONMENTS]
 
-Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
+Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry, alerts and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
 
 Each PostgreSQL, cache, key-value and object storage request gets a server of its own, and the plan counts 512 MiB of memory for each PostgreSQL server. `instance('postgres', 'primary', { serves: [shop, mail] })` puts the databases of both apps on one server, where each keeps its own login and data. An instance without `serves` takes every request of its kind that no other instance names. Decide this before the first `apply`, as the engine refuses a definition that moves recorded data to another server.
 

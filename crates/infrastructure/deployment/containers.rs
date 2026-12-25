@@ -1,3 +1,4 @@
+use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,6 +15,7 @@ use oci_spec::image::Platform;
 use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime};
+use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::files::Upload;
@@ -21,9 +23,9 @@ use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::replacement::Retention;
+use zirbana_docker::projects::{Observation, Storage};
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
@@ -34,6 +36,7 @@ use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::network::connectivity::Publications;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
+use crate::record::Volumes;
 use crate::services::containers::ServiceLifetime;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,6 +48,7 @@ pub(crate) struct ContainerHost<'run> {
     pub declared: &'run [Container<Lifecycle<NonZero<u16>>>],
     pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
+    pub kept: BTreeMap<Address, BTreeMap<PathBuf, String>>,
     pub lifetime: ServiceLifetime<'run>,
 }
 
@@ -67,12 +71,14 @@ pub fn declared(
     image: &PinnedImage,
     now: Timestamp,
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
+    storage: BTreeMap<PathBuf, String>,
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, &name, observed, deadlines, now)));
     let former = container.options.aliases.iter().filter_map(|former| if let [Segment::Container(former)] = former.segments() { Some(project.container_name(former)) } else { None });
     let replaces = former.max_by_key(|former| observed.iter().any(|held| name_of(held) == Some(former)));
-    Ok(ContainerSpec { replaces, ..spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])? })
+    let names = iter::once(name.as_str()).chain(replaces.as_deref());
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, names, observed, deadlines, now)));
+    Ok(ContainerSpec { replaces, storage, ..spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])? })
 }
 
 pub(crate) fn spec<I>(
@@ -120,7 +126,7 @@ pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifet
 
 pub(crate) async fn planned(
     project: &Project,
-    ContainerHost { files, docker, daemon, declared: containers, ingress, .. }: &ContainerHost<'_>,
+    ContainerHost { files, docker, daemon, declared: containers, ingress, kept, .. }: &ContainerHost<'_>,
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
@@ -149,7 +155,8 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
+        let storage = kept.get(&Address::from(&container.id)).cloned().unwrap_or_default();
+        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines), storage)?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.iter().any(|former| *former == container.id || container.options.aliases.contains(&former.into())) {
             row.retention = Retention::KeepRunning;
@@ -165,6 +172,30 @@ pub(crate) async fn planned(
     Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
 }
 
+pub(crate) fn volumes(
+    project: &Project,
+    machine: &Name,
+    declared: &[Container<Lifecycle<NonZero<u16>>>],
+    observed: &Observation,
+    recorded: &BTreeMap<Address, Volumes>,
+    writes: impl Fn(&Address) -> bool,
+) -> BTreeMap<Address, Volumes> {
+    let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable)).map(|container| (Address::from(&container.id), project.container_name(container.id.name())));
+    let mounted = lasting.filter(|(owner, _)| writes(owner)).filter_map(|(owner, name)| {
+        let held = observed.containers.iter().find(|held| name_of(held) == Some(&name) && project.owns(labels(held)))?;
+        let Storage { kept, .. } = observed.storage(held);
+        let paths = held.mounts.iter().flatten().filter_map(|mount| Some((PathBuf::from(mount.destination.as_deref()?), mount.name.as_deref().filter(|volume| kept.contains(volume))?.to_owned())));
+        Some((owner, Volumes { machine: machine.clone(), paths: paths.collect() }))
+    });
+    let standing = recorded.iter().map(|(owner, held)| (owner.clone(), held.clone())).chain(mounted).collect::<BTreeMap<_, _>>();
+    let present = standing.into_iter().filter_map(|(owner, Volumes { machine: on, paths })| {
+        let is_read = on == *machine && writes(&owner);
+        let paths = paths.into_iter().filter(|(_, volume)| !is_read || !observed.lacks_volume(volume)).collect::<BTreeMap<_, _>>();
+        (!paths.is_empty()).then_some((owner, Volumes { machine: on, paths }))
+    });
+    present.collect()
+}
+
 fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ Kind::Container }>> {
     let labels = labels(container);
     let is_other = labelled(labels, Label::Session).is_some() || [WorkloadLabel::Application, WorkloadLabel::Ingress].into_iter().any(|label| labelled(labels, label).is_some());
@@ -174,10 +205,9 @@ fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ 
 pub(crate) async fn resolve_images<'read>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    host: &crate::host::Host,
+    registry: &Client,
     bound: NonZero<usize>,
 ) -> Result<HashMap<&'read Reference, Result<PinnedImage, RegistryError>>, DeploymentError> {
-    let registry = Client::new(host.registries(None));
     let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
         .map(async |reference| {
             if reference.digest().is_some() {

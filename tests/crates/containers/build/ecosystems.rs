@@ -105,7 +105,7 @@ async fn node(folder: &str, lock: (&str, &str), changed: &[(&str, &str)]) -> Res
         (".npmrc", ""),
     ];
     let files = held.iter().chain(changed).map(|(path, text)| (format!("web/{path}"), text.as_bytes().to_vec())).collect();
-    read(Ecosystem::Node { folder: folder.into() }, &files).await
+    read(Ecosystem::Node { folder: folder.into(), .. }, &files).await
 }
 
 async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
@@ -185,14 +185,19 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
         (".cargo/config.toml", "[build]\ntarget-dir = \"out\"\n".to_owned()),
         ("Cargo.toml", package("site", "[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n")),
         ("src/lib.rs", String::new()),
-        ("apps/tiler/Cargo.toml", package("tiler", "[dependencies]\ngeo.workspace = true\n")),
+        ("apps/tiler/Cargo.toml", package("tiler", "[dependencies]\ngeo.workspace = true\n[dev-dependencies]\ncodes = { path = \"../../tools/codes\" }\n")),
         ("apps/tiler/src/main.rs", String::new()),
-        ("crates/geo/Cargo.toml", package("geo", "[target.'cfg(unix)'.dev-dependencies]\ntestkit = { path = \"../../tools/testkit\" }\n")),
+        (
+            "crates/geo/Cargo.toml",
+            package("geo", "[target.'cfg(unix)'.dev-dependencies]\ntestkit = { path = \"../../tools/testkit\" }\n[build-dependencies]\ncodes = { path = \"../../tools/codes\" }\n"),
+        ),
         ("crates/geo/src/lib.rs", String::new()),
         ("crates/other/Cargo.toml", package("other", "[lib]\npath = \"lib/other.rs\"\n[dependencies]\ngeo.workspace = true\n")),
         ("crates/other/lib/other.rs", String::new()),
         ("crates/other/src/bin/probe.rs", String::new()),
         ("crates/other/tests/it.rs", String::new()),
+        ("tools/codes/Cargo.toml", package("codes", "")),
+        ("tools/codes/src/lib.rs", String::new()),
         ("tools/testkit/Cargo.toml", package("testkit", "")),
         ("tools/testkit/src/lib.rs", String::new()),
     ];
@@ -217,7 +222,7 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
     };
     let ecosystem = Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None };
     let read = Application { project: String::new(), ecosystem, .. }.inputs(held, run).await?;
-    assert_eq!(read.sources, ["apps/tiler", "crates/geo", "tools/testkit"].map(str::to_owned).into(), "through workspace, dev and target tables");
+    assert_eq!(read.sources, ["apps/tiler", "crates/geo", "tools/codes"].map(str::to_owned).into(), "through workspace and build tables, without what tests alone use");
     let is_kept = |path: &String| [&read.files, &read.manifests, &read.placeholders].iter().any(|kept| kept.contains(path)) || read.sources.iter().any(|source| Path::new(path).starts_with(source));
     for (path, bytes) in held.iter().filter(|(path, _)| is_kept(path)) {
         wrote(&part, path, bytes).await?;

@@ -1,6 +1,7 @@
 create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'diverged');
 create type jobs.lease_status as enum ('applied', 'busy', 'lost', 'diverged');
 create type jobs.operation_kind as enum ('step', 'sleep', 'wait');
+create type jobs.conflict_resolution as enum ('requeue', 'discard');
 create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');
 
 create table jobs.installation (
@@ -45,7 +46,6 @@ create table jobs.job (
     settled         uuid,
     lease_version   text,
     run_version     text,
-    replayed        int not null default 0,
     visible_at      timestamptz not null,
     enqueued_at     timestamptz not null,
     finished_at     timestamptz,
@@ -68,13 +68,15 @@ create table jobs.worker_version (
 );
 
 create table jobs.workflow_step (
-    job      uuid not null references jobs.job on delete cascade,
-    position int not null,
-    kind     jobs.operation_kind not null,
-    name     text not null,
-    deadline timestamptz,
-    result   jsonb,
-    primary key (job, position),
+    job           uuid not null references jobs.job on delete cascade,
+    kind          jobs.operation_kind not null,
+    name          text not null,
+    number        bigint not null,
+    delivery      uuid not null,
+    is_concurrent boolean not null,
+    deadline      timestamptz,
+    result        jsonb,
+    primary key (job, kind, name, number),
     check (kind = 'step' or deadline is not null)
 );
 
@@ -100,6 +102,7 @@ create table jobs.outbox (
     digest            bytea not null,
     acknowledged_at   timestamptz,
     accepted_position bigint,
+    retention         interval,
     conflicted_at     timestamptz,
     refusal           text,
     check (acknowledged_at is null or conflicted_at is null)
@@ -159,6 +162,7 @@ create table jobs.consumer_group (
     stream          text not null,
     name            text not null,
     position        bigint not null,
+    unfinished_from bigint not null default 0,
     dropped_records bigint not null default 0,
     primary key (stream, name)
 );

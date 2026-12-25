@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
-    <Description>Operate a Zirbana backend from .NET, work its queues and test against its databases</Description>
+    <Description>Operate a Zirbana backend from .NET, work its queues and streams and test against its databases</Description>
     <PackageTags>infrastructure;deployment;postgresql;queue;testing</PackageTags>
   </PropertyGroup>
   <ItemGroup>

@@ -8,6 +8,7 @@ use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use uuid::Uuid;
 
 use crate::errors::{InvalidValue, led};
 use crate::names::{Domain, Key, Label, NAME, Name, domain};
@@ -288,6 +289,26 @@ impl From<&ProcessReference> for Address {
 
 // --- [RECORDED_OBJECTS]
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+#[display("{backend}/{}/{address}@{revision}", environment.name())]
+pub struct RecordedAddress {
+    pub backend: Name,
+    pub environment: Id<{ Kind::Environment }>,
+    pub address: Address,
+    pub revision: Uuid,
+}
+
+impl FromStr for RecordedAddress {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let unread = || InvalidValue::new("an address another backend recorded, written `<backend>/<environment>/<address>@<revision>`", s);
+        let (place, revision) = s.rsplit_once('@').ok_or_else(unread)?;
+        let [backend, environment, address] = place.splitn(3, '/').collect_array().ok_or_else(unread)?;
+        Ok(Self { backend: backend.parse()?, environment: Id::parse_name(environment)?, address: address.parse()?, revision: revision.parse().map_err(|_| unread())? })
+    }
+}
+
 #[record(Default, PartialOrd, Ord)]
 pub struct ResourceOptions {
     #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.")]
@@ -304,7 +325,7 @@ pub enum Origin {
     #[default]
     Create,
     Existing(String),
-    Adopt(String),
+    Adopt(Adoption),
 }
 
 impl Origin {
@@ -312,9 +333,18 @@ impl Origin {
     pub const fn id(&self) -> Option<&str> {
         match self {
             Self::Create => None,
-            Self::Existing(id) | Self::Adopt(id) => Some(id.as_str()),
+            Self::Existing(id) | Self::Adopt(Adoption { id, .. }) => Some(id.as_str()),
         }
     }
+
+    #[must_use]
+    pub const fn mark(&self) -> Option<Uuid> { if let Self::Adopt(Adoption { mark, .. }) = self { *mark } else { None } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Adoption {
+    pub id: String,
+    pub mark: Option<Uuid> = None,
 }
 
 #[record]
@@ -323,18 +353,21 @@ struct NativeIdentity {
     existing: Option<String> = None,
     #[schemars(description = "Native ID of an existing object to take over. The engine then manages it as one it created.", length(min = 1))]
     adopt: Option<String> = None,
+    #[schemars(description = "UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.")]
+    mark: Option<Uuid> = None,
 }
 
 impl TryFrom<NativeIdentity> for Origin {
     type Error = InvalidValue;
 
-    fn try_from(NativeIdentity { existing, adopt }: NativeIdentity) -> Result<Self, Self::Error> {
-        match (existing, adopt) {
-            (None, None) => Ok(Self::Create),
-            (Some(id), None) if !id.is_empty() => Ok(Self::Existing(id)),
-            (None, Some(id)) if !id.is_empty() => Ok(Self::Adopt(id)),
-            (Some(_), Some(_)) => Err(InvalidValue::withheld("one native ID, as `existing` to read the object or as `adopt` to take it over")),
-            (Some(_), None) | (None, Some(_)) => Err(InvalidValue::withheld("the native ID of an existing object")),
+    fn try_from(NativeIdentity { existing, adopt, mark }: NativeIdentity) -> Result<Self, Self::Error> {
+        match (existing, adopt, mark) {
+            (None, None, None) => Ok(Self::Create),
+            (Some(id), None, None) if !id.is_empty() => Ok(Self::Existing(id)),
+            (None, Some(id), mark) if !id.is_empty() => Ok(Self::Adopt(Adoption { id, mark })),
+            (Some(_), Some(_), _) => Err(InvalidValue::withheld("one native ID, as `existing` to read the object or as `adopt` to take it over")),
+            (_, None, Some(_)) => Err(InvalidValue::withheld("the native ID of the object as `adopt` beside its `mark`")),
+            (Some(_), None, None) | (None, Some(_), _) => Err(InvalidValue::withheld("the native ID of an existing object")),
         }
     }
 }
@@ -344,7 +377,7 @@ impl From<Origin> for NativeIdentity {
         match value {
             Origin::Create => Self { .. },
             Origin::Existing(id) => Self { existing: Some(id), .. },
-            Origin::Adopt(id) => Self { adopt: Some(id), .. },
+            Origin::Adopt(Adoption { id, mark }) => Self { adopt: Some(id), mark, .. },
         }
     }
 }

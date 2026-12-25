@@ -8,7 +8,7 @@ use zirbana::environment::Override;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, Label};
-use zirbana::reference::{Address, Kind, Origin, Segment};
+use zirbana::reference::{Address, Adoption, Kind, Origin, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
@@ -53,7 +53,7 @@ impl Need<'_> {
         match self.request {
             Request::Postgres(postgres) => Some(database(postgres, messages.unwrap_or_default())),
             Request::Stream(_) | Request::Queue(_) | Request::Receive(_) => Some(database(&Postgres { .. }, messages?)),
-            Request::Bucket(Bucket { public, expire, lock, .. }) => Some(ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock })),
+            Request::Bucket(Bucket { public, expire, lock, origins, .. }) => Some(ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock, origins: origins.clone() })),
             Request::Cache(_) | Request::Kv(_) => Some(ShareKind::Prefix),
             Request::Identity(identity) => Some(ShareKind::Identity(identity.clone())),
             Request::Process(_) => None,
@@ -106,7 +106,7 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, native:
         let kind = first.holding(messages.remove(owner))?;
         let origin = requests.iter().find_map(|need| need.origin).cloned().unwrap_or_default();
         let native_name = match &origin {
-            Origin::Adopt(id) => id.clone(),
+            Origin::Adopt(Adoption { id, .. }) => id.clone(),
             Origin::Create | Origin::Existing(_) => native.resource(owner, category.server()),
         };
         let share = Share { owner: owner.clone(), kind, native_name, origin, replicas: requests.iter().map(|need| need.replicas).sum() };

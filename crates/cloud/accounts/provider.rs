@@ -5,6 +5,7 @@ use core::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use itertools::Itertools;
+use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
@@ -12,6 +13,16 @@ use uuid::Uuid;
 use crate::errors::{ProviderError, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct Company {
+    pub name: &'static str,
+    #[serde(skip)]
+    pub ignores_case: bool = false,
+    #[serde(skip)]
+    pub moves_addresses: bool = false,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
@@ -36,6 +47,9 @@ pub enum Provider {
     #[display("S3-compatible storage")]
     S3Compatible,
     Tailscale,
+    #[display("{}", _0.name)]
+    #[serde(untagged, skip_deserializing)]
+    Other(&'static Company),
 }
 
 impl Provider {
@@ -67,17 +81,17 @@ impl Provider {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[display("{provider} operation {receipt}")]
 pub struct Operation {
-    provider: Provider,
+    provider: String,
     receipt: serde_json::Value,
 }
 
 impl Operation {
     #[must_use]
-    pub const fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { provider, receipt } }
+    pub fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { provider: provider.to_string(), receipt } }
 
     pub fn receipt<T>(&self, provider: Provider) -> Result<T, ProviderError>
     where T: DeserializeOwned {
-        (self.provider == provider).ok_or_else(|| provider.refuse(self, "the operation belongs to another provider"))?;
+        (self.provider == provider.to_string()).ok_or_else(|| provider.refuse(self, "the operation belongs to another provider"))?;
         provider.decode(&self.receipt)
     }
 }
@@ -86,6 +100,7 @@ impl Operation {
 pub enum Progress {
     Pending { after: Option<Duration> },
     Awaiting(String),
+    Ending { at: Option<Timestamp> },
     Failed { reason: String },
     Finished,
     Expired,

@@ -100,6 +100,7 @@ pub struct Snapshot {
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
+    pub(crate) kept: BTreeMap<Address, record::Volumes>,
     pub declared: Option<Box<Environment>>,
     pub checkout: Option<Checkout>,
     pending: BTreeMap<Address, DeploymentIdentity>,
@@ -161,14 +162,12 @@ impl Snapshot {
     pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
         let Some(held) = self.held(address)? else { return Ok(None) };
         let stated = self.output::<Origin>(address, ORIGIN)?.unwrap_or_default();
-        match (origin, held.owner) {
+        match (origin.id(), held.owner) {
             _ if *origin == stated => Ok(Some(held)),
-            (Origin::Create, owner) => Ok(owner.map(|_| held)),
+            (None, owner) => Ok(owner.map(|_| held)),
             (_, None) => Ok(None),
-            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) =>
-                Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
-            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) =>
-                Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
+            (Some(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) => Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
+            (Some(id), Some(_)) => Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
         }
     }
 
@@ -194,7 +193,7 @@ impl Snapshot {
             let segment = |cidr| Address::from(&network.id).child(Segment::Subnet(cidr));
             let earlier = prior.networks.iter().filter(|before| before.id == network.id).flat_map(|before| &before.subnets).collect::<Vec<_>>();
             let kept = network.subnets.iter().map(|subnet| {
-                let is_free = subnet.routes.iter().all(|route| !INTERNET.contains(&route.to)) && live(&segment(subnet.cidr).child(Segment::Gateway));
+                let is_free = subnet.routes.iter().all(|route| route.to != INTERNET[0]) && live(&segment(subnet.cidr).child(Segment::Gateway));
                 let gateway = earlier.iter().find(|before| is_free && before.cidr == subnet.cidr).and_then(|before| before.nat.clone());
                 Subnet { nat: subnet.nat.clone().or(gateway), ..subnet.clone() }
             });
@@ -322,6 +321,11 @@ impl Snapshot {
     #[must_use]
     pub fn pending(&self) -> Option<&DeploymentIdentity> { self.pending.values().max_by_key(|pending| pending.revision) }
 
+    pub(crate) fn returning(&self) -> Option<(Uuid, BTreeSet<Address>)> {
+        let (restores, newest) = self.pending.values().filter_map(|held| Some((held.restores?, held))).max_by_key(|(_, held)| held.revision)?;
+        Some((restores, self.pending.iter().filter(|(_, held)| *held == newest).map(|(holder, _)| holder.clone()).collect()))
+    }
+
     pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.pending.iter().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
 
     #[must_use]
@@ -358,19 +362,18 @@ impl Snapshot {
         self.last_runs.iter().filter(|(task, _)| owner.contains(task)).map(|(task, run)| (task.clone(), run.container.clone())).collect()
     }
 
-    pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> {
-        let committed = self.releases.iter().flat_map(|(holder, held)| {
-            let is_whole = *holder == environment();
-            held.iter().map(move |committed| (is_whole, committed))
-        });
-        let committed =
-            committed.sorted_by_key(|(is_whole, committed)| (committed.at, !is_whole)).dedup_by(|(_, one), (_, other)| (one.release.revision, one.at) == (other.release.revision, other.at));
-        let running = committed.scan(BTreeMap::<&Name, &Uuid>::new(), |running, (is_whole, committed)| {
-            running.retain(|_, _| !is_whole);
+    fn timeline(&self) -> Vec<(&Address, &Committed, BTreeMap<&Name, &Uuid>)> {
+        let committed = self.releases.iter().flat_map(|(holder, held)| held.iter().map(move |committed| (holder, committed)));
+        let running = committed.sorted_by_key(|(holder, committed)| (committed.at, **holder != environment())).scan(BTreeMap::<&Name, &Uuid>::new(), |running, (holder, committed)| {
+            running.retain(|_, _| *holder != environment());
             running.extend(committed.apps.iter());
-            Some((committed, running.clone()))
+            Some((holder, committed, running.clone()))
         });
-        running.collect::<Vec<_>>().into_iter().rev().unique_by(|(held, _)| held.release.revision).collect::<Vec<_>>().into_iter().map(|(Committed { release, at, covers, .. }, apps)| Committed {
+        running.collect()
+    }
+
+    pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> {
+        self.timeline().into_iter().rev().unique_by(|(_, held, _)| held.release.revision).collect::<Vec<_>>().into_iter().map(|(_, Committed { release, at, covers, .. }, apps)| Committed {
             release: release.clone(),
             at: *at,
             covers: covers.clone(),
@@ -382,6 +385,26 @@ impl Snapshot {
     pub(crate) fn earlier(&self) -> Option<Committed> {
         let running = self.running();
         self.history().find(|committed| committed.apps != running)
+    }
+
+    pub(crate) fn forget_releases(&mut self, needed: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
+        let is_needed = |part: &Arc<Self>| part.records.values().any(|record| record.basis().is_some_and(|id| needed.contains(&id)));
+        self.released.iter_mut().filter(|(app, _)| is_written(&app.child(Segment::Release))).for_each(|(_, held)| held.retain(is_needed));
+        let is_lost = |running: &BTreeMap<&Name, &Uuid>, app: &Name| running.get(app).is_some_and(|id| !needed.contains(*id));
+        let timeline = self.timeline();
+        let forgotten = timeline.iter().enumerate().rev().scan(false, |is_replaced, (index, (holder, committed, apps))| {
+            let earlier = timeline.iter().take(index).rev().find(|(_, other, _)| other.at < committed.at);
+            let is_repeated = matches!(holder.segments(), [Segment::App(app)] if is_lost(apps, app) && earlier.is_some_and(|(.., before)| is_lost(before, app)));
+            let is_forgotten = is_written(holder) && (is_repeated || *is_replaced && apps.keys().any(|app| is_lost(apps, app)));
+            *is_replaced = if is_forgotten { *is_replaced } else { **holder == environment() };
+            Some(is_forgotten.then(|| (Address::clone(holder), committed.at)))
+        });
+        let forgotten = forgotten.flatten().into_group_map();
+        self.releases.retain(|holder, held| {
+            let ends = forgotten.get(holder).map_or_default(Vec::as_slice);
+            *held = held.iter().filter(|committed| !ends.contains(&committed.at)).cloned().collect();
+            !held.is_empty()
+        });
     }
 
     pub(crate) fn holders(&self) -> impl Iterator<Item = &Address> { self.pending.keys() }
@@ -426,7 +449,8 @@ impl Snapshot {
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
         let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret)));
-        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(releases).cloned();
+        let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq)).chain(differing(&base.kept, &self.kept, PartialEq::eq));
+        let records = records.chain(releases).cloned();
         records.chain(hosts).chain(services).chain((held != next).then(environment)).collect()
     }
 
@@ -436,7 +460,8 @@ impl Snapshot {
         let volumes = entries(&self.volumes, &is_included, |name, _| self.services.address(name), |volumes| Self { volumes, ..Self::default() });
         let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
         let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
-        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
+        let kept = entries(&self.kept, &is_included, |container, _| container.clone(), |kept| Self { kept, ..Self::default() });
+        records.chain(hosts).chain(volumes).chain(services).chain(last_runs).chain(kept).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
@@ -447,10 +472,11 @@ impl Snapshot {
         pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
-    fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
+    fn join(&mut self, Self { records, hosts, volumes, services, kept, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
         self.records.extend(records);
         self.hosts.extend(hosts);
         self.volumes.extend(volumes);
+        self.kept.extend(kept);
         self.services.instances.extend(services.instances);
         self.declared = declared.or_else(|| self.declared.take());
         self.checkout = checkout.or_else(|| self.checkout.take());

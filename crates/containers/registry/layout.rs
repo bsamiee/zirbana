@@ -214,7 +214,14 @@ fn package(kind: Kind, write: impl FnOnce(&mut Layer<'_>) -> io::Result<()>) -> 
         Kind::Image(platform, config) => {
             let (mut root, mut configuration) = (RootFs::default(), ImageConfiguration::default());
             root.set_diff_ids(vec![encoded(unpacked).to_string()]);
-            configuration.set_architecture(platform.architecture().clone()).set_os(platform.os().clone()).set_variant(platform.variant().clone()).set_config(Some(*config)).set_rootfs(root);
+            configuration
+                .set_architecture(platform.architecture().clone())
+                .set_os(platform.os().clone())
+                .set_variant(platform.variant().clone())
+                .set_os_version(platform.os_version().clone())
+                .set_os_features(platform.os_features().clone())
+                .set_config(Some(*config))
+                .set_rootfs(root);
             (MediaType::ImageConfig, serde_jcs::to_vec(&configuration).map_err(io::Error::from)?, Some(platform))
         }
     };

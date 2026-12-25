@@ -41,7 +41,7 @@ class Launch(TypedDict):
     sshKey: NotRequired[str]
     """Name of an existing EC2 key pair to admit beside the engine's own key."""
     subnet: NotRequired[str]
-    """An existing subnet ID. Omit when a declared subnet assigns this machine."""
+    """An existing subnet ID. Leave it out when a declared subnet lists this machine."""
 
 
 class Ec2(Declaration):
@@ -152,6 +152,7 @@ def route53(
     aliases: ListOf[zirbana.Address] | None = None,
     credential: str | None = None,
     existing: str | None = None,
+    mark: str | None = None,
     protect: bool | None = None,
     region: str | None = None,
 ) -> Route53:
@@ -162,6 +163,7 @@ def route53(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         region: The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.
     """
@@ -173,6 +175,7 @@ def route53(
             "aliases": aliases,
             "credential": credential,
             "existing": existing,
+            "mark": mark,
             "protect": protect,
             "region": region,
         },

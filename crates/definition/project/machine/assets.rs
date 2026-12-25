@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -90,7 +91,8 @@ impl<'environment> Asset<'environment> {
 
     fn options(self) -> Vec<(&'static str, AssetOption)> {
         match self {
-            Self::Disk(Disk { slot, placement, .. }) => {
+            Self::Disk(Disk { slot, placement, kind, .. }) => {
+                let kind = kind.as_ref().map(|_| ("kind", AssetOption::DiskKind));
                 let slot = slot.as_ref().map(|slot| match slot {
                     DiskSlot::Device(_) => ("slot", AssetOption::Device),
                     DiskSlot::Lun(_) => ("slot", AssetOption::Lun),
@@ -99,7 +101,7 @@ impl<'environment> Asset<'environment> {
                     DiskPlacement::ResourceGroup(_) => ("placement", AssetOption::ResourceGroup),
                     DiskPlacement::StoragePool(_) => ("placement", AssetOption::StoragePool),
                 });
-                iter::chain(slot, placement).collect()
+                iter::chain(slot, placement).chain(kind).collect()
             }
             Self::Address(ReservedAddress { resource_group, interface, family, origin, .. }) => {
                 let group = resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup));
@@ -133,6 +135,8 @@ pub struct Disk {
     pub on: Id<{ Kind::Machine }>,
     #[schemars(description = "Capacity. Required for a new disk. A larger size grows the disk.")]
     pub size: Option<Size> = None,
+    #[schemars(description = "Type of a new disk. Omit for `gp3` at AWS, `Standard_LRS` at Azure and `pd-standard` at Google Cloud.")]
+    pub kind: Option<DiskKind> = None,
     #[schemars(description = "Snapshot whose contents a new disk starts with.")]
     pub snapshot: Option<Id<{ Kind::Snapshot }>> = None,
     #[schemars(description = "Keep the disk in the machine's location without attaching it.")]
@@ -145,6 +149,17 @@ pub struct Disk {
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+#[record]
+#[schemars(description = "Type and speed of a disk at AWS, Azure or Google Cloud.", transform = builder(&["name"]))]
+pub struct DiskKind {
+    #[schemars(description = "Name of the type at the provider, such as `io2`, `Premium_LRS` or `pd-ssd`.")]
+    pub name: ProviderName,
+    #[schemars(description = "Provisioned IOPS, for a type that takes them.")]
+    pub iops: Option<NonZero<u32>> = None,
+    #[schemars(description = "Provisioned throughput in MiB per second, or MB per second at Azure, for a type that takes it.")]
+    pub throughput: Option<NonZero<u32>> = None,
 }
 
 #[record(PartialOrd, Ord)]

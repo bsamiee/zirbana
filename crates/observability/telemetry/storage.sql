@@ -17,11 +17,6 @@ CREATE INDEX IF NOT EXISTS telemetry_batch_received
 CREATE INDEX IF NOT EXISTS telemetry_batch_period
     ON telemetry_batch (last, first, signal, received);
 
-CREATE TABLE IF NOT EXISTS telemetry_destination (
-    name TEXT PRIMARY KEY,
-    named INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
 CREATE TABLE IF NOT EXISTS telemetry_exception (
     id INTEGER PRIMARY KEY,
     identity TEXT NOT NULL UNIQUE,

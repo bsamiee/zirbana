@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::config::Builder;
 use aws_sdk_ec2::types::{
-    Address, Filter, Image, ImageState, Instance, InstanceStateName, InternetGateway, NetworkInterface, ResourceType, RouteTable, SecurityGroup, Snapshot, Subnet, Tag, TagSpecification, Volume,
-    VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode,
+    Address, Filter, Image, ImageState, Instance, InstanceStateName, InternetGateway, NatGateway, NetworkAcl, NetworkInterface, ResourceType, RouteTable, SecurityGroup, Snapshot, Subnet, Tag,
+    TagSpecification, Volume, VolumeState, Vpc, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as PeeringCode,
 };
 use aws_types::SdkConfig;
 use futures::future::BoxFuture;
@@ -53,7 +53,7 @@ impl<N: Native> Regional<N> {
 }
 
 macro_rules! natives {
-    ($($native:ident $id:ident $tags:ident [$describe:ident $(.$setting:ident($value:expr))*] $([$delete:ident $named:ident])? $(except $gone:expr)?;)+) => {$(
+    ($($native:ident $id:ident $tags:ident [$describe:ident $(.$setting:ident($value:expr))*] $([$delete:ident $named:ident $(.$option:ident($choice:expr))*])? $(except $gone:expr)?;)+) => {$(
         impl Native for $native {
             fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>> {
                 let rows = items(client.$describe()$(.$setting(($value)(filters.as_ref())))*.set_filters(filters).into_paginator().items().send(), concat!("call ec2.", stringify!($describe)));
@@ -65,22 +65,24 @@ macro_rules! natives {
 
             fn marks(&self) -> &[Tag] { self.$tags() }
 
-            $(deleted!($delete $named);)?
+            $(deleted!($delete $named $(.$option($choice))*);)?
         }
     )+};
 }
 
 macro_rules! deleted {
-    ($delete:ident $named:ident) => {
+    ($delete:ident $named:ident $(.$option:ident($choice:expr))*) => {
         fn delete(client: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> {
-            async move { client.$delete().$named(id).send().await.map(drop).map_err(write_error(concat!("call ec2.", stringify!($delete)))) }.boxed()
+            async move { client.$delete().$named(id)$(.$option($choice))*.send().await.map(drop).map_err(write_error(concat!("call ec2.", stringify!($delete)))) }.boxed()
         }
     };
 }
 
 natives! {
-    Image image_id tags [describe_images.include_disabled(|_: Option<&_>| true).set_owners(own)] [deregister_image image_id] except |held: &Self| held.state() == Some(&ImageState::Deregistered);
+    Image image_id tags [describe_images.include_disabled(|_: Option<&_>| true).set_owners(own)] [deregister_image image_id.delete_associated_snapshots(true)]
+        except |held: &Self| held.state() == Some(&ImageState::Deregistered);
     InternetGateway internet_gateway_id tags [describe_internet_gateways];
+    NetworkAcl network_acl_id tags [describe_network_acls];
     NetworkInterface network_interface_id tag_set [describe_network_interfaces];
     RouteTable route_table_id tags [describe_route_tables] [delete_route_table route_table_id];
     SecurityGroup group_id tags [describe_security_groups];
@@ -89,7 +91,7 @@ natives! {
     Volume volume_id tags [describe_volumes] [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting));
     Vpc vpc_id tags [describe_vpcs] [delete_vpc vpc_id];
     VpcPeeringConnection vpc_peering_connection_id tags [describe_vpc_peering_connections] [delete_vpc_peering_connection vpc_peering_connection_id]
-        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired | PeeringCode::Failed));
+        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(PeeringCode::Deleted | PeeringCode::Rejected | PeeringCode::Expired));
 }
 
 impl Native for Instance {
@@ -103,6 +105,18 @@ impl Native for Instance {
     fn marks(&self) -> &[Tag] { self.tags() }
 
     deleted!(terminate_instances instance_ids);
+}
+
+impl Native for NatGateway {
+    fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>> {
+        items(client.describe_nat_gateways().set_filter(filters).into_paginator().items().send(), "call ec2.describe_nat_gateways").boxed()
+    }
+
+    fn id(&self) -> Option<&str> { self.nat_gateway_id() }
+
+    fn marks(&self) -> &[Tag] { self.tags() }
+
+    deleted!(delete_nat_gateway nat_gateway_id);
 }
 
 impl Native for Address {

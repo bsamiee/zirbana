@@ -16,7 +16,10 @@
             "routes": [
                 { "related": { "target": "app:shop/process:web" } },
                 { "refused": { "target": "container:search", "path": "/" } },
-                { "target": "container:search", "path": "/search" },
+                { "related": { "target": "container:search", "path": "/search" } },
+                { "refused": { "target": "container:search", "path": "/%73e%61rch" } },
+                { "target": "container:search", "path": "/search/a/b" },
+                { "target": "container:search", "path": "/search/a%2Fb" },
                 { "target": "container:search", "path": "/", "visibility": "private" },
                 { "related": { "target": "identity" } },
                 { "refused": { "target": "container:search", "subdomain": "auth", "path": "/docs" } },

@@ -2,6 +2,7 @@ use core::fmt::Display;
 use core::str::FromStr;
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
@@ -17,11 +18,12 @@ use self::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, Backu
 use self::daemons::{Daemon, DaemonAction};
 use self::databases::Reindex;
 use self::development::{Config, Generate, Prune, Up};
-use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
+use self::releases::{Apply, Delivery, Destroy, Plan, Repeat, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
-use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention};
+use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention, Thresholds};
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
+use crate::retirement::Selection;
 use crate::{Cancel, Definition, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -58,14 +60,15 @@ pub trait Command: Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("{command} {environment}")]
+#[display("{command} {environment}{}", selection.iter().format(""))]
 pub struct Advice {
     pub command: &'static str,
     pub environment: Name,
+    pub selection: Option<Selection>,
 }
 
 impl Advice {
-    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment } }
+    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment, selection: None } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,6 +190,7 @@ operations! {
         "plan" Change Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
         "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
         "rollback" Change Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";
+        "repeat" Change Repeat => releases::repeat, "Show the last run of a task that failed or was lost, or run it again with the release of its app";
         "destroy" Change Destroy => releases::destroy, "Plan the removal of what an environment holds, or remove it";
         "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, "Read the supervisor's state of an installed daemon";
         "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, "Ask the supervisor to restart an installed daemon";
@@ -210,6 +214,7 @@ operations! {
         "telemetry query" ReadLocal Query => telemetry::query, "Read retained OpenTelemetry evidence or project a service or error report";
         "telemetry probe" Create Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
         "telemetry slo" Change Evaluation => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
+        "telemetry alert" Change Thresholds => telemetry::alert, "Judge the declared limits of an environment on its stored metrics, and end the alerts of a subject that is gone";
         "telemetry releases" Change ReleaseImport => telemetry::import, "Import recorded release operations from a named environment into observation history";
         "telemetry retention" Replace Retention => telemetry::retain, "Show or change how long the observation history keeps each signal and probe checks";
     }

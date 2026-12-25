@@ -19,6 +19,8 @@ use crate::{Failure, config, intact, s3, swept};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+const PAGE: &str = "https://shop.example";
+
 struct Key {
     id: String,
     secret: String,
@@ -39,7 +41,7 @@ impl Key {
         Server::new(aws_sdk_s3::Client::from_conf(s3(&config).build()), aws_sdk_iam::Client::new(&config))
     }
 
-    fn grant(&self, spec: BucketSpec) -> Grant<'_> { Grant { key: AccessKey { id: &self.id, secret: &self.secret, session_token: None }, spec, .. } }
+    fn grant<'request>(&'request self, spec: &'request BucketSpec) -> Grant<'request> { Grant { key: AccessKey { id: &self.id, secret: &self.secret, session_token: None }, spec, .. } }
 }
 
 fn tenancy(name: &str) -> Tenancy<'_> { Tenancy { user: name.split_once('.').map_or(name, |(_, user)| user), bucket: name } }
@@ -60,7 +62,7 @@ async fn reconciled(server: &Server, name: &str, desired: Option<Grant<'_>>) -> 
 async fn reads(s3: &aws_sdk_s3::Client, bucket: &str) -> bool { s3.get_object().bucket(bucket).key("report").send().await.is_ok() }
 
 async fn stored(server: &Server, name: &str, key: &Key, s3: &aws_sdk_s3::Client) -> Result<(), Failure> {
-    reconciled(server, name, Some(key.grant(BucketSpec::default()))).await?;
+    reconciled(server, name, Some(key.grant(&BucketSpec::default()))).await?;
     s3.put_object().bucket(name).key("report").body(ByteStream::from_static(b"kept")).send().await?;
     Ok(())
 }
@@ -76,30 +78,28 @@ async fn a_tenant_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_i
     let endpoint = store(Store::Seaweedfs, &administrator.id, &administrator.secret)?;
     let server = administrator.server(&endpoint, &intact());
     let locked = BucketSpec { append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
+    let open = BucketSpec { public: true, origins: [PAGE.to_owned()].into(), ..locked.clone() };
     let changing = swept(fault, 4, async |line| {
         let (name, old, new, cut) = (unique(), Key::new(), Key::new(), administrator.server(&endpoint, line));
         let [before, after] = [old.client(&endpoint), new.client(&endpoint)];
         let readers = async || {
-            let anonymous = reqwest::get(format!("{endpoint}/{name}/report")).await?.status().is_success();
-            Ok::<_, Failure>([reads(&before, &name).await, reads(&after, &name).await, anonymous])
+            let anonymous = reqwest::Client::new().get(format!("{endpoint}/{name}/report")).header("origin", PAGE).send().await?;
+            let is_answered = anonymous.headers().get("access-control-allow-origin").is_some_and(|origin| origin == PAGE);
+            Ok::<_, Failure>([reads(&before, &name).await, reads(&after, &name).await, anonymous.status().is_success(), is_answered])
         };
         stored(&server, &name, &old, &before).await?;
-        assert_eq!(readers().await?, [true, false, false], "a bucket is private until it is stated public");
-        let stages = [
-            (Some(new.grant(BucketSpec { public: true, ..locked })), [false, true, true]),
-            (Some(Grant { former: Some(&new.id), ..old.grant(locked) }), [true, true, false]),
-            (None, [false, false, false]),
-        ];
+        assert_eq!(readers().await?, [true, false, false, false], "a bucket is private and answers no page until it is stated otherwise");
+        let stages = [(Some(new.grant(&open)), [false, true, true, true]), (Some(Grant { former: Some(&new.id), ..old.grant(&locked) }), [true, true, false, false]), (None, [false; 4])];
         for (desired, holds) in stages {
             let ended = line.until_killed(reconciled(&cut, &name, desired)).await;
-            let [by_old, by_new, _] = readers().await?;
+            let [by_old, by_new, ..] = readers().await?;
             assert!(desired.is_none() || by_old || by_new, "no key reads the bucket after {ended:?}");
             reconciled(&server, &name, desired).await.map_err(|failure| format!("{failure} after {ended:?}"))?;
-            assert_eq!(readers().await?, holds, "whether the old key, the new key and everybody read after {ended:?}");
+            assert_eq!(readers().await?, holds, "whether the old key, the new key and everybody read, and a page of the origin is answered, after {ended:?}");
             assert_eq!(planned(&server, &name, desired).await?, [], "a further run changes nothing");
         }
-        reconciled(&server, &name, Some(new.grant(locked))).await?;
-        assert_eq!(readers().await?, [false, true, false], "an app that returns finds its object again");
+        reconciled(&server, &name, Some(new.grant(&locked))).await?;
+        assert_eq!(readers().await?, [false, true, false, false], "an app that returns finds its object again");
         let deleted = after.delete_object().bucket(&name).key("report").send().await;
         assert_eq!(deleted.err().and_then(|error| error.code().map(str::to_owned)).as_deref(), Some("AccessDenied"), "a locked bucket is append-only");
         Ok::<_, Failure>(())
@@ -115,7 +115,8 @@ async fn the_old_key_leaves_only_after_the_server_has_accepted_the_new_one() -> 
     let (name, old, new) = (unique(), Key::new(), Key::new());
     let [before, after] = [old.client(&endpoint), new.client(&endpoint)];
     stored(&server, &name, &old, &before).await?;
-    let desired = Some(new.grant(BucketSpec::default()));
+    let spec = BucketSpec::default();
+    let desired = Some(new.grant(&spec));
     let mut unknown = planned(&server, &name, desired).await?;
     unknown.retain(|change| !matches!(change, TenantChange::CreateAccessKey(_)));
     let stopped = server.apply(&BTreeMap::from([(tenancy(&name), unknown)]), NonZero::<usize>::MIN).await.len();

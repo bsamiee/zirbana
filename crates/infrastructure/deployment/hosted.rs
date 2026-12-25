@@ -238,7 +238,8 @@ impl Change {
 pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<Refusal> {
     let refused = |reason: String| Some(Site::from(instance.address()).refuse(reason));
     match &instance.placed.hosting {
-        Hosting::Machine { engine, .. } => (!engine.is_runnable()).then(|| unserved(instance, *engine)),
+        Hosting::Machine { .. } => None,
+        Hosting::Unserved(engine) => Some(unserved(instance, *engine)),
         Hosting::Provider(offering) if offering.size().is_some() => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
             _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL. Leave them out, or serve it from a machine", share.owner)),

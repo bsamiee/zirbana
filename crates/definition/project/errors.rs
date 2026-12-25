@@ -143,7 +143,7 @@ where
 
 pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> { contested(claims, |key, _| reason(key)) }
 
-fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
+pub(crate) fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
     let refused = sites.into_iter().filter_map(|(key, mut related)| {
         let at = related.pop()?;

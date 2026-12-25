@@ -289,10 +289,11 @@ impl Delivery<'_> {
         let Prepared { run, definition, host, .. } = &trusted;
         let pull = self.pull(run, number, Timestamp::now()).await?;
         let is_served = |active: &Active| !active.is_ending && matches!(&pull, Pull::Stage(template, _) if active.template == **template);
-        if let Some(active) = state.previews.get(&number).filter(|active| !is_served(active)) {
+        let ending = state.delivered(definition.document(), &self.environment).filter(|active| active.preview.pull == number && !is_served(active)).cloned().collect::<Vec<_>>();
+        for active in &ending {
             retired(self.retire(&trusted, &state, active).await?, reply)?;
-            state.previews.remove(&number);
         }
+        state.previews.retain(|_, active| !ending.contains(active));
         let Pull::Stage(template, preview) = pull else { return Ok(()) };
         let source = run.bounded(async || Ok::<_, DeploymentError>(self.checkout(preview.source).await?)).await?;
         let host = Host { root: source.path().to_owned(), ..host.clone() };
@@ -307,12 +308,10 @@ impl Delivery<'_> {
     async fn watch(&self, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let trusted = self.prepare(self.head(&self.bounded).await?).await?;
         let (state, now) = (self.state(&trusted).await?, Timestamp::now());
-        let orphaned = trusted.run.bounded(async || state.orphaned(trusted.definition.document(), self.github.id()).await).await?;
-        let orphans = orphaned.iter().flat_map(|left| left.previews.values().map(move |active| (left, active, true)));
-        let ending = stream::iter(state.previews.values().map(|active| (&state, active, false)).chain(orphans)).map(async |(held, active, is_orphaned)| {
+        let ending = stream::iter(state.delivered(trusted.definition.document(), &self.environment)).map(async |active| {
             let ended = async {
-                let is_over = is_orphaned || active.is_ending || active.preview.expires <= now || matches!(self.pull(&trusted.run, active.preview.pull, now).await?, Pull::Retire);
-                if is_over { self.retire(&trusted, held, active).await } else { Ok(None) }
+                let is_over = active.is_ending || active.preview.expires <= now || matches!(self.pull(&trusted.run, active.preview.pull, now).await?, Pull::Retire);
+                if is_over { self.retire(&trusted, &state, active).await } else { Ok(None) }
             };
             ended.await.map_err(|error| error.at(active.address()))
         });

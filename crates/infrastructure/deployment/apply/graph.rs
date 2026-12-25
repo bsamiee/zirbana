@@ -1,6 +1,6 @@
-use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -22,6 +22,7 @@ use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Storage;
 use zirbana_docker::projects::replacement::stops_first;
+use zirbana_machine::facts::Fact;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -112,6 +113,7 @@ impl<'plan> Planning<'plan> {
         let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_) | Segment::Machine(_), Segment::Ingress] | [.., Segment::RouteTable]) || self.covers(address));
         let priced = |address: &Address| match address.segments() {
             [Segment::Machine(name)] => Some(self.inventory.machines.get(name).and_then(|machine| Some(machine.observed.as_ref()?.offer.prices.as_slice())).unwrap_or_default()),
+            [Segment::Disk(name)] => Some(self.inventory.disks.get(name).map_or_default(slice::from_ref)),
             [Segment::Instance(_), Segment::Runtime] => {
                 let name = self.placement.instance(address).map(Instance::name).filter(|name| self.inventory.managed.contains_key(*name))?;
                 Some(self.inventory.databases.get(name).map_or_default(|offer| offer.prices.as_slice()))
@@ -347,7 +349,8 @@ impl<'plan> Planning<'plan> {
             };
             iter::once(held).chain(attached)
         });
-        let left = self.topology.obsolete(self.state).into_iter().map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
+        let is_reviewed = |address: &Address| !matches!(address.segments(), [Segment::Network(name), Segment::Subnet(_), ..] if !self.inventory.connectivity.contains_key(name));
+        let left = self.topology.obsolete(self.state).into_iter().filter(is_reviewed).map(|address| Ok(Wanted::new(address, Goal::Withdrawn, Value::Null)));
         Ok(zones.chain(networks).chain(assets).chain(left).collect::<Result<_, serde_json::Error>>()?)
     }
 
@@ -360,6 +363,8 @@ impl<'plan> Planning<'plan> {
             };
             let facts = observed.filter(|seen| seen.provision != Some(Provision::Allocate)).and_then(|seen| seen.host.as_ref()).filter(|facts| !facts.bootstrap);
             let (action, work) = match facts {
+                Some(ssh::Observation { docker: Ok(ssh::Docker { id, missing_registries: Fact(Ok(missing)), .. }), .. }) if !missing.is_empty() =>
+                    (Action::Update, json!({ "engine": id, "registries": missing })),
                 Some(facts) => (Action::Check, json!({ "engine": facts.engine() })),
                 None if self.is_silent(name) => (Action::Check, Value::Null),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),
@@ -548,17 +553,20 @@ impl<'plan> Relations<'plan> {
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let takes_over = |host: &Name| self.places.values().any(|place| place.on == Some(host) && place.left().is_some());
         match (of.address.segments(), on.address.segments()) {
-            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_)])
-            | ([Segment::Network(_), Segment::Ingress], [Segment::Network(_)] | [Segment::Network(_), Segment::Subnet(_)])
-            | ([Segment::Network(_), Segment::Subnet(_), Segment::RouteTable] | [Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
+            ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
+            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
             | ([Segment::App(_) | Segment::Container(_), Segment::Ingress], [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]) => needs(is_same),
 
-            ([Segment::Network(_), Segment::Subnet(cidr), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held)])
-            | ([Segment::Network(_), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held), Segment::Gateway]) => needs(is_same && cidr == held),
+            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_), Segment::Subnet(_)]) => after(is_same && !is_leaving && on.is_leaving()),
+            ([Segment::Network(_), Segment::Ingress], [Segment::Network(_), Segment::Subnet(_)])
+            | ([Segment::Network(_), Segment::Subnet(_), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Ingress]) => needs(is_same && !is_leaving && !on.is_leaving()),
+            ([Segment::Network(network), Segment::Subnet(cidr), Segment::Gateway | Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held)])
+            | ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Network(_), Segment::Subnet(held), Segment::Gateway]) =>
+                needs(is_same && !is_leaving && (cidr == held || topology.uplink(network, cidr).as_ref() == Some(held))),
             ([Segment::Network(_), Segment::Peering(peer)], [Segment::Network(network)]) => needs(!is_leaving && (is_same || peer == network)),
             ([Segment::Network(network), Segment::Subnet(_), Segment::RouteTable], [Segment::Network(_), Segment::Peering(peer)]) => needs(!on.is_leaving() && (is_same || network == peer)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(hop), Segment::Forwarding]) => needs(topology.routes_through(network, cidr, hop)),

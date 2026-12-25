@@ -39,6 +39,11 @@ async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<Str
     join_all(reading).await.into_iter().collect()
 }
 
+async fn run(machine: &Machine, name: &str, script: &str) -> Result<String, Box<dyn Error>> {
+    let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
+    Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -138,24 +143,20 @@ async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one
 async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("container-volume").await?;
     let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
-    let run = async |name: &str, script: &str| -> Result<String, Box<dyn Error>> {
-        let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
-        Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
-    };
     declare(&[("store", json!({}))])?;
     machine.converge().await?;
-    run("store", "printf kept > /data/mark").await?;
+    run(&machine, "store", "printf kept > /data/mark").await?;
 
     for aliases in [json!({ "aliases": ["container:store"] }), json!({})] {
         declare(&[("archive", aliases.clone())])?;
         machine.converge().await?;
-        assert_eq!(run("archive", "cat /data/mark").await?, "kept", "the renamed container finds what it wrote, with {aliases}");
+        assert_eq!(run(&machine, "archive", "cat /data/mark").await?, "kept", "the renamed container finds what it wrote, with {aliases}");
         assert_eq!(machine.running().await?.into_keys().collect::<Vec<_>>(), ["archive"], "the former container is gone");
     }
     declare(&[("archive", json!({})), ("store", json!({}))])?;
     machine.converge().await?;
     assert_eq!(
-        (run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")),
+        (run(&machine, "archive", "cat /data/mark").await?.as_str(), run(&machine, "store", "ls /data").await?.contains("mark")),
         ("kept", false),
         "another container under the former name has a volume of its own"
     );
@@ -163,11 +164,12 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
 }
 
 #[tokio::test]
-async fn a_plan_names_the_volume_that_a_container_under_a_former_name_finds() -> Result<(), Box<dyn Error>> {
+async fn what_a_renamed_container_left_stays_its_own_when_another_takes_its_first_name() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("container-return").await?;
     let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
     declare(&[("store", json!({}))])?;
     machine.converge().await?;
+    run(&machine, "store", "printf kept > /data/mark").await?;
     declare(&[("archive", json!({ "aliases": ["container:store"] }))])?;
     machine.converge().await?;
     let mounts = machine.docker.container(&machine.project.container_name("archive")).await?.and_then(|held| held.mounts).unwrap_or_default();
@@ -179,7 +181,15 @@ async fn a_plan_names_the_volume_that_a_container_under_a_former_name_finds() ->
     declare(&[("store", json!({}))])?;
     let Output { stdout, stderr, .. } = machine.engine(&["plan", "production"]).output().await?;
     let (printed, failed) = (String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    let is_told = |volume: &String| printed.lines().any(|line| line.contains("container:store") && line.contains(volume.as_str()));
-    assert!(volumes.iter().all(is_told), "{volumes:?}: {printed}{failed}");
+    let is_told = |volume: &String| printed.lines().any(|line| line.contains("container:archive") && line.contains(volume.as_str()));
+    assert!(volumes.iter().all(is_told), "the plan names what the undeclared container left, {volumes:?}: {printed}{failed}");
+    machine.converge().await?;
+    declare(&[("store", json!({})), ("archive", json!({}))])?;
+    machine.converge().await?;
+    assert_eq!(
+        (run(&machine, "store", "ls /data").await?.contains("mark"), run(&machine, "archive", "cat /data/mark").await?.as_str()),
+        (false, "kept"),
+        "the container under the first name starts empty, and the renamed one that returns finds what it wrote"
+    );
     Ok(())
 }

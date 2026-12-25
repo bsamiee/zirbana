@@ -1,7 +1,7 @@
 use rstest::rstest;
 use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing};
 use zirbana_compute::hardware::Hardware;
-use zirbana_compute::machines::{Change, Machine, Power, PowerState, Size};
+use zirbana_compute::machines::{Change, Machine, Power, PowerState, Removal, Size};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -25,7 +25,7 @@ fn machine(power: PowerState, condition: Condition) -> Observation<Machine> {
         interfaces: Vec::new(),
         public: Vec::new(),
         private: Vec::new(),
-        is_removed_running: false,
+        removal: Removal::Stopped,
     };
     Observation { failure: condition.failure.map(str::to_owned), ..Observation::new("web", "web", None, condition.is_ready, observed) }
 }
@@ -71,6 +71,6 @@ fn a_machine_is_removed_once_it_stopped_or_if_it_never_ran(#[case] power: PowerS
 #[case::stopping(PowerState::Stopping, BUSY, Standing::Underway)]
 #[case::one_nobody_can_read(PowerState::Unknown, BUSY, Standing::Refused(Refusal::State("it must be stopped first")))]
 fn a_machine_its_provider_cannot_stop_is_removed_as_it_runs(#[case] power: PowerState, #[case] condition: Condition, #[case] want: Standing) {
-    let found = machine(power, condition).map(|observed| Machine { is_removed_running: true, ..observed });
-    assert_eq!(Machine::removal(&found), want);
+    let removals = [Removal::Running, Removal::TermEnd].map(|removal| Machine::removal(&machine(power, condition).map(|observed| Machine { removal, ..observed })));
+    assert_eq!(removals, [want; 2]);
 }

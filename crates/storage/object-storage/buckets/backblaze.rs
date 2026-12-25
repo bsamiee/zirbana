@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::{
-    AbortIncompleteMultipartUpload, BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
+    AbortIncompleteMultipartUpload, BucketVersioningStatus, CorsRule, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration,
     ObjectLockConfiguration, ObjectLockRetentionMode,
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -24,7 +24,7 @@ use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owne
 use super::access::Access;
 use super::lifecycle::{ABANDONED_UPLOAD_DAYS, RULE};
 use super::retention::{default_retention, enabled};
-use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn, is_made};
+use super::{Bucket, BucketChange, CONCURRENT_READS, Retained, cors, in_turn, is_made};
 use crate::client::{AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -143,6 +143,8 @@ struct Native {
     bucket_info: BTreeMap<String, String>,
     #[serde(default)]
     lifecycle_rules: Vec<NativeRule>,
+    #[serde(default)]
+    cors_rules: Vec<NativeCors>,
     file_lock_configuration: Protected<FileLock>,
     default_server_side_encryption: Protected<Value>,
     revision: u64,
@@ -214,6 +216,42 @@ impl NativeRule {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeCors {
+    cors_rule_name: String,
+    allowed_origins: Vec<String>,
+    allowed_operations: Vec<String>,
+    allowed_headers: Option<Vec<String>>,
+    expose_headers: Option<Vec<String>>,
+    max_age_seconds: Option<i32>,
+    #[serde(flatten)]
+    others: Map<String, Value>,
+}
+
+impl NativeCors {
+    fn read(&self) -> Result<CorsRule, ProviderError> {
+        let methods = self.allowed_operations.iter().map(|operation| operation.strip_prefix("s3_").map_or_else(|| operation.clone(), str::to_ascii_uppercase));
+        let rule = CorsRule::builder().id(&self.cors_rule_name).set_allowed_methods(Some(methods.collect())).set_allowed_origins(Some(self.allowed_origins.clone()));
+        let rule = rule.set_allowed_headers(self.allowed_headers.clone()).set_expose_headers(self.expose_headers.clone()).set_max_age_seconds(self.max_age_seconds);
+        rule.build().map_err(ProviderError::sdk(PROVIDER, "read the bucket's cross-origin rules"))
+    }
+}
+
+impl From<CorsRule> for NativeCors {
+    fn from(rule: CorsRule) -> Self {
+        Self {
+            cors_rule_name: rule.id.unwrap_or_default(),
+            allowed_origins: rule.allowed_origins,
+            allowed_operations: rule.allowed_methods.iter().map(|method| format!("s3_{}", method.to_ascii_lowercase())).collect(),
+            allowed_headers: rule.allowed_headers,
+            expose_headers: rule.expose_headers,
+            max_age_seconds: rule.max_age_seconds,
+            others: Map::new(),
+        }
+    }
+}
+
 impl Native {
     fn marks(&self) -> impl Iterator<Item = (&str, &str)> { self.bucket_info.iter().map(|(key, value)| (key.as_str(), value.as_str())) }
 
@@ -233,12 +271,13 @@ impl Native {
         Ok((!rules.is_empty()).then(|| GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(rules)).build()))
     }
 
-    fn settings(&self) -> [(&'static str, Value); 5] {
+    fn settings(&self) -> [(&'static str, Value); 6] {
         let lock = self.file_lock_configuration.value.as_ref();
         [
             ("bucketType", json!(self.bucket_type)),
             ("bucketInfo", json!(self.bucket_info)),
             ("lifecycleRules", json!(self.lifecycle_rules)),
+            ("corsRules", json!(self.cors_rules)),
             ("fileLockEnabled", json!(lock.map(|lock| lock.is_file_lock_enabled))),
             ("defaultRetention", json!(lock.map(|lock| &lock.default_retention))),
         ]
@@ -273,6 +312,11 @@ impl Native {
                 let lifecycle_rules = self.lifecycle_rules.iter().filter(|rule| !self.owns(rule)).cloned().chain(stated).collect();
                 Ok(Self { lifecycle_rules, ..self }.marked([(EXPIRATION, mark)]))
             }
+            BucketChange::AllowOrigins(origins) => {
+                let stated = cors::stated(origins, PROVIDER)?.map(NativeCors::from);
+                let cors_rules = self.cors_rules.into_iter().filter(|rule| rule.cors_rule_name != cors::RULE).chain(stated).collect();
+                Ok(Self { cors_rules, ..self })
+            }
             BucketChange::RetainVersions { .. } | BucketChange::PutVersioning(_) => Ok(self),
         }
     }
@@ -287,6 +331,7 @@ impl Buckets {
             access: Ok(Access::Switch(native.bucket_type == "allPublic")),
             versioning: Ok(Some(BucketVersioningStatus::Enabled)),
             lifecycle: native.lifecycle(),
+            cors: native.cors_rules.iter().map(NativeCors::read).collect(),
             object_lock: native.file_lock_configuration.read(name).map(FileLock::configuration),
             retained: Retained::read(PROVIDER, native.marks()),
             encryption: native.default_server_side_encryption.read(name).map(|held| held.get("algorithm").and_then(Value::as_str).map(str::to_owned).into_iter().collect()),
@@ -350,9 +395,9 @@ impl Supplier<Bucket> for Buckets {
         }
     }
 
-    async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+    async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
-    async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let info = json!({ (Owner::KEY): owner });
         let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
         match self.api.write::<IgnoredAny>(Method::POST, ["b2_create_bucket"], &body).await {
@@ -371,7 +416,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (name, id) = (&found.identity.id, &found.identity.immutable);
-        let changes = found.observed.required(name, *spec, PROVIDER)?;
+        let changes = found.observed.required(name, spec, PROVIDER)?;
         let native = self.update(id, |live| changes.iter().try_fold(live, Native::merged)).await?;
         let record = async |retained: Retained| self.update(id, |live| Ok(live.marked(retained.marks()))).await.map(drop);
         let sweep = async |change: &BucketChange| match change {

@@ -176,11 +176,11 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": { "amount": 9 } }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "name": "quote" } }]
+          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "quote" } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "result": { "amount": 7 } } }], "worker": [{ "step": { "delivery": "a1", "name": "mail" } }] },
-        { "engine": [{ "recorded": { "delivery": "a1" } }], "worker": [{ "step": { "delivery": "a1", "name": "mail", "result": null } }] },
-        { "engine": [{ "recorded": { "delivery": "a1", "result": null } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }], "worker": [{ "step": { "delivery": "a1", "request": 2, "name": "mail" } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 2 } }], "worker": [{ "step": { "delivery": "a1", "request": 2, "name": "mail", "result": null } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": null } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "effects": ["mail"],
@@ -191,9 +191,9 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "charge", "fails": true }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "name": "charge" } }]
+          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "charge" } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1" } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }] },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "effects": ["charge"]
@@ -203,17 +203,17 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "wait": "approved", "timeout": "3600000000us" }, { "wait": "paid", "timeout": "3600000000us" }, { "sleep": "3600000000us" }]] } }],
-          "worker": [{ "wait": { "delivery": "a1", "name": "approved", "timeout": "3600000000us" } }]
+          "worker": [{ "wait": { "delivery": "a1", "request": 1, "name": "approved", "timeout": "3600000000us" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "result": { "signal": { "by": "ada" } } } }],
-          "worker": [{ "wait": { "delivery": "a1", "name": "paid", "timeout": "3600000000us" } }]
+          "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "signal": { "by": "ada" } } } }],
+          "worker": [{ "wait": { "delivery": "a1", "request": 2, "name": "paid", "timeout": "3600000000us" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "result": "timeout" } }],
-          "worker": [{ "sleep": { "delivery": "a1", "duration": "3600000000us" } }]
+          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": "timeout" } }],
+          "worker": [{ "sleep": { "delivery": "a1", "request": 3, "duration": "3600000000us" } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "result": true } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 3, "result": true } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "results": [{ "signal": { "by": "ada" } }, "timeout"]
@@ -223,10 +223,10 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "sleep": "3600000000us" }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "sleep": { "delivery": "a1", "duration": "3600000000us" } }]
+          "worker": [{ "sleep": { "delivery": "a1", "request": 1, "duration": "3600000000us" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1" } }, { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
+          "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }, { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
           "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
@@ -237,7 +237,7 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": null }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "name": "quote" } }]
+          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "quote" } }]
         },
         {
           "engine": [{ "refused": { "delivery": "a1", "code": "non-deterministic" } }],

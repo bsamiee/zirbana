@@ -1,32 +1,40 @@
 #![cfg(target_os = "linux")]
 
+use core::net::IpAddr;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use azure_core::base64;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, Url};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Declaration, Kind, Location, Lookup, Natives, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
+use zirbana_accounts::{
+    Company, Declaration, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Records, Resource, Scope, Standing, Submission, Supplier, azure,
+    digitalocean, google, hostinger, http, incus,
+};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
-use zirbana_compute::addresses::{self, Address, AddressFamily};
-use zirbana_compute::disks::{self, Disk, Snapshot};
+use zirbana_compute::addresses::{self, Address, AddressFamily, Endpoint, SubnetRange};
+use zirbana_compute::disks::{self, Attachment, Disk, Placement, Snapshot};
+use zirbana_compute::hardware::Hardware;
 use zirbana_compute::images::Image;
 use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::incus::{InstanceSnapshot, SnapshotRequest};
-use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Size};
+use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Removal, Size};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 struct Server {
     size: Size,
-    launch: Launch,
+    launch: Box<dyn Launch>,
     network: Option<NetworkAttachment>,
 }
 
 impl Server {
-    fn new(size: &str, launch: impl Into<Launch>) -> Self { Self { size: Size::Named(size.to_owned()), launch: launch.into(), network: None } }
+    fn new(size: &str, launch: impl Launch) -> Self { Self { size: Size::Named(size.to_owned()), launch: Box::new(launch), network: None } }
 
     fn request(&self) -> machines::Request<'_> {
         machines::Request {
@@ -36,13 +44,15 @@ impl Server {
             network: self.network.as_ref(),
             public_key: "ssh-ed25519 AAAA web",
             port: NonZero::new(2222),
-            launch: &self.launch,
+            launch: self.launch.as_ref(),
         }
     }
 }
 
+const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None };
+const ADDRESS: addresses::Request<'static> = addresses::Request { family: AddressFamily::Ipv4, machine: None };
+
 async fn keep_the_contract(internet: &Internet, compute: &dyn Compute, server: &Server) -> Outcome {
-    const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None };
     let Stock { machines, disks, snapshots, images, addresses } = compute.stock();
     let ((disks, snapshots), images) = disks.zip(snapshots).zip(images).ok_or("the account stocks machines alone")?;
     keeps_the_contract::<Machine, _>(internet, machines, async || Ok(server), |server| server.request()).await?;
@@ -53,7 +63,7 @@ async fn keep_the_contract(internet: &Internet, compute: &dyn Compute, server: &
         assert_eq!(compute.provider(), Provider::Incus, "the account stocks no addresses");
         return Ok(());
     };
-    keeps_the_contract::<Address, _>(internet, addresses, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv4, machine: None }).await
+    keeps_the_contract::<Address, _>(internet, addresses, async || Ok(()), |()| ADDRESS).await
 }
 
 async fn ordered<Account>(account: &Account, server: &Server) -> Outcome<<Machine as Kind<Account>>::Native>
@@ -88,6 +98,146 @@ impl Cloud for Contested {
     }
 
     async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
+const HARBOR: Provider = Provider::Other(&Company { name: "Harbor", ignores_case: true, moves_addresses: true });
+
+#[derive(Debug)]
+struct Harbor(http::Client);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Berth {
+    pier: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Moored {
+    name: String,
+    uid: u64,
+    owner: Option<Owner>,
+    size: Option<String>,
+    power: Option<PowerState>,
+    bytes: Option<u64>,
+    ip: Option<IpAddr>,
+    machine: Option<String>,
+}
+
+impl Moored {
+    fn observed<T>(self, observed: T) -> Observation<T> { Observation::new(self.name, self.uid.to_string(), self.owner, true, observed) }
+
+    fn attached(&self) -> Vec<Attachment> { self.machine.iter().map(|machine| Attachment { machine: machine.clone(), interface: None }).collect() }
+}
+
+impl Harbor {
+    async fn order(&self, kind: &str, owner: Uuid, stated: Value) -> Result<Submission, ProviderError> {
+        let name = Owner::name("harbor", owner);
+        self.0.submit(Method::PUT, [kind, &name], Some(&stated)).await.map(|()| Submission::new(name, None))
+    }
+
+    async fn change(&self, kind: &str, name: &str, stated: Value) -> Result<Option<Operation>, ProviderError> {
+        self.0.submit(Method::PATCH, [kind, name], Some(&stated)).await.map(|()| Some(Operation::new(HARBOR, name.into())))
+    }
+}
+
+#[async_trait]
+impl Scope for Harbor {
+    fn provider(&self) -> Provider { HARBOR }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some("quay".to_owned())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { operation.receipt::<String>(HARBOR).map(|_| Progress::Finished) }
+}
+
+#[async_trait]
+impl Natives<Moored> for Harbor {
+    type Endpoint = &'static str;
+
+    fn rows(&self, kind: &'static str, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Moored, ProviderError>> {
+        stream::once(self.0.get::<Vec<Moored>>([kind], &[])).map_ok(|rows| stream::iter(rows).map(Ok)).try_flatten().boxed()
+    }
+
+    async fn fetch(&self, kind: &'static str, id: &str) -> Result<Option<Moored>, ProviderError> { self.0.find([kind, id]).await }
+
+    async fn tag<T: Sync>(&self, kind: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.change(kind, &found.identity.id, json!({ "owner": owner })).await
+    }
+
+    async fn erase<T: Sync>(&self, kind: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.0.delete([kind, &found.identity.id]).await.map(|()| None) }
+}
+
+#[async_trait]
+impl Kind<Harbor> for Machine {
+    type Native = Moored;
+
+    const ENDPOINT: &'static str = "machines";
+
+    async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
+        let (power, size) = (native.power.unwrap_or(PowerState::Unknown), native.size.clone().unwrap_or_default());
+        let (disks, interfaces, public, private) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Ok(native.observed(Self { state: power.to_string(), power, size, hardware: Hardware::default(), disks, interfaces, public, private, removal: Removal::Stopped }))
+    }
+
+    async fn create(harbor: &Harbor, request: machines::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let Berth { pier } = request.launch::<Berth>(HARBOR)?;
+        harbor.order("machines", owner, json!({ "owner": owner, "size": request.size.name(HARBOR)?, "pier": pier, "setup": request.user_data("deploy") })).await
+    }
+
+    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let stated = match change {
+            Change::Power(Power::On) => json!({ "power": PowerState::Running }),
+            Change::Power(Power::Off | Power::Cut) => json!({ "power": PowerState::Stopped }),
+            Change::Resize(size) => json!({ "size": size.name(HARBOR)? }),
+            Change::Retain(_) => return Err(HARBOR.refuse(&found.identity.id, "it keeps every disk")),
+        };
+        harbor.change("machines", &found.identity.id, stated).await
+    }
+}
+
+#[async_trait]
+impl Kind<Harbor> for Disk {
+    type Native = Moored;
+
+    const ENDPOINT: &'static str = "disks";
+
+    async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
+        let observed = Self { bytes: native.bytes, kind: None, attached: native.attached() };
+        Ok(native.observed(observed))
+    }
+
+    async fn create(harbor: &Harbor, request: disks::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        harbor.order("disks", owner, json!({ "owner": owner, "bytes": request.bytes })).await
+    }
+
+    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &disks::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let stated = match change {
+            disks::Change::Grow(bytes) => json!({ "bytes": bytes }),
+            disks::Change::Attach(place) => json!({ "machine": place.machine.identity.id }),
+            disks::Change::Detach(_) => json!({ "machine": null }),
+        };
+        harbor.change("disks", &found.identity.id, stated).await
+    }
+}
+
+#[async_trait]
+impl Kind<Harbor> for Address {
+    type Native = Moored;
+
+    const ENDPOINT: &'static str = "addresses";
+
+    async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
+        let observed = Self { ip: native.ip, assigned: native.attached() };
+        Ok(native.observed(observed))
+    }
+
+    async fn create(harbor: &Harbor, _: addresses::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { harbor.order("addresses", owner, json!({ "owner": owner })).await }
+
+    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &addresses::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let stated = match change {
+            addresses::Change::Assign(place) | addresses::Change::Move { to: place, .. } => json!({ "machine": place.machine.identity.id }),
+            addresses::Change::Unassign(_) => json!({ "machine": null }),
+        };
+        harbor.change("addresses", &found.identity.id, stated).await
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -155,7 +305,9 @@ fn google_keeps_the_contract() -> Outcome {
         let made = ordered(&project, &server).await?;
         let script = made.metadata.iter().flat_map(|metadata| &metadata.items).find(|item| item.key.as_deref() == Some("startup-script"));
         assert_listens(script.and_then(|script| script.value.as_deref()));
-        keep_the_contract(internet, &project, &server).await
+        keep_the_contract(internet, &project, &server).await?;
+        let range = SubnetRange { subnet: "projects/shop/regions/europe-west1/subnetworks/web", endpoint: Endpoint::LoadBalancer };
+        keeps_the_contract::<Address, _>(internet, &project, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv6(Some(range)), machine: None }).await
     })
 }
 
@@ -196,6 +348,40 @@ fn incus_keeps_the_contract() -> Outcome {
         keep_the_contract(internet, &project, &server).await?;
         let machine = async || bought::<Machine>(&project, server.request(), Uuid::new_v4()).await;
         keeps_the_contract::<InstanceSnapshot, _>(internet, &project, machine, |machine| SnapshotRequest { machine, stateful: false, expires_at: None }).await
+    })
+}
+
+#[test]
+fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_change() -> Outcome {
+    let shelf = Shelf::harbor(|objects| ["machines", "disks", "addresses"].into_iter().for_each(|kind| objects.stock(kind, &format!("{kind}/other"), &json!({ "name": "other" }))));
+    online(shelf, async |internet| {
+        let harbor = &Harbor(http::Client::new(HARBOR, reqwest::Client::new(), Url::parse(&internet.address)?)?);
+        let (machines, disks, addresses): (&dyn Supplier<Machine>, &dyn Supplier<Disk>, &dyn Supplier<Address>) = (harbor, harbor, harbor);
+        let server = &Server::new("small", Berth { pier: 4 });
+        keeps_the_contract(internet, machines, async || Ok(server), |server| server.request()).await?;
+        keeps_the_contract(internet, disks, async || Ok(()), |()| DISK).await?;
+        keeps_the_contract(internet, addresses, async || Ok(()), |()| ADDRESS).await?;
+        internet.reset().await?;
+        let refused = machines.create(Server::new("small", "pier 4").request(), Uuid::new_v4()).await;
+        assert!(refused.as_ref().is_err_and(ProviderError::is_rejected) && internet.written() == 0, "launch settings of another company answered {refused:?}");
+        let (owner, large) = (Uuid::new_v4(), Size::Named("large".to_owned()));
+        let (web, next) = (bought(machines, server.request(), owner).await?, bought(machines, server.request(), Uuid::new_v4()).await?);
+        let [at_web, at_next] = [&web, &next].map(|machine| Placement { machine, interface: None });
+        let ordered = [web.identity.clone(), bought(disks, DISK, owner).await?.identity, bought(addresses, ADDRESS, owner).await?.identity];
+        let [machine, disk, address] = ordered.map(|identity| Recorded { identity, owner: Some(owner), account: None });
+        for change in [Change::Resize(&large), Change::Power(Power::On)] {
+            machines.change(&machine, &change, owner).await?;
+        }
+        disks.change(&disk, &disks::Change::Attach(at_web), owner).await?;
+        for change in [addresses::Change::Assign(at_web), addresses::Change::Move { from: &web.identity.id.to_uppercase(), to: at_next }] {
+            addresses.change(&address, &change, owner).await?;
+        }
+        let (machine, disk, address) = (machines.require(&machine).await?.observed, disks.require(&disk).await?.observed, addresses.require(&address).await?.observed);
+        let on = |held: &Observation<Machine>| vec![Attachment { machine: held.identity.id.clone(), interface: None }];
+        assert_eq!((machine.size.as_str(), machine.power, disk.attached, address.assigned), ("large", PowerState::Running, on(&web), on(&next)));
+        let survey = disks.survey(&Records::default(), &[Declaration { id: "OTHER", changes: Vec::new() }]).await;
+        assert_eq!((survey.resources.len(), survey.absent.len(), survey.failures.len()), (2, 0, 0), "{survey:?}");
+        Ok(())
     })
 }
 
@@ -257,11 +443,36 @@ fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile(
         let (machines, addresses): (&dyn Supplier<Machine>, &dyn Supplier<Address>) = (subscription, subscription);
         let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let held = addresses.read(Lookup::Id("web")).await?.ok_or("the address is gone")?;
-        let place = disks::Placement { machine, interface: None };
+        let place = Placement { machine, interface: None };
         addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER), account: None }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
         let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_google_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one_and_gives_it_back() -> Outcome {
+    let shelf = Shelf::google(|objects| {
+        let ephemeral = json!({ "name": "External IPv6", "type": "DIRECT_IPV6", "externalIpv6": "2600:1900:4000:7:0:9:0:0", "externalIpv6PrefixLength": 96 });
+        let subnet = "https://www.googleapis.com/compute/v1/projects/shop/regions/europe-west1/subnetworks/web";
+        let interface = json!({ "name": "nic0", "fingerprint": "AAAA", "stackType": "IPV4_IPV6", "ipv6AccessConfigs": [ephemeral], "subnetwork": subnet });
+        objects.stock("instances", "compute/v1/projects/shop/zones/europe-west1-b/instances/web", &json!({ "name": "web", "id": "7000", "networkInterfaces": [interface] }));
+    });
+    online(shelf, async |_| {
+        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
+        let project = &google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
+        let (machines, addresses, owner): (&dyn Supplier<Machine>, &dyn Supplier<Address>, _) = (project, project, Uuid::new_v4());
+        let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let range = bought(addresses, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(machine) }, owner).await?;
+        let recorded = Recorded { identity: range.identity, owner: Some(owner), account: None };
+        let place = disks::Placement { machine, interface: None };
+        for (change, want) in [(addresses::Change::Assign(place), vec![Some("nic0".to_owned())]), (addresses::Change::Unassign(place), Vec::new())] {
+            addresses.change(&recorded, &change, Uuid::new_v4()).await?;
+            let held = addresses.require(&recorded).await?.observed.assigned.into_iter().map(|held| held.interface).collect::<Vec<_>>();
+            assert_eq!(held, want, "{change:?}");
+        }
         Ok(())
     })
 }

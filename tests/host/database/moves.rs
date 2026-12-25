@@ -11,7 +11,7 @@ use tokio::process::Command;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
-use zirbana_jobs::postgres::schema::{Definition, Schema};
+use zirbana_jobs::postgres::schema::{Definition, Destination, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_jobs::{InitialPosition, JobsError, NewJob, Outcome, Postgres, Worker, WorkerConfig};
 use zirbana_jobs_tests::work;
@@ -58,8 +58,9 @@ impl Database {
 
     async fn relay(&self, home: &Self, queue: &str) -> Result<(), Box<dyn Error>> {
         let mut relays = RelayGroup::default();
-        let relay = OutboxRelay::new(self.mover.clone(), Schema::default()).with_destination(home.mover.clone(), Schema::default(), [queue])?;
-        relays.start("source", relay).await;
+        let work = Schema::default().relay_work(&self.admin).await?;
+        let destination = work.queues.get(queue).and_then(|held| held.destination.clone()).ok_or("a queue of another database")?;
+        relays.start("source", OutboxRelay::new(self.mover.clone(), Schema::default()).with_destination(Destination::from(destination), home.mover.clone(), Schema::default())).await;
         let settled = format!(
             "NOT EXISTS (SELECT FROM jobs.outbox WHERE queue = '{queue}' AND acknowledged_at IS NULL)
              AND NOT EXISTS (SELECT FROM jobs.queue WHERE name = '{queue}' AND pruned_through > receipts_pruned_through)"

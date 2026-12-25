@@ -1,22 +1,27 @@
 use core::fmt;
 use core::net::IpAddr;
+use core::num::NonZero;
 use std::error::Report;
 
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana::machine::{Capacity, ServerConnection, StorageDisposition};
+use zirbana::environment::Environment;
+use zirbana::machine::{Capacity, ServerConnection, StorageDisposition, assets};
 use zirbana::provider::{ProviderName, aws, azure, digitalocean, google, incus};
+use zirbana::reference::Origin;
 use zirbana_accounts::{Provider, ProviderError};
 use zirbana_compute::addresses::Address;
-use zirbana_compute::disks::{Attachment, Disk, Snapshot};
+use zirbana_compute::disks::{Attachment, Disk, DiskKind, Snapshot};
 use zirbana_compute::images;
 use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Size};
 use zirbana_compute::offers::Offer;
-use zirbana_compute::quotas::{Quota, Reservation};
+use zirbana_compute::quotas::{Order, Quota, Reservation};
+use zirbana_costs::prices::Price;
 
 use super::providers::Place;
 use super::{AccountError, Accounts};
+use crate::inventory::each;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -72,12 +77,25 @@ impl Accounts {
         let Some(size) = size(capacity) else { return Ok(None) };
         let account = self.compute(capacity, None).await?;
         let catalog = account.stock();
-        let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
+        let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(Order::Machine(&size), at), catalog.reservations(&size, at));
         let unread = |subject: &str, error: &ProviderError| format!("{subject} could not be read: {}", Report::new(error));
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
         Ok(Some(Offering { offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer }, quotas, reservations }))
+    }
+
+    pub(crate) async fn disk_prices<'stated>(&self, environment: &'stated Environment, at: Timestamp, bound: NonZero<usize>) -> Vec<(&'stated assets::Disk, Result<Option<Price>, AccountError>)> {
+        let ordered = environment.disks.iter().filter(|disk| !matches!(disk.origin, Origin::Existing(_)));
+        let sized = ordered.filter_map(|disk| Some((disk, disk.size?.0, &environment.machines.iter().find(|machine| machine.id == disk.on)?.capacity)));
+        each(sized, bound, async |(disk, bytes, capacity)| {
+            let price = async {
+                let account = self.scope(disk.credential.as_ref().or_else(|| capacity.credential_scope())).placed(capacity, None, None).await?;
+                Ok(account.stock().disk_price(kind(disk).as_ref(), bytes, at).await?)
+            };
+            (disk, price.await)
+        })
+        .await
     }
 }
 
@@ -93,7 +111,9 @@ pub(crate) fn size(capacity: &Capacity) -> Option<Size> {
     }
 }
 
-pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<Launch> {
+pub(crate) fn kind(disk: &assets::Disk) -> Option<DiskKind> { disk.kind.as_ref().map(|kind| DiskKind { name: kind.name.to_string(), iops: kind.iops, throughput: kind.throughput }) }
+
+pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<Box<dyn Launch>> {
     let user = login.user.to_string();
     let text = |name: &Option<ProviderName>| name.as_ref().map(ToString::to_string);
     let texts = |names: &[ProviderName]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -101,41 +121,44 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
         Capacity::Ssh(_) => return None,
         Capacity::Aws(spec) => {
             let aws::Launch { ami, subnet, security_groups, ssh_key, public_ip } = spec.launch.as_ref()?;
-            machines::aws::Launch {
+            Box::new(machines::aws::Launch {
                 image: ami.to_string(),
                 subnet: text(subnet),
                 security_groups: texts(security_groups),
                 ssh_key: text(ssh_key),
                 public_ip: public_ip.or((login.private == Some(false)).then_some(true)),
                 user,
-            }
-            .into()
+            })
         }
         Capacity::Azure(spec) => {
-            let azure::Launch { image, network_interface } = spec.launch.as_ref()?;
+            let azure::Launch { image, network_interface, security } = spec.launch.as_ref()?;
             let image = match image {
                 azure::Image::Id(id) => machines::azure::Image::Id(id.to_string()),
                 azure::Image::Marketplace { publisher, offer, sku, version } =>
                     machines::azure::Image::Marketplace { publisher: publisher.to_string(), offer: offer.to_string(), sku: sku.to_string(), version: version.to_string() },
             };
-            machines::azure::Launch { image, network_interface: text(network_interface), private: login.private == Some(true), security: None, user }.into()
+            let security = security.map(|security| match security {
+                azure::Security::Standard => machines::azure::Security::Standard,
+                azure::Security::TrustedLaunch => machines::azure::Security::TrustedLaunch { secure_boot: true },
+            });
+            Box::new(machines::azure::Launch { image, network_interface: text(network_interface), private: login.private == Some(true), security, user })
         }
         Capacity::Digitalocean(spec) => {
             let digitalocean::Launch { image, vpc, subnet, ipv6 } = spec.launch.as_ref()?;
-            machines::digitalocean::Launch { image: image.to_string(), vpc: text(vpc), subnet: text(subnet), ipv6: *ipv6, user }.into()
+            Box::new(machines::digitalocean::Launch { image: image.to_string(), vpc: text(vpc), subnet: text(subnet), ipv6: *ipv6, user })
         }
         Capacity::Google(spec) => {
             let google::Launch { image, network, subnetwork, external_ip } = spec.launch.as_ref()?;
-            machines::google::Launch { image: image.to_string(), network: text(network), subnetwork: text(subnetwork), external_ip: *external_ip, user }.into()
+            Box::new(machines::google::Launch { image: image.to_string(), network: text(network), subnetwork: text(subnetwork), external_ip: *external_ip, user })
         }
         Capacity::Hostinger(spec) => {
             let order = spec.order.as_ref()?;
-            machines::hostinger::Launch { price: order.price.to_string(), template: order.template, payment_method: order.payment_method, post_install_script: order.post_install_script }.into()
+            Box::new(machines::hostinger::Launch { price: order.price.to_string(), template: order.template, payment_method: order.payment_method, post_install_script: order.post_install_script })
         }
         Capacity::Incus(spec) => {
             let incus::Launch { image, remote, network, profiles } = spec.launch.as_ref()?;
             let remote = remote.as_ref().map(|server| server.as_ref().clone());
-            machines::incus::Launch { image: image.to_string(), remote, network: text(network), profiles: (!profiles.is_empty()).then(|| texts(profiles)), user }.into()
+            Box::new(machines::incus::Launch { image: image.to_string(), remote, network: text(network), profiles: (!profiles.is_empty()).then(|| texts(profiles)), user })
         }
     })
 }

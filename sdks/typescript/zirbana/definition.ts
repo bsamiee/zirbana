@@ -32,6 +32,18 @@ export type Address = string;
 
 export type AddressFamily = "ipv4" | "ipv6";
 
+/** Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric. */
+declare class Alert extends Declared<"alert"> {
+    /** Name of the metric whose series the rule judges. */
+    readonly metric: string;
+    /** Judge the growth of a counter per second in place of its value. */
+    readonly rate?: boolean;
+    /** Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules. */
+    readonly rule: string;
+    /** Service whose series the rule judges. Defaults to every service of the environment. */
+    readonly service?: string;
+}
+export type { Alert };
 /** An IPv4 range, or `runner` for the public address of the computer that applies. */
 export type Admission = "runner" | IpNet;
 
@@ -81,6 +93,8 @@ export type Backend = {
     readonly local?: Local;
     /** Private connectivity shared across machines and CI. */
     readonly network?: Mesh;
+    /** Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them. */
+    readonly registries?: { readonly [key: string]: RegistryConnection };
     /** Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own. */
     readonly registry?: ImageRepository;
     /** Definition schema version emitted by the SDK. */
@@ -114,7 +128,7 @@ export type { Backups };
 
 /** Source project built with its language toolchain and package manager. */
 export type Base = {
-    readonly node: Package;
+    readonly node: NodePackage;
 } | {
     readonly python: Package;
 } | {
@@ -138,6 +152,8 @@ export type Bucket = {
     readonly lock?: boolean;
     /** Shared bucket name. Omit to create a bucket private to the app. */
     readonly name?: string;
+    /** Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page. */
+    readonly origins?: ReadonlyArray<string>;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
@@ -183,6 +199,8 @@ declare class Container extends Declared<"container"> {
     readonly lifetime?: Lifetime;
     /** Rotation policy for Docker's `json-file` logging driver. */
     readonly logs?: Logs;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Listening port used by routes and readiness. */
     readonly port?: number;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -205,6 +223,8 @@ export type Crate = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Native service managed by launchd on macOS or systemd on Linux. */
@@ -233,6 +253,8 @@ declare class Daemon extends Declared<"daemon"> {
     readonly limits?: Limits;
     /** File limits for launchd on macOS. Omit on Linux, where the journal controls retention. */
     readonly logs?: Logs;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Service manager scope. Defaults to the user scope locally and system scope in named environments. */
@@ -266,6 +288,10 @@ declare class Disk extends Declared<"disk"> {
     readonly existing?: string;
     /** Unique disk name within its environment. The document writes it as `disk:<name>`. */
     readonly id: `disk:${string}`;
+    /** Type of a new disk. Omit for `gp3` at AWS, `Standard_LRS` at Azure and `pd-standard` at Google Cloud. */
+    readonly kind?: DiskKind;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Machine to attach the disk to. It also selects the provider account and location. */
     readonly on: Machine;
     readonly placement?: DiskPlacement;
@@ -278,6 +304,17 @@ declare class Disk extends Declared<"disk"> {
     readonly snapshot?: DiskSnapshot;
 }
 export type { Disk };
+
+/** Type and speed of a disk at AWS, Azure or Google Cloud. */
+declare class DiskKind extends Declared<"diskKind"> {
+    /** Provisioned IOPS, for a type that takes them. */
+    readonly iops?: number;
+    /** Name of the type at the provider, such as `io2`, `Premium_LRS` or `pd-ssd`. */
+    readonly name: string;
+    /** Provisioned throughput in MiB per second, or MB per second at Azure, for a type that takes it. */
+    readonly throughput?: number;
+}
+export type { DiskKind };
 
 /** Azure resource group or Incus storage pool that holds the disk. */
 export type DiskPlacement = {
@@ -305,6 +342,8 @@ declare class DiskSnapshot extends Declared<"diskSnapshot"> {
     readonly existing?: string;
     /** Unique snapshot name within its environment. The document writes it as `snapshot:<name>`. */
     readonly id: `snapshot:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     readonly source: SnapshotSource;
@@ -335,10 +374,14 @@ export type Edge = {
 declare class Environment extends Declared<"environment"> {
     /** Public addresses owned independently of any machine. */
     readonly addresses?: ReadonlyArray<ReservedAddress>;
+    /** Limits on stored metrics, which `telemetry alert` judges. */
+    readonly alerts?: ReadonlyArray<Alert>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
     /** Destination and schedule of recovery copies of databases and key-value stores. */
     readonly backup?: Backups;
+    /** BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there. */
+    readonly billingExports?: { readonly [key: string]: string };
     /** Containers deployed in this environment. */
     readonly containers?: ReadonlyArray<Container>;
     /** Programs to run under the host service manager. */
@@ -473,6 +516,8 @@ declare class Instance extends Declared<"instance"> {
     readonly id: `instance:${string}`;
     /** Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider. */
     readonly major?: number;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database. */
@@ -497,6 +542,9 @@ export type Ipv4Net = string;
 
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
+
+/** Type of a JSON value. */
+export type JsonType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null";
 
 /** Readiness and shutdown settings for an application process or container. */
 export type Lifecycle = {
@@ -565,6 +613,8 @@ declare class Machine extends Declared<"machine"> {
     readonly existing?: string;
     /** Unique machine name within the backend. The document writes it as `machine:<name>`. */
     readonly id: `machine:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
 }
@@ -608,6 +658,8 @@ declare class MachineImage extends Declared<"machineImage"> {
     readonly id: `image:${string}`;
     /** Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location. */
     readonly machine: Machine;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
 }
@@ -627,20 +679,45 @@ export type Mesh = {
     };
 };
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`. */
+export type Message = {
+    /** Types it can have. */
+    readonly anyOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** The one value it can have. */
+    readonly const?: SettingValue;
+    /** Comment that the generated type carries. */
+    readonly description?: string;
+    /** Every value it can have. */
+    readonly enum?: readonly [SettingValue, ...ReadonlyArray<SettingValue>];
+    /** Type of each item of an array. */
+    readonly items?: Message;
+    /** Types it can have, exactly one at a time. */
+    readonly oneOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** Fields of an object by name. */
+    readonly properties?: { readonly [key: string]: Message };
+    /** Names of the fields that every object has. The others can be absent. */
+    readonly required?: ReadonlyArray<string>;
+    readonly type?: JsonType;
+};
+
+/** Gateway through which machines without a public address reach the internet. */
 declare class Nat extends Declared<"nat"> {
-    /** An allocated, unassigned public IPv4 address from the provider account. */
-    readonly address?: string;
+    /** Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose. */
+    readonly addresses?: ReadonlyArray<string>;
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** DigitalOcean NAT gateway size. Required when creating a gateway. */
+    /** Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes. */
     readonly size?: number;
+    /** Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone. */
+    readonly uplink?: IpNet;
 }
 export type { Nat };
 
@@ -669,6 +746,22 @@ export type NetworkProvider = {
     };
 };
 
+/** Build settings for a Node package. */
+export type NodePackage = {
+    /** Custom build command run after installing dependencies. Replaces the default build command. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Cache directories relative to the repository root, preserved between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
+    readonly env?: { readonly [key: string]: string };
+    /** Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them. */
+    readonly includeWorkspaceRoot?: boolean;
+    /** Path of the project relative to the repository root. */
+    readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
+};
+
 /** Regional hosted object storage configuration for app buckets. */
 export type ObjectStorage = {
     /** Credential variable prefix for the provider account. */
@@ -682,6 +775,8 @@ export type Origin = {
     readonly adopt?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
 };
 
 /** OTLP endpoint that receives one signal in place of the collector. */
@@ -715,6 +810,8 @@ export type Package = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Placement rule for a workload or service instance, including its eligible machines, replica count and process size. */
@@ -801,6 +898,8 @@ export type Queue = {
     readonly database?: string | {
         readonly postgres: Postgres;
     };
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -831,16 +930,23 @@ export type Receive = {
     readonly queue: ReceivedQueue;
 };
 
-/** Named queue as its receiver states it. Name, retention and options match those of the apps that send to it. */
+/** Named queue as its receiver states it. Name, message, retention and options match those of the apps that send to it. */
 export type ReceivedQueue = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
     readonly retention?: Duration;
+};
+
+/** How the engine and the Docker of each machine connect to an image registry. */
+export type RegistryConnection = "http" | {
+    readonly authority: string;
 };
 
 /** Number of copies, or `each` for one on every eligible machine. */
@@ -885,6 +991,8 @@ declare class ReservedAddress extends Declared<"reservedAddress"> {
     readonly id: `address:${string}`;
     /** Provider network interface ID. Specify it when the machine has no unique primary interface. */
     readonly interface?: string;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Machine to assign the address to. It also selects the provider account and location. */
     readonly on: Machine;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -909,12 +1017,12 @@ export type Restart = "never" | "on-failure" | "always";
 
 /** Server to remove from its provider account, declared where its machine was. */
 declare class RetireMachine extends Declared<"retireMachine"> {
-    /** Account and location of the server to retire. */
+    /** Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over. */
     readonly capacity: Capacity;
     readonly machine: Machine;
     /** Provider-assigned ID of the server to retire. The environment must already manage it. */
     readonly providerId: string;
-    /** What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there. */
+    /** What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state `delete` there. */
     readonly storage?: StorageDisposition;
 }
 export type { RetireMachine };
@@ -1079,6 +1187,8 @@ export type Stream = {
     };
     /** Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000. */
     readonly entriesPerPartition?: number;
+    /** Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Retention for unread entries. Defaults to 7 days. */
@@ -1107,11 +1217,16 @@ declare class Subnet extends Declared<"subnet"> {
     readonly cidr: IpNet;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`. */
+    readonly ipv6?: boolean;
     /** AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers. */
     readonly location?: string;
     /** Machines with an address in the subnet. A provider's machine joins one subnet. */
     readonly machines?: ReadonlyArray<Machine>;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
+    /** NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -1137,6 +1252,8 @@ export type Supervision = {
 declare class Telemetry extends Declared<"telemetry"> {
     /** Collector base URL. HTTP exporters append the path for each signal. */
     readonly endpoint: string;
+    /** Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value. */
+    readonly headers?: { readonly [key: string]: string };
     /** Destination of logs. Defaults to the collector. */
     readonly logs?: Otlp;
     /** Destination of metrics. Defaults to the collector. */
@@ -1166,6 +1283,10 @@ declare class Vpc extends Declared<"vpc"> {
     readonly existing?: string;
     /** Unique network name within its environment. The document writes it as `network:<name>`. */
     readonly id: `network:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
+    /** Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`. */
+    readonly ipv6?: boolean;
     /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
@@ -1232,6 +1353,17 @@ export function acme(...stated: unknown[]): unknown {
 }
 
 /**
+ * Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+ *
+ * @param rule Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+ * @param metric Name of the metric whose series the rule judges.
+ */
+export function alert(rule: string, metric: string, options?: Pick<Alert, "rate" | "service">): Alert;
+export function alert(...stated: unknown[]): unknown {
+    return build({"arguments":["rule","metric"],"builder":"alert","kind":"alert"}, stated);
+}
+
+/**
  * Deployable application with a source, processes, resource requests, and settings.
  *
  * @param name Unique app name within the backend. The document writes it as `app:<name>`.
@@ -1253,6 +1385,7 @@ export type BackendOptions = Pick<Backend,
     | "delivery"
     | "hosted"
     | "network"
+    | "registries"
     | "registry"
     | "state"
     | "timeout"
@@ -1289,8 +1422,14 @@ export function backups(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function node(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
-    readonly node: Package;
+export function node(path: string, options?: Pick<NodePackage,
+    | "build"
+    | "cache"
+    | "env"
+    | "includeWorkspaceRoot"
+    | "secrets"
+>): {
+    readonly node: NodePackage;
 };
 export function node(...stated: unknown[]): unknown {
     return build({"arguments":["path"],"builder":"node","kind":"Base","tag":"node"}, stated);
@@ -1301,7 +1440,12 @@ export function node(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function python(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function python(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly python: Package;
 };
 export function python(...stated: unknown[]): unknown {
@@ -1313,7 +1457,12 @@ export function python(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function dotnet(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function dotnet(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly dotnet: Package;
 };
 export function dotnet(...stated: unknown[]): unknown {
@@ -1330,6 +1479,7 @@ export function rust(path: string, options?: Pick<Crate,
     | "build"
     | "cache"
     | "env"
+    | "secrets"
 >): {
     readonly rust: Crate;
 };
@@ -1368,6 +1518,7 @@ export function container(name: string, options: Pick<Container,
     | "keep"
     | "lifetime"
     | "logs"
+    | "mark"
     | "port"
     | "protect"
 >): Container;
@@ -1392,6 +1543,7 @@ export function daemon(name: string, options: Pick<Daemon,
     | "keep"
     | "limits"
     | "logs"
+    | "mark"
     | "protect"
     | "scope"
     | "user"
@@ -1400,26 +1552,40 @@ export function daemon(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"daemon","identity":["id","daemon"],"kind":"daemon"}, stated);
 }
 
-/**
- * Block storage that outlives its machine.
- *
- * @param name Unique disk name within its environment. The document writes it as `disk:<name>`.
- */
-export function disk(name: string, options: Pick<Disk,
+export type DiskOptions = Pick<Disk,
     | "adopt"
     | "aliases"
     | "credential"
     | "detached"
     | "existing"
+    | "mark"
     | "on"
     | "placement"
     | "protect"
     | "size"
     | "slot"
     | "snapshot"
->): Disk;
+> & Undeclared;
+
+/**
+ * Block storage that outlives its machine.
+ *
+ * @param name Unique disk name within its environment. The document writes it as `disk:<name>`.
+ * @param declarations What it holds, as the builders return it, and one object with its options.
+ */
+export function disk(name: string, ...declarations: (Declared<"diskKind"> | DiskOptions)[]): Disk;
 export function disk(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"disk","identity":["id","disk"],"kind":"disk"}, stated);
+    return build({"arguments":["id"],"builder":"disk","declarations":{"diskKind":"kind"},"identity":["id","disk"],"kind":"disk"}, stated);
+}
+
+/**
+ * Type and speed of a disk at AWS, Azure or Google Cloud.
+ *
+ * @param name Name of the type at the provider, such as `io2`, `Premium_LRS` or `pd-ssd`.
+ */
+export function diskKind(name: string, options?: Pick<DiskKind, "iops" | "throughput">): DiskKind;
+export function diskKind(...stated: unknown[]): unknown {
+    return build({"arguments":["name"],"builder":"diskKind","kind":"diskKind"}, stated);
 }
 
 /**
@@ -1432,6 +1598,7 @@ export function diskSnapshot(name: string, source: SnapshotSource, options?: Pic
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "protect"
 >): DiskSnapshot;
 export function diskSnapshot(...stated: unknown[]): unknown {
@@ -1440,6 +1607,7 @@ export function diskSnapshot(...stated: unknown[]): unknown {
 
 export type EnvironmentOptions = Pick<Environment,
     | "apps"
+    | "billingExports"
     | "hosted"
     | "label"
     | "postgres"
@@ -1456,6 +1624,7 @@ export type EnvironmentOptions = Pick<Environment,
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
 export function environment(name: string, ...declarations: (Declared<
+    | "alert"
     | "backups"
     | "container"
     | "daemon"
@@ -1475,7 +1644,7 @@ export function environment(name: string, ...declarations: (Declared<
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"alert":["alerts"],"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1503,6 +1672,7 @@ export function instance(service: ResourceKind, name: string, options?: Pick<Ins
     | "existing"
     | "hosted"
     | "major"
+    | "mark"
     | "protect"
     | "serves"
 >): Instance;
@@ -1553,6 +1723,7 @@ export function machine(name: string, capacity: Capacity, options?: Pick<Machine
     | "aliases"
     | "connection"
     | "existing"
+    | "mark"
     | "protect"
 >): Machine;
 export function machine(...stated: unknown[]): unknown {
@@ -1569,20 +1740,23 @@ export function machineImage(name: string, machine: Machine, options?: Pick<Mach
     | "adopt"
     | "aliases"
     | "existing"
+    | "mark"
     | "protect"
 >): MachineImage;
 export function machineImage(...stated: unknown[]): unknown {
     return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** Gateway through which machines without a public address reach the internet. */
 export function nat(options?: Pick<Nat,
-    | "address"
+    | "addresses"
     | "adopt"
     | "aliases"
     | "existing"
+    | "mark"
     | "protect"
     | "size"
+    | "uplink"
 >): Nat;
 export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
@@ -1646,6 +1820,7 @@ export function bucket(name: string, options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): { readonly bucket: Bucket & { readonly name: string } };
@@ -1654,6 +1829,7 @@ export function bucket(options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): {
@@ -1695,6 +1871,7 @@ export function stream(...stated: unknown[]): unknown {
 export function queue(name: string, options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): { readonly queue: Queue & { readonly name: string } };
@@ -1702,6 +1879,7 @@ export function queue(name: string, options?: Pick<Queue,
 export function queue(options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): {
@@ -1744,6 +1922,7 @@ export function reservedAddress(name: string, options: Pick<ReservedAddress,
     | "existing"
     | "family"
     | "interface"
+    | "mark"
     | "on"
     | "protect"
     | "resourceGroup"
@@ -1755,7 +1934,7 @@ export function reservedAddress(...stated: unknown[]): unknown {
 /**
  * Server to remove from its provider account, declared where its machine was.
  *
- * @param capacity Account and location of the server to retire.
+ * @param capacity Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.
  * @param providerId Provider-assigned ID of the server to retire. The environment must already manage it.
  */
 export function retireMachine(machine: Machine, capacity: Capacity, providerId: string, options?: Pick<RetireMachine, "storage">): RetireMachine;
@@ -1889,8 +2068,10 @@ export type SubnetOptions = Pick<Subnet,
     | "adopt"
     | "aliases"
     | "existing"
+    | "ipv6"
     | "location"
     | "machines"
+    | "mark"
     | "protect"
 > & Undeclared;
 
@@ -1911,6 +2092,7 @@ export function subnet(...stated: unknown[]): unknown {
  * @param endpoint Collector base URL. HTTP exporters append the path for each signal.
  */
 export function telemetry(endpoint: string, options?: Pick<Telemetry,
+    | "headers"
     | "logs"
     | "metrics"
     | "protocol"
@@ -1926,6 +2108,8 @@ export type VpcOptions = Pick<Vpc,
     | "adopt"
     | "aliases"
     | "existing"
+    | "mark"
+    | "ipv6"
     | "operators"
     | "peers"
     | "protect"

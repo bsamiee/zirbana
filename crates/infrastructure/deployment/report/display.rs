@@ -157,13 +157,14 @@ impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, .. }, bridge, proxy, ready, roles } = self;
         write!(out, "({category})")?;
-        if let Hosting::Machine { engine, .. } = hosting {
+        if let Hosting::Machine { engine, .. } | Hosting::Unserved(engine) = hosting {
             write!(out, " {engine}")?;
         }
         major.iter().try_for_each(|major| write!(out, " {major}"))?;
         match hosting {
             Hosting::Machine { on, .. } => on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?,
             Hosting::Provider(offering) => write!(out, " at {offering}")?,
+            Hosting::Unserved(_) => out.write_str(", which no deployment can run")?,
         }
         if !bridge.is_empty() {
             write!(out, ", bridge {}", bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 
@@ -44,6 +45,17 @@ impl Price {
             _ => return None,
         };
         self.amount.checked_div(Decimal::from(self.count) * Decimal::from(seconds))
+    }
+
+    #[must_use]
+    pub fn of_bytes(self, bytes: NonZero<u64>) -> Option<Self> {
+        let count = match self.measure {
+            Measure::Item => 1,
+            Measure::Gibibyte => bytes.get().div_ceil(1 << 30),
+            Measure::Gigabyte => bytes.get().div_ceil(1_000_000_000),
+        };
+        let total = |amount: Decimal| amount.checked_mul(count.into());
+        Some(Self { amount: total(self.amount)?, measure: Measure::Item, first_amount: self.first_amount.and_then(total), ..self })
     }
 
     #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean"))]

@@ -2,7 +2,7 @@ use http::StatusCode;
 use itertools::Itertools;
 use serde_json::json;
 
-use super::{Call, Objects, at, json as answered, merged};
+use super::{Call, Objects, at, json as answered, merged, text};
 use crate::internet::Reply;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -23,9 +23,12 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         }
         ("GET", [.., "virtual-machines"]) => answered(StatusCode::OK, &json!(objects.within(&place).collect_vec())),
         ("GET", _) => objects.held.get(&place).map_or_else(missing, |held| answered(StatusCode::OK, held)),
-        ("DELETE", [.., "subscriptions", subscription, "auto-renewal", "disable"]) => {
-            objects.held.retain(|_, held| held["subscription_id"] != *subscription);
-            answered(StatusCode::OK, &merged(objects.published("subscriptions"), &json!({ "id": subscription, "is_auto_renewed": false })))
+        ("DELETE", [.., kind @ "subscriptions", subscription, "auto-renewal", "disable"]) => {
+            objects.publish(kind, &json!({ "id": subscription, "is_auto_renewed": false }));
+            let ending = objects.published(kind);
+            let is_over = text(&ending, "/expires_at") < "2026";
+            objects.held.retain(|_, held| !is_over || held["subscription_id"] != *subscription);
+            answered(StatusCode::OK, &ending)
         }
         _ => missing(),
     }

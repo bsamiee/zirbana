@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 use zirbana_postgres::hazards::HazardKind;
-use zirbana_postgres::installation::{KEPT_SETTINGS, LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH};
+use zirbana_postgres::installation::{ADMINISTRATOR, KEPT_SETTINGS, LOCK_TIMEOUT, MAX_IDENTIFIER_LENGTH};
 
 use crate::decoding::Either;
 use crate::errors::{InvalidValue, Refusal, Site, grouped};
@@ -154,6 +154,8 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn reserves_login(login: &str) -> bool { login == ADMINISTRATOR || login.starts_with("pg_") }
 
 pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = (&str, String)> {
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));

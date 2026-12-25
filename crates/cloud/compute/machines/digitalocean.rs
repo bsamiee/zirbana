@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request};
+use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Removal, Request};
 use crate::hardware::Hardware;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -98,7 +98,7 @@ impl Kind<Team> for Machine {
             interfaces: Vec::new(),
             public: addresses("public"),
             private: addresses("private"),
-            is_removed_running: false,
+            removal: Removal::Stopped,
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };

@@ -14,13 +14,14 @@ use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, Resour
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Networks, looped, named, named_owner};
-use crate::resources::{Connection, Network, Occupant, Peering, Protocol, Segment, State, Subnet};
+use super::{Networks, looped, named, named_owner, untranslatable};
+use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Protocol, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod firewall;
+mod nat_gateway;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -65,6 +66,7 @@ struct NativeSubnet {
     #[serde(default)]
     address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
+    nat_gateway: Option<Reference>,
     #[serde(default)]
     ip_configurations: Vec<Reference>,
     #[serde(default)]
@@ -90,9 +92,8 @@ impl NativePeering {
 
     fn state(&self) -> State {
         let is_outgrown = self.remote_address_space.as_ref().zip(self.remote_virtual_network_address_space.as_ref()).is_some_and(|(peered, current)| peered != current);
-        match (&self.provisioning_state, self.peering_state.as_deref()) {
-            (Some(PollerStatus::UnknownValue(state)), _) if state.eq_ignore_ascii_case("Deleting") => State::Deleting,
-            (Some(state), _) if is_pending(state) => State::Pending,
+        match (unsettled(self.provisioning_state.as_ref()), self.peering_state.as_deref()) {
+            (Some(state), _) => state,
             _ if self.is_severed() || is_outgrown => State::Stale,
             (_, Some("Connected")) => State::Active,
             _ => State::Pending,
@@ -108,14 +109,18 @@ impl Networks for Subscription {
         let is_ranged = spec.source != Source::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
         let misfit = spec.subnets.iter().find(|(range, subnet)| subnet.source == Source::Create && !matches!(range, IpNet::V4(range) if (2..=29).contains(&range.prefix_len())));
         let unfiltered = spec.ingress.iter().flatten().find(|rule| rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6());
+        let limits = "it takes no size and no uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes";
         let faults = [
             (!is_ranged).then(|| PROVIDER.refuse("a virtual network", "creating it needs an IPv4 address range")),
             misfit.map(|(range, _)| PROVIDER.refuse(range, Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29"))),
             looped(PROVIDER, spec),
             unfiltered.map(|rule| PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))),
+            untranslatable(PROVIDER, spec, |range, nat| (!nat_gateway::is_supported(range, nat)).then_some(Refusal::Unsupported(limits))),
         ];
         faults.into_iter().flatten().next().map_or(Ok(()), Err)
     }
+
+    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
 
     async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         let Some(found) = self.fetch(SUBNETS, subnet).await? else { return Ok(Vec::new()) };
@@ -259,18 +264,25 @@ fn rewrite(native: &mut Native<Value>, field: &str, rows: impl FnOnce(Vec<Native
     Ok(())
 }
 
-async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet: &str, is_attached: bool, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+async fn refer(account: &Subscription, kind: ResourceType, subnet: &str, (earlier, next): (Option<&str>, Option<&str>), attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
     let field = kind.name.trim_end_matches('s');
     let change = |native: &mut Native<Value>| {
         let held = &mut native.properties.get_or_insert_default()[field];
-        let is_free = held["id"].as_str().is_none_or(|id| id.eq_ignore_ascii_case(holder));
-        *held = json!(is_attached.then(|| json!({ "id": holder })));
+        let is_free = held["id"].as_str().is_none_or(|id| [earlier, next].into_iter().flatten().any(|known| id.eq_ignore_ascii_case(known)));
+        *held = json!(next.map(|next| json!({ "id": next })));
         is_free.ok_or_else(|| PROVIDER.refuse(format_args!("the {field} of {subnet}"), Refusal::Foreign))
     };
     account.edit(SUBNETS, subnet, attempt, change).await
 }
 
 // --- [OBSERVATIONS]
+
+fn unsettled(state: Option<&PollerStatus>) -> Option<State> {
+    match state? {
+        PollerStatus::UnknownValue(state) if state.eq_ignore_ascii_case("Deleting") => Some(State::Deleting),
+        state => is_pending(state).then_some(State::Pending),
+    }
+}
 
 async fn occupant(account: &Subscription, interface: &str) -> Result<Occupant, ProviderError> {
     let stated = |native: Option<Native<Value>>, pointer: &str| Some(native?.properties?.pointer(pointer)?.as_str()?.to_owned());

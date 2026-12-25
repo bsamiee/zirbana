@@ -21,7 +21,7 @@ export type Launch = {
     /** An image slug or numeric ID in the region. */
     readonly image: string;
     readonly ipv6?: boolean;
-    /** UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine. */
+    /** UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
     /** VPC UUID. Omit to use the regional default VPC. */
     readonly vpc?: string;
@@ -48,6 +48,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
 };
@@ -99,6 +101,7 @@ function zone(domain: string, options?: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "protect"
 >): {
     readonly "digitalocean.zone": Zone;

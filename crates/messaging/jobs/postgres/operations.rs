@@ -16,7 +16,7 @@ use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{DeadLetter, DeadLetterFilter, GroupChange, InitialPosition, JobStatus, Lease, NewJob, Replay};
 use crate::worker::state_machine::Recorded;
-use crate::workflow::StepRequest;
+use crate::workflow::{Operation, OperationKind, StepRequest};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -49,15 +49,16 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?)
     }
 
-    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, name: &str, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
-        let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, 'step', $3, $4)"));
-        Ok(recorded.bind(lease.id).bind(lease.delivery).bind(name).bind(result.map(Json)).fetch_one(executor).await?.map(|Json(value)| value))
+    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, step: (&str, NonZero<u32>), is_concurrent: bool, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
+        let (name, number) = step;
+        let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
+        self.record_step(executor, &StepRequest { lease: *lease, operation, number, is_concurrent, result: result.map(ToOwned::to_owned), delay: None }).await
     }
 
-    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, position, operation, result, delay }: &StepRequest) -> Recorded {
-        let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7)"));
-        let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(result.as_deref().map(Json));
-        Ok(recorded.bind(*delay).bind(position.map(NonZero::<i64>::from)).fetch_one(executor).await?.map(|Json(value)| value))
+    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, operation, number, is_concurrent, result, delay }: &StepRequest) -> Recorded {
+        let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7, $8)"));
+        let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(NonZero::<i64>::from(*number)).bind(is_concurrent);
+        Ok(recorded.bind(result.as_deref().map(Json)).bind(*delay).fetch_one(executor).await?.map(|Json(value)| value))
     }
 
     // --- [JOBS]
@@ -105,9 +106,7 @@ impl Schema {
     // --- [QUEUES]
 
     pub async fn pause(&self, executor: impl PgExecutor<'_>, queue: &str, paused: bool) -> Result<bool, JobsError> {
-        let pause = "WITH changed AS (UPDATE jobs.queue SET paused = $2 WHERE name = $1 AND paused <> $2 RETURNING jobs.notify_workers(name))
-                     SELECT EXISTS (SELECT FROM changed) FROM jobs.require_local_queue($1, NULL)";
-        Ok(sqlx::query_scalar(self.sql(pause)).bind(queue).bind(paused).fetch_one(executor).await?)
+        Ok(sqlx::query_scalar(self.sql("SELECT jobs.pause($1, $2)")).bind(queue).bind(paused).fetch_one(executor).await?)
     }
 
     pub async fn retire(&self, executor: impl PgExecutor<'_>, name: &str) -> Result<bool, JobsError> {
@@ -164,11 +163,7 @@ impl Schema {
     }
 
     pub async fn resolve_conflict(&self, executor: impl PgExecutor<'_>, queue: &str, id: Uuid, resolution: ConflictResolution) -> Result<bool, JobsError> {
-        let resolve = "WITH resolved AS (
-                           UPDATE jobs.outbox o SET id = n.id, digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers),
-                                                    acknowledged_at = CASE WHEN $3 THEN clock_timestamp() END, conflicted_at = NULL, accepted_position = NULL, refusal = NULL
-                           FROM (SELECT CASE WHEN $3 THEN $2 ELSE uuidv7() END AS id) n WHERE o.queue = $1 AND o.id = $2 AND o.conflicted_at IS NOT NULL RETURNING jobs.notify_relay(o.queue))
-                       SELECT EXISTS (SELECT FROM resolved) FROM jobs.find_queue($1)";
-        Ok(sqlx::query_scalar(self.sql(resolve)).bind(queue).bind(id).bind(resolution == ConflictResolution::Discard).fetch_one(executor).await?)
+        let resolve = sqlx::query_scalar(self.sql("SELECT jobs.resolve_conflict($1, $2, $3::jobs.conflict_resolution)"));
+        Ok(resolve.bind(queue).bind(id).bind(resolution).fetch_one(executor).await?)
     }
 }

@@ -15,6 +15,7 @@ use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Target;
+use zirbana::telemetry::Telemetry;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
@@ -58,7 +59,8 @@ pub(super) async fn read(
         };
         let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
         let telemetry = crate::observation::settings(operator.document, Some(named));
-        let settings = sealed(key, &json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
+        let secrets = held(app, telemetry, &operator.held.names);
+        let settings = sealed(key, &json!({ "stated": app.settings, "secrets": secrets, "overrides": overrides, "telemetry": telemetry }))?;
         let runs = placement.processes.iter().filter(|run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
         let configured = joined(source.clone(), json!({ "settings": settings }));
         Ok(runs.map(|run| (Address::from(&run.process), configured.clone())).chain([(Address::from(&app.id).child(Segment::Artifacts), source)]).collect::<Vec<_>>())
@@ -101,8 +103,9 @@ pub(super) async fn read(
     Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
 }
 
-fn held<'held>(app: &App, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
+fn held<'held>(app: &App, telemetry: Option<&Telemetry>, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
     let named = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| app_variable(&app.id, key));
+    let named = named.chain(telemetry.into_iter().flat_map(|stated| stated.headers.values().cloned()));
     named.map(|name| (name.to_string(), secrets.get(name.as_ref()).map(ExposeSecret::expose_secret))).collect()
 }
 
@@ -139,9 +142,15 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         );
         Some((address, DeploymentError::Reported(reason)))
     });
+    let carried = placement.resources.containers.iter().filter_map(|container| {
+        let address = Address::from(&container.id);
+        let held = state.kept.get(&address).filter(|held| held.machine != *container.on.name())?;
+        let reason = format!("{} keeps {held}. Moving it to {} requires a volume transfer. Declare it under another name to start empty there", container.id, container.on);
+        Some((address, DeploymentError::Reported(reason)))
+    });
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(leaving).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(leaving).chain(carried).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 

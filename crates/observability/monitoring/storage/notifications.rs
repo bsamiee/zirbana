@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Deserializer, Serialize};
+use sqlx::Transaction;
 use sqlx::types::Json;
+use sqlx_sqlite::Sqlite;
 use zirbana_telemetry::storage::{Sample, StoredSeries, UnixNanos};
 
 use super::{MonitoringStore, Queued, StoreError};
@@ -93,24 +95,11 @@ impl MonitoringStore {
             SELECT json_object('definition', ?1 ->> 'name', 'rule', value ->> 'rule', 'subject', value -> 'subject'), value ->> 'firing', ?3, ?3, value -> 'evidence'
             FROM json_each(?2) WHERE value ->> 'firing' IS NOT NULL
             UNION ALL
-            SELECT identity, FALSE, ?3, ?3, evidence FROM monitoring_alert
+            SELECT identity, NULL, ?3, ?3, evidence FROM monitoring_alert
             WHERE identity ->> 'definition' = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'))
             ON CONFLICT (identity) DO UPDATE SET
                 firing = excluded.firing, since = iif(firing = excluded.firing, since, excluded.since), through = excluded.through, evidence = excluded.evidence
-            WHERE excluded.through >= through;
-
-            WITH stated AS (SELECT value AS destination FROM json_each(?1, '$.destinations')), told AS (
-                SELECT destination, item -> 'alert' AS alert FROM delivery WHERE topic = 'alerts'
-                GROUP BY destination, alert HAVING max(sequence) = max(sequence) FILTER (WHERE item ->> 'firing')
-            )
-            INSERT INTO delivery (topic, destination, item)
-            SELECT 'alerts', destination, json_object(
-                'delivery', lower(hex(randomblob(16))), 'alert', json(identity), 'firing', json(iif(firing, 'true', 'false')), 'since', since, 'through', through, 'evidence', json(evidence)
-            )
-            FROM (SELECT destination FROM stated UNION SELECT destination FROM told) CROSS JOIN monitoring_alert
-            WHERE identity ->> 'definition' = ?1 ->> 'name' AND firing <> ((destination, identity) IN told) AND (NOT firing OR destination IN stated);
-
-            DELETE FROM monitoring_alert WHERE NOT firing AND identity ->> 'definition' = ?1 ->> 'name' AND identity ->> 'rule' NOT IN (SELECT value FROM json_each(?1, '$.rules'));
+            WHERE excluded.through >= through
             ",
         )
         .bind(Json(definition))
@@ -118,8 +107,44 @@ impl MonitoringStore {
         .bind(UnixNanos::from(through))
         .execute(&mut *transaction)
         .await?;
-        Ok(transaction.commit().await?)
+        notify(transaction, definition).await
     }
+
+    pub async fn end_subject(&self, definition: &Definition<'_>, subject: &BTreeMap<String, String>, through: Timestamp) -> Result<u64, StoreError> {
+        let mut transaction = self.database.writer().await?.begin().await?;
+        let ended = sqlx::query(
+            "
+            UPDATE monitoring_alert SET firing = NULL, since = ?3, through = ?3 WHERE identity ->> 'definition' = ?1 AND through <= ?3
+                AND NOT EXISTS (SELECT key, value FROM json_each(?2) EXCEPT SELECT key, value FROM json_each(identity, '$.subject'))
+            ",
+        );
+        let ended = ended.bind(definition.name).bind(Json(subject)).bind(UnixNanos::from(through)).execute(&mut *transaction).await?;
+        notify(transaction, definition).await?;
+        Ok(ended.rows_affected())
+    }
+}
+
+async fn notify(mut transaction: Transaction<'_, Sqlite>, definition: &Definition<'_>) -> Result<(), StoreError> {
+    sqlx::query(
+        "
+        WITH stated AS (SELECT value AS destination FROM json_each(?1, '$.destinations')), told AS (
+            SELECT destination, item -> 'alert' AS alert FROM delivery WHERE topic = 'alerts'
+            GROUP BY destination, alert HAVING max(sequence) = max(sequence) FILTER (WHERE item ->> 'firing')
+        )
+        INSERT INTO delivery (topic, destination, item)
+        SELECT 'alerts', destination, json_object(
+            'delivery', lower(hex(randomblob(16))), 'alert', json(identity), 'firing', json(iif(firing, 'true', 'false')), 'since', since, 'through', through, 'evidence', json(evidence)
+        )
+        FROM (SELECT destination FROM stated UNION SELECT destination FROM told) CROSS JOIN monitoring_alert
+        WHERE identity ->> 'definition' = ?1 ->> 'name' AND (firing IS TRUE) <> ((destination, identity) IN told) AND (firing IS NOT TRUE OR destination IN stated);
+
+        DELETE FROM monitoring_alert WHERE firing IS NULL;
+        ",
+    )
+    .bind(Json(definition))
+    .execute(&mut *transaction)
+    .await?;
+    Ok(transaction.commit().await?)
 }
 
 // --- [DELIVERY]

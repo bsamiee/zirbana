@@ -39,7 +39,7 @@ export type Launch = {
     readonly image: string;
     /** An existing network resource path. Omit when a subnetwork identifies its network. */
     readonly network?: string;
-    /** An existing subnetwork resource path. Omit when a declared subnet assigns this machine. */
+    /** An existing subnetwork resource path. Leave it out when a declared subnet lists this machine. */
     readonly subnetwork?: string;
 };
 
@@ -53,6 +53,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     readonly project: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -109,6 +111,7 @@ function dns(domain: string, options: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "project"
     | "protect"
 >): {

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::definition::{Steps, copy};
+use crate::definition::{Steps, copy, escaped};
 use crate::ecosystems::node::Project;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, in_repository};
+use crate::ecosystems::{Application, BuildInputs, Ecosystem, EcosystemError, Workspace, in_repository, join};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,7 +42,10 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
     let release = project.release("pnpm", recorded)?;
     let member = format!("./{}", workspace.member);
     let closure = shlex::try_quote(&format!("{{{member}}}..."))?.into_owned();
-    let selected = format!("--filter '{{.}}' --filter {closure}");
+    let is_root_installed = workspace.member.is_empty() || matches!(application.ecosystem, Ecosystem::Node { include_workspace_root: true, .. });
+    let root = is_root_installed.then_some("--filter '{.}' ");
+    let selected = format!("{}--filter {closure}", root.unwrap_or_default());
+    let trusted = escaped(&join(&in_repository(&workspace.root), ".npmrc"));
     let (package, packaged) = if workspace.member.is_empty() {
         ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), in_repository(&workspace.root))
     } else {
@@ -51,8 +54,8 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>, lockfil
     };
     let steps = Steps {
         lockfile_only: true,
-        prelude: Some(format!("{}\nENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project", project.installed("pnpm", &release))),
-        install: Some(format!("pnpm fetch {selected}")),
+        prelude: Some(format!("{}\nENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project PNPM_CONFIG_NPMRC_AUTH_FILE={trusted}", project.installed("pnpm", &release))),
+        install: root.map(|_| format!("pnpm fetch {selected}")),
         prepare: Some(format!("pnpm install {selected} --prefer-offline --frozen-lockfile")),
         stores: &["/root/.local/share/pnpm/store"],
         build: application.custom().unwrap_or_else(|| format!("pnpm --filter {closure} run --if-present build")),

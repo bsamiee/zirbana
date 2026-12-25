@@ -28,7 +28,7 @@ export type Launch = {
     readonly securityGroups?: ReadonlyArray<string>;
     /** Name of an existing EC2 key pair to admit beside the engine's own key. */
     readonly sshKey?: string;
-    /** An existing subnet ID. Omit when a declared subnet assigns this machine. */
+    /** An existing subnet ID. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
 };
 
@@ -61,6 +61,8 @@ export type Zone = {
     readonly existing?: string;
     /** Domain of the zone. The document writes it as `zone:<domain>`. */
     readonly id: `zone:${string}`;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint. */
@@ -122,6 +124,7 @@ function route53(domain: string, options?: Pick<Zone,
     | "aliases"
     | "credential"
     | "existing"
+    | "mark"
     | "protect"
     | "region"
 >): {

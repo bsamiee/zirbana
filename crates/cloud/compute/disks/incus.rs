@@ -109,8 +109,7 @@ impl Kind<Project> for Disk {
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = volume_id(project, owner)?;
-        let is_unlimited = request.kind.is_none_or(|kind| (kind.iops, kind.throughput) == (None, None));
-        is_unlimited.ok_or_else(|| PROVIDER.refuse(&id, Refusal::Unsupported("Incus limits the rate of a volume on the device of its instance")))?;
+        (!request.kind.is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse(&id, Refusal::Unsupported("Incus limits the rate of a volume on the device of its instance")))?;
         let (content, config, source) = match request.snapshot {
             None => (request.kind.map_or("block", |kind| kind.name.as_str()).to_owned(), Properties::new(), json!({})),
             Some(source) => copied(project, &request, source).await?,

@@ -23,7 +23,7 @@ use zirbana::literal;
 use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id, Origin};
+use zirbana::reference::{Address, Adoption, Id, Origin};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
@@ -346,7 +346,7 @@ async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> O
     assert!(told.contains(&volume) && told.contains("No space left on device"), "{told}");
     let mut adopting = restoring;
     for disk in adopting.environments.iter_mut().flat_map(|environment| &mut environment.disks).filter(|disk| disk.id.to_string() == address) {
-        (disk.origin, disk.snapshot) = (Origin::Adopt(volume.clone()), None);
+        (disk.origin, disk.snapshot) = (Origin::Adopt(Adoption { id: volume.clone(), .. }), None);
     }
     account.apply(&adopting, None).await?;
     Ok(())

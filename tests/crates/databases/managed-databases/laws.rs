@@ -69,7 +69,7 @@ pub(crate) async fn changes_what_is_stated_alone(
         stage().await?;
         let found = census(servers).await?.into_iter().next().ok_or("the account holds no server")?;
         let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None };
-        servers.adopt(&held).await?;
+        servers.adopt(&held, None).await?;
         Ok(held)
     };
     for (asked, want) in [(capacity(larger, None, Some(50)), capacity(larger, Some(2), Some(100))), (capacity(larger, Some(1), Some(200)), capacity(larger, Some(1), Some(200)))] {

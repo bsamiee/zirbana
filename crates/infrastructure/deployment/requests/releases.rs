@@ -14,9 +14,10 @@ use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, LOCAL};
+use zirbana::reference::{Id, Kind, LOCAL, ProcessReference};
 
 use super::{Answer, Reply, declared};
+use crate::application::task::{Repetition, repetition};
 use crate::continuity::removal;
 use crate::continuity::restoration::Restoration;
 use crate::disclosure::Kept;
@@ -57,7 +58,7 @@ pub struct Apply {
     #[serde(flatten)]
     pub selected: Selected,
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
-    #[arg(help = "Apply the plan that `plan`, `rollback`, `destroy`, `backup remove` or `backup restore` saved to this file. A stopped deployment or removal continues")]
+    #[arg(help = "Apply the plan that `plan`, `rollback`, `repeat`, `destroy`, `backup remove` or `backup restore` saved to this file. A stopped deployment or removal continues")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -70,6 +71,18 @@ pub struct Rollback {
     pub environment: Name,
     #[arg(long, value_name = "UUID", help = "Restore this release, or this release of one app, instead of the one before the current")]
     pub to: Option<Uuid>,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub review: Review,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Repeat {
+    #[arg(help = "The task's address, such as app:shop/process:migrate")]
+    pub task: ProcessReference,
+    #[arg(help = "The named environment")]
+    pub environment: Name,
     #[command(flatten)]
     #[serde(flatten)]
     pub review: Review,
@@ -121,6 +134,8 @@ pub(super) enum Saved {
         returning: rollback::Rollback,
         reviewed: Option<Box<Executable>>,
     },
+    #[from(skip)]
+    Repetition(Repetition),
     Removal(Retirement),
     Archive(removal::Removal),
     Restoration(Box<Restoration>),
@@ -189,6 +204,15 @@ pub(super) async fn rollback(Rollback { environment, to, review: Review { apply,
     .await
 }
 
+pub(super) async fn repeat(Repeat { task, environment, review: Review { apply, out } }: Repeat, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let out = SavedFile::vacant(host, out).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let last = repetition(run, document, &environment, host, task).await?;
+        Box::pin(reviewed((apply, out), last, None, run, document, host, reply)).await
+    })
+    .await
+}
+
 pub(super) async fn destroy(Destroy { environment, workloads, delete, review: Review { apply, out } }: Destroy, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let selection = match (workloads, delete) {
         (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
@@ -244,6 +268,10 @@ impl From<rollback::Rollback> for Saved {
     fn from(mut returning: rollback::Rollback) -> Self { Self::Rollback { reviewed: returning.reviewed.0.take(), returning } }
 }
 
+impl From<Repetition> for Saved {
+    fn from(last: Repetition) -> Self { Self::Repetition(Repetition { output: None, ..last }) }
+}
+
 impl Saved {
     async fn write(self, SavedFile(file): SavedFile, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
         let plain = serde_json::to_vec_pretty(&self)?;
@@ -264,6 +292,7 @@ impl Saved {
                 Err(DeploymentError::Destination { name: "parallel".to_owned(), reason: "a removal takes no limit of concurrent operations".to_owned() }),
             Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, crate::retirement::Applied::unresolved),
             Self::Archive(plan) => reply.send(&plan.apply(run, document, host).await?),
+            Self::Repetition(last) => deployed(Box::pin(last.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Restoration(plan) => reply.send_partial(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await?, |restored| restored.applied.outcome.failures),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback { mut returning, reviewed } => {
@@ -277,6 +306,7 @@ impl Saved {
         match self {
             Self::Deployment(plan) => &plan.environment,
             Self::Rollback { returning, .. } => &returning.environment,
+            Self::Repetition(last) => &last.environment,
             Self::Removal(plan) => &plan.environment,
             Self::Archive(plan) => &plan.environment,
             Self::Restoration(plan) => &plan.environment,

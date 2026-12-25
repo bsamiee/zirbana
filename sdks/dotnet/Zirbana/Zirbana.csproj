@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <Description>Typed connections a .NET app reads from its Zirbana environment, and jobs it sends in its own transactions</Description>
+    <Description>Typed connections a .NET app reads from its Zirbana environment, and jobs, signals and stream records it sends in its own transactions</Description>
     <PackageTags>configuration;connection;postgresql;queue;outbox</PackageTags>
   </PropertyGroup>
   <ItemGroup>

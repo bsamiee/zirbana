@@ -36,7 +36,7 @@ def is_stale(path):
 loaded = {getattr(module, '__file__', None) or '' for module in list(sys.modules.values())}
 print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path)))";
 
-fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into() }, "const proof = 37;\n") }
+fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into(), .. }, "const proof = 37;\n") }
 
 fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
 
@@ -133,13 +133,13 @@ async fn a_folder_of_thousands_of_small_files_is_built() -> Result<(), Box<dyn E
 #[tokio::test]
 async fn a_failed_build_returns_what_its_command_said_and_one_no_engine_can_run_is_refused_before_it_starts() -> Result<(), Box<dyn Error>> {
     let (docker, script) = (local_docker().await?, "printf 'fixture refused the build\\n' >&2; exit 17");
-    let application = Application { command: Some(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]), ..application(Ecosystem::Node { folder: "./".into() }) };
+    let application = Application { command: Some(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]), ..application(Ecosystem::Node { folder: "./".into(), .. }) };
     let repository = repository(&docker)?;
     let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
     let failed = loaded(&docker, &capture, &repository).await;
     assert_matches!(
         failed.as_ref().map_err(NEVec::first),
-        Err(BuildError::Solve { step: Some(_), output, status, .. }) if output.as_ref() == "fixture refused the build" && status.message().contains("exit code: 17")
+        Err(BuildError::Command { code: 17, output, .. }) if output.as_ref() == "fixture refused the build"
     );
     assert_eq!(docker.image(&capture.definition().published_in(&repository).whole(), None).await?, None);
     let windows = capture.on(nev![platforms::parse("windows/amd64").ok_or("a platform")?]);

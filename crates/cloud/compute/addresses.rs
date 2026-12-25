@@ -4,7 +4,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing, is_same};
+use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
 
 use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
@@ -28,16 +28,27 @@ pub struct Address {
     pub assigned: Vec<Attachment>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AddressFamily {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFamily<'input> {
     Ipv4,
-    Ipv6,
+    Ipv6(Option<SubnetRange<'input>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetRange<'input> {
+    pub subnet: &'input str,
+    pub endpoint: Endpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Machine,
+    LoadBalancer,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'input> {
-    pub family: AddressFamily,
+    pub family: AddressFamily<'input>,
     pub machine: Option<&'input Observation<Machine>>,
 }
 
@@ -54,7 +65,7 @@ pub enum Change<'input> {
 
 impl Address {
     #[must_use]
-    pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean) }
+    pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean | Provider::Other(Company { moves_addresses: true, .. })) }
 
     #[must_use]
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {

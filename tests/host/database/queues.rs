@@ -11,7 +11,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::timeout;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
+use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Replay, Schedule, WorkerConfig};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::work;
 use zirbana_postgres::roles::privileges::grant_schema;
@@ -153,6 +153,7 @@ async fn a_paused_queue_accepts_sends_and_hands_them_over_when_it_resumes() -> R
     let sent = schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
     assert!(timeout(Duration::from_millis(500), worker.poll(1)).await.is_err(), "a paused queue handed work over");
     assert!(schema.pause(&pool, ORDERS, false).await?, "resuming");
+    assert_eq!(code(schema.pause(&pool, "unknown", false).await), Some(ErrorCode::UnknownQueue), "resuming a queue this database lacks");
     assert_eq!(work(&worker).await?.lease.id, sent);
     Ok(server.dropped(&pool).await?)
 }
@@ -170,7 +171,7 @@ async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another
     first.complete(work(&first).await?.lease.completion(Outcome::Completed)).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"started")?).await?;
     let started = work(&second).await?;
-    second.step(&started.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
+    second.step(&started.lease, "charge", NonZero::<u32>::MIN, Some(serde_json::value::to_raw_value(&1)?)).await?;
     second.complete(started.lease.completion(Outcome::Retry { delay: Some(Duration::from_millis(1)), reason: None })).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
     schema.route_to_version(&pool, ORDERS, "v1").await?;
@@ -244,7 +245,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     for (number, outcome) in [Some(Outcome::Completed), Some(Outcome::Failed { reason: None }), None].into_iter().enumerate() {
         schema.send(&pool, ORDERS, &NewJob::new(&number)?).await?;
         let held = work(&worker).await?;
-        worker.step(&held.lease, "charge", Some(serde_json::value::to_raw_value(&number)?)).await?;
+        worker.step(&held.lease, "charge", NonZero::<u32>::MIN, Some(serde_json::value::to_raw_value(&number)?)).await?;
         if let Some(outcome) = outcome {
             worker.complete(held.lease.completion(outcome)).await?;
         }
@@ -264,7 +265,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
          UPDATE jobs.job SET enqueued_at = now() - interval '30 days';
          UPDATE jobs.signal SET sent_at = now() - interval '8 days', expires_at = now() - interval '{beyond}';
          UPDATE jobs.stream_record SET sent_at = now() - interval '7 days' - interval '{beyond}';
-         UPDATE jobs.outbox SET acknowledged_at = now() - interval '1 day' - interval '{beyond}';"
+         UPDATE jobs.outbox SET retention = '7 days', acknowledged_at = now() - interval '7 days' - interval '{beyond}';"
     )))
     .execute(&pool)
     .await?;
@@ -330,6 +331,29 @@ async fn a_group_has_nothing_left_to_read_once_its_records_expired_though_a_dump
     let groups = schema.statistics(&pool).await?.consumer_groups;
     assert_eq!(groups.iter().map(|group| (group.lag, group.dropped)).collect::<Vec<_>>(), [(0, 0)], "what the group still has to read, and what it counts as dropped");
     dump.rollback().await?;
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_replayed_dead_letter_holds_its_reader_at_the_limit_until_it_ends() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "replayed", &[stream("events", StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None })]).await?;
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let job = NewJob::new(&1)?;
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 4)).await?;
+    let dead = work(&reader).await?;
+    reader.complete(dead.lease.completion(Outcome::Failed { reason: None })).await?;
+    for _ in 1..4 {
+        let next = work(&reader).await?;
+        reader.complete(next.lease.completion(Outcome::Completed)).await?;
+    }
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 2)).await?;
+    let replayed = schema.replay(&pool, dead.lease.id).await?;
+    let again = work(&reader).await?;
+    assert_eq!((replayed, again.position), (Replay::Queued, Some(0)), "the dead letter of the first record, replayed behind the position of its reader");
+    assert!(timeout(Duration::from_millis(500), work(&reader)).await.is_err(), "a reader four records past its oldest unfinished one read on, two allowed");
+    reader.complete(again.lease.completion(Outcome::Completed)).await?;
+    assert_eq!(work(&reader).await?.position, Some(4), "the next record once the replayed one ended");
     Ok(server.dropped(&pool).await?)
 }
 

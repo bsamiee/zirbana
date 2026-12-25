@@ -15,7 +15,7 @@ use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
-use super::{Networks, Reach, named, named_owner, uncontended};
+use super::{Networks, Reach, named, named_owner, uncontended, untranslatable};
 use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
 use crate::topology::{NetworkSpec, Source};
 
@@ -40,9 +40,9 @@ impl Networks for Team {
         let is_placed = made(spec).all(|range| is_private(&range)) && (spec.source != Source::Create || default_range(spec).is_some());
         let ranges = made(spec).chain(spec.prefixes.iter().copied()).format(", ");
         let unplaced = (!is_placed).then(|| PROVIDER.refuse(ranges, Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28")));
-        let mut gateways = spec.subnets.iter().filter_map(|(prefix, subnet)| Some((prefix, subnet.nat.as_ref()?)));
-        let gateway = gateways.find(|(_, nat)| nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1));
-        let gateway = gateway.map(|(prefix, _)| PROVIDER.refuse(format_args!("the NAT gateway of {prefix}"), Refusal::Invalid("a new one needs a size and takes one fixed address")));
+        let gateway = untranslatable(PROVIDER, spec, |_, nat| {
+            (nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1)).then_some(Refusal::Invalid("a new one needs a size and takes one fixed address"))
+        });
         let route = spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|destination| destination.addr().is_ipv6());
         let route = route.map(|destination| PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range")));
         unplaced.or(gateway).or(route).map_or(Ok(()), Err)
@@ -242,7 +242,7 @@ impl Kind<Team> for NatGateway {
             "name": found.name, "size": wanted.size.or(held.size), "vpcs": vpcs.collect_vec(),
             "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
         });
-        team.client.submit(Method::PUT, Self::ENDPOINT.at(&found.identity.id), Some(&stated(body))).await.map(|()| None)
+        team.client.submit(Method::PUT, <Self as Kind<Team>>::ENDPOINT.at(&found.identity.id), Some(&stated(body))).await.map(|()| None)
     }
 }
 
