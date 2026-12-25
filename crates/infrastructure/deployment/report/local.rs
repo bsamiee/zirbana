@@ -10,7 +10,6 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Resource, Run};
 use zirbana_docker::projects::replacement::Member;
-use zirbana_placement::{PlanError, resources};
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan as supervisor;
 
