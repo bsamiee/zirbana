@@ -24,6 +24,7 @@ use self::report::{Effect, Outcome, Settlement, Stage, Target};
 use crate::DeploymentError;
 use crate::apply::execute;
 use crate::changes::{self, change};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::report::ErrorReport;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
@@ -47,7 +48,7 @@ pub enum Selection {
     Workloads,
 }
 
-#[derive(derive_more::Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Retirement {
     backend: Name,
     pub(crate) environment: Name,
@@ -57,9 +58,8 @@ pub struct Retirement {
     graph: Graph<Address, Value>,
     pub actions: Vec<(Target, Effect)>,
     pub outcomes: Vec<Outcome>,
-    #[debug(skip)]
     #[serde(skip)]
-    seen: Mutex<Option<Seen>>,
+    seen: Kept<Mutex<Option<Seen>>>,
 }
 
 struct Seen {
@@ -205,7 +205,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
         graph: ordered(&inputs, &steps)?,
         actions,
         outcomes,
-        seen: Mutex::new(Some(Seen { basis: Fingerprint::of(&(document, &inputs.state))?, machines })),
+        seen: Kept(Mutex::new(Some(Seen { basis: Fingerprint::of(&(document, &inputs.state))?, machines }))),
     };
     let scope = planned.scope(&inputs.state);
     planned.require_settled(&inputs.state, &scope)?;
@@ -282,7 +282,7 @@ impl Retirement {
     }
 
     async fn discovery(&self, run: &Run, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Discovery, DeploymentError> {
-        let (seen, basis) = (self.seen.lock().take(), Fingerprint::of(&(inputs.operator.document, state))?);
+        let (seen, basis) = (self.seen.0.lock().take(), Fingerprint::of(&(inputs.operator.document, state))?);
         let selection = match &self.selection {
             Selection::Obsolete { data } => Selection::Obsolete { data: data - &gone.iter().map(ToString::to_string).collect::<BTreeSet<_>>() },
             Selection::Workloads => Selection::Workloads,
@@ -294,14 +294,14 @@ impl Retirement {
     }
 
     async fn execute(&self, run: &Run, inputs: &Inputs<'_>, Discovery { machines, actions, mut outcomes }: Discovery, graph: Graph<Address, Value>, claim: &Claim) -> Result<Applied, DeploymentError> {
-        let connections = inputs.operator.connections(&inputs.recorded);
+        let (state, connections) = (claim.state(), inputs.operator.connections(&inputs.recorded));
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
         outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| unavailable(target.clone(), RemovalError::Drift)));
         let removing = Removing {
             plan: self,
             inputs,
-            suppliers: Suppliers { backend: &self.backend, connections: &connections, claim, dockers: &ids, .. },
+            suppliers: Suppliers { dockers: &ids, ..inputs.operator.suppliers(&connections, claim, &state) },
             machines: &machines,
             found: actions.iter().map(|(target, effect)| (target, effect)).collect(),
             is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&retiring)),
@@ -311,11 +311,11 @@ impl Retirement {
         let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
         let is_finished = self.is_whole() && !applied.partial();
-        let state = claim.state();
+        let left = claim.state();
         let concluding = claim.update(|draft| {
             if is_finished {
                 draft.abandon_release();
-                draft.records.retain(|address, _| !is_released(address) || inputs.protection(&state, address).is_some());
+                draft.records.retain(|address, _| !is_released(address) || inputs.protection(&left, address).is_some());
             }
             Ok::<_, StateFailure>(())
         });

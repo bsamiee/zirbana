@@ -47,13 +47,13 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
     engine.create(&echoing(&project, "stable")).await?;
     let theirs = project.clone().owned_by(Owner { home: "theirs".to_owned(), session: "session".to_owned(), engine: "engine".to_owned() });
     engine.create(&expiring(&theirs, "theirs", false, before)?).await?;
-    let [gone, away] = ["gone", "away"].map(|name| home.path().join(name));
-    for (record, held_by) in [(&gone, engine.api().info().await?.id), (&away, Some("another engine".to_owned()))] {
-        fs_err::write(record, json!({ "at": after, "accepted": 4, "engine": held_by }).to_string())?;
+    let [over, away] = [("over", before), ("away", after)].map(|(name, at)| (home.path().join(name), json!({ "at": at, "accepted": 4 }).to_string()));
+    for (record, content) in [&over, &away] {
+        fs_err::write(record, content)?;
     }
-    assert_matches!(refusal(remove_expired(&engine, &project, home.path(), now).await)?, DockerError::Decode { .. });
+    assert_matches!(refusal(remove_expired(&engine, &project, home.path(), now).await)?, DockerError::Malformed { .. });
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
-    assert_eq!((fs_err::exists(&gone)?, fs_err::exists(&away)?), (false, true), "the record of a container that is gone, and one of a container elsewhere");
+    assert_eq!((fs_err::exists(&over.0)?, fs_err::exists(&away.0)?), (false, true), "the record of a container this engine does not hold stays until its own time is over");
     let ended = fs_err::read(ended_lifetime(&project, "ended", home.path()))?;
     assert_eq!((Lifetime::new(HOUR, false)?.has_ended(&ended), Lifetime::new(HOUR, true)?.has_ended(&ended)), (true, false), "one of this lifetime stays ended, and one of another starts");
     Ok(())
@@ -66,8 +66,7 @@ async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goe
     let at = |minutes: i64| start + SignedDuration::from_mins(minutes);
     let spec = stated(expiring(&project, "web", true, at(60))?, &json!({ "HostConfig": { "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] } } }))?;
     let id = engine.converge(&spec).await.map_err(shown)?;
-    let daemon = engine.api().info().await?.id;
-    let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.filter(|held| held.engine == daemon).map(|held| held.at));
+    let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.map(|held| held.at));
     remove_expired(&engine, &project, ours.path(), at(10)).await.map_err(shown)?;
     remove_expired(&engine, &project, ours.path(), at(20)).await.map_err(shown)?;
     assert_eq!(deadline().await?, Some(at(60)), "no client connected");

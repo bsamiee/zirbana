@@ -5,6 +5,7 @@ mod database;
 mod image;
 #[cfg(target_os = "macos")]
 mod platform;
+#[cfg(target_os = "linux")]
 mod remote;
 mod runtime;
 mod support;
