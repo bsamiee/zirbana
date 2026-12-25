@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;
@@ -186,7 +187,7 @@ impl Bucket {
             self.retained.as_ref().err(),
             self.encryption.as_ref().err(),
         ];
-        let unread = failures.into_iter().flatten().filter(|error| !is_unsupported(error)).map(ToString::to_string);
+        let unread = failures.into_iter().flatten().filter(|error| !is_unsupported(error)).map(|error| Report::new(error).to_string());
         unread.chain(self.expirations().1.into_iter().map(str::to_owned))
     }
 
