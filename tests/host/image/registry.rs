@@ -73,7 +73,7 @@ async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_chec
     let run = async |line: &Arc<Line>| {
         let (apps, registry, capture) = (unique("apps"), client(), page(&["linux/amd64"]).await?);
         let (repository, digest) = (named(&host, &apps), capture.definition().digest());
-        let (relay, wire) = wire::http_over_tcp(server, line, |method| !matches!(method.as_str(), "GET" | "HEAD")).await?;
+        let (relay, wire) = wire::http_over_tcp(server, line, |method, _| !matches!(method.as_str(), "GET" | "HEAD")).await?;
         drop(line.until_killed(Box::pin(published(&docker, &capture, &named(&relay.to_string(), &apps)))).await);
         drop(wire);
         let finished = match Capture::find(&registry, &repository, &digest).await? {

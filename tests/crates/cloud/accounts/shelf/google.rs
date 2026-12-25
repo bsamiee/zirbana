@@ -5,6 +5,10 @@ use serde_json::{Map, Value, json};
 use super::{Call, Objects, at, json as answered, merged};
 use crate::internet::{Reply, reply};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RECORD_SETS: usize = 100;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
@@ -43,7 +47,9 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
         ("GET", [.., "machineTypes", _]) => answered(StatusCode::OK, &objects.published("machineTypes")),
         ("GET", [zone @ .., "rrsets"]) => {
             let sets = objects.within(&format!("{}/rrsets", zone.iter().join("/"))).filter(|set| call.asks("name").is_none_or(|name| set["name"] == name)).collect_vec();
-            answered(StatusCode::OK, &json!({ "rrsets": sets }))
+            let first = call.asks("pageToken").and_then(|token| token.parse().ok()).unwrap_or(0_usize);
+            let next = if first + RECORD_SETS < sets.len() { json!({ "nextPageToken": (first + RECORD_SETS).to_string() }) } else { json!({}) };
+            answered(StatusCode::OK, &merged(json!({ "rrsets": sets.into_iter().skip(first).take(RECORD_SETS).collect_vec() }), &next))
         }
         ("GET", [.., "changes", change]) => answered(StatusCode::OK, &json!({ "id": change, "status": "done" })),
         ("POST", [zone @ .., "changes"]) => {
@@ -70,8 +76,7 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             answered(StatusCode::OK, &json!({ "items": listed.map(|held| peered(objects, held)).collect_vec() }))
         }
         ("GET", _) => peered(objects, place).map_or_else(|| failed(StatusCode::NOT_FOUND), |held| answered(StatusCode::OK, &held)),
-        ("POST", [owner @ .., "setLabels"]) =>
-            objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
+        ("POST", [owner @ .., "setLabels"]) => objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
         ("POST", [owner @ .., action @ ("addPeering" | "removePeering")]) => {
             let owner = owner.iter().join("/");
             let held = objects.held.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();
@@ -89,13 +94,24 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
                 return failed(StatusCode::CONFLICT);
             }
             let object = merged(objects.like(collection, &call.body), &identity(objects.number(), &held, path));
-            objects.hold(held, object.clone());
-            if *collection == "managedZones" { answered(StatusCode::OK, &object) } else { done(name) }
+            objects.hold(&held, object.clone());
+            if *collection != "managedZones" {
+                return done(name);
+            }
+            let authority = json!(["ns-cloud-a1.googledomains.com. cloud-dns-hostmaster.google.com. 1 21600 3600 259200 300"]);
+            for (kind, data) in [("NS", at(&object, "/nameServers")), ("SOA", &authority)] {
+                let set = json!({ "name": at(&object, "/dnsName"), "type": kind, "ttl": 21_600, "rrdatas": data });
+                objects.hold(format!("{held}/rrsets/{} {kind}", at(&object, "/dnsName").as_str().unwrap_or_default()), set);
+            }
+            answered(StatusCode::OK, &object)
         }
         ("PATCH" | "PUT", _) => objects.edit(place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("patch")),
-        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() => {
-            if *collection == "managedZones" { reply(StatusCode::NO_CONTENT, "") } else { done(name) }
-        }
+        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() =>
+            if *collection == "managedZones" {
+                reply(StatusCode::NO_CONTENT, "")
+            } else {
+                done(name)
+            },
         _ => failed(StatusCode::NOT_FOUND),
     }
 }

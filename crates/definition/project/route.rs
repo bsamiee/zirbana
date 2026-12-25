@@ -169,7 +169,10 @@ impl Environment {
         });
         let (stated, mut unaddressed): (Vec<_>, Vec<_>) = stated.partition_result();
         let mut routes = stated.into_iter().flatten().collect_vec();
-        let serving = apps.iter().filter(|app| self.runs(&app.id)).flat_map(|app| app.processes().filter(|(_, process)| app.serving_port(process).is_some()).map(|(name, _)| Address::from(&app.id).child(Segment::Process(name.clone()))));
+        let serving = apps
+            .iter()
+            .filter(|app| self.runs(&app.id))
+            .flat_map(|app| app.processes().filter(|(_, process)| app.serving_port(process).is_some()).map(|(name, _)| Address::from(&app.id).child(Segment::Process(name.clone()))));
         let zone = self.zone.as_ref().map(|_| root.key("zone"));
         match (zone, serving.collect_vec().as_slice()) {
             (Some(at), [only]) if self.routes.iter().all(|route| route.target != Target::Declared(only.clone())) => match self.addressed(Route { target: Target::Declared(only.clone()), .. }) {
@@ -212,12 +215,11 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     let unported = |target: &Target| {
         let Target::Declared(address) = target else { return None };
         match address.segments() {
-            [Segment::App(_), Segment::Process(_)] =>
-                match ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| scope.process(&reference)) {
-                    Ok(Some((app, process))) if app.serving_port(process).is_none() => Some(format!("`{address}` listens on no port")),
-                    Ok(_) => None,
-                    Err(reason) => Some(reason),
-                },
+            [Segment::App(_), Segment::Process(_)] => match ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| scope.process(&reference)) {
+                Ok(Some((app, process))) if app.serving_port(process).is_none() => Some(format!("`{address}` listens on no port")),
+                Ok(_) => None,
+                Err(reason) => Some(reason),
+            },
             [Segment::Container(name)] => {
                 let mut containers = environment.containers.iter().filter(|container| container.id.name() == name);
                 scope.absent(address.clone()).or_else(|| containers.all(|container| container.port.is_none()).then(|| format!("`{address}` states no `port`")))

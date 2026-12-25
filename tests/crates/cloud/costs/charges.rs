@@ -52,10 +52,18 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
     let rows = if request.uri().query()?.contains("skiptoken") {
         json!([[2.5, 0, 20_261_103, "", "Unassigned", "", "", "", "Tax", "USD"], [-1, 0, 20_261_103, "", "", "", "", "", "Refund", "USD"]])
     } else {
-        json!([
-            [0.009_865_586_851_323_632, 24, 20_261_101, disk, "EU West", "Storage", "AAD-1", "P10 LRS Disk", "Usage", "USD"],
-            [1.8e2, 1, 20_261_102, "", "Unassigned", "Virtual Machines", "", "", "Purchase", "USD"]
-        ])
+        json!([[0.009_865_586_851_323_632, 24, 20_261_101, disk, "EU West", "Storage", "AAD-1", "P10 LRS Disk", "Usage", "USD"], [
+            1.8e2,
+            1,
+            20_261_102,
+            "",
+            "Unassigned",
+            "Virtual Machines",
+            "",
+            "",
+            "Purchase",
+            "USD"
+        ]])
     };
     let next =
         (!request.uri().query()?.contains("skiptoken")).then_some("https://management.azure.com/subscriptions/prod/providers/Microsoft.CostManagement/query?api-version=2026-06-01&$skiptoken=2");

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use serde::{Serialize, Serializer};
 use nonempty_collections::NEVec;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use validated::Validated;
@@ -30,11 +30,11 @@ use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
 
-use self::graph::Reading;
-use self::graph::here;
+use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
+use crate::changes::protected;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
@@ -198,6 +198,7 @@ impl<'run> LocalEnvironment<'run> {
             let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
+                state.guard(&protected(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });
@@ -309,7 +310,7 @@ impl<'run> LocalEnvironment<'run> {
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
-        let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
-        Ok((record, replaced, operations))
+        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }

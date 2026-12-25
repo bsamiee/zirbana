@@ -31,34 +31,43 @@ fn aws(request: &Request<Bytes>) -> Option<Value> {
     };
     let every = ["0", "Inf"];
     let listed = [
-        product(
-            json!({ "instanceType": "m7i.large", "marketoption": "OnDemand" }),
-            &[("7WQJU8VNG6NNBSMY", "$0.12075 per On Demand Linux m7i.large Instance Hour", "Hrs", every, json!({ "USD": "0.1207500000" }))],
-        ),
-        product(
-            json!({ "instanceType": "p5.4xlarge", "marketoption": "CapacityBlock" }),
-            &[("CBQN79WYWXSTFZY9", "$0.00 per Capacity Block Linux p5.4xlarge Instance Hour", "Hrs", every, json!({ "USD": "0.0000000000" }))],
-        ),
-        product(
-            json!({ "instanceType": "p5.4xlarge", "marketoption": "OnDemand" }),
-            &[("EQWPDZWJ3QG5C3ZN", "$8.60 per On Demand Linux p5.4xlarge Instance Hour", "Hrs", every, json!({ "USD": "8.6000000000" }))],
-        ),
+        product(json!({ "instanceType": "m7i.large", "marketoption": "OnDemand" }), &[(
+            "7WQJU8VNG6NNBSMY",
+            "$0.12075 per On Demand Linux m7i.large Instance Hour",
+            "Hrs",
+            every,
+            json!({ "USD": "0.1207500000" }),
+        )]),
+        product(json!({ "instanceType": "p5.4xlarge", "marketoption": "CapacityBlock" }), &[(
+            "CBQN79WYWXSTFZY9",
+            "$0.00 per Capacity Block Linux p5.4xlarge Instance Hour",
+            "Hrs",
+            every,
+            json!({ "USD": "0.0000000000" }),
+        )]),
+        product(json!({ "instanceType": "p5.4xlarge", "marketoption": "OnDemand" }), &[(
+            "EQWPDZWJ3QG5C3ZN",
+            "$8.60 per On Demand Linux p5.4xlarge Instance Hour",
+            "Hrs",
+            every,
+            json!({ "USD": "8.6000000000" }),
+        )]),
         product(json!({ "volumeApiName": "gp2" }), &[("WHD78M63XVBREKT5", "$0.119 per GB-month of General Purpose SSD (gp2) provisioned storage", "GB-Mo", every, json!({ "USD": "0.1190000000" }))]),
-        product(
-            json!({ "volumeApiName": "io2" }),
-            &[("MUNZK7A9YJRC4V3F", "$0.149 per GB-month of Provisioned IOPS SSD (io2) provisioned storage", "GB-month", every, json!({ "USD": "0.1490000000" }))],
-        ),
+        product(json!({ "volumeApiName": "io2" }), &[(
+            "MUNZK7A9YJRC4V3F",
+            "$0.149 per GB-month of Provisioned IOPS SSD (io2) provisioned storage",
+            "GB-month",
+            every,
+            json!({ "USD": "0.1490000000" }),
+        )]),
         product(json!({ "instanceType": "db.m7g.large" }), &[("2ZTA9Y8J7C4YFWA7", "€0.19737151 per RDS db.m7g.large Single-AZ instance hour", "Hrs", every, json!({ "EUR": "0.1973715100" }))]),
         product(json!({ "cacheEngine": "Redis" }), &[("UTUV4H6EJG5SMP4R", "$0.151 per GB-hour for Redis data storage", "GB-Hours", every, json!({ "USD": "0.1510000000" }))]),
         product(json!({ "databaseEngine": "Aurora PostgreSQL" }), &[("9HGWRETHT4R5U2VU", "$0.07 per Aurora Capacity Unit hour", "ACU-Hr", every, json!({ "USD": "0.0700000000" }))]),
-        product(
-            json!({ "volumeType": "Standard" }),
-            &[
-                ("PGHJ3S3EYE", "first 50 TB", "GB-Mo", ["0", "51200"], json!({ "USD": "0.0245000000" })),
-                ("D42MF2PVJS", "next 450 TB", "GB-Mo", ["51200", "512000"], json!({ "USD": "0.0235000000" })),
-                ("PXJDJ3YRG3", "over 500 TB", "GB-Mo", ["512000", "Inf"], json!({ "USD": "0.0225000000" })),
-            ],
-        ),
+        product(json!({ "volumeType": "Standard" }), &[
+            ("PGHJ3S3EYE", "first 50 TB", "GB-Mo", ["0", "51200"], json!({ "USD": "0.0245000000" })),
+            ("D42MF2PVJS", "next 450 TB", "GB-Mo", ["51200", "512000"], json!({ "USD": "0.0235000000" })),
+            ("PXJDJ3YRG3", "over 500 TB", "GB-Mo", ["512000", "Inf"], json!({ "USD": "0.0225000000" })),
+        ]),
     ];
     let query = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
     let filters = query.get("Filters")?.as_array()?;
@@ -79,10 +88,13 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
             "effectiveStartDate": since, "currencyCode": "USD", "unitOfMeasure": unit, "tierMinimumUnits": tier, "retailPrice": price,
         })
     };
-    let (machine, spot) = (
-        ["Virtual Machines", "Virtual Machines Dsv5 Series", "Standard_D2s_v5", "D2s v5", "Standard_D2s_v5"],
-        ["Virtual Machines", "Virtual Machines Dsv5 Series", "Standard_D2s_v5 Spot", "D2s v5 Spot", "Standard_D2s_v5"],
-    );
+    let (machine, spot) = (["Virtual Machines", "Virtual Machines Dsv5 Series", "Standard_D2s_v5", "D2s v5", "Standard_D2s_v5"], [
+        "Virtual Machines",
+        "Virtual Machines Dsv5 Series",
+        "Standard_D2s_v5 Spot",
+        "D2s v5 Spot",
+        "Standard_D2s_v5",
+    ]);
     let (server, storage) = ("Azure Database for PostgreSQL", "Azure Database for PostgreSQL Flex Server Storage");
     let watcher = ["Automation", "Process Automation", "Basic", "Watcher", ""];
     let listed = [

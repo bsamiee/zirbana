@@ -1,5 +1,4 @@
 #![feature(nonpoison_mutex, sync_nonpoison)]
-
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;

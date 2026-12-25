@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Looks, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Identity, Looks, Lookup, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
 
 use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
 use crate::record::Record;
@@ -122,7 +122,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let is_passed = recorded.as_ref().is_some_and(|receipt| receipt.call > call);
         let mut receipt = recorded.filter(|receipt| receipt.call == call);
         let mut following = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref()?.operation.clone());
-        let (mut acted, mut failure, mut is_expired, mut is_forced, mut looks) = (None, None, false, false, Looks::default());
+        let (mut acted, mut failure, mut declined, mut is_expired, mut is_forced, mut looks) = (None, None, None, false, false, Looks::default());
+        let mut misses = None::<u8>;
         let mut halfway = self.deadline.map(|end| Instant::now() + end.saturating_duration_since(Instant::now()) / 2);
         loop {
             if halfway.take_if(|at| Instant::now() >= *at).is_some() && wanted.insist() {
@@ -155,6 +156,12 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 self.reject(reason.clone(), is_left).await?;
                 return Err(self.refused(Fault::Rejected(reason)).into());
             }
+            misses = if found.is_some() { Some(0) } else { misses.map(|misses| misses.saturating_add(1)) };
+            if replay.is_some() && accepted.is_some() && misses.is_some_and(|misses| misses > 1) {
+                let gone = "the supplier showed it after the order and shows it no more".to_owned();
+                self.reject(gone.clone(), false).await?;
+                return Err(self.refused(Fault::Rejected(gone)).into());
+            }
             let is_due = match (standing, replay, &receipt) {
                 (Standing::Settled | Standing::Underway, ..) => false,
                 (Standing::Refused(_), ..) => accepted.is_none(),
@@ -182,7 +189,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             let sent = receipt.as_ref().map_or_else(Timestamp::now, |receipt| receipt.sent);
             self.record(Receipt { call, sent, submission: None }).await?;
             let submitted = match wanted.submit(supplier, id).await {
-                Err(error) if is_forced && matches!(error.refusal(), Some(Refusal::Unsupported(_))) => Ok(Submission { id: None, operation: None }),
+                Err(error) if error.rejected() && wanted.insist() => {
+                    (acted, is_forced, declined) = (None, true, Some(error));
+                    continue;
+                }
+                Err(error) if is_forced && matches!(error.refusal(), Some(Refusal::Unsupported(_))) => declined.take().map_or(Ok(Submission { id: None, operation: None }), Err),
                 submitted => submitted,
             };
             match submitted {

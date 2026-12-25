@@ -69,7 +69,8 @@ impl Store for Postgres {
     }
 
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>> {
-        let found = sqlx::query_scalar::<_, String>("SELECT key FROM public.state_records WHERE key ^@ ($1 || '/') ORDER BY key").bind(prefix.as_ref()).fetch_all(&self.pool).await.map_err(unanswered)?;
+        let found =
+            sqlx::query_scalar::<_, String>("SELECT key FROM public.state_records WHERE key ^@ ($1 || '/') ORDER BY key").bind(prefix.as_ref()).fetch_all(&self.pool).await.map_err(unanswered)?;
         found.into_iter().map(|key| Ok(Path::parse(key)?)).collect()
     }
 

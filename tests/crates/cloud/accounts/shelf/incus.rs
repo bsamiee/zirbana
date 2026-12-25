@@ -20,11 +20,14 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let listed = objects.held.keys().filter(|held| held.rsplit_once('/').is_some_and(|(parent, _)| parent == place));
             done(&json!(listed.map(|held| whole(objects, held)).collect_vec()))
         }
-        ("GET", _) => whole(objects, &place).map_or_else(|| failed(StatusCode::NOT_FOUND), |held| {
-            let mut answer = done(&held);
-            answer.headers_mut().insert(ETAG, "revision".parse().unwrap_or_else(|_| http::HeaderValue::from_static("0")));
-            answer
-        }),
+        ("GET", _) => whole(objects, &place).map_or_else(
+            || failed(StatusCode::NOT_FOUND),
+            |held| {
+                let mut answer = done(&held);
+                answer.headers_mut().insert(ETAG, "revision".parse().unwrap_or_else(|_| http::HeaderValue::from_static("0")));
+                answer
+            },
+        ),
         ("POST", [.., "images"]) => {
             let fingerprint = format!("{:064x}", objects.number());
             let captured = objects.like("images", &json!({ "fingerprint": fingerprint, "aliases": at(&call.body, "/aliases"), "properties": at(&call.body, "/properties") }));

@@ -53,14 +53,7 @@ async fn schema(root: &Path, postgres: &Postgres) -> Result<Option<SchemaInput>,
     Ok(OptionFuture::from(reading).await.transpose()?)
 }
 
-async fn database(
-    docker: &Docker,
-    home: EngineHome<'_>,
-    owner: &projects::Owner,
-    postgres: &Postgres,
-    schema: Option<&SchemaInput>,
-    instance: Isolation,
-) -> Result<Fixture, DeploymentError> {
+async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, postgres: &Postgres, schema: Option<&SchemaInput>, instance: Isolation) -> Result<Fixture, DeploymentError> {
     let name = self::instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;

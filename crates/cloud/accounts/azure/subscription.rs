@@ -10,8 +10,8 @@ use uuid::Uuid;
 use super::{Client, PROVIDER, Resource, Revision, identified_url, resource_url};
 use crate::errors::ProviderError;
 use crate::http::stated;
-use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::kind::{Kind, Natives};
+use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
 use crate::supplier::Scope;
 

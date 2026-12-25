@@ -102,7 +102,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await?)
+    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }).await?)
 }
 
 pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {

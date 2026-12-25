@@ -89,9 +89,7 @@ impl Scope for Account {
 
     fn location(&self) -> &Location { &self.location }
 
-    fn region(&self) -> Result<&str, ProviderError> {
-        self.config.region().map(AsRef::as_ref).ok_or_else(|| Provider::Aws.refuse("the request", "it needs a region"))
-    }
+    fn region(&self) -> Result<&str, ProviderError> { self.config.region().map(AsRef::as_ref).ok_or_else(|| Provider::Aws.refuse("the request", "it needs a region")) }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { account_id(&self.config).await.map(Some) }
 

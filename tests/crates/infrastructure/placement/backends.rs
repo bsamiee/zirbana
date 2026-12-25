@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use proptest::array::uniform3;
+use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
-use proptest::prelude::{Strategy, any};
-use proptest::sample::subsequence;
+use proptest::prelude::{Just, Strategy, any};
+use proptest::sample::{select, subsequence};
 use zirbana::app::App;
 use zirbana::app::process::{Process, Supervision, Trigger};
 use zirbana::app::source::{Base, Package, Source};
@@ -29,6 +30,9 @@ use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana::resource::{KeySpace, Request};
 use zirbana::route::{Ingress, Route, Target};
+use zirbana_placement::scheduling::{Evidence, FailureDomain, Limits, Price};
+
+use crate::solutions::observed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -98,6 +102,32 @@ pub fn backends() -> impl Strategy<Value = Backend> {
     })
 }
 
+pub fn partly_read() -> impl Strategy<Value = (Backend, Evidence)> {
+    backends().prop_flat_map(|backend| {
+        let price = (0_i64..=5).prop_map(|rate| Price { currency: "EUR".to_owned(), per_second: rate.into() });
+        let domain = select(vec!["fra1", "nyc3"]).prop_map(|location| FailureDomain { provider: "aws".to_owned(), location: location.to_owned() });
+        let observed_facts = (vec(weighted(0.7), 5), option::of(price), option::of(domain));
+        let machines = vec(observed_facts, backend.environment.machines.len());
+        (Just(backend), machines).prop_map(|(backend, machines)| {
+            let mut evidence = observed(&backend.environment);
+            for ((name, limits), (read, cost, failure_domain)) in evidence.machines.iter_mut().zip(machines) {
+                let is_read = |fact: usize| read.get(fact) == Some(&true);
+                *limits = Limits {
+                    cpus: limits.cpus.filter(|_| is_read(0)),
+                    memory_bytes: limits.memory_bytes.filter(|_| is_read(1)),
+                    gpus: limits.gpus.filter(|_| is_read(2)),
+                    disk_bytes: limits.disk_bytes.filter(|_| is_read(3)),
+                    failure_domain,
+                    cost,
+                    ..limits.clone()
+                };
+                evidence.addresses.retain(|machine, _| machine != name || is_read(4));
+            }
+            (backend, evidence)
+        })
+    })
+}
+
 fn backend(members: &[Member], stated: &Surroundings) -> Result<Backend, Box<dyn Error>> {
     let apps = members.iter().enumerate().map(|(index, member)| app(index, member, stated.receiver)).collect::<Result<_, _>>()?;
     let hosted = stated.parts.contains(&Part::ObjectSupplier).then_some(HostedService::CloudflareR2 {}).into_iter().collect();
@@ -146,14 +176,18 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
         let ssh = Ssh { host: Host::try_new(format!("{}.example.net", id.name()))?, user: UserName::default(), port: Ssh::default_port() };
         Ok(Machine::new(id.clone(), Capacity::Ssh(ssh)))
     });
-    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
+    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)]
+        .into_iter()
+        .zip(&stated.servers)
+        .filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
         let serves = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
         Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(serves), .. })
     });
     let instances = instances.collect::<Result<Vec<_>, InvalidValue>>()?;
     let copied = members.iter().map(|member| Ok(Place { workload: Workload::Declared(web(member)?), replicas: Replicas::Count(member.copies), .. }));
-    let pinned = instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
+    let pinned =
+        instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
     let place = copied.chain(pinned).collect::<Result<_, InvalidValue>>()?;
     let routes = members.iter().enumerate().map(|(index, member)| {
         let subdomain = (index > 0).then(|| Domain::try_new(member.name)).transpose()?;

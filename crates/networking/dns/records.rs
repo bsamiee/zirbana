@@ -256,9 +256,8 @@ pub(crate) fn canonical(value: RData) -> Result<RData, DnsError> {
     encoder.set_canonical_form(true);
     normal.emit(&mut encoder).map_err(DnsError::protocol("encode the DNS record"))?;
     match from_wire(kind, &octets)? {
-        RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) if binding.svc_params.iter().any(|(_, parameter)| lacks_value(parameter)) => {
-            Err(DnsError::protocol("read a service binding")("a parameter lacks its value"))
-        }
+        RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) if binding.svc_params.iter().any(|(_, parameter)| lacks_value(parameter)) =>
+            Err(DnsError::protocol("read a service binding")("a parameter lacks its value")),
         read => Ok(read),
     }
 }

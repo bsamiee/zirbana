@@ -16,8 +16,8 @@ use serde_with::{NoneAsEmptyString, serde_as};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Supplier, http, present};
 use zirbana_accounts::http::Response;
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Supplier, http, present};
 
 use crate::peers::{EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers, Routes};
 
@@ -165,9 +165,7 @@ impl Supplier<Peer> for Tailnet {
         self.client.post(&["device", &found.identity.id, "routes"], &body).await.map(|_| None)
     }
 
-    async fn delete(&self, found: &Observation<Peer>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.delete(&["device", &found.identity.id]).await.map(|()| None)
-    }
+    async fn delete(&self, found: &Observation<Peer>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(&["device", &found.identity.id]).await.map(|()| None) }
 }
 
 #[async_trait]

@@ -225,7 +225,7 @@ impl<'deployment> Ingress<'deployment> {
         let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends: serves };
         record(&publication).await?;
         let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
-        let switched = match self.gateway.probe(proxy, &publication.routes, self.bound).await {
+        let switched = match self.gateway.probe(proxy, &publication.routes).await {
             Ok(()) => handed_over(&serving, &publication.change, &publication.routes, drain_for).await,
             Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, LOADS_WITHIN).await.map(drop)),
         };
@@ -263,14 +263,7 @@ impl<'deployment> Ingress<'deployment> {
 
     // --- [NAMES]
 
-    pub(crate) async fn announce(
-        &self,
-        host: &Domain,
-        connected: &str,
-        accounts: &Accounts,
-        step: &mut Step<'_, Address, DeploymentError>,
-        state: &Snapshot,
-    ) -> Result<Outputs, DeploymentError> {
+    pub(crate) async fn announce(&self, host: &Domain, connected: &str, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
         let Some((zone, edge)) = self.destinations()?.remove(host) else { return Ok(Outputs::default()) };
         let bound = accounts.zone_client(zone).await?;
@@ -298,7 +291,7 @@ impl<'deployment> Ingress<'deployment> {
 fn configured(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Result<Routes, DeploymentError> {
     let routes = upstreams.iter().map(|Upstreams { route: Addressed { route, address }, endpoints, .. }| {
         let listener = match (route.visibility, route.edge.as_ref(), certificates) {
-            (Visibility::Private, _, _) => Listener::Http { entry_point: Entry::Private.into() },
+            (Visibility::Private, ..) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },
             (Visibility::Public, None, None) => Listener::Http { entry_point: Entry::Public.into() },
             (Visibility::Public, None, Some(_)) => Listener::Https { entry_point: Entry::Tls.into() },

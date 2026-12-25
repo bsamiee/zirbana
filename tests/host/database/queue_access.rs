@@ -5,6 +5,7 @@ use std::io;
 use serde_json::json;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::record::Instance;
 use zirbana_placement::catalog::Generated;
@@ -23,14 +24,12 @@ fn pool(held: &Instance, database: &str, role: &str) -> io::Result<PgPool> {
 
 fn mover(held: &Instance, database: &str) -> io::Result<PgPool> { pool(held, database, &engine_role(database, EngineRole::Mover)) }
 
-async fn send(writer: &PgPool, queue: &str) -> Result<String, sqlx::Error> { sqlx::query_scalar("SELECT jobs.send($1, '{}')::text").bind(queue).fetch_one(writer).await }
+async fn send(writer: &PgPool, queue: &str) -> Result<Uuid, sqlx::Error> { sqlx::query_scalar("SELECT jobs.send($1, '{}')").bind(queue).fetch_one(writer).await }
 
-async fn complete(writer: &PgPool, (id, delivery): &(String, String)) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT jobs.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).fetch_one(writer).await
-}
+async fn complete(writer: &PgPool, (id, delivery): &(Uuid, Uuid)) -> Result<bool, sqlx::Error> { sqlx::query_scalar("SELECT jobs.complete($1, $2)").bind(id).bind(delivery).fetch_one(writer).await }
 
 async fn send_and_lease(writer: &PgPool, queue: &str) -> Result<[String; 2], sqlx::Error> {
-    let lease = sqlx::query("SELECT FROM jobs.lease($1, 5, 1, '10 min', NULL)").bind(queue).execute(writer).await;
+    let lease = sqlx::query("SELECT FROM jobs.lease($1, ARRAY[uuidv7()], 5, '10 min', NULL)").bind(queue).execute(writer).await;
     Ok([sqlstate(send(writer, queue).await)?, sqlstate(lease)?].map(|refusal| refusal.unwrap_or_else(|| "00000".to_owned())))
 }
 
@@ -105,9 +104,9 @@ async fn a_publisher_finishes_its_retired_queue_and_its_events_keep_arriving() -
     assert_eq!(send_and_lease(&media, "media_jobs").await?, ["42501"; 2], "media_db after its last job");
     let drained = send(&media, "media_events").await?;
     assert_eq!(relay(&outbox, &stream).await?, ["accepted", "accepted"], "media_db forwards {draining} and {drained}");
-    let events = sqlx::query_scalar::<_, String>("SELECT id::text FROM jobs.stream_buffer WHERE stream = 'media_events'").fetch_all(&stream).await?;
+    let events = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.stream_buffer WHERE stream = 'media_events'").fetch_all(&stream).await?;
     assert_eq!(BTreeSet::from_iter(events), BTreeSet::from([draining, drained]), "media_events holds the events sent while draining and afterwards");
-    let jobs = sqlx::query_as::<_, (String, String)>("SELECT id::text, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&outbox).await?;
+    let jobs = sqlx::query_as::<_, (Uuid, String)>("SELECT id, coalesce(outcome::text, 'waiting') FROM jobs.job").fetch_all(&outbox).await?;
     assert_eq!(BTreeMap::from_iter(jobs), BTreeMap::from([first, second].map(|id| (id, "done".to_owned()))), "media_db retains both completed jobs");
     Ok(())
 }

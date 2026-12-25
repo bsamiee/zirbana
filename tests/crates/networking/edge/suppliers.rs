@@ -13,8 +13,8 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::Recorded;
+use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, connected, converges, keeps_the_contract, online};
 use zirbana_edge::Tunnel;
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
@@ -141,9 +141,11 @@ fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome
             let rule = held().await?.pop().ok_or("the rule is missing")?;
             let id = rule.pointer("/id").and_then(Value::as_str).unwrap_or_default();
             let stated = |field: &str| rule.get(field).cloned();
-            let by_hand = json!({ "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "description": format!("keep owning-request={owner} until May"), "enabled": false });
+            let by_hand =
+                json!({ "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "description": format!("keep owning-request={owner} until May"), "enabled": false });
             client.write::<Value>(client.request(Method::PATCH, ["zones", "shop", "rulesets", "held", "rules", id])?.json(&by_hand)).await?;
-            let later = json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
+            let later =
+                json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
             client.write::<Value>(client.request(Method::POST, ["zones", "shop", "rulesets", "held", "rules"])?.json(&later)).await?;
             Ok(rule)
         };
@@ -154,14 +156,22 @@ fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome
         converges(internet, edited, async |_| Ok(rules.respect_origin("api.example.com", owner).await?), settled).await?;
         let rows = held().await?;
         let last = rows.last().ok_or("the rule is missing")?;
-        assert_eq!((rows.len(), last.pointer("/enabled"), last.pointer("/action_parameters/edge_ttl/mode")), (3, Some(&json!(true)), Some(&json!("bypass_by_default"))), "it decides over a later rule: {rows:?}");
+        assert_eq!(
+            (rows.len(), last.pointer("/enabled"), last.pointer("/action_parameters/edge_ttl/mode")),
+            (3, Some(&json!(true)), Some(&json!("bypass_by_default"))),
+            "it decides over a later rule: {rows:?}"
+        );
         assert_eq!(last.pointer("/description"), Some(&json!(format!("keep until May owning-request={owner}"))), "a team's words stay");
 
         internet.written();
         rules.withdraw("api.example.com", Uuid::from_u128(8)).await?;
         assert_eq!(internet.written(), 0, "another owner has no rule here");
         rules.withdraw("api.example.com", owner).await?;
-        assert_eq!(held().await?.iter().filter_map(|rule| rule.pointer("/expression")?.as_str().map(str::to_owned)).collect::<Vec<_>>(), ["http.host eq \"api.example.com\"", "true"], "the rules of others stay");
+        assert_eq!(
+            held().await?.iter().filter_map(|rule| rule.pointer("/expression")?.as_str().map(str::to_owned)).collect::<Vec<_>>(),
+            ["http.host eq \"api.example.com\"", "true"],
+            "the rules of others stay"
+        );
         Ok(())
     })
 }

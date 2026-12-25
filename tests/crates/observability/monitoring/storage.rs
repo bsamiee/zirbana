@@ -3,8 +3,8 @@ use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use axum::Router;
 use axum::body::Bytes;

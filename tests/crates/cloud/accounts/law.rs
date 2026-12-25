@@ -46,15 +46,8 @@ where
     Ok(())
 }
 
-pub async fn orders_once<T, Held>(
-    internet: &Internet,
-    supplier: &dyn Supplier<T>,
-    stage: impl AsyncFn() -> Outcome<Held>,
-    request: impl for<'held> Fn(&'held Held) -> T::Request<'held>,
-) -> Outcome
-where
-    T: Resource + PartialEq,
-{
+pub async fn orders_once<T, Held>(internet: &Internet, supplier: &dyn Supplier<T>, stage: impl AsyncFn() -> Outcome<Held>, request: impl for<'held> Fn(&'held Held) -> T::Request<'held>) -> Outcome
+where T: Resource + PartialEq {
     let order = Order { internet, supplier, stage, request };
     for &(fault, loss) in internet.losses() {
         swept(fault, async |line| order.is_bought_once_and_found_again(line, loss).await).await?;
@@ -67,9 +60,7 @@ where
 }
 
 pub async fn converges<Held, World>(internet: &Internet, stage: impl AsyncFn() -> Outcome<Held>, run: impl AsyncFn(&Held) -> Outcome, left: impl AsyncFn(&Held) -> Outcome<World>) -> Outcome
-where
-    World: PartialEq + Debug,
-{
+where World: PartialEq + Debug {
     let opened = async || {
         internet.reset().await?;
         stage().await

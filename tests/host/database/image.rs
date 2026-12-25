@@ -57,15 +57,10 @@ async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queri
         psql(&docker, &server, "postgres", &["CREATE DATABASE extensions TEMPLATE template0"]).await?;
         psql(&docker, &server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         let created = psql(&docker, &server, "extensions", &["SELECT extname, extversion FROM pg_extension ORDER BY extname"]).await?;
-        let evidence = psql(
-            &docker,
-            &server,
-            "extensions",
-            &[
-                "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,10]'::vector",
-                "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'",
-            ],
-        )
+        let evidence = psql(&docker, &server, "extensions", &[
+            "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,10]'::vector",
+            "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'",
+        ])
         .await?;
         Ok::<_, Box<dyn Error>>((offered, created, evidence))
     }

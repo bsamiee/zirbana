@@ -306,7 +306,18 @@ async fn exchange(client: &reqwest::Client, request: Request, call: &Call) -> Re
 
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
     let milliseconds = || ["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
-    let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after", "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after", "x-ms-ratelimit-microsoft.costmanagement-client-retry-after"].into_iter().filter_map(|name| text(name)?.parse().ok()).max().map(Duration::from_secs);
+    let seconds = || {
+        [
+            "retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-client-retry-after",
+        ]
+        .into_iter()
+        .filter_map(|name| text(name)?.parse().ok())
+        .max()
+        .map(Duration::from_secs)
+    };
     let date = || DateTimeParser::new().parse_timestamp(text("retry-after")?).ok()?.duration_since(Timestamp::now()).try_into().ok();
     milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }

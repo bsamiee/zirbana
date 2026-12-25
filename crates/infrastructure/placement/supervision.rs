@@ -19,15 +19,11 @@ pub(crate) fn container(stated: &Container) -> Validated<Container<Supervision<S
 }
 
 pub(crate) fn kept_by_docker(at: &Site, keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>) -> Validated<Supervision<Start, Restart, NonZero<u16>>, Refusal> {
-    let refused = unsupported(
-        "Docker",
-        at,
-        &[
-            (matches!((keep.start, keep.restart), (Start::Login, _) | (Start::Boot, Restart::Never | Restart::OnFailure)), &["keep", "start"]),
-            (matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure, &["keep", "attempts"]),
-            (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
-        ],
-    );
+    let refused = unsupported("Docker", at, &[
+        (matches!((keep.start, keep.restart), (Start::Login, _) | (Start::Boot, Restart::Never | Restart::OnFailure)), &["keep", "start"]),
+        (matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure, &["keep", "attempts"]),
+        (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
+    ]);
     kept(at, keep, port, refused)
 }
 
@@ -41,19 +37,15 @@ pub(crate) fn daemon(stated: &Daemon, beside: &[Daemon], os: Os, default: Scope)
     };
     let keep = filled(&stated.keep, automatic, Restart::OnFailure);
     let refused = match os {
-        Os::Macos => unsupported(
-            "launchd",
-            &at,
-            &[
-                (matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
-                (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
-                (keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
-                (memory.is_some(), &["limits", "memory"]),
-                (cpus.is_some(), &["limits", "cpus"]),
-                (files.is_some() && scope == Scope::System, &["limits", "files"]),
-                (!after.is_empty(), &["after"]),
-            ],
-        ),
+        Os::Macos => unsupported("launchd", &at, &[
+            (matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
+            (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
+            (keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
+            (memory.is_some(), &["limits", "memory"]),
+            (cpus.is_some(), &["limits", "cpus"]),
+            (files.is_some() && scope == Scope::System, &["limits", "files"]),
+            (!after.is_empty(), &["after"]),
+        ]),
         Os::Linux => unsupported("systemd", &at, &[(logs.is_some(), &["logs"]), (beside.iter().any(|prior| after.contains(&prior.id) && scope_of(prior) != scope), &["after"])]),
     };
     let misstarted = (![automatic, Start::Manual].contains(&keep.start)).then(|| at.keys(&["keep", "start"]).refuse(format!("a daemon of {scope} scope starts at {automatic}, or on request")));

@@ -7,8 +7,7 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
     self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDevice, EbsInstanceBlockDeviceSpecification, Filter, HttpTokensState,
     InstanceBlockDeviceMappingSpecification, InstanceIpv6Address, InstanceMetadataOptionsRequest, InstanceNetworkInterface, InstanceNetworkInterfaceSpecification, InstancePrivateIpAddress,
-    InstanceStateName, IpSource, Ipv6AddressAttribute, Placement, ResourceType, Subnet, SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, TagSpecification,
-    VolumeType,
+    InstanceStateName, IpSource, Ipv6AddressAttribute, Placement, ResourceType, Subnet, SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, TagSpecification, VolumeType,
 };
 use base64::Engine;
 use futures::TryStreamExt;

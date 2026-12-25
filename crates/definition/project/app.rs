@@ -295,7 +295,7 @@ pub fn check_sharing<'app>(apps: impl IntoIterator<Item = &'app App>, within: &S
             let refuse = |mut sites: Vec<Site>, reason: String| sites.pop().map(|at| Refusal { related: sites.into(), ..at.refuse(reason) });
             let conflicting = entries
                 .first()
-                .filter(|(sharing, _, _)| entries.iter().any(|(held, _, _)| held != sharing))
+                .filter(|(sharing, ..)| entries.iter().any(|(held, ..)| held != sharing))
                 .and_then(|_| refuse(entries.iter().map(|(_, _, at)| at.clone()).collect(), format!("`{address}` states other options than another app's request of it")));
             let queue = entries.iter().find_map(|(sharing, _, at)| matches!(sharing, Sharing::Queue(..)).then_some(at));
             let receivers = entries.iter().filter(|(_, role, _)| *role == Some(Role::Receiver)).map(|(_, _, at)| at.clone()).collect_vec();

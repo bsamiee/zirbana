@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::net::TcpListener;
-use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::thread;
 
 use async_trait::async_trait;
@@ -293,7 +293,10 @@ impl Internet {
         let mut leaf = CertificateParams::new([host.clone()])?;
         leaf.distinguished_name.push(DnType::CommonName, host);
         let certificate = leaf.signed_by(&key, &self.authority)?;
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 }

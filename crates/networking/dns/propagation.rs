@@ -14,13 +14,12 @@ use itertools::Itertools;
 use serde::Serialize;
 use zirbana_accounts::Provider;
 
+pub use crate::delegation::resolver;
 use crate::delegation::{delegation, exchange};
 use crate::errors::DnsError;
 use crate::records::presentation::{TextForm, presentation};
 use crate::records::{RecordSet, Ttl, canonical};
 use crate::zones::{Visibility, Zone, ZoneClient};
-
-pub use crate::delegation::resolver;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -104,9 +103,7 @@ impl Answer {
     }
 
     #[must_use]
-    pub fn serves(&self, records: &RecordSet) -> bool {
-        matches!(self, Self::Served { values, .. } if stands_in(records, values) || !records.is_proxied() && values == records.values())
-    }
+    pub fn serves(&self, records: &RecordSet) -> bool { matches!(self, Self::Served { values, .. } if stands_in(records, values) || !records.is_proxied() && values == records.values()) }
 }
 
 impl fmt::Display for Answer {
@@ -266,11 +263,7 @@ pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Ex
     let ips = servers.iter().flatten().filter_map(|(_, addresses)| addresses.as_ref().ok()).flatten().copied().collect::<BTreeSet<_>>();
     let inquiry = Inquiry { apex: &apex, flattens: zone.provider == Some(Provider::Cloudflare), unused: format!("{:x}", RandomState::new().hash_one(&apex)), limit };
     let share = concurrent.div_ceil(ips.len().max(1));
-    let answers = stream::iter(ips)
-        .map(async |ip| (ip, inquiry.answers(ip, &expected, share).await))
-        .buffer_unordered(concurrent)
-        .collect::<HashMap<_, _>>()
-        .await;
+    let answers = stream::iter(ips).map(async |ip| (ip, inquiry.answers(ip, &expected, share).await)).buffer_unordered(concurrent).collect::<HashMap<_, _>>().await;
     let seen = expected.into_iter().enumerate().map(|(position, expected)| {
         let answered = |addresses: BTreeSet<IpAddr>| addresses.into_iter().filter_map(|ip| Some((ip, answers.get(&ip)?.get(position)?.clone()))).collect();
         let name_servers = servers.clone().map(|servers| servers.into_iter().map(|(server, addresses)| NameServerAnswers { server, answers: addresses.map(answered) }).collect());

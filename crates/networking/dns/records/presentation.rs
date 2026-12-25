@@ -228,7 +228,10 @@ const fn is_reserved(byte: u8) -> bool { matches!(byte, 0..=b' ' | b'"' | b'$' |
 
 pub(crate) fn presentation(value: &RData, form: TextForm) -> String {
     match value {
-        RData::TXT(text) if form.is_bare && let Some(plain) = joined_text(text) => plain,
+        RData::TXT(text)
+            if form.is_bare
+                && let Some(plain) = joined_text(text) =>
+            plain,
         RData::TXT(text) => text.txt_data.iter().map(|part| form.quoted(part)).join(" "),
         RData::CAA(value) => format!("{} {} {}", value.flags(), value.tag, form.quoted(&value.value)),
         RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => form.name(target),

@@ -171,7 +171,9 @@ impl Supplier<IpForwarding> for Account {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
         let Lookup::Id(id) = lookup else { return Ok(None) };
-        lookup.select(PROVIDER, self.discover(move |config| NetworkInterface::list(&Client::new(&config), Some(vec![filter("network-interface-id", id)])).map(|native| forwarding(&native?)).boxed())).await
+        lookup
+            .select(PROVIDER, self.discover(move |config| NetworkInterface::list(&Client::new(&config), Some(vec![filter("network-interface-id", id)])).map(|native| forwarding(&native?)).boxed()))
+            .await
     }
 
     async fn recover(&self, Forwarder { network, subnet, machine }: &Forwarder<'_>, owner: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {

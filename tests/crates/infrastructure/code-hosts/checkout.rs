@@ -10,9 +10,10 @@ use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_accounts_tests::{Loss, Outcome, swept};
 use zirbana_code_hosts::GitHubError;
+use zirbana_code_hosts_tests::{LOGIN, TOKEN, committed, git};
 use zirbana_faults::Fault;
 
-use crate::hosting::{ELSEWHERE, LOGIN, TOKEN, committed, files, git, hosted};
+use crate::hosting::{ELSEWHERE, files, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,12 +51,16 @@ fn at_home(home: &Path, path: &str, text: &str) -> Outcome<Variables> {
 fn a_checkout_is_the_commit_and_its_submodules_whatever_the_caller_set(#[case] caller: fn(&Path) -> Outcome<Variables>) -> Outcome {
     let home = TempDir::new()?;
     hosted(caller(home.path())?, async |hosted| {
-        let source = hosted.commit("shop.git", "HEAD~1")?;
+        let source = hosted.commit("HEAD~1")?;
         let checkout = hosted.checkout(source, Some(TOKEN)).await?;
         let held = files(checkout.path())?.into_iter().filter(|(path, _)| path.ends_with("word")).map(|(path, text)| Ok((path, String::from_utf8(text)?))).collect::<Outcome<BTreeMap<_, _>>>()?;
         let want = [("word", "first\n"), ("base/word", "base\n"), ("lib/word", "lib\n"), ("lib/base/word", "base\n"), ("far/word", "far\n")];
         assert_eq!(held, want.map(|(path, text)| (path.into(), text.to_owned())).into(), "files of {source:?}");
-        assert_eq!((git(checkout.path(), &["rev-parse", "HEAD"])?, git(checkout.path(), &["status", "--porcelain"])?), (source.id.to_string(), String::new()), "the commit checked out and what differs from it");
+        assert_eq!(
+            (git(checkout.path(), &["rev-parse", "HEAD"])?, git(checkout.path(), &["status", "--porcelain"])?),
+            (source.id.to_string(), String::new()),
+            "the commit checked out and what differs from it"
+        );
         checkout.close()?;
         assert_eq!(fs_err::read_dir(hosted.scratch)?.count(), 0, "folders left after the checkout");
         Ok(())
@@ -71,12 +76,12 @@ fn a_token_reaches_its_own_origin_and_nothing_else() -> Outcome {
     hosted([("PATH", env::join_paths(iter::once(tools.path().to_owned()).chain(env::split_paths(&found)))?), ("GIT_TRACE_CURL", "1".into()), ("GIT_TRACE_REDACT", "0".into())], async |hosted| {
         let secret = LOGIN.trim_start_matches("Basic ");
         let is_told = |text: &[u8]| [TOKEN, secret].into_iter().any(|secret| text.windows(secret.len()).any(|held| held == secret.as_bytes()));
-        let checkout = hosted.checkout(hosted.commit("shop.git", "HEAD~1")?, Some(TOKEN)).await?;
+        let checkout = hosted.checkout(hosted.commit("HEAD~1")?, Some(TOKEN)).await?;
         let far = git(&checkout.path().join("far"), &["rev-parse", "HEAD"])?;
-        let redirected = committed(&hosted.repository("shop.git"), &[], &[("moved", "../moved.git", &far)])?;
+        let redirected = committed(&hosted.hosts.repository("acme/shop"), &[], &[("moved", "../moved.git", &far)])?;
         let followed = hosted.checkout(hosted.github.commit(&redirected)?, Some(TOKEN)).await;
         assert_matches!(followed, Err(GitHubError::Clone { .. }), "a submodule the code host sends to {ELSEWHERE}");
-        assert_eq!(hosted.logins(), [("github.com".to_owned(), Some(LOGIN.to_owned())), (ELSEWHERE.to_owned(), None)].into(), "each host with the logins it was sent");
+        assert_eq!(hosted.hosts.state().logins, [("github.com".to_owned(), Some(LOGIN.to_owned())), (ELSEWHERE.to_owned(), None)].into(), "each host with the logins it was sent");
         let told = files(checkout.path())?.into_iter().chain([(ran.clone(), fs_err::read(&ran)?)]).filter(|(_, text)| is_told(text)).map(|(path, _)| path).collect::<BTreeSet<_>>();
         assert_eq!(told, BTreeSet::new(), "files and argument lists that hold the token");
         let gone = hosted.github.commit("00000000000000000000000000000000000000ff")?;
@@ -97,9 +102,9 @@ fn a_token_reaches_its_own_origin_and_nothing_else() -> Outcome {
 fn a_login_of_the_caller_is_never_used(#[case] caller: fn(&Path) -> Outcome<Variables>) -> Outcome {
     let home = TempDir::new()?;
     hosted(caller(home.path())?, async |hosted| {
-        let refused = hosted.checkout(hosted.commit("shop.git", "HEAD")?, None).await;
+        let refused = hosted.checkout(hosted.commit("HEAD")?, None).await;
         assert_matches!(refused, Err(GitHubError::Clone { .. }), "a private repository without a credential");
-        assert_eq!((hosted.logins(), fs_err::read_dir(hosted.scratch)?.count()), ([("github.com".to_owned(), None)].into(), 0), "logins sent and folders left");
+        assert_eq!((hosted.hosts.state().logins.clone(), fs_err::read_dir(hosted.scratch)?.count()), ([("github.com".to_owned(), None)].into(), 0), "logins sent and folders left");
         Ok(())
     })
 }
@@ -107,7 +112,7 @@ fn a_login_of_the_caller_is_never_used(#[case] caller: fn(&Path) -> Outcome<Vari
 #[test]
 fn a_checkout_dropped_at_any_request_leaves_nothing() -> Outcome {
     hosted([], async |hosted| {
-        let source = hosted.commit("shop.git", "HEAD~1")?;
+        let source = hosted.commit("HEAD~1")?;
         swept(Fault::KilledBefore, async |line| {
             let checkout = hosted.internet.losing(line, Loss::Closed, line.until_killed(Box::pin(hosted.checkout(source, Some(TOKEN))))).await;
             drop(checkout.transpose()?);

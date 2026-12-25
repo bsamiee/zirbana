@@ -4,8 +4,8 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, Read};
-use std::sync::nonpoison::Mutex;
 use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use axum::Router;
 use axum::body::{Body, Bytes};

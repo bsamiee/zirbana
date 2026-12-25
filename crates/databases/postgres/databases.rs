@@ -115,20 +115,66 @@ impl SchemaState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatabaseChange {
-    CreateRole { role: String },
-    ResetPassword { role: String },
-    EnableLogin { role: String },
-    DisableRole { role: String },
-    LimitConnections { role: String, connections: i32 },
-    CreateDatabase { database: String, owner: String },
-    AlterOwner { database: String, owner: String },
-    RefreshCollation { database: String },
-    GrantPrivileges { database: String, roles: RoleNames, declared_schema: bool, adopts: bool },
-    GrantAccess { database: String, roles: RoleNames },
-    SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
-    UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
-    Configure { database: String, settings: BTreeMap<String, String> },
-    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, compared: Option<Result<Box<Comparison>, String>> },
+    CreateRole {
+        role: String,
+    },
+    ResetPassword {
+        role: String,
+    },
+    EnableLogin {
+        role: String,
+    },
+    DisableRole {
+        role: String,
+    },
+    LimitConnections {
+        role: String,
+        connections: i32,
+    },
+    CreateDatabase {
+        database: String,
+        owner: String,
+    },
+    AlterOwner {
+        database: String,
+        owner: String,
+    },
+    RefreshCollation {
+        database: String,
+    },
+    GrantPrivileges {
+        database: String,
+        roles: RoleNames,
+        declared_schema: bool,
+        adopts: bool,
+    },
+    GrantAccess {
+        database: String,
+        roles: RoleNames,
+    },
+    SetTempFileLimit {
+        database: String,
+        roles: Vec<String>,
+        kibibytes: Option<i32>,
+    },
+    UpdateExtensions {
+        database: String,
+        extensions: BTreeMap<String, Option<String>>,
+        library_paths: BTreeMap<String, String>,
+    },
+    Configure {
+        database: String,
+        settings: BTreeMap<String, String>,
+    },
+    ApplySchema {
+        database: String,
+        roles: RoleNames,
+        files: Vec<(PathBuf, Vec<u8>)>,
+        allowed_hazards: BTreeSet<HazardKind>,
+        digest: String,
+        lock_timeout: Duration,
+        compared: Option<Result<Box<Comparison>, String>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

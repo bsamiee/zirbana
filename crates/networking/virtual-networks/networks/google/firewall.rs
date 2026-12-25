@@ -75,9 +75,7 @@ async fn within(account: &Project, network: &str) -> Result<Vec<model::Firewall>
     model::Firewall::list(account, None).try_filter(|rule| core::future::ready(network_of(rule) == network)).try_collect().await
 }
 
-async fn close(account: &Project, name: &str) -> Result<Operation, ProviderError> {
-    model::Firewall::delete(Path { place: "", name }).submit(account).await
-}
+async fn close(account: &Project, name: &str) -> Result<Operation, ProviderError> { model::Firewall::delete(Path { place: "", name }).submit(account).await }
 
 fn firewall(network: &str, rules: &[model::Firewall], asked: Option<Uuid>) -> Observation<Firewall> {
     let owner = asked.or_else(|| rules.iter().find_map(mark));
