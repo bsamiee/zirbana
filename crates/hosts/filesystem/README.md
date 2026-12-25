@@ -1,8 +1,8 @@
 # [FILESYSTEM]
 
-`zirbana-filesystem` creates directories durably, replaces files atomically, holds advisory locks, installs verified downloads and keeps caches on Linux and macOS.
+`zirbana-filesystem` replaces files so that a reader finds one whole version, also after a power loss. It holds locks between processes, installs verified downloads and keeps caches, on Linux and macOS.
 
-```rust,no_run
+```rust
 use std::path::Path;
 
 use zirbana_filesystem::locks::{Access, Lock};
@@ -13,17 +13,63 @@ fn publish(plan: &[u8]) -> std::io::Result<()> {
 }
 ```
 
-`replace` accepts any reader, creates missing parent directories and installs the exact requested mode before committing. `replacement::create` does the same and gives the file to its caller, whoever owned the former one. `replacement::stage` returns the open file for incremental writes. Dropping it before `commit` leaves the destination unchanged.
+Both calls create the missing folder `plans`. The lock keeps other processes out until `_held` is dropped.
 
-`replacement::place` takes a batch of files, links, copies and removals. It stages all of them beside their destinations before it commits the first, so a full disk or a missing right leaves every path as it was. A rename that fails leaves the earlier paths placed. Copies read what was there before the batch, and nothing is written or removed through a link the batch places.
+| [INDEX] | [FEATURE]     | [ADDS]                                                      |
+| :-----: | :------------ | :---------------------------------------------------------- |
+|  [01]   | `async-locks` | `Lock::acquire_async`, on a Tokio runtime with time enabled |
+|  [02]   | `digests`     | `digest`, the SHA-256 of a reader                           |
+|  [03]   | `downloads`   | `Download`, for programs and gzip tars. Needs nightly Rust  |
+|  [04]   | `cache`       | `Cache`, which keeps an entry while a folder needs it       |
 
-Locks end with the value or the process holding them. The lock file stays in place so waiters and other processes lock the same file. A caller that removes one, as a cache does, holds it while it does, and `acquire_async` then locks the new file.
+None is on by default.
 
-`Cache::new` takes the folder of the entries and the folder that needs them, such as a checkout. Each purpose of that folder keeps the entry it read last. `Cache::prune` removes the entries no existing folder keeps. A key and a purpose are any text. Beside its folder a cache holds `.links`, `.locks` and `.lock`.
+## [01]-[ONE_FILE]
 
-| [INDEX] | [FEATURE]   | [ADDS]                                                                                                          |
-| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `downloads` | `Download` verifies a SHA-256 while streaming and installs a file or replaces the whole directory of a gzip tar |
-|  [02]   | `cache`     | `Cache` runs one producer per key and keeps what a folder needs                                                 |
+After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version with its mode, never a part of one. A hidden `.tmp<random>` can stay beside it, and nothing deletes that file. The new version is on the disk once the call returns.
 
-A download ends after 15 seconds without a connection or 30 without a byte, and starts again up to three times. Archives own their installation directories, with `<folder>.lock` and `<folder>.staged` beside them. Each receipt is published with its archive contents. Keep configuration and runtime data outside that directory.
+- `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
+- `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask, and on a Mac a power loss shortly after `commit` can bring the old version back. Dropped before `commit`, it changes nothing
+- Links at the path are replaced themselves, and their target stays
+- Hard links to the former file keep the old content. ACLs and extended attributes are not copied
+
+## [02]-[MORE_PATHS]
+
+`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch, and nothing is written or removed through a link that the batch places.
+
+Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old, and hidden `.<random>.<number>` entries can stay. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
+
+- Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
+- Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
+
+## [03]-[LOCKS]
+
+`Lock` holds an exclusive or a shared `flock`. It ends when the value is dropped or the process dies, so no lock is left after a crash. The programs `flock` on Linux and `lockf -k` on macOS take the same lock.
+
+- `acquire` waits without a limit, also when the same process holds the lock already
+- `acquire_async` leaves the blocking threads free while it waits. Drop the future to stop. Waiters are not served in order
+- `try_acquire` returns `None` when the lock is taken
+- Lock files stay. If you delete one, the next caller locks a new file beside a holder of the old one
+
+Keep lock files on a local disk. On a network filesystem, `flock` keeps out other computers only where that filesystem supports it. The library does not detect this, and no test covers it.
+
+## [04]-[DOWNLOADS]
+
+`Download` names a URL and a SHA-256. `install` leaves a current installation alone without a request. Otherwise it checks the digest before it changes the destination, so an earlier version keeps working until the new one has arrived whole. `read` returns the bytes.
+
+| [INDEX] | [ARTIFACT]             | [CURRENT_WHEN]                                                   | [REPLACES]           |
+| :-----: | :--------------------- | :--------------------------------------------------------------- | :------------------- |
+|  [01]   | `Artifact::Executable` | Content has the digest and mode is 755                           | One file             |
+|  [02]   | `Artifact::Archive`    | File `.sha256` in the folder matches and the program can execute | Folder with contents |
+
+Archives own their folder. Another release deletes everything else in it, so keep settings and data elsewhere. Files changed by hand inside are not noticed. Archives without the stated program are refused, and the old folder stays.
+
+Requests end after 15 seconds without a connection or 30 seconds without a byte. Lost connections and the answers 408, 429 and 5xx are retried 3 times, each time from the first byte. After a kill, call `install` again. It deletes the unfinished `<folder>.staged`. Processes that install the same archive wait for one another at `<folder>.lock`.
+
+## [05]-[CACHE]
+
+`Cache::new` takes the folder of the entries and a folder that needs them, such as a checkout. `get_or_insert` returns the entry of a key or runs the function that produces it. Callers of one key, also in other processes, wait for one production. When it fails, nothing is stored.
+
+Entries have no age and no size limit. Each folder keeps the entry it read last for each purpose, and `retain` gives up the purposes it does not list. Call `Cache::prune` to delete the entries that no existing folder keeps.
+
+`Cache` needs a filesystem with hard links and creates `<folder>.links`, `<folder>.locks` and `<folder>.lock` beside its folder. Entries have mode 644, so keep no secrets in them.

@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { test } from 'node:test';
+import { played, queue, scripted } from './exchange.ts';
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+await test('SIGTERM drains a worker, and a second one ends its program', { timeout: 20_000 }, async (context) => {
+    const program = `
+        import { once } from 'node:events';
+        import { setTimeout } from 'node:timers/promises';
+        import { Engine } from 'zirbana/engine';
+        import { work } from 'zirbana/jobs';
+        const [directory, rest] = process.argv.slice(1);
+        await work(${JSON.stringify(queue)}, async () => {
+            console.log('running');
+            await once(process, 'SIGTERM');
+            console.log('draining');
+            await setTimeout(Number(rest));
+        }, { engine: new Engine({ directory, executable: process.execPath }) });
+        console.log(process.listenerCount('SIGTERM') + process.listenerCount('SIGINT'));
+    `;
+    await Promise.all([
+        { name: 'drained', rest: 0, output: ['running', 'draining', '0'], ended: [0, null] },
+        { name: 'ended', rest: 60_000, output: ['running', 'draining'], ended: [null, 'SIGTERM'] },
+    ].map(({ name, rest, output, ended }) => context.test(name, async (row) => {
+        const { turns } = played({ engine: [], worker: ['shutdown', null] });
+        const { path } = await scripted(row, { turns: turns.slice(0, rest > 0 ? 1 : 2) });
+        const child = spawn(process.execPath, ['--input-type=module', '--eval', program, path, String(rest)], { cwd: import.meta.dirname, stdio: ['ignore', 'pipe', 'inherit'] });
+        const closed = once(child, 'close');
+        const printed: string[] = [];
+        for await (const line of createInterface({ input: child.stdout })) {
+            printed.push(line);
+            if (line === 'running' || (line === 'draining' && rest > 0)) child.kill('SIGTERM');
+        }
+        assert.deepEqual({ printed, ended: await closed }, { printed: output, ended });
+    })));
+});

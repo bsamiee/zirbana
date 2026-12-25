@@ -596,7 +596,7 @@ export type MachineConnection = {
     readonly timeout?: Duration;
     /** Consecutive unanswered keepalives before disconnecting. Defaults to 3. */
     readonly unanswered?: number;
-    /** Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies. */
+    /** Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script. */
     readonly user?: string;
 };
 
