@@ -5,13 +5,11 @@ use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateSt
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::grouped;
-use zirbana::project::Document;
 use zirbana_docker::Label;
 use zirbana_docker::containers::ports::served;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Run};
-use zirbana_placement::{PlanError, resources};
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan as supervisor;
 
@@ -106,10 +104,6 @@ pub fn stated<Address>(change: graph::Change<Address, Value>, effects: &[Effect]
 }
 
 // --- [OBSERVATION]
-
-pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
-    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
-}
 
 pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let named = seen.containers.iter().filter_map(|container| {

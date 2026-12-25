@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::{GB, GIB};
@@ -63,7 +64,7 @@ impl Catalog for Project {
             let limit = machine.maximum_persistent_disks_size_gb.and_then(|maximum| u64::try_from(maximum).ok()?.checked_mul(GIB));
             let quoted = match meters.as_ref() {
                 Ok(meters) => hourly(meters, &machine, &hardware),
-                Err(error) => Err(error.to_string()),
+                Err(error) => Err(Report::new(error).to_string()),
             };
             let shared = (machine.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned());
             Offer {
@@ -73,7 +74,7 @@ impl Catalog for Project {
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
                 locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
-                warnings: status.as_ref().err().map(ToString::to_string).into_iter().chain(unlisted).chain(shared).collect(),
+                warnings: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
                 ..
             }
@@ -118,7 +119,7 @@ impl Meter<'_> {
 
 fn meters<'catalog>(skus: &'catalog [Sku], region: &str) -> Vec<Meter<'catalog>> {
     let compute = skus.iter().filter(|sku| sku.category.as_ref().is_some_and(|category| category.resource_family == "Compute") && covers(sku, region));
-    let priced = compute.filter_map(|sku| Some(Meter { subject: sku.description.split_once(" running in ")?.0, group: on_demand_group(sku)?, price: price(sku).map_err(|error| error.to_string()) }));
+    let priced = compute.filter_map(|sku| Some(Meter { subject: sku.description.split_once(" running in ")?.0, group: on_demand_group(sku)?, price: price(sku).map_err(|error| Report::new(error).to_string()) }));
     priced.filter(|meter| meter.price.as_ref().map_or(true, |price| price.period == Period::Hour)).collect()
 }
 
