@@ -58,7 +58,8 @@ Without options, write `structure: './sql'`. Choose `structure` before the datab
 Files run in the order of their names, one statement after the other, on a temporary server with the same settings, collation and extensions. Zirbana compares the resulting objects with the live database. When neither the files nor the database changed since the last apply, no such server starts.
 
 - Files end in `.sql` and stand at the top of the folder. Apply refuses one in a subfolder
-- Rows, grants and database settings in the files never reach the live database. Fill a new one with a [`seed` task](processes.md)
+- Statements that write rows, or change grants or settings, are refused by file. On a server that does not exist yet, the first apply refuses them
+- Fill a new database with a [`seed` task](processes.md), and change the rows of a live one with a `release` task
 - `CREATE EXTENSION` is refused. State the extension under `extensions`
 - [Some kinds](../../crates/databases/postgres/README.md#05-declared_schemas), such as publications, are refused. Ones created by hand stay
 - Indexes, views and functions created by hand are dropped. Plans say that the schema `changed outside the recorded requests`
@@ -90,17 +91,19 @@ Some work cannot run beside writes and stays in the transaction: exclusion const
 
 Apply refuses a change that loses data, or shows rows to more readers, until `allow` names its kind. That refusal lists each object, as in `requires approval of drop-column at public.orders.note`. Nothing changes in the database or the apps that use it.
 
-| [INDEX] | [ALLOW]             | [PERMITS]                                                          |
-| :-----: | :------------------ | :----------------------------------------------------------------- |
-|  [01]   | `drop-table`        | Drop a table with its rows                                         |
-|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type                 |
-|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                    |
-|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays            |
-|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                      |
-|  [06]   | `alter-column-type` | Cast every value of a column to another type                       |
-|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits   |
-|  [08]   | `expose-rows`       | Disable or no longer force row security, drop a restrictive policy |
+| [INDEX] | [ALLOW]             | [PERMITS]                                                        |
+| :-----: | :------------------ | :--------------------------------------------------------------- |
+|  [01]   | `drop-table`        | Drop a table with its rows                                       |
+|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type               |
+|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                  |
+|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays          |
+|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                    |
+|  [06]   | `alter-column-type` | Cast every value of a column to another type                     |
+|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits |
+|  [08]   | `expose-rows`       | Show rows to more readers                                        |
 
+- Rows show to more readers when row security goes or is no longer forced, or a view loses `security_invoker`
+- They also do when a restrictive policy goes or changes, a permissive one that reads comes or changes, or a function they call changes
 - Allowed kinds cover every object of the database, at every apply, until you remove them from `allow`
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
