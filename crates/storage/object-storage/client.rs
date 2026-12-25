@@ -1,5 +1,7 @@
 use core::error::Error;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "transfers")]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider, SharedHttpClient};

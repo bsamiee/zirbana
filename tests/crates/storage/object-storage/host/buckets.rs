@@ -18,7 +18,32 @@ use crate::{Failure, REGION, config, every_fault, intact};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage { ObjectStorage::aws(&config(endpoint, "testing", "testing", line).build(), Location { region: Some(REGION.to_owned()), zone: None }) }
+#[derive(Debug)]
+struct TagsAtCreation(SharedHttpConnector);
+
+impl HttpConnector for TagsAtCreation {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (held, uri) = (self.0.clone(), format!("{}?tagging", request.uri()));
+        let stated = request.body().bytes().and_then(|body| str::from_utf8(body).ok()?.split_once("<Tags>")?.1.split_once("</Tags>")).map(|(tags, _)| tags.to_owned());
+        HttpConnectorFuture::new(async move {
+            let answer = held.call(request).await?;
+            if let Some(tags) = stated.filter(|_| answer.status().is_success()) {
+                let mut tagging = HttpRequest::new(SdkBody::from(format!("<Tagging><TagSet>{tags}</TagSet></Tagging>")));
+                tagging.set_method("PUT").map_err(|source| ConnectorError::user(source.into()))?;
+                tagging.set_uri(uri).map_err(|source| ConnectorError::user(source.into()))?;
+                held.call(tagging).await?;
+            }
+            Ok(answer)
+        })
+    }
+}
+
+fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
+    let client = aws_smithy_http_client::Builder::new().build_http();
+    let tagged = http_client_fn(move |settings, components| SharedHttpConnector::new(TagsAtCreation(client.http_connector(settings, components))));
+    let config = config(endpoint, "testing", "testing", line).http_client(wire::sdk(tagged, line)).build();
+    ObjectStorage::aws(&config, Location { region: Some(REGION.to_owned()), zone: None })
+}
 
 async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
     buckets.create((name, spec), owner).await?;
@@ -31,7 +56,7 @@ async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: BucketSpec, owne
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Failure> {
+async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once() -> Result<(), Failure> {
     let endpoint = cloud()?;
     let whole = account(&endpoint, &intact());
     let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };

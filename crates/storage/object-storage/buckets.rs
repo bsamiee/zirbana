@@ -20,8 +20,8 @@ use validated::Validated;
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier};
 
-use self::access::{Access, opened, public_read_change};
-use self::lifecycle::{expiration_change, expiration_days};
+use self::access::{Access, public_read_change, switched};
+use self::lifecycle::{expiration_change, expiration_days, replaced_days};
 use self::retention::{RETAINED_DAYS, default_retention, is_enabled, needs_retention, retained_days};
 use crate::client::{ObjectStorage, has_code, is_unsupported};
 
@@ -36,6 +36,8 @@ mod retention;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MAXIMUM_RETENTION_DAYS: u32 = 36_500;
+
+const RELEASED_DAYS: NonZero<u32> = NonZero::<u32>::MIN;
 
 const CONCURRENT_READS: usize = 8;
 
@@ -98,8 +100,12 @@ impl Bucket {
             Some(Access::Switch(is_public)) => Ok((*is_public != stated.public).then_some(BucketChange::SetPublic(stated.public)).into_iter().collect()),
             Some(Access::Policy(policy)) => {
                 let policy = public_read_change(policy.as_ref(), name, spec.map(|wanted| wanted.public), provider)?;
-                let block = stated.public.then(|| known(&self.public_access_block, false).map_err(refused)).transpose()?.flatten();
-                Ok(opened(block.and_then(Option::as_ref)).map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
+                let block = match &policy {
+                    _ if stated.public => known(&self.public_access_block, false).map_err(refused)?.and_then(|block| switched(block.as_ref(), false)),
+                    Some(BucketChange::PutPolicy(left)) if !Access::is_anonymous(left.as_ref()) => self.public_access_block.as_ref().ok().and_then(|block| switched(block.as_ref(), true)),
+                    _ => None,
+                };
+                Ok(block.map(BucketChange::PutPublicAccessBlock).into_iter().chain(policy).collect())
             }
         };
         let settings = || {
@@ -113,18 +119,21 @@ impl Bucket {
                 (Some(false), Some(Some(BucketVersioningStatus::Enabled))) => Some(BucketVersioningStatus::Suspended),
                 _ => None,
             };
-            let changes_default = spec.is_some() && needs_retention(lock, retention);
+            let held = known(&self.lifecycle, stated.expiration_days.is_some()).map_err(refused)?.map(Option::as_ref);
+            let is_owned = retained_days.is_some();
+            let is_released = is_locked && spec.is_some() && stated.versioned.is_none() && (is_owned || held.flatten().and_then(replaced_days) == Some(RELEASED_DAYS));
+            let changes_default = spec.is_some() && (retention.is_some() || is_owned) && needs_retention(lock, retention);
             let sweep = retention.filter(|days| changes_default || retained_days != Some(*days));
             let noncurrent_days = match status {
                 None => None,
                 Some(_) if stated.append_only => stated.expiration_days,
-                Some(_) if is_locked && spec.is_some() => Some(NonZero::<u32>::MIN),
+                Some(_) if is_released => Some(RELEASED_DAYS),
                 Some(held) => stated.expiration_days.filter(|_| versioning.is_some() || held.is_some()),
             };
-            let held = known(&self.lifecycle, stated.expiration_days.is_some()).map_err(refused)?;
-            let expiry = held.map(|held| expiration_change(held.as_ref(), stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
+            let expiry = held.map(|held| expiration_change(held, stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
             let retained = changes_default.then_some(BucketChange::PutObjectLock { retention_days: retention });
-            let changes = iter::chain(versioning.map(BucketChange::PutVersioning), retained).chain(sweep.map(|days| BucketChange::RetainVersions { days }));
+            let (released, expiry) = if is_released { (expiry, None) } else { (None, expiry) };
+            let changes = iter::chain(versioning.map(BucketChange::PutVersioning), released).chain(retained).chain(sweep.map(|days| BucketChange::RetainVersions { days }));
             Ok(changes.chain(expiry).collect::<Vec<_>>())
         };
         Validated::from(access()).map2(Validated::from(settings()), |access, settings| [access, settings].concat()).ok()

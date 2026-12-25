@@ -1,20 +1,24 @@
 use core::num::NonZero;
 use core::time::Duration;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use aws_sdk_s3::config::interceptors::{BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut};
+use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::ObjectLockRetentionMode::{Compliance, Governance};
 use aws_sdk_s3::types::{ObjectLockRetention, ObjectLockRetentionMode};
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_runtime_api::client::result::ConnectorError;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal, Supplier};
 use zirbana_docker_tests::{Store, store};
-use zirbana_faults::Line;
+use zirbana_faults::{Line, wire};
 use zirbana_object_storage::ObjectStorage;
-use zirbana_object_storage::buckets::BucketSpec;
+use zirbana_object_storage::buckets::{BucketChange, BucketSpec};
 
 use crate::{Failure, config, every_fault, intact, s3};
 
@@ -26,31 +30,45 @@ const ABSENT: &str = "ObjectLockConfigurationNotFoundError";
 const DAY: i64 = Duration::from_hours(24).as_secs().cast_signed();
 
 #[derive(Debug)]
-struct Dialect {
-    absent: &'static str,
-}
+struct SmallPages;
 
-impl Intercept for Dialect {
-    fn name(&self) -> &'static str { "Dialect" }
+impl Intercept for SmallPages {
+    fn name(&self) -> &'static str { "SmallPages" }
 
     fn modify_before_signing(&self, context: &mut BeforeTransmitInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
         let request = context.request_mut();
         let paged = request.uri().contains("?versions").then(|| format!("{}&max-keys=2", request.uri()));
         Ok(paged.map(|uri| request.set_uri(uri)).transpose()?.unwrap_or_default())
     }
+}
 
-    fn modify_before_deserialization(&self, context: &mut BeforeDeserializationInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
-        let is_hold = context.request().uri().contains("?retention");
-        let body = context.response_mut().body_mut();
-        let renamed = body.bytes().and_then(|text| str::from_utf8(text).ok()).filter(|_| is_hold).map(|text| text.replace(ABSENT, self.absent));
-        renamed.into_iter().for_each(|text| *body = text.into());
-        Ok(())
+#[derive(Debug)]
+struct Dialect {
+    held: SharedHttpConnector,
+    absent: &'static str,
+}
+
+impl HttpConnector for Dialect {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (held, absent, is_hold) = (self.held.clone(), self.absent, request.uri().contains("retention"));
+        HttpConnectorFuture::new(async move {
+            let mut answer = held.call(request).await?;
+            if is_hold {
+                let body = ByteStream::new(answer.take_body()).collect().await.map_err(|source| ConnectorError::io(source.into()))?.into_bytes();
+                answer.headers_mut().remove("content-length");
+                *answer.body_mut() = String::from_utf8_lossy(&body).replace(ABSENT, absent).into();
+            }
+            Ok(answer)
+        })
     }
 }
 
 fn storage(endpoint: &str, absent: &'static str, line: &Arc<Line>) -> ObjectStorage {
     let [id, secret] = LOGIN;
-    aws_sdk_s3::Client::from_conf(s3(&config(endpoint, id, secret, line).build()).interceptor(Dialect { absent }).build()).into()
+    let client = aws_smithy_http_client::Builder::new().build_http();
+    let spoken = http_client_fn(move |settings, components| SharedHttpConnector::new(Dialect { held: client.http_connector(settings, components), absent }));
+    let config = config(endpoint, id, secret, line).http_client(wire::sdk(spoken, line)).build();
+    aws_sdk_s3::Client::from_conf(s3(&config).interceptor(SmallPages).build()).into()
 }
 
 async fn locked(storage: &ObjectStorage, name: &str, days: u32) -> Result<(), Failure> {
@@ -107,5 +125,16 @@ async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_
         }
         Ok::<_, Failure>(())
     });
-    locking.await
+    locking.await?;
+
+    let name = Uuid::new_v4().to_string();
+    s3.create_bucket().bucket(&name).object_lock_enabled_for_bucket(true).send().await?;
+    locked(&whole, &name, 30).await?;
+    whole.change_bucket(&name, &BucketChange::PutObjectLock { retention_days: Some(7) }).await?;
+    let written = s3.put_object().bucket(&name).key(KEY).body(ByteStream::from_static(b"row")).send().await?.version_id.ok_or("a versioned bucket")?;
+    whole.change_bucket(&name, &BucketChange::PutObjectLock { retention_days: Some(30) }).await?;
+    locked(&whole, &name, 30).await?;
+    let (_, days) = hold(s3, &name, &written, &DateTime::from(SystemTime::now())).await?;
+    assert_eq!(days, 30, "a version written while the rule was shorter is extended by the run that finishes the change");
+    Ok(())
 }

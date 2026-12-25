@@ -56,13 +56,15 @@ impl ObjectStorage {
         if !needs_retention(current.as_ref(), days) {
             return Ok(());
         }
+        let is_released = days.is_none();
         let days = days.map(i32::try_from).transpose().map_err(ProviderError::sdk(self.provider, WRITE))?;
         let mode = default_retention(current.as_ref()).and_then(DefaultRetention::mode).unwrap_or(&ObjectLockRetentionMode::Governance);
-        if is_enabled(current.as_ref()) {
+        if is_enabled(current.as_ref()) && !is_released {
             self.tag(bucket, RETAINED_DAYS, None).await?;
         }
         let configuration = enabled(days.map(|days| DefaultRetention::builder().mode(mode.clone()).days(days).build()));
-        self.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration).send().await.map(drop).map_err(self.write_error(WRITE))
+        self.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(configuration).send().await.map_err(self.write_error(WRITE))?;
+        if is_released { self.tag(bucket, RETAINED_DAYS, None).await } else { Ok(()) }
     }
 
     // --- [TAGS]
@@ -118,16 +120,20 @@ impl ObjectStorage {
     }
 
     async fn retain_version(&self, bucket: &str, version: &ObjectVersion, seconds: i64, default_mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
-        const READ: &str = "read the retention of an object version";
         let named = version.key().zip(version.version_id().filter(|id| !id.is_empty())).zip(version.last_modified());
         let ((key, id), written) = named.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
-        let subject = || format!("{bucket}/{key}@{id}");
         let until = DateTime::from_secs_and_nanos(written.secs().saturating_add(seconds), written.subsec_nanos());
+        self.retain_until(bucket, key, id, until, default_mode).await
+    }
+
+    pub async fn retain_until(&self, bucket: &str, key: &str, version: &str, until: DateTime, default_mode: &ObjectLockRetentionMode) -> Result<(), ProviderError> {
+        const READ: &str = "read the retention of an object version";
+        let subject = || format!("{bucket}/{key}@{version}");
         let clock = self.s3.config().time_source().ok_or_else(|| ProviderError::sdk(self.provider, READ)("the client has no clock"))?;
         if until <= DateTime::from(clock.now()) {
             return Ok(());
         }
-        let held = match self.s3.get_object_retention().bucket(bucket).key(key).version_id(id).send().await {
+        let held = match self.s3.get_object_retention().bucket(bucket).key(key).version_id(version).send().await {
             Ok(answer) => answer.retention,
             Err(error) if is_gone(&error) => return Ok(()),
             Err(error) if has_code(&error, "NoSuchObjectLockConfiguration") || has_code(&error, "ObjectLockConfigurationNotFoundError") => None,
@@ -140,7 +146,7 @@ impl ObjectStorage {
             Some(_) => return Err(ProviderError::incomplete(self.provider, subject())),
         };
         let retention = ObjectLockRetention::builder().mode(mode.clone()).retain_until_date(until).build();
-        match self.s3.put_object_retention().bucket(bucket).key(key).version_id(id).retention(retention).send().await {
+        match self.s3.put_object_retention().bucket(bucket).key(key).version_id(version).retention(retention).send().await {
             Err(error) if !is_gone(&error) => Err(self.write_error("extend the retention of an object version")(error)),
             _ => Ok(()),
         }

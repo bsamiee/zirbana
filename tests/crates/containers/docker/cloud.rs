@@ -37,7 +37,7 @@ pub fn store(kind: Store, id: &str, secret: &str) -> io::Result<String> {
             &["mini", "-s3", "-ip.bind=0.0.0.0", "-s3.port=8333", "-s3.autoCreateBucket=false", "-s3.iam.readOnly=false"],
             &["wget", "-q", "-O-", "http://127.0.0.1:8333/healthz"],
         ),
-        Store::Rustfs => ([format!("RUSTFS_ACCESS_KEY={id}"), format!("RUSTFS_SECRET_KEY={secret}")], &[], &["curl", "-sf", "http://127.0.0.1:9000/health"]),
+        Store::Rustfs => ([format!("RUSTFS_ACCESS_KEY={id}"), format!("RUSTFS_SECRET_KEY={secret}")], &[], &["curl", "-sf", "http://127.0.0.1:9000/health/ready"]),
     };
     let [first, second] = &stated;
     served(&format!("zirbana-{catalog}"), port, &[&["--env", first, "--env", second, &image], command].concat(), asked)

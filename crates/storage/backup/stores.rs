@@ -43,6 +43,8 @@ pub trait Store: Debug + Send + Sync {
 
     async fn create(&self, key: &str, contents: Contents<'_>) -> Result<(), ProviderError>;
 
+    async fn retain_until(&self, object: &ObjectVersion, until: Timestamp) -> Result<(), ProviderError>;
+
     async fn download(&self, key: &str, file: File) -> Result<Option<DownloadedObject>, ProviderError>;
 
     async fn discard_unfinished(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<(), ProviderError>;

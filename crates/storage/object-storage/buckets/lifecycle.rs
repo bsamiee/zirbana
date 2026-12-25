@@ -66,6 +66,11 @@ pub(super) fn expiration_change(
     Ok(Some(BucketChange::PutLifecycle(stated)))
 }
 
+pub(super) fn replaced_days(lifecycle: &GetBucketLifecycleConfigurationOutput) -> Option<NonZero<u32>> {
+    let owned = lifecycle.rules().iter().find(|rule| rule.id() == Some(RULE))?;
+    owned.noncurrent_version_expiration()?.noncurrent_days().and_then(|days| u32::try_from(days).ok()).and_then(NonZero::new)
+}
+
 fn is_same(actual: &LifecycleRule, expected: &LifecycleRule) -> bool {
     let is_unfiltered = actual.filter == Some(LifecycleRuleFilter::builder().build());
     let mut stated = expected.clone();
