@@ -15,12 +15,10 @@ use nonempty_collections::{NEVec, NonEmptyIterator};
 
 pub(crate) use self::occupancy::Occupancy;
 use self::occupancy::is_same_storage;
-pub use self::occupancy::must_stop_before;
 pub(crate) use self::transactions::{Record, Transaction};
 use self::transactions::{Stage, retained_address, staged_address};
 use crate::client::Docker;
 use crate::containers::comparison::Difference;
-use crate::containers::health::recorded_probe;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, all};
 use crate::projects::plan::Resource;
@@ -49,12 +47,6 @@ pub struct Member {
     pub spec: ContainerSpec,
     pub predecessor: Option<String> = None,
     pub reasons: Vec<Difference> = Vec::new(),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Switch {
-    pub started: Option<String>,
-    pub stopped: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -174,6 +166,10 @@ impl Docker {
         self.settle_each(project, handover, |transaction| transaction.concerns(name)).await
     }
 
+    pub async fn replacements(&self, project: &Project) -> Result<BTreeSet<String>, DockerError> {
+        Ok(self.transactions(project).await?.iter().filter(|transaction| !transaction.is_kept()).map(|transaction| transaction.name().to_owned()).collect())
+    }
+
     pub async fn recover_replacements(&self, project: &Project, is_selected: impl Fn(&str) -> bool) -> Result<(), NEVec<DockerError>> {
         self.settle_each(project, Handover::Resume, |transaction| is_selected(transaction.name())).await
     }
@@ -278,37 +274,6 @@ impl Docker {
         owned.ok_or_else(|| Conflict { name: address.clone(), owner: ConflictOwner::Container(held.id.clone()) })?;
         self.stop(id).await?;
         if name_of(&held) == Some(&address) { Ok(()) } else { self.rename(id, &address).await }
-    }
-
-    pub async fn switch_to_retained(&self, project: &Project, current: Option<&ContainerInspectResponse>, retained: &ContainerInspectResponse) -> Result<Switch, NEVec<DockerError>> {
-        self.acquire_probe(&recorded_probe(project, retained)?).await?;
-        let id = id_of(retained)?;
-        let stopped = current.filter(|current| must_stop_before(current, retained)).map(id_of).transpose()?.map(str::to_owned);
-        if let Some(stopping) = &stopped {
-            self.stop(stopping).await?;
-        }
-        let mut switch = Switch { started: None, stopped };
-        let ready = async {
-            switch.started = (self.launch(id).await? == StartContainerResult::Started).then(|| id.to_owned());
-            self.wait_ready_as_recorded(project, retained).await
-        };
-        match ready.await {
-            Ok(()) => Ok(switch),
-            Err(mut failures) => {
-                failures.extend(self.switch_back(&switch).await.err());
-                Err(failures)
-            }
-        }
-    }
-
-    pub async fn switch_back(&self, Switch { started, stopped }: &Switch) -> Result<(), DockerError> {
-        if let Some(id) = started {
-            self.stop(id).await?;
-        }
-        if let Some(id) = stopped {
-            self.launch(id).await?;
-        }
-        Ok(())
     }
 }
 

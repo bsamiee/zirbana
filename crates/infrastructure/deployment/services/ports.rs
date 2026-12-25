@@ -164,7 +164,7 @@ pub(crate) async fn start(
                 let reloaded: Result<(), DeploymentError> = reloaded.await;
                 let (kept, unread) = stored.observing(docker, instance.volume, is_changed, is_complete).await;
                 let inserting = claim.update(|state| {
-                    state.contents.record.instances.insert(instance.name, kept);
+                    state.services.instances.insert(instance.name, kept);
                     Ok::<_, DeploymentError>(())
                 });
                 inserting.await.map(|()| reloaded.err().into_iter().chain(unread.err()).collect::<Vec<_>>())

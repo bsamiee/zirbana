@@ -35,7 +35,8 @@ pub enum StateFailure {
 }
 
 impl StateFailure {
-    pub(crate) fn conflict(subject: &impl Display, reason: impl Display) -> Self { Self::Conflict { subject: subject.to_string(), reason: reason.to_string() } }
+    #[must_use]
+    pub fn conflict(subject: &impl Display, reason: impl Display) -> Self { Self::Conflict { subject: subject.to_string(), reason: reason.to_string() } }
 
     pub(crate) fn key(reason: impl Display) -> Self { Self::Key { reason: reason.to_string() } }
 
