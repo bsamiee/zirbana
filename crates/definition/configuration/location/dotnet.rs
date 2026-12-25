@@ -6,8 +6,9 @@ use futures::future::join_all;
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
+use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Library, Target, Workspace, present};
+use super::{GeneratedFile, Library, Target, Workspace};
 use crate::csharp;
 use crate::errors::{ProjectError, refused, unread};
 
@@ -78,12 +79,12 @@ struct CompileGlob {
 
 pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
     let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
-    if !present(fs_err::tokio::metadata(project).await).map_err(unread(project))?.is_some_and(|found| found.is_file()) {
+    if !existing(fs_err::tokio::metadata(project).await).map_err(unread(project))?.is_some_and(|found| found.is_file()) {
         return Ok(None);
     }
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
-    let actual = present(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
+    let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
 
     let evaluated = evaluate(workspace, folder, project, None).await?;
     let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());

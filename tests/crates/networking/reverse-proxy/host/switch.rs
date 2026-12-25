@@ -63,17 +63,17 @@ async fn traffic_moves_to_new_backends_and_back_without_a_lost_request() -> Outc
     let (old, new) = (backend("old", &host)?, backend("new", &host)?);
     let proxy = Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() };
     let (first, second) = (routes([(None, old)])?, routes([(None, new), (Some("/files"), new)])?);
-    let opening = proxy.prepare("orders", &first, None).await?;
+    let opening = proxy.prepare("orders", &first, &proxy.loaded().await?, None).await?;
     assert_eq!(opening, Switch { file: "orders".to_owned(), previous: Routes::default(), retired: BTreeSet::new() });
     proxy.switch(&opening, &first, WITHIN).await?;
     assert_eq!(asked(&address)?, "old");
 
     let (is_over, traffic) = constant_traffic(&address);
-    let change: Switch = serde_path_to_error::deserialize(serde_json::to_value(proxy.prepare("orders", &second, None).await?)?)?;
+    let change: Switch = serde_path_to_error::deserialize(serde_json::to_value(proxy.prepare("orders", &second, &proxy.loaded().await?, None).await?)?)?;
     assert_eq!((&change.previous, &change.retired), (&first, &BTreeSet::from([old])));
-    proxy.switch(&change, &second, WITHIN).await?;
+    let loaded = proxy.switch(&change, &second, WITHIN).await?;
     assert_eq!(asked(&address)?, "new", "a finished switch serves the new backend alone");
-    assert_eq!(proxy.drain(&change, WITHIN).await?, Drain { routed: BTreeSet::new(), connected: BTreeSet::new() }, "nothing is left at the old backend");
+    assert_eq!(proxy.drain(&change.retired, &loaded, WITHIN).await?, Drain { routed: BTreeSet::new(), connected: BTreeSet::new() }, "nothing is left at the old backend");
     proxy.restore(&change, WITHIN).await?;
     assert_eq!(asked(&address)?, "old", "a restored proxy serves what it served before");
     is_over.store(true, Ordering::Relaxed);
@@ -82,12 +82,12 @@ async fn traffic_moves_to_new_backends_and_back_without_a_lost_request() -> Outc
 
     let mut broken = second.clone();
     broken.routers.values_mut().for_each(|router| router.rule = "Host(".to_owned());
-    let refused = proxy.switch(&proxy.prepare("orders", &broken, None).await?, &broken, Duration::from_secs(2)).await;
+    let refused = proxy.switch(&proxy.prepare("orders", &broken, &proxy.loaded().await?, None).await?, &broken, Duration::from_secs(2)).await;
     assert!(matches!(refused, Err(Failure::Route(RouteError::Unloaded { .. }))), "a rule Traefik refuses is not loaded");
     proxy.restore(&change, WITHIN).await?;
     assert_eq!(asked(&address)?, "old");
     let nothing = Routes::default();
-    proxy.switch(&proxy.prepare("orders", &nothing, None).await?, &nothing, WITHIN).await?;
+    proxy.switch(&proxy.prepare("orders", &nothing, &proxy.loaded().await?, None).await?, &nothing, WITHIN).await?;
     assert_eq!((proxy.installed("orders").await?, asked(&address)?.contains("404")), (None, true), "no routes leave no file");
     Ok(())
 }

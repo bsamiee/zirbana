@@ -7,7 +7,6 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::sync::Arc;
 
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -30,6 +29,7 @@ use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use tokio::task;
 use zirbana_registry::layout::{Files, Layer};
+use zirbana_terminal::process::CommandError;
 
 use self::jujutsu::WorkingCopy;
 use crate::ecosystems::{Ecosystem, is_manifest, rust, within};
@@ -64,10 +64,8 @@ pub enum SourceError {
     NonUtf8 { path: PathBuf },
     #[error("the source holds tree {found}, where its image definition states {expected}")]
     Changed { expected: ObjectId, found: ObjectId },
-    #[error("`{command}` could not run")]
-    Start { command: String, source: io::Error },
-    #[error("`{command}` ended with {status}: {stderr}")]
-    Ended { command: String, status: ExitStatus, stderr: String },
+    #[error(transparent)]
+    Command(#[from] CommandError),
     #[error(transparent)]
     Git(#[from] gix::Error),
     #[error(transparent)]
