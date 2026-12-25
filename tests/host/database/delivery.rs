@@ -267,7 +267,10 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
         early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
         listening = until(&pool, "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%')") => listening?,
     }
-    silent.cancel();
+    tokio::select! {
+        early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
+        () = sleep(Duration::from_secs(1)) => silent.cancel(),
+    }
     let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
     assert_eq!(receiving.await?.lease.id, sent);
     Ok(server.dropped(&pool).await?)

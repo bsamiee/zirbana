@@ -198,12 +198,12 @@ impl Subscriptions {
         let mut subscribed = self.queues.subscribe();
         loop {
             let unheard = subscribed.borrow_and_update().iter().filter(|(_, subscription)| !subscription.is_heard).map(|(queue, _)| Some(queue.clone())).collect::<Vec<_>>();
-            schema.listen(&mut listener, &unheard).await?;
+            within(REQUEST_LIMIT / 2, schema.listen(&mut listener, &unheard)).await?;
             self.wake(true, |queue| unheard.iter().flatten().any(|added| added == queue));
             loop {
                 tokio::select! {
                     _ = subscribed.changed() => break,
-                    notified = timeout(REQUEST_LIMIT, received(&mut listener)) => match notified {
+                    notified = timeout(REQUEST_LIMIT / 2, received(&mut listener)) => match notified {
                         Ok(notification) => {
                             let notification = notification?;
                             self.wake(true, |queue| queue == notification.payload());
