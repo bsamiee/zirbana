@@ -12,7 +12,7 @@ use zirbana_accounts::aws::{Account, account_id, read_error};
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Billing, Charge, Statement};
+use super::{Billing, Charge, ChargeCategory, Statement};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,14 +75,21 @@ fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charg
     let named = |position: usize| group.keys().get(position).filter(|key| !matches!(key.as_str(), "" | "NoResourceId")).cloned();
     let (billed_cost, billing_currency) = metric(COST).ok_or_else(unreadable)?;
     let (quantity, unit) = metric(QUANTITY).unzip();
+    let service_name = named(0);
+    let category = match service_name.as_deref() {
+        Some("Tax") => ChargeCategory::Tax,
+        _ if billed_cost.is_sign_negative() => ChargeCategory::Credit,
+        _ => ChargeCategory::Usage,
+    };
     let (region_id, resource_id) = if *detail == Dimension::ResourceId { (None, named(1)) } else { (named(1), None) };
     Ok(Charge {
         period_start: day.time_period().and_then(|period| period.start().parse().ok()).ok_or_else(unreadable)?,
+        category,
         billed_cost,
         billing_currency,
         quantity,
         unit,
-        service_name: named(0),
+        service_name,
         region_id,
         resource_id,
         estimated: day.estimated(),

@@ -129,10 +129,11 @@ impl Supplier<Peer> for Tailnet {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
         let Lookup::Id(id) = lookup else { return Ok(None) };
-        match self.client.call(async |api| api.get::<Device>(["device", id], &ALL_FIELDS).await).await {
+        let read = async |api: http::Client| match api.get::<Device>(["device", id], &ALL_FIELDS).await {
             Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
             found => found.map(Self::observe).map(Some),
-        }
+        };
+        self.client.call(read).await
     }
 
     fn marks(&self) -> bool { false }

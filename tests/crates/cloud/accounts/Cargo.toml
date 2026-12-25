@@ -1,0 +1,36 @@
+[package]
+name = "zirbana-accounts-tests"
+version.workspace = true
+edition.workspace = true
+description = "Suppliers on loopback that lose, refuse and garble answers, and the laws every supplier keeps"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+async-trait.workspace = true
+derive_more = { workspace = true, features = ["debug", "display"] }
+futures = { workspace = true, features = ["async-await", "std"] }
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+itertools = { workspace = true, features = ["use_std"] }
+rcgen.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+temp-env.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+url.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+zirbana-accounts.workspace = true
+zirbana-faults.workspace = true
+
+[lints]
+workspace = true

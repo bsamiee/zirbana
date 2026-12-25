@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Typed connections and settings for a .NET 8 or later app that runs in a Zirbana backend. Use [Zirbana.Engine](../Zirbana.Engine/) to operate the backend from .NET.
+Typed connections and settings for a .NET 10 or later app that runs in a Zirbana backend. Use [Zirbana.Engine](../Zirbana.Engine/) to operate the backend from .NET.
 
 To share connection types with another library, add a `ProjectReference` to `sdks/dotnet/Zirbana/Zirbana.csproj` in the checkout.
 
