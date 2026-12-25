@@ -67,7 +67,7 @@ impl Studio {
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
 }
 
-fn declaring(apps: Value, environment: Value) -> Result<Project, Box<dyn Error>> {
+fn declaring(apps: &Value, environment: Value) -> Result<Project, Box<dyn Error>> {
     let environment = [json!({ "id": "environment:production" }), environment].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
     Ok(Project::from_json(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "apps": apps, "environments": [environment] }).to_string().as_bytes())?)
 }
@@ -95,7 +95,7 @@ fn data_on(state: &mut Snapshot, machine: &str, is_protected: bool) -> Result<()
         "secrets": {}, "ports": {}, "shares": {}, "system_identifier": 7,
         "ownership": { "category": "relational-database", "engine": "postgres", "declared": null, "shares": { "shop_db": DATABASE } },
     } });
-    state.services = serde_json::from_value(json!({ "instances": held }))?;
+    state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
     state.volumes = BTreeMap::from([(literal!(Name, "shop-db"), machine.parse()?)]);
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
     record(state, DATABASE, is_protected, (json!({ "name": "shop_db" }), &[]))
@@ -114,7 +114,7 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origi
     });
     let studio = studio.await?;
     let zone = [json!({ "id": ZONE }), origin].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
-    let project = declaring(json!([]), json!({ "zone": { "digitalocean.zone": zone } }))?;
+    let project = declaring(&json!([]), json!({ "zone": { "digitalocean.zone": zone } }))?;
     let named = studio.destroy(&project, &[ZONE]).await;
     assert!(matches!(&named, Err(DeploymentError::Destination { name, .. }) if name == ZONE), "{named:?}");
     let planned = studio.apply(&project).await?;
@@ -132,7 +132,7 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
         record(state, "machine:read", false, (Value::Null, &[("object", object("1", None)), ("origin", json!({ "existing": "1" }))]))?;
         record(state, "machine:made", false, (Value::Null, &[("object", object("2", Some(Uuid::new_v4()))), ("origin", json!({}))]))
     });
-    let (studio, project) = (studio.await?, declaring(json!([]), json!({}))?);
+    let (studio, project) = (studio.await?, declaring(&json!([]), json!({}))?);
     let planned = studio.apply(&project).await?;
     let state = studio.state().await?;
     let left = (state.hosts.keys().map(AsRef::as_ref).collect::<Vec<&str>>(), state.record(&"machine:read".parse()?).is_some(), state.record(&"machine:made".parse()?).is_some());
@@ -144,9 +144,9 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
 #[tokio::test]
 async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it() -> Result<(), Box<dyn Error>> {
     let studio = Studio::holding(|state| data_on(state, "old", true)).await?;
-    let protected = declaring(shop(true), on("new"))?;
-    let released = declaring(shop(false), on("new"))?;
-    let reached = studio.destroy(&declaring(shop(false), on("old"))?, &[]).await?;
+    let protected = declaring(&shop(true), on("new"))?;
+    let released = declaring(&shop(false), on("new"))?;
+    let reached = studio.destroy(&declaring(&shop(false), on("old"))?, &[]).await?;
     assert!(reached.outcomes.iter().all(|outcome| outcome.settlement != Settlement::Forgotten), "a declared machine that does not answer keeps its data: {reached}");
     for guarded in [&protected, &released] {
         let kept = studio.destroy(guarded, &[DATABASE]).await;
