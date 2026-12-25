@@ -32,19 +32,26 @@ impl<I> Output<I> {
 
 #[derive(Debug)]
 pub struct Group {
-    child: Child,
+    pub(super) child: Child,
     running: Option<Pid>,
+    is_elevated: bool,
 }
 
 impl Drop for Group {
-    fn drop(&mut self) { drop(signal(self.running, Signal::KILL)); }
+    fn drop(&mut self) {
+        if let Some(group) = self.running.filter(|_| self.is_elevated) {
+            let stopped = std::process::Command::new("sudo").args(["-n", "kill", "-KILL", "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            stopped.map_or_else(|error| tracing::warn!(%error, "could not stop a command run through sudo"), drop);
+        }
+        drop(signal(self.running, Signal::KILL));
+    }
 }
 
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = command.process_group(0).kill_on_drop(true).spawn()?;
         let running = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed()));
-        Ok(Self { child, running })
+        Ok(Self { child, running, is_elevated: command.as_std().get_program() == "sudo" })
     }
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> { self.child.wait().await.inspect(|_| self.running = None) }

@@ -44,6 +44,9 @@ impl Machine {
                     let (machine, operation) = (self.clone(), format!("run `{line}`"));
                     move |source: std::io::Error| machine.failed(&*operation, Some(source.into()))
                 };
+                if !self.elevation(privilege).is_empty() && std::io::stdin().is_terminal() {
+                    let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
+                }
                 let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
                 Process::spawn(Command::new(program).args(arguments), line, failed, move |source| MachineError::Command { host: host.clone(), source })
             }
@@ -71,15 +74,22 @@ impl Machine {
     }
 
     fn elevation(&self, privilege: Privilege) -> &'static [&'static str] {
+        #[cfg(feature = "ssh")]
+        const ELEVATED: &str = r#"
+            test "$(id -u)" -eq 0 && exec "$@"
+            trap 'trap "" TERM; sudo -n sh -c "kill -TERM 0"' TERM
+            exec 3<&0 </dev/null
+            sudo -n "$@" <&3 3<&- &
+            exec 3<&-
+            wait "$!""#;
         match self {
             _ if privilege == Privilege::User => &[],
             Self::Local if rustix::process::geteuid().is_root() => &[],
-            Self::Local if std::io::stdin().is_terminal() => &["sudo"],
             Self::Local => &["sudo", "-n"],
             #[cfg(feature = "ssh")]
             Self::Ssh(client) if client.user() == "root" => &[],
             #[cfg(feature = "ssh")]
-            Self::Ssh(_) => &["sh", "-c", r#"test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@""#, "sh"],
+            Self::Ssh(_) => &["sh", "-c", ELEVATED, "sh"],
         }
     }
 }
