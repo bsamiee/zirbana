@@ -71,7 +71,7 @@ impl Configuration {
     fn account(&self, accounts: &Accounts) -> Result<Team, DeploymentError> { Ok(accounts.database_account(&self.resource, &self.provider)?) }
 
     fn running(&self, address: &Address, found: Observation<Server>) -> Result<Observation<Server>, DeploymentError> {
-        let runs = found.observed.runs(&Engine::Postgres, Some(&self.major.to_string()));
+        let runs = found.observed.runs(Engine::Postgres, Some(&self.major.to_string()));
         runs.then_some(found).ok_or_else(|| refused(address, format!("does not run PostgreSQL {}. Declare the major it runs, or upgrade it at its provider", self.major)))
     }
 

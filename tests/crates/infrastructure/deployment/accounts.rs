@@ -85,7 +85,7 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
         outcome: Some(Ok(outputs)),
         ended: None,
     };
-    Ok(Record { standing: Some(request), latest: None })
+    Ok(Record { standing: Some(request), latest: None, .. })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

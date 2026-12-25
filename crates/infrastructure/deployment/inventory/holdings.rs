@@ -198,7 +198,7 @@ impl<'plan> Surveying<'plan> {
     }
 
     fn records(&self) -> Records {
-        let requests = self.state.records.values().flat_map(|record| record.standing.iter().chain(&record.latest)).map(|request| request.id);
+        let requests = self.state.records.values().flat_map(Record::requests).map(|request| request.id);
         Records { objects: self.state.records.keys().filter_map(|address| self.state.held(address).ok()?).collect(), requests: requests.chain(self.topology.owners()).collect() }
     }
 
@@ -208,7 +208,7 @@ impl<'plan> Surveying<'plan> {
 
     fn conflict(&self, Adoption { address, provider, found, holder }: &Adoption, beside: &[Adoption]) -> Option<DeploymentError> {
         let holds = |(other, record): &(&Address, &Record<Address>)| {
-            let is_sent = record.standing.iter().chain(&record.latest).any(|request| found.is_owned_by(request.id));
+            let is_sent = record.requests().any(|request| found.is_owned_by(request.id));
             let held = self.state.held(other).ok().flatten().filter(|held| held.owner.is_some() && other.kind() == address.kind());
             is_sent || held.is_some_and(|held| found.is(*provider, &held.identity))
         };

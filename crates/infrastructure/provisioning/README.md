@@ -147,6 +147,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 - It stands as wanted: `Keep`. Its recorded outputs go to the changes that need them
 - It stands and differs: `Update`, `Replace` or `Remove`, with the ID from its outputs, which `Step::standing` returns
 - Failed order left its object there: `Record::basis` is set and `Record::outputs` is empty. Remove or replace the object, as it can cost money
+- Failed order left its object beside one that stands: `Record::left` holds the order, and the basis stays that of the standing object
 
 `Create` for something that stands orders a second one. The library cannot tell this from a wish for another object, because `basis` says that you saw the first.
 
@@ -222,7 +223,7 @@ Creation is the one call that can buy twice. The others read the object first, a
 
 What the supplier itself refuses arrives as `Failure::Effect` with its `ProviderError`. If it refused the order, the next run sends a new one. After a timeout or a server error the order stays open, and the next run looks for the object.
 
-If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
+When an order fails beside an object that stands, the next plan can order again at once. Until you remove it, the failed object can cost money: `Step::abandoned` finds each one, and `Step::remove` takes it off the record.
 
 `Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 

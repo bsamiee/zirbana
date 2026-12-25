@@ -49,7 +49,7 @@ impl Request {
             Self::Refused => record.reject("peering limit".to_owned()),
             Self::Removed => {
                 record.complete(made);
-                record = Record { standing: None, latest: record.standing };
+                record = Record { standing: None, latest: record.standing, .. };
             }
         }
         Ok(record)

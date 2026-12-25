@@ -53,7 +53,7 @@ pub async fn order(token: &str, droplet: &str, owner: Uuid) -> Result<Connection
 }
 ```
 
-Draw `owner` once for each order and store it before you call. Servers are tagged with it, so the same call after an interruption finds the server and buys no second one. `create` returns when the supplier has accepted the order, and billing begins. The server takes minutes until `ready`, and longer when it restores a large backup. DigitalOcean reports no `failure`, so limit the wait yourself.
+Draw `owner` once for each order and store it before you call. Servers are tagged with it, so the same call after an interruption finds the server and buys no second one. `create` returns when the supplier has accepted the order, and billing begins. The server takes minutes until `ready`, and longer when it restores a large backup. Its `failure` is set once it will not get there by itself. DigitalOcean documents no such state for an order that fails, so limit that wait yourself.
 
 `Connection` holds the endpoint, a database to connect to and the certificate authority. Without an authority, the certificate chains to a public root. It holds a login only where the supplier keeps one, at DigitalOcean and for a password that RDS drew. Create databases and roles with [`zirbana-postgres`](../postgres/README.md).
 
@@ -78,6 +78,7 @@ Each supplier is a feature, and none is on by default. They differ in what a tea
 - Empty `sources` close a server at Azure and Google. RDS and DigitalOcean refuse it, as they cannot close one
 - `Request::network` puts a server on a private network. At RDS it is a subnet group, at Azure a delegated subnet with its DNS zone
 - RDS gets 20 GiB when you state no storage. Elsewhere the supplier chooses
+- Every supplier runs PostgreSQL, and DigitalOcean runs Valkey too. A server of any other engine can be read and changed, and not ordered
 
 ## [03]-[CHANGES]
 

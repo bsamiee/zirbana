@@ -1,6 +1,7 @@
 use core::time::Duration;
 use std::error::Report;
 
+use futures::future::join_all;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -218,14 +219,19 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.converge(supplier, Wanted::Removed(held)).await.map(drop)
     }
 
-    pub async fn abandoned<T: Native>(&self, supplier: &dyn Supplier<T>) -> Result<Option<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
-        let Some(earlier) = self.standing.as_ref().filter(|request| matches!(request.outcome, Some(Err(_)))) else { return Ok(None) };
-        let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
-        if found.is_none() {
-            let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
-            supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
-        }
-        Ok(found.map(|found| (earlier.id, found)))
+    pub async fn abandoned<T: Native>(&mut self, supplier: &dyn Supplier<T>) -> Result<Vec<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
+        let failed = self.standing.iter().filter(|request| matches!(request.outcome, Some(Err(_)))).chain(&self.left);
+        let looking = failed.map(async |earlier| {
+            let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
+            if found.is_none() {
+                let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
+                supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
+            }
+            Ok(found.map(|found| (earlier.id, found)))
+        });
+        let found = join_all(looking).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, Failure<Address, ProviderError>>>()?;
+        self.left.retain(|request| found.iter().any(|(id, _)| *id == request.id));
+        Ok(found)
     }
 
     async fn found<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: Wanted<'_, T>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
@@ -272,6 +278,9 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             match order.next(standing, replay, now, Timestamp::now()) {
                 Next::Done => {
                     self.calls.taken = wanted.taken(supplier).or(self.calls.taken);
+                    if let Wanted::Removed(held) = &wanted {
+                        self.left.retain(|request| Some(request.id) != held.owner);
+                    }
                     return Ok(order.seen);
                 }
                 Next::Wait =>
@@ -356,8 +365,12 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
         let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
-        if matches!(taken, Some(Taken::Created)) && self.standing().is_some() {
-            return Ok(());
+        let id = self.request.id;
+        if matches!(taken, Some(Taken::Created)) && self.standing.as_ref().is_some_and(|earlier| earlier.id != id) {
+            self.request.settle(Err(reason));
+            self.left.retain(|earlier| earlier.id != id);
+            self.left.push(self.request.clone());
+            return self.save(Record { standing: self.standing.clone(), left: self.left.clone(), latest: None }).await;
         }
         let stands = taken.is_some();
         self.settle(Err(reason), stands).await?;
