@@ -2,8 +2,9 @@ use std::path::Path;
 
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand};
 use itertools::Itertools;
+use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Library, Target, Workspace, present};
+use super::{GeneratedFile, Library, Target, Workspace};
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -15,7 +16,7 @@ const LIBRARY: &str = "zirbana-resources";
 
 pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option<&str>) -> Result<Option<GeneratedFile>, ProjectError> {
     let requested = folder.join("Cargo.toml");
-    let Some(manifest) = present(fs_err::tokio::canonicalize(&requested).await).map_err(unread(&requested))? else { return Ok(None) };
+    let Some(manifest) = existing(fs_err::tokio::canonicalize(&requested).await).map_err(unread(&requested))? else { return Ok(None) };
     let query = MetadataCommand::new().cargo_path("cargo").manifest_path(&manifest).current_dir(folder).no_deps().cargo_command();
     let packages = workspace.evaluated::<Metadata>(query, &manifest, "Cargo", &[]).await?.packages;
     let package = packages.iter().find(|package| package.manifest_path == manifest);

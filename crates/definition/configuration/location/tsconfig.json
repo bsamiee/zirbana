@@ -1,9 +1,7 @@
 {
   "compilerOptions": {
-    "target": "esnext",
     "module": "nodenext",
     "types": ["node"],
-    "strict": true,
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "erasableSyntaxOnly": true,
