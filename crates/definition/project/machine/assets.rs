@@ -255,8 +255,8 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         });
         let strayed = offering.filter(|held| credential.is_some() && held.scope.credential != credential);
         let strayed = strayed.map(|_| ("credential", format!("`{address}` is in the account of the disk it captures. Drop `credential`")));
-        let foreign = asset.attachment().zip(offering).filter(|(on, held)| scope.machine(on).is_some_and(|machine| machine.capacity.credential_scope() != held.scope.credential));
-        let foreign = foreign.map(|(on, _)| ("credential", format!("`{address}` attaches to `{on}`, so it is in the account of that machine. Drop `credential`")));
+        let foreign = asset.attachment().zip(offering).filter(|(holder, held)| scope.machine(holder).is_some_and(|machine| machine.capacity.credential_scope() != held.scope.credential));
+        let foreign = foreign.map(|(holder, _)| ("credential", format!("`{address}` attaches to `{holder}`, so it is in the account of that machine. Drop `credential`")));
         let options = asset.options().into_iter().filter(|(_, option)| offering.is_some_and(|offering| !offering.options.contains(option)));
         let options = options.map(|(field, option)| (field, format!("`{address}` states {option}, which its provider does not take")));
         let faults = [unheld, unmade, strayed, foreign, asset.unstated()].into_iter().flatten().chain(options);
