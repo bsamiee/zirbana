@@ -27,10 +27,8 @@ use crate::{DeploymentError, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(derive_more::Deref)]
 pub(crate) struct Suppliers<'run> {
     pub backend: &'run Name,
-    #[deref]
     pub connections: &'run Connections<'run>,
     pub claim: &'run Claim,
     pub ingress: Option<&'run Ingress> = None,

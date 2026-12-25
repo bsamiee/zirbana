@@ -1,8 +1,8 @@
-use core::error::Report;
 use core::iter;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::error::Report;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};

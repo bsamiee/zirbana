@@ -251,7 +251,7 @@ impl Removing<'_> {
         }
         if let [Segment::Machine(name), Segment::Ingress] = address.segments() {
             let machine = self.inputs.named.machines.iter().find(|machine| machine.id.name() == name).ok_or(RemovalError::Drift)?;
-            return crate::ingress::detach(self.suppliers.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
+            return crate::ingress::detach(self.suppliers.connections.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
         }
         let (target, effect) = self.plan.actions.iter().find(|(target, _)| *target == Target::Resource(address.clone())).ok_or(RemovalError::Drift)?;
         self.require(target, effect)?;
@@ -264,7 +264,7 @@ impl Removing<'_> {
                 let zirbana_docker::Host::Ssh(connection) = self.runtime(name)?.docker.host() else {
                     return Err(RemovalError::refused(format!("the supervisor on {name} has no SSH connection")).into());
                 };
-                let (machine, project) = (Machine::from(connection.clone()), self.suppliers.project);
+                let (machine, project) = (Machine::from(connection.clone()), self.suppliers.connections.project);
                 let home = machine.home().await?;
                 let is_included = |daemon: &_| state.protection(&Address::from(daemon)).is_none();
                 match part {
@@ -275,7 +275,7 @@ impl Removing<'_> {
             }
             (_, Effect::Machine(_)) if self.is_blocked && !matches!(self.found.get(target), Some(Effect::Machine(found)) if found.power.is_none()) => Err(in_use().into()),
             _ if let Some(stored) = self.stored(&state, address) =>
-                Box::pin(stored.dispose(&state, (self.suppliers.project, &self.inputs.accounts), self.machines, processors())).await.map(|()| Outputs::default()),
+                Box::pin(stored.dispose(&state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, processors())).await.map(|()| Outputs::default()),
             _ => Box::pin(self.suppliers.perform(step, None)).await,
         }
     }
@@ -309,10 +309,10 @@ impl Removing<'_> {
                 if let Effect::Container { owner: Some(owner), stage: Stage::Service, .. } = effect {
                     let state = self.suppliers.claim.state();
                     let server = state.volumes.keys().find(|instance| state.services.address(instance) == *owner);
-                    let asking = server.map(|server| record_unrecorded(&runtime.docker, self.suppliers.project, server, self.suppliers.claim, processors()));
+                    let asking = server.map(|server| record_unrecorded(&runtime.docker, self.suppliers.connections.project, server, self.suppliers.claim, processors()));
                     OptionFuture::from(asking).await.transpose()?;
                 }
-                runtime.docker.remove_owned(self.suppliers.project, id).await.map_err(RemovalError::from)?;
+                runtime.docker.remove_owned(self.suppliers.connections.project, id).await.map_err(RemovalError::from)?;
                 Ok::<_, DeploymentError>(Settlement::Removed)
             };
             let settlement = DeploymentError::contained(removed.await)?.unwrap_or_else(|error| {
