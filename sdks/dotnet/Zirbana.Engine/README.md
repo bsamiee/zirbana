@@ -6,6 +6,8 @@ To use a checkout, add a `ProjectReference` to `sdks/dotnet/Zirbana.Engine/Zirba
 
 ## [01]-[WORK]
 
+Jobs run at least once. Write each handler so that it can run again for the same job, after a retry, a lost worker or an upgrade of the engine. `job.Id` is the same on every attempt, so use it to name an outside effect. [What repeats a job](../../../crates/messaging/jobs/README.md)
+
 `WorkAsync` leases jobs of a queue the app receives and runs a handler for each. It returns once the token is cancelled and the drain ended, which is what a `BackgroundService` needs.
 
 ```csharp
@@ -24,7 +26,8 @@ internal sealed class Receipts(Engine engine, Mailer mailer) : BackgroundService
 ```
 
 - Handlers that return complete their job. An exception requests a retry with backoff
-- Return `Outcome.Retry(delay)` to choose the delay, or `Outcome.Failed` to keep a job as a dead letter without another attempt
+- Return `Outcome.Retry(delay)` to choose the delay, or `Outcome.Failed(reason)` to keep a job as a dead letter without another attempt
+- Dead letters keep the reason of the last attempt, which is the type and message of its exception unless the handler states one
 - Token `cancelled` ends an attempt past its `Timeout`, at the end of a drain or after its lease is lost
 - `WorkerOptions` also takes `Retry` limits, the `GracePeriod` of a drain, 8 seconds unless stated, and a worker `Version`
 - `Failed` receives the exception of each attempt. Set it to call your logger in place of writing to standard error
