@@ -12,8 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource as Native, ResourceType, Revision, Subscription};
-use zirbana_accounts::rest::Rest;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Supplier};
 
 use super::{NETWORKS, NativeSubnet, PROVIDER, SUBNETS, VirtualNetwork, attached, detach, edit, sibling};
 use crate::networks::part_name;
@@ -111,8 +110,6 @@ impl Supplier<Firewall> for Subscription {
             None => Ok(None),
         }
     }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.progress(operation).await }
 }
 
 async fn firewall(account: &Subscription, native: Native<VirtualNetwork>, asked: Option<Uuid>) -> Result<Observation<Firewall>, ProviderError> {
