@@ -191,7 +191,6 @@ impl<'definition> AssetWork<'definition> {
 
     pub(crate) async fn attach(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (held, location) = (self.object()?, self.target_machine());
-        (self.accounts.prefix() == location.capacity.credential_scope()).ok_or_else(|| self.refuse("the asset and its attachment target belong to different accounts"))?;
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);

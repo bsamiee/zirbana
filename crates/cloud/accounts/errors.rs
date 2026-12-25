@@ -1,5 +1,6 @@
 use core::time::Duration;
 use core::{error, fmt, iter};
+use std::sync::Arc;
 
 use hyper_util::client::legacy;
 use reqwest::{StatusCode, Url};
@@ -38,6 +39,8 @@ pub enum ProviderError {
     Unconfirmed(Box<Self>),
     #[error("no credential was issued")]
     Unissued(#[source] Box<Self>),
+    #[error("{provider} cannot be reached")]
+    Unreachable { provider: Provider, source: Arc<Self> },
     #[error("{provider} cannot use {resource}: {refusal}")]
     Refused { provider: Provider, resource: String, refusal: Refusal },
     #[error("{provider} returned {defect} for {resource}")]
@@ -62,8 +65,16 @@ impl ProviderError {
         move |source| {
             let source = source.into();
             let Answer { status, after, .. } = Answer::of(source.as_ref());
-            Self::Sdk { provider, operation, status, after, source }
+            Self::unreachable(source.as_ref()).unwrap_or(Self::Sdk { provider, operation, status, after, source })
         }
+    }
+
+    #[must_use]
+    pub fn unreachable(failure: &(dyn error::Error + 'static)) -> Option<Self> {
+        causes(failure).find_map(|cause| match cause.downcast_ref().or_else(|| cause.downcast_ref::<Box<Self>>().map(AsRef::as_ref))? {
+            Self::Unreachable { provider, source } => Some(Self::Unreachable { provider: *provider, source: Arc::clone(source) }),
+            _ => None,
+        })
     }
 
     pub fn ambiguous(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "more than one resource", resource: resource.to_string() } }
@@ -86,7 +97,7 @@ impl ProviderError {
     #[must_use]
     pub fn mutation(self) -> Self {
         let is_refused = self.status().is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
-        let is_rejected = is_refused || Answer::of(&self).is_unsent || matches!(self, Self::Unconfirmed(_) | Self::Unissued(_) | Self::Refused { .. });
+        let is_rejected = is_refused || Answer::of(&self).is_unsent || matches!(self, Self::Unconfirmed(_) | Self::Unissued(_) | Self::Unreachable { .. } | Self::Refused { .. });
         if is_rejected { self } else { self.unconfirmed() }
     }
 
@@ -134,7 +145,7 @@ impl Answer {
     }
 
     fn unconnected(cause: &(dyn error::Error + 'static)) -> Option<Self> {
-        let is_unsent = cause.downcast_ref().is_some_and(reqwest::Error::is_builder) || cause.downcast_ref().is_some_and(legacy::Error::is_connect);
+        let is_unsent = cause.downcast_ref().is_some_and(reqwest::Error::is_builder) || is_unconnected(cause);
         is_unsent.then(|| Self { is_unsent, ..Self::default() })
     }
 
@@ -156,5 +167,7 @@ pub fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, Provide
         found => found.map(Some),
     }
 }
+
+pub(crate) fn is_unconnected(cause: &(dyn error::Error + 'static)) -> bool { cause.downcast_ref().is_some_and(legacy::Error::is_connect) }
 
 pub(crate) fn causes<'chain>(source: &'chain (dyn error::Error + 'static)) -> impl Iterator<Item = &'chain (dyn error::Error + 'static)> { iter::successors(Some(source), |cause| cause.source()) }

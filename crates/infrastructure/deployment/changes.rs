@@ -169,6 +169,8 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(crate) const fn ordered(shown: Value) -> Self { Self { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown } }
+
     pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
 
     pub(crate) fn removing(containers: &BTreeMap<&str, Storage<'_>>) -> Result<Self, serde_json::Error> {

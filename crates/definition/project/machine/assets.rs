@@ -139,7 +139,7 @@ pub struct Disk {
     pub detached: bool = false,
     pub slot: Option<DiskSlot> = None,
     pub placement: Option<DiskPlacement> = None,
-    #[schemars(description = "Credential variable prefix for the disk. Omit to use the account selected by `on`.")]
+    #[schemars(description = "Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -198,7 +198,7 @@ pub struct ReservedAddress {
     pub interface: Option<ProviderName> = None,
     #[schemars(description = "Azure resource group for the public address. Omit elsewhere.")]
     pub resource_group: Option<ProviderName> = None,
-    #[schemars(description = "Credential variable prefix for the address. Omit to use the account selected by `on`.")]
+    #[schemars(description = "Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -255,9 +255,11 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         });
         let strayed = offering.filter(|held| credential.is_some() && held.scope.credential != credential);
         let strayed = strayed.map(|_| ("credential", format!("`{address}` is in the account of the disk it captures. Drop `credential`")));
+        let foreign = asset.attachment().zip(offering).filter(|(on, held)| scope.machine(on).is_some_and(|machine| machine.capacity.credential_scope() != held.scope.credential));
+        let foreign = foreign.map(|(on, _)| ("credential", format!("`{address}` attaches to `{on}`, so it is in the account of that machine. Drop `credential`")));
         let options = asset.options().into_iter().filter(|(_, option)| offering.is_some_and(|offering| !offering.options.contains(option)));
         let options = options.map(|(field, option)| (field, format!("`{address}` states {option}, which its provider does not take")));
-        let faults = [unheld, unmade, strayed, asset.unstated()].into_iter().flatten().chain(options);
+        let faults = [unheld, unmade, strayed, foreign, asset.unstated()].into_iter().flatten().chain(options);
         faults.map(|(field, reason)| at.key(field).refuse(reason)).collect_vec()
     });
     let slots = scope.site.rows("disks", &scope.environment.disks).filter(|(_, disk)| !disk.detached);

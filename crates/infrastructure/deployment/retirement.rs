@@ -199,7 +199,7 @@ fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Va
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
-    let Discovery { machines, actions, outcomes } = run.bounded(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
+    let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
     let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
     let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
     let planned = Retirement {
@@ -274,7 +274,7 @@ impl Retirement {
             self.require_reviewed(&state, &scope, &gone)?;
             self.require_settled(&state, &scope)?;
             let graph = self.remaining(&inputs, &state, &gone)?;
-            let discovery = run.bounded(async || self.discovery(run, &inputs, &state, &gone).await).await?;
+            let discovery = run.observing(async || self.discovery(run, &inputs, &state, &gone).await).await?;
             Box::pin(self.execute(run, &inputs, discovery, graph, claim)).await
         });
         removing.await

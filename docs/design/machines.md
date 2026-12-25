@@ -18,6 +18,8 @@ On AWS, Azure and Google Cloud, the boot disk, public address and traffic are bi
 
 `apply` waits up to 15 minutes until a new server runs, and up to 15 more until it accepts the key, finishes cloud-init and has Docker. When a step fails or runs out of time, the server stays, and it costs money. Your next `apply` continues with it and orders no second one, as it does after a [lost reply](providers.md#04-lost_replies).
 
+- Orders wait while the catalog does not answer or no location offers the size
+- A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
 - Google Cloud organizations that enforce OS Login refuse the server, as the engine logs in with a key in its metadata

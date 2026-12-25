@@ -127,6 +127,16 @@ impl Change {
         };
         Ok(Self { configuration, held, observed, action })
     }
+
+    pub(crate) fn openness(&self) -> Option<String> {
+        let seen = || self.observed.as_ref().map_or_else(|| Some([Source::EVERYONE].into()), |server| server.observed.sources.clone());
+        let advice = match self.configuration.origin {
+            Origin::Existing(_) => "Trusted sources set at DigitalOcean restrict it. The first one shuts out every other address, that of this computer included",
+            Origin::Create | Origin::Adopt(_) => "State the ranges that can connect as `operators`, with the machines of its apps and this computer among them",
+        };
+        let is_open = admitted(&self.configuration.provider).or_else(seen)?.iter().any(Source::is_everyone);
+        is_open.then(|| format!("connections from every address, with its password and TLS as the only protection. {advice}"))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -247,6 +257,10 @@ async fn close_pools(team: &Team, server: &str, databases: impl IntoIterator<Ite
     join_all(held.map(async |(holder, pool)| supplier.delete(&pool, holder).await)).await.into_iter().try_for_each(|closed| closed.map(drop))
 }
 
+fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
+    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
+}
+
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
     if let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting { Some(provider) } else { None }
 }
@@ -264,10 +278,6 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
     let (team, capacity, sources) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider), admitted(provider));
     let changes = iter::chain([servers::Change::Resize(&capacity)], sources.as_ref().map(servers::Change::Admit)).collect();
     Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes }]).await)
-}
-
-fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
-    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
 }
 
 fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }
