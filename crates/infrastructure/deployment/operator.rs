@@ -96,7 +96,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {
         match self.environment.zip(machine) {
-            None => Ok(guest::connect(EngineHome::User(&self.host.home)).await?),
+            None => guest::reached(EngineHome::User(&self.host.home)).await?.map_err(|(refused, _)| refused.into()),
             Some((named, name)) => {
                 let declared = named.machines.iter().find(|declared| declared.id.name() == name);
                 let declared = declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} declares no machine with this name", named.id) })?;
