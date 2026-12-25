@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::{Mutex, watch};
+use uuid::Uuid;
 
 use crate::duration::PositiveDuration;
 use crate::errors::{JobsError, StepError};
@@ -71,7 +72,7 @@ impl Worker {
     }
 
     async fn record(&self, lease: &Lease, (kind, name): (OperationKind, &str), result: Option<Box<RawValue>>, delay: Option<PositiveDuration>) -> Result<Option<Box<RawValue>>, JobsError> {
-        self.request_step(StepRequest { lease: lease.clone(), position: None, operation: Operation { kind, name: name.to_owned() }, result, delay }).await
+        self.request_step(StepRequest { lease: *lease, position: None, operation: Operation { kind, name: name.to_owned() }, result, delay }).await
     }
 }
 
@@ -93,29 +94,22 @@ impl Delivery<'_> {
     }
 
     #[must_use]
-    pub fn idempotency_key(&self, name: &str) -> uuid::Uuid {
-        let named = Md5::new().chain_update(&self.envelope.lease.id).chain_update(b"/key:").chain_update(name);
-        uuid::Uuid::from_bytes(named.finalize().into())
-    }
+    pub fn idempotency_key(&self, name: &str) -> Uuid { Uuid::from_bytes(Md5::digest(format!("{}/key:{name}", self.envelope.lease.id)).into()) }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce() -> Result<R, E>) -> Result<R, StepError<E>> {
         self.once(name, async || {
             let result = effect().await.map_err(StepError::Handler)?;
-            Ok((to_raw_value(&result).map_err(JobsError::from)?, result))
+            self.worker.step(&self.envelope.lease, name, Some(to_raw_value(&result).map_err(JobsError::from)?)).await?;
+            Ok(result)
         })
         .await
     }
 
-    pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce() -> Result<(Box<RawValue>, R), StepError<E>>) -> Result<R, StepError<E>> {
+    pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce() -> Result<R, StepError<E>>) -> Result<R, StepError<E>> {
         let _turn = self.turn.lock().await;
-        let lease = &self.envelope.lease;
-        match self.worker.step(lease, name, None).await? {
+        match self.worker.step(&self.envelope.lease, name, None).await? {
             Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
-            None => {
-                let (text, result) = perform().await?;
-                self.worker.step(lease, name, Some(text)).await?;
-                Ok(result)
-            }
+            None => perform().await,
         }
     }
 
