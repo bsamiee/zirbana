@@ -25,10 +25,7 @@ fn held(status: Status, stated: &Docker, edited: &[(&str, Value)]) -> Instance {
 
 fn edited(running: bool, settings: &[(&str, Value)]) -> Change {
     let settings = settings.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect();
-    match running {
-        true => Change::Restart(settings),
-        false => Change::Edit(settings),
-    }
+    if running { Change::Restart(settings) } else { Change::Edit(settings) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
