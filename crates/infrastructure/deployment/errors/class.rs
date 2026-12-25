@@ -221,7 +221,7 @@ fn dns(error: &DnsError) -> FailureClass {
 
 pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
-        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
+        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) | ReconcileError::GitHub(GitHubError::Limited { .. }) => FailureClass::Retry,
         ReconcileError::GitHub(GitHubError::GitHub(source)) => provider(source),
         ReconcileError::GitHub(GitHubError::Io(source)) => source.into(),
         ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => FailureClass::Refused,
