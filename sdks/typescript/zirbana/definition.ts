@@ -1067,7 +1067,7 @@ export type Structure = {
     readonly allow?: ReadonlyArray<SchemaRisk>;
     /** SQL directory relative to the application source. */
     readonly folder: string;
-    /** Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds. */
+    /** Maximum wait of each statement for a lock that blocks the app, after which the apply fails. The next apply finishes the change. Defaults to 3 seconds. */
     readonly lockTimeout?: Duration;
 };
 

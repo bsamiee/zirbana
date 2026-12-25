@@ -325,7 +325,7 @@ fn check_override(scope: &Scope<'_>, at: &Site, Override { app, settings, resour
         };
         Some(at.key("settings").key(key).refuse(reason))
     });
-    let resources = resources.iter().filter_map(|(key, origin)| {
+    let misstated = |(key, origin): (&Key, &Origin)| {
         let reason = match (found.resources.get(key), origin) {
             (Some(Request::Postgres(_)), Origin::Existing(_)) => {
                 let publishing = found.resources.keys().find(|&held| matches!(found.publishing_database(held), Ok(Some(database)) if database == key))?;
@@ -337,8 +337,20 @@ fn check_override(scope: &Scope<'_>, at: &Site, Override { app, settings, resour
             (None, _) => format!("`{app}` requests no `{key}`"),
         };
         Some(at.key("resources").key(key).refuse(reason))
+    };
+    let ignored = resources.iter().filter(|(_, origin)| matches!(origin, Origin::Existing(_))).filter_map(|(key, _)| if let Request::Postgres(held) = found.resources.get(key)? { Some((key, held)) } else { None });
+    let ignored = ignored.flat_map(|(key, held)| {
+        let stated = [
+            (&["structure"][..], held.structure.is_some()),
+            (&["extensions"], !held.extensions.is_empty()),
+            (&["settings"], !held.settings.is_empty()),
+            (&["limits", "tempFilePercent"], held.limits.temp_file_percent.is_some()),
+        ];
+        let named = move || at.keys(&["resources", key.as_ref()]);
+        let reason = format!("`{}` reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", scope.environment.id);
+        stated.into_iter().filter(|(_, is_stated)| *is_stated).map(move |(field, _)| Refusal { related: Box::new([named()]), ..found.request_site(key).keys(field).refuse(reason.clone()) })
     });
-    settings.chain(resources).collect()
+    settings.chain(resources.iter().filter_map(misstated)).chain(ignored).collect()
 }
 
 pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[Daemon]) -> impl Iterator<Item = Refusal> {

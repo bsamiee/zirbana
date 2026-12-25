@@ -21,12 +21,27 @@
             "source": { "node": { "path": "./press" } },
             "resources": { "db": { "postgres": {} }, "log": { "stream": {} }, "media": { "bucket": { "name": "media" } }, "shared": { "bucket": { "name": "shared" } } }
         },
+        {
+            "id": "app:books",
+            "source": { "node": { "path": "./books" } },
+            "resources": {
+                "ledger": {
+                    "postgres": {
+                        "structure": { "refused": "sql" },
+                        "extensions": { "refused": ["vector"] },
+                        "settings": { "refused": { "TimeZone": "UTC" } },
+                        "limits": { "reservedConnections": 2, "tempFilePercent": { "refused": 20 } }
+                    }
+                },
+                "db": { "postgres": { "structure": "sql", "extensions": ["vector"], "settings": { "TimeZone": "UTC" }, "limits": { "tempFilePercent": 20 } } }
+            }
+        },
         { "id": "app:idle", "source": { "node": { "path": "./idle" } }, "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "idle" } } } } }
     ],
     "environments": [
         {
             "id": "environment:production",
-            "apps": [{ "related": "app:shop" }, "app:docs", "app:mail", "app:press", { "refused": "app:ghost" }, { "refused": "app:shop" }],
+            "apps": [{ "related": "app:shop" }, "app:docs", "app:mail", "app:press", "app:books", { "refused": "app:ghost" }, { "refused": "app:shop" }],
             "postgres": { "max_connections": 200, "data_directory": { "refused": "/srv" } },
             "hosted": [
                 { "related": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
@@ -92,6 +107,7 @@
                 },
                 { "app": "app:mail", "resources": { "media": { "related": { "existing": "media" } }, "shared": { "existing": "shared" } } },
                 { "app": "app:press", "resources": { "db": { "adopt": "press" }, "media": { "refused": { "adopt": "media" } }, "shared": { "existing": "shared" } } },
+                { "app": "app:books", "resources": { "ledger": { "related": { "existing": "ledger" } }, "db": { "adopt": "books" } } },
                 { "app": { "refused": "app:idle" } },
                 { "refused": { "app": "app:shop" } }
             ]
