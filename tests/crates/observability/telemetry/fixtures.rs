@@ -1,3 +1,4 @@
+use core::cell::OnceCell;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use std::io;
@@ -31,6 +32,13 @@ pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
     let folder = TempDir::new()?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
     Ok((folder, store))
+}
+
+pub(crate) async fn emptied() -> Result<TelemetryStore, Failure> {
+    thread_local! { static OPEN: OnceCell<(TempDir, TelemetryStore)> = const { OnceCell::new() } }
+    let store = OPEN.with(|open| open.get_or_try_init(history).map(|(_, store)| store.clone()))?;
+    store.expire(Timestamp::MAX).await?;
+    Ok(store)
 }
 
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
