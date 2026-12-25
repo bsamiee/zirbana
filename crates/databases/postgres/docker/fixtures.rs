@@ -1,4 +1,5 @@
 use core::iter;
+use core::mem::DropGuard;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -191,10 +192,9 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
             let (docker, project) = (self.docker.clone(), self.project.clone());
-            drop(self.runtime.spawn(async move {
-                docker.finished().await;
+            self.docker.release_later(&self.runtime, async move {
                 released(&docker, &project, &held).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
-            }));
+            });
         }
     }
 }
@@ -227,12 +227,14 @@ async fn reached(docker: &Docker, project: &Project, configuration: &Configurati
         return Ok(found);
     }
     drop(waiting);
-    let _starting = Lock::acquire_async(lock, Access::Exclusive).await?;
-    docker.finished().await;
-    match serving(docker, project, is_healthy).await? {
-        Some(found) => Ok(found),
-        None => start(docker, project, configuration).await,
-    }
+    let runtime = Handle::current();
+    let starting = DropGuard::new(Lock::acquire_async(lock, Access::Exclusive).await?, |lock| docker.release_later(&runtime, async move { drop(lock) }));
+    let found = match serving(docker, project, is_healthy).await? {
+        Some(found) => found,
+        None => start(docker, project, configuration).await?,
+    };
+    drop(DropGuard::dismiss(starting));
+    Ok(found)
 }
 
 async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<Serving, PostgresError> {

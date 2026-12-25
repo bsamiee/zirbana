@@ -1,10 +1,13 @@
 use core::assert_matches;
 use core::error::Error;
 use core::iter::once;
+use std::path::Path;
+use std::process::Output;
 
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
+use tokio::process::Command;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
@@ -18,6 +21,8 @@ use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 use zirbana_postgres::{Endpoints, PostgresError};
 
 use super::server::{login, options, sqlstate, until};
+use crate::support::ENGINE;
+use crate::support::endpoint::docker_host;
 use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -242,19 +247,29 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
         "media": {"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}
     });
     case.apply(serving, shared(ResourceKind::Postgres, &[])).await?;
-    let withdraw = || case.apply(json!({"api": {"db": postgres(), "events": events()}, "media": {"db": postgres()}}), shared(ResourceKind::Postgres, &[]));
+    let apps = |draft: Option<Value>| {
+        let kept = [("api", json!({"db": postgres(), "events": events()})), ("media", json!({"db": postgres()}))];
+        Value::from_iter(kept.into_iter().chain(draft.map(|resources| ("draft", resources))))
+    };
+    let withdraw = || case.apply(apps(None), shared(ResourceKind::Postgres, &[]));
     let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let (api, media, stream) = (Database::open(&held, "api_db")?, Database::open(&held, "media_db")?, Database::open(&held, EVENTS)?);
+    let relays = async || sqlx::query_as::<_, (String, i32)>("SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolcanlogin AND rolname LIKE '%\\_mover' ORDER BY 1").fetch_all(&api.admin).await;
+    let limits = relays().await?;
     for (queue, number) in [(UPLOADS, 1), (JOBS, 1), (JOBS, 2)] {
         api.send(queue, number).await?;
     }
     let publisher = api.worker(JOBS);
     let running = work(&publisher).await?;
 
+    let refused = case.apply(apps(Some(json!({"db": {"postgres": {"structure": "./absent"}}}))), shared(ResourceKind::Postgres, &[])).await;
+    assert!(refused.is_err(), "a withdrawal beside a database whose folder is missing");
     for deployment in ["the withdrawal", "a second deployment"] {
+        assert_eq!(relays().await?, limits, "relays that may log in, and their sessions, before {deployment}");
         withdraw().await?;
         let access = [api.access(UPLOADS).await?, api.access(JOBS).await?, media.access(UPLOADS).await?];
         assert_eq!(access, [["JB006", "JB005"], ["JB006", "00000"], ["JB006", "00000"]], "sending and leasing after {deployment}, with an upload still at api_db");
+        assert_eq!(relays().await?, limits, "sessions each relay may open after {deployment}, with an upload still to carry");
     }
     publisher.complete(running.lease.completion(Outcome::Completed)).await?;
     api.send(EVENTS, 1).await?;
@@ -274,6 +289,57 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     api.relay(&stream, EVENTS).await?;
     let reader = Postgres::new(stream.app.clone(), Schema::default()).stream(EVENTS.to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(handled(&reader, 2).await?, [1, 2], "events sent while the queues drained and afterwards");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_command_that_relays() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-dropped").await?;
+    let media = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    let (whole, left) = (json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": media}), json!({"media": media}));
+    for resources in [&whole, &left] {
+        case.apply(resources.clone(), shared(ResourceKind::Postgres, &[])).await?;
+    }
+    let definition = case.document(&left, &shared(ResourceKind::Postgres, &[]));
+    fs_err::write(case.host.root.join("backend.ts"), format!("export default {definition};\n"))?;
+    fs_err::create_dir(case.host.root.join("media"))?;
+    fs_err::create_dir(case.host.root.join("node_modules"))?;
+    fs_err::os::unix::fs::symlink(Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("sdks/typescript/zirbana"), case.host.root.join("node_modules/zirbana"))?;
+    let relayed = async || -> Result<String, Box<dyn Error>> {
+        let mut command = Command::new(ENGINE);
+        command.args(["exec", "app:media", "--", "true"]).current_dir(&case.host.root).env("HOME", &case.host.home).env("DOCKER_HOST", docker_host()?).env("ZIRBANA_LOG", "warn");
+        let Output { status, stderr, .. } = command.output().await?;
+        let told = String::from_utf8(stderr)?;
+        Ok(status.success().then_some(told.clone()).ok_or(told)?)
+    };
+    let before = relayed().await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
+    let address = endpoints(&held)?;
+    sqlx::raw_sql("DROP DATABASE api_db WITH (FORCE)").execute(&mut login(address.server, "postgres", address.password, "postgres").await?).await?;
+    let after = relayed().await?;
+    assert_eq!([&before, &after].map(|told| [told.contains("api_db"), told.contains("media_db")]), [[false; 2], [true, false]], "{before}\n{after}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_home_on_another_server_keeps_room_for_the_relay_of_a_sender_that_was_withdrawn() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-servers").await?;
+    let apps = |sends: bool| {
+        let api = once(("db", postgres())).chain(sends.then(|| (UPLOADS, json!({"queue": uploads()}))));
+        json!({"api": Value::from_iter(api), "media": {"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}})
+    };
+    case.apply(apps(true), json!({})).await?;
+    let held = case.recorded().await?;
+    let on = |name: &str| Database::open(held.values().find(|server| server.shares.contains_key(name)).ok_or("a server without a record")?, name);
+    let (api, media) = (on("api_db")?, on("media_db")?);
+    assert_eq!(held.len(), 2, "one server for each database");
+    let room = async || sqlx::query_scalar::<_, i32>("SELECT rolconnlimit FROM pg_roles WHERE rolname = 'media_db_mover'").fetch_one(&media.admin).await;
+    let serving = room().await?;
+    api.send(UPLOADS, 1).await?;
+    case.apply(apps(false), json!({})).await?;
+    assert_eq!(room().await?, serving, "sessions at media_db while api_db still holds an upload");
+    api.relay(&media, UPLOADS).await?;
+    assert_eq!(handled(&media.worker(UPLOADS), 1).await?, [1], "the upload sent before the withdrawal");
     Ok(())
 }
 

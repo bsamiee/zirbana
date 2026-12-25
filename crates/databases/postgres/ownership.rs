@@ -3,11 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use hmac_sha256::{HMAC, Hash};
+use hmac::{Hmac, KeyInit, Mac};
 use pbkdf2::pbkdf2_hmac_array;
-use rand::RngExt;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -87,6 +84,8 @@ pub(crate) struct HeldRole {
     pub(crate) needs_password: bool,
     pub(crate) is_connected: bool,
     pub(crate) connection_limit: Option<i32>,
+    pub(crate) restrictions: Vec<String>,
+    pub(crate) entered: Vec<String>,
     pub(crate) verifier: Option<Verifier>,
 }
 
@@ -103,25 +102,14 @@ pub(crate) struct Verifier {
 
 impl Verifier {
     pub(crate) fn accepts(&self, password: &SecretString) -> bool {
-        BASE64_STANDARD.decode(&self.salt).is_ok_and(|salt| {
-            let [_, server_key] = keys(password, &salt, self.rounds);
-            server_key == self.server_key
+        let stated = password.expose_secret();
+        let prepared = saslprep(stated).unwrap_or(Cow::Borrowed(stated));
+        let [salt, server_key] = [&self.salt, &self.server_key].map(|held| BASE64_STANDARD.decode(held).ok());
+        salt.zip(server_key).is_some_and(|(salt, server_key)| {
+            let salted = pbkdf2_hmac_array::<Sha256, 32>(prepared.as_bytes(), &salt, self.rounds);
+            Hmac::<Sha256>::new_from_slice(&salted).is_ok_and(|keyed| keyed.chain_update("Server Key").verify_slice(&server_key).is_ok())
         })
     }
-}
-
-pub(crate) fn verifier(password: &SecretString) -> String {
-    const ROUNDS: u32 = 4096;
-    let salt = UnwrapErr(SysRng).random::<[u8; 16]>();
-    let [stored_key, server_key] = keys(password, &salt, ROUNDS);
-    format!("SCRAM-SHA-256${ROUNDS}:{}${stored_key}:{server_key}", BASE64_STANDARD.encode(salt))
-}
-
-fn keys(password: &SecretString, salt: &[u8], rounds: u32) -> [String; 2] {
-    let stated = password.expose_secret();
-    let prepared = saslprep(stated).unwrap_or(Cow::Borrowed(stated));
-    let salted = pbkdf2_hmac_array::<Sha256, 32>(prepared.as_bytes(), salt, rounds);
-    [Hash::hash(&HMAC::mac("Client Key", salted)), HMAC::mac("Server Key", salted)].map(|key| BASE64_STANDARD.encode(key))
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

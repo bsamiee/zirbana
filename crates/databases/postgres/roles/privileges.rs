@@ -43,8 +43,8 @@ pub async fn grant_schema(connection: &mut PgConnection, schema: &str, owner: &s
 impl Server<'_> {
     pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach) -> Result<Vec<String>, sqlx::Error> {
         let managed = core::iter::once(&roles.owner).chain(&roles.additional).collect::<Vec<_>>();
-        let query = sqlx::query_scalar(concat!(include_str!("privileges.sql"), include_str!("privilege_changes.sql")));
-        let query = query.bind(&roles.writer).bind(&roles.reader).bind(managed).bind(role_mark(self.owner));
+        let query = sqlx::query_scalar(concat!("WITH RECURSIVE ", include_str!("revocations.sql"), include_str!("privileges.sql"), include_str!("privilege_changes.sql")));
+        let query = query.bind(&roles.writer).bind(&roles.reader).bind(managed);
         query.bind(self.reserved_schemas).bind(reach.to_string()).fetch_all(connection).await
     }
 

@@ -274,10 +274,10 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
 #[tokio::test]
 async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_rows() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("adopted").await?;
-    let declare = |names: &[&str], origin: Option<&str>| {
+    let declare = |names: &[&str], origins: &[(&str, &str)]| {
         let source = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
         let apps = names.iter().map(|name| with(holding(name, &json!({ "db": { "postgres": {} } })), &source)).collect::<Vec<_>>();
-        let overrides = origin.map(|origin| json!({ "app": "app:web", "resources": { "db": { origin: "ledger" } } })).into_iter().collect::<Vec<_>>();
+        let overrides = origins.iter().map(|&(name, origin)| json!({ "app": format!("app:{name}"), "resources": { "db": { origin: "ledger" } } })).collect::<Vec<_>>();
         machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "overrides": overrides }))
     };
     let asked = |sql: &str| -> io::Result<String> {
@@ -297,7 +297,7 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     };
     let warns = async || -> Result<bool, Box<dyn Error>> { Ok(succeeded(machine.engine(&["plan", "production"]).output().await?)?.contains("login `ledger` a new password")) };
 
-    declare(&["blog"], None)?;
+    declare(&["blog"], &[])?;
     machine.converge().await?;
     let mut server = machine.postgres("postgres").await?;
     for statement in ["CREATE ROLE ledger LOGIN PASSWORD 'before'", "CREATE DATABASE ledger OWNER ledger"] {
@@ -305,25 +305,31 @@ async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_
     }
     sqlx::raw_sql("CREATE TABLE entry (n int); INSERT INTO entry VALUES (1)").execute(&mut machine.postgres("ledger").await?).await?;
 
-    declare(&["blog", "web"], Some("existing"))?;
+    let entering = async || -> Result<Vec<String>, Box<dyn Error>> {
+        let held = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('web_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
+        Ok(sqlx::query_scalar(held).fetch_all(&mut machine.postgres("postgres").await?).await?)
+    };
+    declare(&["blog", "web", "desk"], &[("web", "existing"), ("desk", "existing")])?;
     machine.converge().await?;
+    assert_eq!(entering().await?, ["desk_db", "web_db"], "two apps read one database, each with its own login");
     asked("INSERT INTO entry VALUES (2)")?;
     let refused = asked("CREATE TABLE mine (n int)").err().map_or_default(|error| error.to_string());
     assert!(refused.contains("42501"), "`existing` gives the app the rows and nothing to define: {refused}");
     assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "postgres".to_owned()), (None, true)), "`existing` leaves the database and its login to their owner");
 
-    declare(&["blog", "web"], Some("adopt"))?;
+    declare(&["blog", "web", "desk"], &[("web", "adopt")])?;
     assert!(warns().await?, "the plan says that others lose the login");
     machine.converge().await?;
     assert!(!warns().await?, "the login keeps its password from then on");
     asked("ALTER TABLE entry ADD COLUMN at timestamptz")?;
     assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "ledger".to_owned()), (Some("28P01".to_owned()), false)), "the former password and the app's earlier login are closed");
+    assert_eq!(entering().await?, [""; 0], "logins that still enter the database their app no longer reads through them");
 
-    declare(&["blog", "web"], None)?;
+    declare(&["blog", "web", "desk"], &[])?;
     machine.converge().await?;
     assert_eq!(asked("SELECT array_agg(n ORDER BY n) FROM entry")?, "{1,2}", "the app keeps the database once `adopt` is gone");
     let databases: Vec<String> = sqlx::query_scalar(DATABASES).fetch_all(&mut machine.postgres("postgres").await?).await?;
-    assert_eq!(databases, ["blog_db", "ledger"]);
+    assert_eq!(databases, ["blog_db", "desk_db", "ledger"]);
     Ok(())
 }
 

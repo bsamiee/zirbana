@@ -178,6 +178,7 @@ pub(crate) async fn execute(
     };
     let executing = Execute { limit: run.parallel, limits, stop: stop.clone(), records: Some(claim), events: Some(&events), settles };
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
+        claim.admit().await?;
         tokio::select! {
             performed = Box::pin(perform(step)) => performed,
             () = abandoned.cancelled() => step.bounded(pending()).await?,
@@ -265,9 +266,6 @@ impl Deploying<'_> {
     }
 
     async fn recover(&self, execution: &mut Execution<Address, DeploymentError>) -> Vec<DeploymentError> {
-        if let Err(StateFailure::Ended { .. }) = self.claim.require_current().await {
-            return Vec::new();
-        }
         let within = Some(Duration::from(Ready::within()));
         let recovering = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
             let recovered = runtime.docker(within).recover_replacements(&self.operator.project, |unit| self.owns(unit)).await;

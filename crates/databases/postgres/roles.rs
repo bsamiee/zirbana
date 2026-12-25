@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use itertools::Itertools;
-use secrecy::SecretString;
+use postgres_protocol::password::scram_sha_256;
+use secrecy::{ExposeSecret, SecretString};
 use sqlx::PgConnection;
 use tokio::task::spawn_blocking;
 
 use crate::connection::{execute, execute_formatted, identifier, literal};
 use crate::databases::{Claim, DatabaseChange};
 use crate::errors::PostgresError;
-use crate::ownership::{HeldRole, Verifier, role_mark, verifier};
+use crate::ownership::{HeldRole, Verifier, role_mark};
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -36,10 +37,12 @@ pub enum RoleState {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Role {
     pub state: RoleState,
     pub connection_limit: Option<i32>,
+    pub restrictions: Vec<String> = Vec::new(),
+    pub left: Vec<String> = Vec::new(),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -47,7 +50,13 @@ pub struct Role {
 // --- [OBSERVATION]
 
 impl Server<'_> {
-    pub(crate) async fn role(&self, name: &str, held: &HeldRole, password: Option<&SecretString>, (required, adopted): (&BTreeSet<&str>, &BTreeSet<&str>)) -> Result<Role, PostgresError> {
+    pub(crate) async fn role(
+        &self,
+        name: &str,
+        held: &HeldRole,
+        password: Option<&SecretString>,
+        (required, adopted, databases): (&BTreeSet<&str>, &BTreeSet<&str>, &BTreeSet<&str>),
+    ) -> Result<Role, PostgresError> {
         let state = match held.claim(self.owner) {
             Claim::Another => RoleState::Foreign,
             Claim::Nobody if adopted.contains(name) => RoleState::PasswordMismatch,
@@ -60,7 +69,8 @@ impl Server<'_> {
                 _ => RoleState::PasswordMismatch,
             },
         };
-        Ok(Role { state, connection_limit: held.connection_limit })
+        let left = held.entered.iter().filter(|database| !databases.contains(database.as_str())).cloned().collect();
+        Ok(Role { state, connection_limit: held.connection_limit, restrictions: held.restrictions.clone(), left })
     }
 
     async fn accepts(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<bool, PostgresError> {
@@ -89,13 +99,16 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
         let (role, wanted, held) = (name.to_owned(), required.get(name), observed.get(name));
         let drifted = wanted.filter(|&&connections| held.and_then(|held| held.connection_limit) != Some(connections));
         let limit = drifted.map(|&connections| DatabaseChange::LimitConnections { role: name.to_owned(), connections });
+        let restriction = held.filter(|held| !held.restrictions.is_empty()).map(|held| DatabaseChange::RestrictRole { role: name.to_owned(), statements: held.restrictions.clone() });
+        let leaving = held.filter(|held| !held.left.is_empty()).map(|held| DatabaseChange::LeaveDatabases { role: name.to_owned(), databases: held.left.clone() });
         match (held.map(|held| held.state), wanted) {
-            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit],
-            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit],
-            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit],
-            (Some(RoleState::Active), Some(_)) => [None, limit],
-            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None],
-            (Some(RoleState::Unmanaged | RoleState::Foreign | RoleState::Disabled) | None, _) => [None, None],
+            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit, None, None],
+            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit, restriction, leaving],
+            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit, restriction, leaving],
+            (Some(RoleState::Active), Some(_)) => [None, limit, restriction, leaving],
+            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None, restriction, leaving],
+            (Some(RoleState::Disabled), None) => [None, None, restriction, leaving],
+            (Some(RoleState::Unmanaged | RoleState::Foreign) | None, _) => [None, None, None, None],
         }
     });
     changing.flatten().collect()
@@ -104,7 +117,7 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
 // --- [EXECUTION]
 
 pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (role, password, mark) = (identifier(role), literal(&verifier(password)), literal(&role_mark(owner)));
+    let (role, password, mark) = (identifier(role), literal(&scram_sha_256(password.expose_secret().as_bytes())), literal(&role_mark(owner)));
     format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
 }
 
@@ -119,10 +132,20 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 impl Server<'_> {
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
-        execute(connection, format!("ALTER ROLE {} NOLOGIN PASSWORD NULL", identifier(role))).await?;
+        let (named, mark) = (identifier(role), literal(&role_mark(self.owner)));
+        execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
         let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
         let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
         direct?;
         pooled
+    }
+
+    pub(crate) async fn leave(&self, role: &str, databases: &[String]) -> Result<(), PostgresError> {
+        const REVOKING: &str =
+            concat!("WITH ", include_str!("roles/revocations.sql"), "SELECT string_agg(statement, '; ') FROM revocations WHERE role = to_regrole(quote_ident($1)) HAVING count(*) > 0");
+        for database in databases {
+            self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
+        }
+        Ok(())
     }
 }

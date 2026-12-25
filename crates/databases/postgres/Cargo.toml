@@ -29,11 +29,11 @@ client = [
     "dep:fs-err",
     "dep:futures",
     "dep:hex",
-    "dep:hmac-sha256",
+    "dep:hmac",
     "dep:jiff",
     "dep:pbkdf2",
     "dep:petgraph",
-    "dep:rand",
+    "dep:postgres-protocol",
     "dep:secrecy",
     "dep:serde_json",
     "dep:serde_path_to_error",
@@ -46,7 +46,7 @@ client = [
     "dep:validated",
     "dep:walkdir",
 ]
-docker = ["client", "dep:bollard", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
+docker = ["client", "dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -58,7 +58,7 @@ derive_more = { workspace = true, features = ["display", "from"], optional = tru
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 hex = { workspace = true, optional = true }
-hmac-sha256 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections.workspace = true
@@ -67,6 +67,7 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "met
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 pbkdf2 = { workspace = true, optional = true }
 petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
+postgres-protocol = { workspace = true, optional = true }
 rand = { workspace = true, features = ["alloc"], optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true

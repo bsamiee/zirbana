@@ -187,7 +187,7 @@ impl Server<'_> {
         let Some(held) = observed.containers.iter().find(is_ours) else { return Ok(None) };
         let (container, id, wanted) = (self.container()?, id_of(held)?.to_owned(), configuration.file()?);
         if !is_running(held) {
-            let stated = container.docker.read_file(&id, CONFIG, Limits { .. }).await?;
+            let stated = container.docker.read_file(&container.project.namespace, &id, CONFIG, Limits { .. }).await?;
             return Ok((stated != Some(wanted)).then_some(Standing::Restarting { id }));
         }
         let differences = spec.compare(held)?.differences;
@@ -214,7 +214,7 @@ impl Server<'_> {
     async fn install(&self, wanted: &[u8]) -> Result<Vec<i32>, PostgresError> {
         let container = self.container()?;
         let (docker, unit) = (container.docker, container.unit());
-        let (checked, held) = tokio::join!(container.check(wanted, "shared_memory_size"), docker.read_file(&unit, CONFIG, Limits { .. }));
+        let (checked, held) = tokio::join!(container.check(wanted, "shared_memory_size"), docker.read_file(&container.project.namespace, &unit, CONFIG, Limits { .. }));
         checked?;
         let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {

@@ -315,6 +315,44 @@ fn a_plan_changes_our_rows_alone_or_refuses_a_key_another_holds(#[case] provider
 }
 
 #[rstest]
+#[case::a_ttl_of_two_addresses(300, "A", &["192.0.2.1", "192.0.2.2"])]
+#[case::another_address_family(600, "AAAA", &["2001:db8::1"])]
+fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u32, #[case] kind: &str, #[case] values: &[&str]) -> Outcome {
+    let previous = RecordSet::parse("www.example.com", "A", Ttl::Seconds(seconds), ["192.0.2.1", "192.0.2.2"])?;
+    let desired = RecordSet::parse("www.example.com", kind, TTL, values.iter().copied())?;
+    supplied(Provider::Digitalocean, |internet, runtime, zones| {
+        let served = async |zone: &ZoneClient| {
+            let rows = zone.records(None).await?.into_iter().filter(|row| row.observed.key.name == previous.key().name);
+            Ok::<_, DnsError>(stored(rows.filter_map(|row| row.observed.value).collect_vec().iter()))
+        };
+        let (before, after) = (stored([&previous]), stored([&desired]));
+        runtime.block_on(async {
+            for &(fault, loss) in internet.misreads() {
+                let cut = async |line: &Arc<_>| {
+                    internet.reset().await?;
+                    let zone = opened(zones).await?;
+                    place(&zone, from_ref(&previous), Some(SHOP)).await?;
+                    let publication = stated(&zone, from_ref(&previous), from_ref(&desired));
+                    let answer = internet.losing_writes(line, loss, zone.publish(&publication, false)).await;
+                    let now = served(&zone).await?;
+                    let is_told = match &answer {
+                        Ok(_) => now == after,
+                        Err(DnsError::Partial { .. }) => now != before && now != after,
+                        Err(error) => now == before && !matches!(error, DnsError::Stale(_)),
+                    };
+                    assert!(is_told && !now.is_empty(), "{line} {loss} is told as {answer:?} and leaves {now:?}");
+                    zone.publish(&publication, true).await?;
+                    assert_eq!(served(&zone).await?, after, "{line} {loss}, and a resumed run finishes it");
+                    Ok(())
+                };
+                swept(fault, cut).await?;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[rstest]
 fn a_challenge_adds_its_proof_beside_held_text_and_takes_back_no_other(
     #[values(Provider::Azure, Provider::Cloudflare, Provider::Digitalocean, Provider::Google)] provider: Provider,
     #[values(&[], &["other"], &[r#""a" "bc""#, "other"])] held: &[&str],

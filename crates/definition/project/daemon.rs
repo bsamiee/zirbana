@@ -17,6 +17,8 @@ use crate::schema::{builder, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub const BACKUP: &str = "backup";
+
 pub const OUTBOX_RELAY: &str = "outbox-relay";
 
 // --- [TYPES] ---------------------------------------------------------------------------

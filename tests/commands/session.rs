@@ -1,4 +1,6 @@
+use core::future::pending;
 use core::iter;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -14,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, Join, join};
 use tokio::net::UnixListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::time::timeout;
 use tokio_util::codec::{Framed, LinesCodec};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::decoding::read;
@@ -28,12 +31,13 @@ use super::{Answer, Project, parsed};
 
 struct Docker {
     ended: UnboundedReceiver<String>,
+    pulled: UnboundedReceiver<String>,
     _serving: AbortOnDropHandle<io::Result<()>>,
 }
 
 impl Docker {
     fn serve(project: &Project) -> io::Result<Self> {
-        let (sender, ended) = unbounded_channel();
+        let ((sender, ended), (pulling, pulled)) = (unbounded_channel(), unbounded_channel());
         let router = Router::new().fallback(async move |asked: Uri| -> Response {
             let path = asked.path();
             if path.ends_with("/networks")
@@ -41,13 +45,17 @@ impl Docker {
             {
                 sender.send(session).unwrap_or_default();
             }
+            if path.ends_with("/images/create") {
+                pulling.send(asked.query().unwrap_or_default().to_owned()).unwrap_or_default();
+                return pending().await;
+            }
             match path {
                 _ if path.ends_with("/networks") || path.ends_with("/containers/json") => "[]".into_response(),
                 _ if path.ends_with("/volumes") => r#"{"Volumes":[]}"#.into_response(),
                 _ => (StatusCode::NOT_FOUND, r#"{"message":"absent"}"#).into_response(),
             }
         });
-        Ok(Self { ended, _serving: AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(project.docker())?, router).into_future())) })
+        Ok(Self { ended, pulled, _serving: AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(project.docker())?, router).into_future())) })
     }
 }
 
@@ -140,7 +148,7 @@ async fn a_test_run_whose_session_cannot_start_is_told_why() -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn each_fixture_request_is_answered_by_its_own_id_also_after_the_last_one_was_sent() -> io::Result<()> {
+async fn each_fixture_request_is_answered_by_its_own_id() -> io::Result<()> {
     let project = Project::new(&[])?;
     let _docker = Docker::serve(&project)?;
     let _server = serving(&project).await?;
@@ -153,13 +161,40 @@ async fn each_fixture_request_is_answered_by_its_own_id_also_after_the_last_one_
     for (id, (params, _)) in iter::zip(1_u64.., &requests) {
         tell(&mut stream, &json!({ "jsonrpc": "2.0", "id": id, "method": "fixture", "params": params })).await?;
     }
-    let (output, input) = stream.into_inner().into_inner();
-    drop(input);
-    let answers = Framed::new(output, LinesCodec::new()).map(|line| parsed(&line.map_err(io::Error::other)?)).try_collect::<Vec<_>>().await?;
+    let answers = stream.by_ref().take(requests.len()).map(|line| parsed(&line.map_err(io::Error::other)?)).try_collect::<Vec<_>>().await?;
+    drop(stream);
     let part = |answer: &Value, path: &str| answer.pointer(path).cloned().unwrap_or_default();
     let answers = answers.iter().map(|answer| (part(answer, "/id").as_u64(), (part(answer, "/error/code"), part(answer, "/error/data")))).collect::<BTreeMap<_, _>>();
     let want = iter::zip(1_u64.., requests).map(|(id, (_, want))| (Some(id), want)).collect();
     assert_eq!((child.wait().await?.code(), answers), (Some(0), want));
+    Ok(())
+}
+
+#[rstest]
+#[case::by_a_cancellation(true)]
+#[case::by_the_end_of_its_input(false)]
+#[tokio::test]
+async fn a_fixture_that_is_withdrawn_waits_for_no_image(#[case] is_asked: bool) -> io::Result<()> {
+    let project = Project::new(&[])?;
+    let mut docker = Docker::serve(&project)?;
+    let _server = serving(&project).await?;
+    let (mut child, mut stream, _) = holding(&project, project.folder.path()).await?;
+    tell(&mut stream, &json!({ "jsonrpc": "2.0", "id": 1, "method": "fixture", "params": { "request": { "postgres": {} }, "instance": "own" } })).await?;
+    let pulling = async {
+        while !docker.pulled.recv().await.ok_or(ErrorKind::NotConnected)?.contains("postgres") {}
+        Ok::<_, io::Error>(())
+    };
+    tokio::select! {
+        pulled = pulling => pulled?,
+        refused = told(&mut stream) => return Err(io::Error::other(refused?.to_string())),
+    }
+    if is_asked {
+        tell(&mut stream, &json!({ "jsonrpc": "2.0", "method": "$/cancel", "params": { "id": 1 } })).await?;
+        assert_eq!(told(&mut stream).await?.pointer("/error/code"), Some(&json!(-32800)));
+    }
+    drop(stream);
+    let ended = timeout(Duration::from_secs(10), child.wait()).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, "the test run waits for the image nobody needs"))??;
+    assert_eq!(ended.code(), Some(0));
     Ok(())
 }
 
