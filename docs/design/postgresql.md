@@ -56,7 +56,7 @@ Files at the top of the folder run in the order of their names, one statement af
 - Statements that write rows, or change grants or settings, are refused by file. On a server that does not exist yet, the first apply refuses them
 - Fill a new database with a [`seed` task](processes.md), and change the rows of a live one with a `release` task
 - `CREATE EXTENSION` is refused. State the extension under `extensions`
-- [Some kinds](../../crates/databases/postgres/README.md#05-declared_schemas), such as publications, are refused. Ones created by hand stay
+- [Some kinds](../../crates/databases/postgres/README.md#03-declared_schemas), such as publications, are refused. Ones created by hand stay
 
 ### [03.2]-[PLAN]
 
@@ -180,6 +180,8 @@ Plans do not read databases on a cluster, so a change to one has the interruptio
 
 Nothing runs a standby, fails over, streams changes or moves a server to another major version. These decisions hold for whoever builds them and the missing parts of schema changes:
 - Renames are stated as a mapping from the former name. Guesses from similar columns can put values under the wrong name
+- Schemas on hosted servers are compared on a server the engine starts elsewhere, or in a scratch database on the same server. This is open
+- Versions, extensions and collations must match there, which speaks for the same server
 - Standbys are promoted only after the former primary can no longer write. Neither an expired claim nor a lost connection proves that
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot

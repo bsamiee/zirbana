@@ -117,7 +117,7 @@ async fn a_python_project_keeps_its_folders_for_the_step_that_builds_it(
     let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
     let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
     let dockerfile = &capture.definition().dockerfile;
-    let kept = dockerfile.lines().filter(|line| line.contains("target=$KEPT_0")).collect::<Vec<_>>();
+    let kept = dockerfile.lines().filter(|line| line.contains("target=$0,")).collect::<Vec<_>>();
     assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
     Ok(())
 }

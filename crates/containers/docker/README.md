@@ -2,7 +2,17 @@
 
 `zirbana-docker` brings the containers, networks and volumes of a project on one Docker Engine to the state you describe. It starts a new version beside the old one where both can run, and returns to the old one when the new one fails.
 
-This example starts or replaces a web server and returns its address on this computer:
+## [01]-[DEPLOY_A_SERVICE]
+
+```toml
+[dependencies]
+bollard = "0.22"
+nonempty-collections = "1.5"
+zirbana-docker = "0.0.0"
+zirbana-registry = "0.0.0"
+```
+
+This function starts or replaces a web server and returns its address on this computer. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ```rust
 use core::net::{IpAddr, SocketAddr};
@@ -37,112 +47,71 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 }
 ```
 
-`PinnedImage::parse` reads a reference with a digest, and [zirbana-registry](../registry/README.md) finds the digest of a tag. `ContainerSpec::service` publishes ports on `127.0.0.1`, restarts the container after each exit and rotates its logs.
+`PinnedImage::parse` reads a reference with a digest, and [zirbana-registry](../registry/README.md) finds the digest of a tag. `ContainerSpec::service` publishes ports on `127.0.0.1`, restarts the container after each exit and rotates its logs. `Host` also names an engine over SSH.
 
-## [01]-[PLANS]
+`Plan::new` takes every container the project should have, and removes its containers and networks that your list omits. An empty list removes all of them. Read `Plan::steps` before you apply. To change one container and leave the others alone, call `Docker::converge`. Names, networks and volumes of somebody else are refused before anything changes.
 
-`Plan::new` takes every container the project should have. It replaces those whose settings differ, and removes containers and networks that your list omits. `Plan::steps` names both. New resource limits and restart policies go to the running container, while a removed limit replaces it. Names, networks and volumes of somebody else are refused before anything changes.
+Sets, the third argument, hold containers that start in order. When one is replaced, those after it are replaced too, unless the project has an owner.
 
-- `Docker::converge` plans one container and leaves the others alone, as `Observation::retain_others` does for a whole plan
-- Containers under a new name are new, and the old one is stopped at once. State its name in `ContainerSpec::replaces` to hand over
-- Members of a set, the third argument, start in order. Without an owner of the project, a replaced one replaces those after it
-- Labels and variables in `Provenance`, such as a commit, replace nothing when they change
-- `Plan::without_removals` leaves out what your list omits, to remove it once the new versions serve
-
-After a failure, independent steps still finish. `apply_plan` returns the failures alone, and `advance_plan` also what completed. Observe and plan again to continue.
-
-Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time. If you keep a lock or lease for that, pass a closure that asks for it to `Docker::fenced`. It is asked before each write, and its error stops that write as `DockerError::Fenced`. Reads pass, and a replacement that fails is still undone.
+Independent steps still finish after a failure. Observe and plan again to continue.
 
 ## [02]-[REPLACEMENT]
 
-New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
+Containers are replaced when their image or settings change. New resource limits and restart policies go to the running one, but a removed limit replaces it.
 
-| [INDEX] | [STEP]        | [BESIDE]                                            | [IN_TURN]                                    |
-| :-----: | :------------ | :-------------------------------------------------- | :------------------------------------------- |
-|  [01]   | Start         | New container starts under a temporary name         | Old one is stopped first, without a drain    |
-|  [02]   | Ready         | It gets its aliases, then the name of the old one   | It gets the name. Until then, nothing serves |
-|  [03]   | Leave         | Old one drains, gives up its aliases and is stopped | Old one is removed                           |
-|  [04]   | New one fails | It is removed, and the old one served all the time  | It is removed, and the old one starts again  |
+| [INDEX] | [CASE]                            | [WHAT_CLIENTS_SEE]                                                 |
+| :-----: | :-------------------------------- | :----------------------------------------------------------------- |
+|  [01]   | Both versions can run             | Old one serves until the new one is ready, then it drains          |
+|  [02]   | Both versions need the same thing | Old one stops first, and nothing serves until the new one is ready |
+|  [03]   | New version does not become ready | Old one goes on, or starts again if it had to stop                 |
 
-Draining keeps accepted connections for up to the old container's own `ContainerSpec::drain`, 10 seconds by default, so a new value counts from the next replacement on. An old container with a published port keeps its aliases until it has drained, as Docker resets the connections of that port when the aliases go. Without one, it gives them up first and gets no new connections.
+Such things are fixed host ports, writable volumes or folders, stated addresses and devices. Volumes that the image declares count as well. The old one also stops first with `volumes_from`, the network of the host or of another container, and when more than one member of a set changes.
 
-From the moment the new one is ready until the old one gives them up, aliases reach both versions. The container's name moves by two renames, between which it resolves to neither, so clients have to retry a failed lookup. A new container can start twice, as Docker may give it another address with its aliases.
+- `drain` is the time that open connections of the old container get to end, by default 10 seconds. A container that has to stop first gets none
+- Aliases reach both versions for a moment
+- Container names move by renames and resolve to neither version in between, so clients have to repeat a failed lookup
+- To rename a container, state its former name in `replaces`. Without it, the old one is stopped at once
 
-### [02.1]-[LOSS_AND_INTERRUPTION]
+### [02.1]-[KEEP_THE_OLD_VERSION]
 
-- Files outside volumes go with the old container. Volumes your request names always stay
-- Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
-- Containers that stay get a named volume for each path that their image or request declares and nothing is mounted on. It belongs to the `identity` in the project, and serves the container again when it returns, also under another name
-- Containers of a session, with a deadline or with `AutoRemove` get anonymous volumes, and so does each container of `Docker::create`
-- Old containers with `AutoRemove` go when they stop, with their unnamed volumes. If one has to stop first, a copy takes its place in case the new version fails: its settings, its volumes, and the uploads that the new version has too. If Docker refuses the copy, a warning says so and there is no way back
-- First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
-
-What an interruption leaves:
-- Caller drops the future -> Goes back by itself if the new container is not ready, or completes
-- Process killed before the name moved -> Next plan goes back. Nothing serves until then if the old one had to stop
-- Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
-- Process killed with an old one removed -> Next plan removes the others
-- Process killed while an old one with `AutoRemove` stops -> Next plan goes back to its copy, without the files outside volumes
-
-Dropped replacements go on in the runtime, so await `Docker::finished` before your process ends. `Docker::release_later` starts a release of your own once such work has ended, and `finished` waits for it too. Within the process, observing, applying and settling the project wait for them, through any `Docker`. A task you abort counts as dropped once you have joined it.
-
-### [02.2]-[KEEP_THE_OLD_VERSION]
-
-`Retention::Keep` leaves the old container until `Docker::settle` decides. It takes the ID of the new container, so a version that somebody installed since stays as it is. `KeepRunning` refuses a replacement that would have to stop it.
-
-- `Complete` drains and removes the old container, and `RollBack` returns to it and removes the new one
-- `Archive` drains and stops it, and renames it to `<namespace>.retained.<id>`. `Docker::launch` starts it again, with its aliases
-
-Settle before you plan the next version. A plan that finds both goes by `Observation::serving`, the IDs that clients use. With the new one alone in it, the plan archives the old one and continues. With neither, it returns to the old version first, and with both it refuses. The next plan also removes archived containers, unless `serving` names them or `retain_others` is set.
+With `Retention::Keep`, the old container stays until you call `Docker::settle` with the ID of the new one. `Complete` removes the old one, `RollBack` returns to it, and `Archive` stops it and keeps it for a later `Docker::launch`. Settle before you plan the next version, which also removes archived containers unless `Observation::serving` names them.
 
 ## [03]-[READINESS]
 
-| [INDEX] | [PROBE]         | [READY_WHEN]                                    | [AFTERWARDS]                    |
-| :-----: | :-------------- | :---------------------------------------------- | :------------------------------ |
-|  [01]   | `Command`       | Command exits with status 0                     | Engine repeats the command      |
-|  [02]   | `Http` or `Tcp` | Status below 400, or an accepted connection     | Next plan asks, unless recorded |
-|  [03]   | None            | Check of the image or request passes            | Engine repeats that check       |
-|  [04]   | `port` alone    | Port accepts, if neither image nor request asks | Next plan asks, unless recorded |
-|  [05]   | Neither         | Running, also when its program ends right after | Nothing asks                    |
+`Probe::check` decides when a new version is ready, within one minute by default. HTTP passes with a status below 400. HTTP and TCP probes dial the network address of the container, so its program has to listen on more than `127.0.0.1`. Without a check of yours, the one of the request or image counts, and then a connection to `Probe::port`, which `ContainerSpec::service` sets to its first port. Without any of them, a container is ready once it runs, also when its program ends right after.
 
-`ContainerSpec::service` states its first port. HTTP and TCP probes dial the container's network address, so its program has to listen on more than `127.0.0.1`. `Probe::within` bounds the wait, one minute by default.
+When a running container fails its probe later, the next plan reports it and leaves it as it is.
 
-Each plan asks these probes, and a `port` alone, again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A command runs again while Docker does not call its container healthy. A running container that fails its probe is reported and left as it is.
+## [04]-[LOSSES]
 
-## [04]-[REMOVAL]
+- Files outside volumes go with the old container
+- Named volumes stay until you call `remove_volume` or remove their session
+- Paths that an image declares as volumes get named volumes, which the next version finds again
+- In containers of a session, with a deadline or with `AutoRemove`, these volumes are anonymous and go with the container
+- `Observation::storage` says which volumes a removal keeps
+- Old containers with `AutoRemove` go when they stop. A copy takes their place if the new version fails, unless a warning says that Docker refused it
+- `prune_images` covers the whole engine. It asks `keep` about each unused image, so return `true` for names that are not yours
+- Removals send the stop signal without a drain, so open connections are cut
+- `stop_and_remove` takes any container you name, also one of somebody else
+- `remove_scope` and `reaper` delete everything of a session, volumes with their data included
 
-| [INDEX] | [OPERATION]                       | [REMOVES]                                                | [NEVER_TOUCHES]                          |
-| :-----: | :-------------------------------- | :------------------------------------------------------- | :--------------------------------------- |
-|  [01]   | `Plan` of project, `remove_owned` | Containers and networks outside your list, or one        | Named volumes, containers with a session |
-|  [02]   | `stop_and_remove`                 | Any container you name                                   | Named volumes                            |
-|  [03]   | `remove_scope`, `reaper`          | Containers, networks and volumes of sessions, with data  | Objects without a session label          |
-|  [04]   | `remove_expired`                  | Containers past their deadline, and ended helpers        | Named volumes                            |
-|  [05]   | `prune_images`                    | Names of images that `keep` refuses, on the whole engine | Images of running or stopped containers  |
+Nothing locks a project. A second process takes a replacement under way for an interrupted one and can undo it, so let one change a project at a time. If you hold a lock or lease, pass a closure that asks for it to `Docker::fenced`, which asks before each write.
 
-Removing a container for good also deletes its anonymous volumes, unless another container uses them. Only a replacement keeps them. `Observation::storage` says which volumes of a container a removal keeps and which go. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
+When your process is killed during a replacement, the next plan completes it or goes back. If the old container had to stop, nothing serves until then. When you drop the future, the replacement ends in the background, so await `Docker::finished` before your process ends.
 
-### [04.1]-[SESSIONS_AND_DEADLINES]
+## [05]-[TEMPORARY_CONTAINERS]
 
-`Project::owned_by` labels all objects of a project with a session, volumes included. `Docker::reaper` starts a container that removes such a `Scope` once your process ends, is killed or drops the `Reaper`. After a restart of Docker, or when `Reaper::lost` returns, call `remove_scope`.
+`Project::owned_by` labels all objects of a project with a session. `Docker::reaper` starts a container that removes them once your process ends, is killed or drops the `Reaper`. After a restart of Docker, or when `Reaper::lost` returns, call `remove_scope`.
 
-`Lifetime::labels` give a container a deadline, and `remove_expired` ends what is due when you call it. A lifetime that renews on activity keeps its record in the folder `Sweep::deadlines`. Without it, a container past its deadline gets its whole time again.
-
-### [04.2]-[IMAGES]
-
-`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. `keep` answers for the listed image, and again for its present names before one is removed.
-
-## [05]-[FILES_AND_IMAGES]
-
-- `ContainerSpec::uploads` are written before the start. New content replaces the container, unless `UploadChange::Keep` leaves it to `replace_file`
-- `export_image` writes an image to the [temporary folder](../registry/README.md#05-limits), and `import_image` gives it to another engine with its names
-- Engines behind SSH pull the layers they lack, or get the whole image where the server forwards no port
+`Lifetime::labels` give a container a deadline. Nothing removes it by itself: call `remove_expired` on a schedule.
 
 ## [06]-[REQUIREMENTS]
 
 - Engine API 1.57 or later, with images in the containerd store. `Docker::daemon` refuses graph drivers and names the setting to change
-- Access to the engine's socket, which equals root on that machine. Over SSH, it is `/var/run/docker.sock`, or the `docker` program
-- Engine access to `quay.io` for HTTP and TCP probes, drains and reapers, and to `registry.k8s.io` for lifetimes that renew
+- Access to the socket of the engine, which equals root on that machine
+- Access of the engine to `quay.io` for HTTP and TCP probes, drains and reapers, and to `registry.k8s.io` for lifetimes that renew on activity
+- Requests have no time limit unless `Docker::with_request_timeout` sets one
 
-When the helper of a drain cannot start, a warning says so and the old container stops at once. Requests have no time limit unless `Docker::with_request_timeout` sets one. Feature `ssh`, on by default, adds `Host::Ssh`, and `opentelemetry` maps container statistics to metrics.
+Feature `ssh`, on by default, adds engines over SSH. Feature `opentelemetry` maps statistics of containers to metrics.
 
-[Processes](../../../docs/design/processes.md) describes what a Zirbana deployment does with these operations.
+This package manages one engine at a time, and moves nothing to another when that fails. It builds no images, which [zirbana-build](../build/README.md) does. `export_image` and `import_image` give an image to another engine. [Processes](../../../docs/design/processes.md#03-handover) describes what a Zirbana deployment does with these operations.

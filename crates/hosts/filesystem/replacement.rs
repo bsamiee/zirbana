@@ -1,4 +1,5 @@
 use core::hash::BuildHasher;
+use core::mem::{self, DropGuard};
 use std::ffi::OsStr;
 use std::fs::{Metadata, Permissions};
 use std::hash::RandomState;
@@ -27,32 +28,6 @@ pub enum Content {
     File { bytes: Vec<u8>, mode: u32 },
     Link(PathBuf),
     Copy(PathBuf),
-}
-
-pub(crate) struct Staged {
-    pub(crate) beside: PathBuf,
-    pub(crate) path: PathBuf,
-}
-
-impl Staged {
-    pub(crate) fn commit(&self, staged: Option<&Metadata>) -> io::Result<()> {
-        let Self { beside, path } = self;
-        let moved = match (staged, existing(fs_err::symlink_metadata(path))?) {
-            (None, None) => Ok(()),
-            (None, Some(held)) if held.is_dir() => fs_err::rename(path, beside),
-            (None, Some(_)) => fs_err::remove_file(path),
-            (Some(staged), Some(held)) if staged.is_dir() || held.is_dir() => renameat_with(CWD, beside, CWD, path, RenameFlags::EXCHANGE).map_err(unreplaced(path)),
-            (Some(_), _) => fs_err::rename(beside, path),
-        };
-        moved.or_else(|refused| match refused.kind() {
-            ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => clear(path).and_then(|()| staged.map_or(Ok(()), |_| fs_err::rename(beside, path))),
-            _ => Err(refused),
-        })
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) { drop(clear(&self.beside)); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -94,17 +69,17 @@ pub(crate) fn commit(staged: NamedTempFile, file: &Path, mode: u32) -> io::Resul
 
 pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> {
     let batch = format!(".{:016x}", RandomState::new().hash_one(()));
-    let staged = placements.into_iter().enumerate().try_fold(Vec::<Staged>::new(), |mut staged, (index, Placement { path, content })| {
+    let mut disposable = DropGuard::new(Vec::new(), |hidden: Vec<PathBuf>| hidden.iter().for_each(|beside| drop(clear(beside))));
+    let staged = placements.into_iter().enumerate().try_fold(Vec::<(PathBuf, PathBuf)>::new(), |mut staged, (index, Placement { path, content })| {
         path.file_name().ok_or(ErrorKind::InvalidInput).map_err(unreplaced(&path))?;
         let path = path::absolute(path)?.components().collect::<PathBuf>();
         let content = match content {
             Content::Copy(source) if existing(fs_err::symlink_metadata(&source))?.is_none() => Content::Absent,
             stated => stated,
         };
-        let within = staged.iter().rev().find_map(|outer| path.strip_prefix(&outer.path).ok().map(|rest| (&outer.beside, outer.beside.iter().chain(rest).collect::<PathBuf>())));
-        let is_linked = |folder: &Path| fs_err::symlink_metadata(folder).is_ok_and(|held| held.is_symlink());
+        let within = staged.iter().rev().find_map(|(beside, outer)| path.strip_prefix(outer).ok().map(|rest| (beside, beside.iter().chain(rest).collect::<PathBuf>())));
         match within {
-            Some((outer, at)) if parent(&at).ancestors().take_while(|folder| folder.starts_with(outer)).any(is_linked) =>
+            Some((outer, at)) if parent(&at).ancestors().take_while(|folder| folder.starts_with(outer)).any(|folder| fs_err::read_link(folder).is_ok()) =>
                 (content == Content::Absent).ok_or(ErrorKind::NotADirectory).map_err(unreplaced(&path))?,
             Some((_, at)) => {
                 clear(&at)?;
@@ -118,35 +93,50 @@ pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> 
                     _ => Ok(()),
                 }
                 .map_err(unreplaced(&path))?;
-                staged.push(Staged { beside: path.with_file_name(format!("{batch}.{index}")), path });
-                staged.last().map_or(Ok(()), |entry| fill(&entry.beside, content, &batch))?;
+                let beside = path.with_file_name(format!("{batch}.{index}"));
+                disposable.push(beside.clone());
+                fill(&beside, content, &batch)?;
+                staged.push((beside, path));
             }
         }
         Ok::<_, io::Error>(staged)
     })?;
-    let found = staged.iter().map(|entry| existing(fs_err::symlink_metadata(&entry.beside)).map(|held| (entry, held))).collect::<io::Result<Vec<_>>>()?;
-    found.chunk_by(|(left, _), (right, _)| parent(&left.path) == parent(&right.path)).try_for_each(|folder| {
-        folder.iter().try_for_each(|(entry, held)| entry.commit(held.as_ref()))?;
-        folder.first().map_or(Ok(()), |(entry, _)| existing(directories::sync(parent(&entry.path))).map(drop))
+    let found = staged.iter().map(|(beside, path)| Ok((beside, path, existing(fs_err::symlink_metadata(beside))?))).collect::<io::Result<Vec<_>>>()?;
+    found.chunk_by(|(_, left, _), (_, right, _)| parent(left) == parent(right)).try_for_each(|folder| {
+        folder.iter().try_for_each(|(beside, path, held)| swap(beside, path, held.as_ref(), || Ok(mem::take(&mut *disposable))).map(|()| disposable.clear()))?;
+        folder.first().map_or(Ok(()), |(_, path, _)| existing(directories::sync(parent(path))).map(drop))
     })?;
-    staged.iter().try_for_each(|entry| clear(&entry.beside))
+    staged.iter().map(|(beside, _)| clear(beside)).fold(Ok(()), Result::and)
+}
+
+pub(crate) fn swap<T>(beside: &Path, path: &Path, staged: Option<&Metadata>, before_deletion: impl FnOnce() -> io::Result<T>) -> io::Result<()> {
+    let delete = |refused: io::Error| match refused.kind() {
+        ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => before_deletion().and_then(|_| directories::sync(parent(path))).and_then(|()| clear(path)),
+        _ => Err(refused),
+    };
+    match (staged, existing(fs_err::symlink_metadata(path))?) {
+        (None, Some(held)) if held.is_dir() => fs_err::rename(path, beside).or_else(delete),
+        (None, held) => held.map_or(Ok(()), |_| fs_err::remove_file(path)),
+        (Some(staged), Some(held)) if staged.is_dir() || held.is_dir() => {
+            let exchanged = renameat_with(CWD, beside, CWD, path, RenameFlags::EXCHANGE).map_err(unreplaced(path));
+            exchanged.or_else(|refused| delete(refused).and_then(|()| fs_err::rename(beside, path)))
+        }
+        (Some(_), _) => fs_err::rename(beside, path),
+    }
 }
 
 fn fill(at: &Path, content: Content, batch: &str) -> io::Result<()> {
-    let folder = || directories::create(parent(at));
+    (content != Content::Absent).then(|| directories::create(parent(at))).transpose()?;
     match content {
         Content::Absent => Ok(()),
         Content::File { bytes, mode } => {
-            folder()?;
-            let mut options = fs_err::OpenOptions::new();
-            options.write(true).create_new(true).options_mut().mode(mode);
-            let mut file = options.open(at)?;
+            let mut file = fs_err::os::unix::fs::OpenOptionsExt::mode(fs_err::OpenOptions::new().write(true).create_new(true), mode).open(at)?;
             file.write_all(&bytes)?;
             file.set_permissions(Permissions::from_mode(mode))?;
             file.sync_all()
         }
-        Content::Link(target) => folder().and_then(|()| symlink(target, at)),
-        Content::Copy(source) => folder().and_then(|()| duplicate(&source, &fs_err::symlink_metadata(&source)?, at, batch)),
+        Content::Link(target) => symlink(target, at),
+        Content::Copy(source) => duplicate(&source, &fs_err::symlink_metadata(&source)?, at, batch),
     }
 }
 
