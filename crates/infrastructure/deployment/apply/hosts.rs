@@ -176,7 +176,8 @@ impl<'run> Deploying<'run> {
             Ok::<_, DeploymentError>((destination, version))
         }));
         let installed = installed.await.transpose()?;
-        let settled = launching(observed.clone(), retained_backends(&state)?.remove(name).unwrap_or_default());
+        let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
+        let settled = Observation { ready, ..launching(observed.clone(), retained_backends(&state)?.remove(name).unwrap_or_default()) };
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
         drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed }));
         Ok(())
