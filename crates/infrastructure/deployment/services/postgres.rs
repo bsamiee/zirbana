@@ -11,11 +11,11 @@ use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::postgres::{Extension, Limits, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
-use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, SchemaState, ServerPlan, ServerSpec};
+use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, Effect, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
@@ -52,12 +52,11 @@ pub(crate) const RESERVED_SCHEMAS: &[&str] = &[SCHEMA];
 pub(crate) struct DatabaseRequest<'request> {
     pub(crate) owner: &'request Address,
     pub(crate) native_name: &'request str,
-    pub(crate) acquisition: Acquisition,
+    pub(crate) share: &'request Share,
     pub(crate) roles: RoleNames,
     pub(crate) extensions: BTreeMap<String, Option<String>>,
     pub(crate) settings: BTreeMap<String, String>,
     pub(crate) limits: Limits,
-    pub(crate) replicas: usize,
     pub(crate) surge: usize,
     pub(crate) is_selected: bool,
     pub(crate) schema: Option<&'request SchemaInput>,
@@ -67,21 +66,14 @@ pub(crate) struct DatabaseRequest<'request> {
 impl<'request> DatabaseRequest<'request> {
     pub(crate) fn new(share: &'request Share, (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits) -> Self {
         const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
-        let (extensions, settings) = (requested_extensions(extensions), written(settings));
-        let acquisition = match share.origin {
-            Origin::Create => Acquisition::Create,
-            Origin::Adopt(_) => Acquisition::Adopt,
-            Origin::Existing(_) => Acquisition::Read,
-        };
         Self {
             owner: &share.owner,
             native_name: share.object(),
-            acquisition,
+            share,
             roles: role_names(&share.native_name),
-            extensions,
-            settings,
+            extensions: requested_extensions(extensions),
+            settings: written(settings),
             limits,
-            replicas: share.replicas,
             surge: share.replicas,
             is_selected: true,
             schema: None,
@@ -89,25 +81,29 @@ impl<'request> DatabaseRequest<'request> {
         }
     }
 
+    pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
+        let Limits { reserved_connections, temp_file_percent } = self.limits;
+        DatabaseSpec {
+            name: self.native_name,
+            acquisition: match self.share.origin {
+                Origin::Create => Acquisition::Create,
+                Origin::Adopt(_) => Acquisition::Adopt,
+                Origin::Existing(_) => Acquisition::Read,
+            },
+            roles: &self.roles,
+            extensions: &self.extensions,
+            settings: &self.settings,
+            schema: self.schema.map(SchemaInput::desired),
+            replicas: self.share.replicas,
+            surge: self.surge,
+            reserved_connections,
+            temp_file_percent: temp_file_percent.map(Percent::get),
+        }
+    }
+
     pub(crate) fn beside(self, state: &Snapshot) -> Self {
         let standing = state.record(self.owner).and_then(|record| record.standing.as_ref()?.work.get("replicas")?.as_u64());
         Self { surge: self.surge.max(standing.and_then(|copies| copies.try_into().ok()).unwrap_or_default()), ..self }
-    }
-
-    pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, surge, schema, .. } = self;
-        DatabaseSpec {
-            name: native_name,
-            acquisition: *acquisition,
-            roles,
-            extensions,
-            settings,
-            schema: schema.map(SchemaInput::desired),
-            replicas: *replicas,
-            surge: *surge,
-            reserved_connections: *reserved_connections,
-            temp_file_percent: *temp_file_percent,
-        }
     }
 }
 
@@ -157,10 +153,10 @@ pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, Rec
 }
 
 pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> Vec<(String, RoleNames)> {
-    let logins = desired.iter().map(|request| request.roles.writer.as_str()).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
-    let generated = logins.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
-    let database = |login: &str| desired.iter().find(|request| request.roles.writer == login).map_or(login, |request| request.native_name).to_owned();
-    logins.into_iter().filter(|login| !generated.contains(*login)).map(|login| (database(login), role_names(login))).collect()
+    let recorded = record.shares.keys().map(|login| (login.as_str(), login.as_str()));
+    let logins = recorded.chain(desired.iter().map(|request| (request.roles.writer.as_str(), request.native_name))).collect::<BTreeMap<_, _>>();
+    let generated = logins.keys().flat_map(|login| EngineRole::VARIANTS.iter().map(move |&role| engine_role(login, role))).collect::<BTreeSet<_>>();
+    logins.into_iter().filter(|(login, _)| !generated.contains(*login)).map(|(login, database)| (database.to_owned(), role_names(login))).collect()
 }
 
 pub(crate) fn passwords(record: &Instance) -> BTreeMap<String, &SecretString> {
@@ -172,10 +168,17 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
     match failure {
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
         PostgresError::Database(DatabaseRefusal::Connections { available, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
-        PostgresError::Database(DatabaseRefusal::SchemaManagement { .. }) => at("structure").refuse("the database already took another folder").into(),
-        PostgresError::Database(refusal @ DatabaseRefusal::SchemaChanged { .. }) => at("structure").refuse(refusal.to_string()).into(),
+        PostgresError::Database(refusal @ (DatabaseRefusal::SchemaManagement { .. } | DatabaseRefusal::SchemaChanged { .. })) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
+        PostgresError::Database(DatabaseRefusal::SchemaStatement { path, statement, effect, .. }) => {
+            let instead = match effect {
+                Effect::Rows => "changes rows, where a schema has none. Run it from a process whose `run` is `release` or `seed`",
+                Effect::Privileges => "changes privileges, where the roles of the database get theirs from Zirbana",
+                Effect::Settings => "changes settings, where those of the database stand in its `settings`",
+            };
+            at("structure").refuse(format!("`{statement}` in `{}` {instead}", path.display())).into()
+        }
         failure => failure.into(),
     }
 }
@@ -252,7 +255,7 @@ impl DatabaseRequest<'_> {
     fn live(&self, plan: &ServerPlan, observed: &LiveState, unserved: &BTreeMap<&str, u64>) -> Live {
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
-            _ => self.acquisition != Acquisition::Read,
+            _ => !matches!(self.share.origin, Origin::Existing(_)),
         };
         let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name) && concerns(change)).collect::<Vec<_>>();
         if changes.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { .. })) {
@@ -292,7 +295,7 @@ impl DatabaseRequest<'_> {
                 (interruption, data, json!({ "statements": planned.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks }))
             }
         };
-        let is_first = self.acquisition == Acquisition::Create
+        let is_first = self.share.origin == Origin::Create
             && match (observed.databases.get(self.native_name).map(|held| &held.schema), compared) {
                 (Some(SchemaState::Empty), _) => true,
                 (Some(SchemaState::Pending), Some(Ok(compared))) => compared.changes.hazards.is_empty(),
@@ -327,23 +330,29 @@ pub(crate) async fn reconcile(
     settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
-    let (recorded, logins) = (recorded_roles(desired, stored.instance), queues::logins(desired));
-    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
+    let recorded = recorded_roles(desired, stored.instance);
+    let declared = queues::logins(desired, &BTreeMap::new(), stored.name, &LiveState::default());
+    let spec = ServerSpec { databases: &databases, logins: &declared, recorded: &recorded };
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
     let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, draining).await;
-    let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
+    let logins = queues::logins(desired, &work, stored.name, &observed);
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, unplanned) = server.plan(&spec, &observed, unread).await;
-    let unplanned = unplanned.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
-    let selected = desired.iter().filter(|request| request.is_selected).map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let unselected = desired.iter().map(|request| request.native_name).filter(|database| !selected.contains(database)).collect::<BTreeSet<_>>();
+    let is_selected = |database: &str| {
+        let mut sharing = desired.iter().filter(|request| request.native_name == database).peekable();
+        sharing.peek().is_none() || sharing.any(|request| request.is_selected)
+    };
+    let unplanned = unplanned.into_iter().map(|(database, failure)| {
+        let failure = refused(failure, stored.name, owner(desired, &database));
+        (database, failure)
+    });
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
-    let failed = failed.filter(|(database, _)| !unselected.contains(database.as_str())).collect::<BTreeMap<_, _>>();
-    let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, |database| !unselected.contains(database));
+    let failed = failed.filter(|(database, _)| is_selected(database)).collect::<BTreeMap<_, _>>();
+    let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, is_selected);
     let making = plan.created();
     created(&desired.iter().filter(|request| making.contains(request.native_name)).map(|request| request.owner).collect()).await?;
     let known = desired.iter().map(|request| request.native_name).chain(work.keys().copied());
-    let ready = known.filter(|database| !(failed.contains_key(*database) || unselected.contains(database))).collect::<BTreeSet<_>>();
+    let ready = known.filter(|database| is_selected(database) && !failed.contains_key(*database)).collect::<BTreeSet<_>>();
     let undeclared = Mutex::new(Vec::new());
     let finish = |database: &str, result: Result<(), DeploymentError>| {
         let mut sharing = desired.iter().filter(|request| request.is_selected && request.native_name == database).map(|request| request.owner);

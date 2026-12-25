@@ -8,7 +8,7 @@
                 "image": "busybox:1.37.0",
                 "command": ["search", "--serve"],
                 "env": { "LOG": "warn" },
-                "lifetime": { "expiring": { "time": "2d", "renew": "activity" } },
+                "lifetime": { "expiring": { "time": "2d", "renew": true } },
                 "logs": { "maxSize": "100 MB" },
                 "keep": {
                     "start": "boot",

@@ -1,7 +1,7 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::{fmt, iter};
-use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use proptest::array::{uniform3, uniform4};
@@ -19,7 +19,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::InvalidValue;
 use zirbana::hosting::{HostedService, Instance, Place, Replicas, ResourceKind, Workload};
 use zirbana::machine::{Capacity, Machine, Ssh};
-use zirbana::names::{Domain, Folder, Host, Key, Name, UserName};
+use zirbana::names::{Domain, Folder, Host, Key, Name};
 use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::provider::{DnsZone, Zone, cloudflare};
@@ -28,7 +28,7 @@ use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
-use zirbana::resource::{KeySpace, Request};
+use zirbana::resource::Request;
 use zirbana::route::{Ingress, Route, Target};
 use zirbana_placement::scheduling::Evidence;
 
@@ -131,14 +131,14 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
     let database = requests.iter().find(|key| matches!(**key, "audit" | "db")).copied().map(Key::try_new).transpose()?;
     let mail = Queue { name: Some(Name::try_new("mail")?), .. };
     let mail = match receiver {
-        Some(receiver) if receiver == index => Some(Request::Receive(Receive { queue: mail, database: database.clone() })),
+        Some(receiver) if receiver == index => Some(Request::Receive(Receive { queue: mail.try_into()?, database: database.clone() })),
         Some(_) if *sends => Some(Request::Queue(Queue { database: database.clone(), ..mail })),
         _ => None,
     };
     let owned = requests.iter().map(|&key| {
         let request = match key {
-            "cache" => Request::Cache(KeySpace::default()),
-            "sessions" => Request::Kv(KeySpace::default()),
+            "cache" => Request::Cache(ResourceOptions::default()),
+            "sessions" => Request::Kv(ResourceOptions::default()),
             "events" => Request::Stream(Stream { database: database.clone(), .. }),
             "jobs" => Request::Queue(Queue { database: database.clone(), .. }),
             "files" => Request::Bucket(Bucket { .. }),
@@ -150,11 +150,13 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
     let called = calls.iter().map(|&key| Ok((Key::try_new(key)?, Request::Process(format!("app:{key}/process:web").parse()?))));
     let web = Process { port: u16::try_from(3000 + index).ok().and_then(NonZero::new), .. };
     let tasks = tasks.iter().map(|&task| Ok((Name::try_new(task)?, Process { run: if task == "migrate" { Trigger::Release } else { Trigger::Continuous }, .. })));
-    let source = Source::Base(Base::Node(Package { path: Folder::try_new(PathBuf::from(format!("apps/{name}")))?, .. }));
+    let source = Source::Base(Base::Node(Package { path: Folder::try_new(format!("apps/{name}"))?, .. }));
     Ok(App {
+        id: Id::parse_name(name)?,
+        source,
         resources: owned.chain(called).chain(mail.map(|mail| Ok((Key::try_new("mail")?, mail)))).collect::<Result<_, InvalidValue>>()?,
         processes: iter::once(Ok((Name::try_new("web")?, web))).chain(tasks).collect::<Result<_, InvalidValue>>()?,
-        ..App::new(Id::parse_name(name)?, source)
+        ..
     })
 }
 
@@ -163,8 +165,8 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
     let has = |part| stated.parts.contains(&part);
     let ids = MACHINES.iter().take(stated.machines).map(|name| Id::parse_name(name)).collect::<Result<Vec<Id<{ Kind::Machine }>>, _>>()?;
     let machines = ids.iter().map(|id| {
-        let ssh = Ssh { host: Host::try_new(format!("{}.example.net", id.name()))?, user: UserName::default(), port: Ssh::default_port() };
-        Ok(Machine::new(id.clone(), Capacity::Ssh(ssh)))
+        let host = Host::try_new(format!("{}.example.net", id.name()))?;
+        Ok(Machine { id: id.clone(), capacity: Capacity::Ssh(Ssh { host, .. }), .. })
     });
     let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
@@ -184,15 +186,16 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
     let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Supervision::default(), on: (), .. };
     let agent = Daemon { id: Id::parse_name("agent")?, command: CommandLine { program: "agent".parse()?, arguments: Vec::new() }, scope: None, keep: Supervision::default(), on: (), .. };
     Ok(Environment {
+        id: Id::parse_name("production")?,
         machines: machines.collect::<Result<_, InvalidValue>>()?,
         networks: vec![Vpc { id: Id::parse_name("office")?, blocks: nev!["10.30.0.0/16".parse()?], subnets: vec![office], origin: Origin::Create, options: ResourceOptions::default(), .. }],
         instances,
         place,
         zone: has(Part::Ingress).then_some(DnsZone::Cloudflare(zone)),
         routes: if has(Part::Ingress) { routes.collect::<Result<_, InvalidValue>>()? } else { Vec::new() },
-        ingress: ids.into_iter().next().filter(|_| has(Part::Ingress)).map(|machine| Ingress { machine, .. }),
+        ingress: ids.into_iter().next().filter(|_| has(Part::Ingress)).map(|machine| Ingress { machine, addresses: vec![Ipv4Addr::new(203, 0, 113, 7).into()], .. }),
         containers: has(Part::Programs).then_some(search).into_iter().collect(),
         daemons: has(Part::Programs).then_some(agent).into_iter().collect(),
-        ..Environment::new(Id::parse_name("production")?)
+        ..
     })
 }

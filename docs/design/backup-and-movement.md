@@ -13,38 +13,35 @@ const archives = backups(aws.s3('archives'), { schedule: { every: '6h', keep: 28
 export default backend('shop', shop, environment('production', web, archives));
 ```
 
-`backups` takes an existing bucket or container of a [store](definition.md#05-stores). `plan` and `apply` then list each covered database, and each hosted database, key-value store and bucket left out. Schedules need at least one covered database, or the plan stays unresolved.
+`backups` takes an existing bucket or container of a [store](definition.md#05-stores).
 
 ## [01]-[COVERAGE]
 
-| [INDEX] | [DATA]                                    | [ARCHIVED]             | [OTHERWISE]                                           |
-| :-----: | :---------------------------------------- | :--------------------- | :---------------------------------------------------- |
-|  [01]   | Database on a machine, queues and streams | Yes                    |                                                       |
-|  [02]   | Its settings, grants and extensions       | Yes                    |                                                       |
-|  [03]   | Roles it uses                             | Yes, without passwords | Deployment state holds passwords                      |
-|  [04]   | Settings of its server                    | For `backup test`      | Definition holds them                                 |
-|  [05]   | Database at a provider                    | No                     | Backups of that provider, which no command restores   |
-|  [06]   | `kv()`                                    | No                     | By [library](../../crates/databases/valkey/README.md) |
-|  [07]   | `bucket()`                                | No                     | Copy with any S3 client                               |
-|  [08]   | `cache()` and files inside containers     | No, and not listed     |                                                       |
+| [INDEX] | [DATA]                                                 | [ARCHIVED]        | [OTHERWISE]                                           |
+| :-----: | :----------------------------------------------------- | :---------------- | :---------------------------------------------------- |
+|  [01]   | Database on a machine, its queues, settings and grants | Yes               |                                                       |
+|  [02]   | Roles it uses                                          | Without passwords | Deployment state holds passwords                      |
+|  [03]   | Database at a provider                                 | No                | Backups of that provider, which no command restores   |
+|  [04]   | `kv()`                                                 | No                | By [library](../../crates/databases/valkey/README.md) |
+|  [05]   | `bucket()`                                             | No                | Copy with any S3 client                               |
+|  [06]   | `cache()` and files inside containers                  | No                |                                                       |
 
-Each archive holds one database at one moment, and archives of different databases have no moment in common. With a lost disk goes every write since the last archive, up to `every` and the time of one run. Nothing restores to a moment between archives.
+Each archive holds one database at one moment, and archives of different databases have no moment in common. A lost disk takes every write since the last archive, up to `every` and the time of one run. Nothing restores to a moment between archives.
 
 ## [02]-[RUNS]
 
 With `schedule`, `apply` installs a systemd timer on each machine that hosts a covered database. It runs there without your computer. New databases, schedules and credentials reach the timer with the next `apply`.
 
 - First run comes with the next slot of the timer. Run `zirbana backup create production` for an archive at once
-- State an `every` in whole minutes that divide a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`
-- Other intervals, such as `36h` or `2d`, are refused, as no restart would keep them. Slots are fixed in UTC
+- State an `every` in whole minutes that divide a day, or whole hours that divide a week. No restart would keep another interval, such as `36h`
+- Slots are fixed in UTC
 - Slots missed while the machine was off run once after it starts
-- Databases of a machine follow one another
-- Runs end after `within`, or after `every` where it is omitted. Databases they did not reach get no archive
+- Runs take one database after another and end after `within`, or after `every` where it is omitted. Databases they did not reach get no archive
 - Each archive needs free disk for a compressed copy in Docker's storage and another in `/var/tmp`, or the folder in `TMPDIR`
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
 
-`backup create` takes an archive now, with or without a schedule. That second copy is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
+`backup create` puts that second copy on the computer that runs it. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
 
 ## [03]-[FAILURE_AND_RETENTION]
 
@@ -52,24 +49,22 @@ When a database fails, its former archives stay and the run continues with the n
 
 ```sh
 zirbana backup list production
-zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-shop.production.service --lines 50
+zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.production.backup.service --lines 50
 ```
 
-Its unit name ends in `<backend>.<environment>`. `backup list` prints service, database, archive ID, moment of capture and size, newest first.
+Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state.
 
-After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Unfinished uploads older than `every` go as well.
+After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones.
 
-An archive that cannot be read, for example after a copy without its metadata, counts as none of them and is not deleted. `backup list` names it, and each run reports a failure until you delete it at the store. While it can be newer than the newest readable one, `backup test` needs an archive ID.
+Archives that cannot be read, for example after a copy without their metadata, count as none of them and are not deleted. `backup list` names them, and each run reports a failure until you delete them at the store.
 
-- Databases with failing runs lose no archive
 - Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
 - No command deletes an archive. Delete it at the store, under `<backend>/<environment>/backups/<service>/`
 - Archives carry no lock, so the credential on a machine can delete them. Set a default retention on the bucket to prevent that
-- Archives under such a retention stay past `keep`, until a run after their hold ends
 
 ## [04]-[TEST]
 
-`backup test` restores an archive into a PostgreSQL server without network and removes that server afterwards. It changes neither archive nor live database. Take service and database from `backup list`, and an archive ID for another one than the newest.
+`backup test` restores an archive into a PostgreSQL server without network and removes that server afterwards. Without an archive ID, it takes the newest.
 
 ```sh
 zirbana backup test production main-app-shop-db shop_db
@@ -123,7 +118,7 @@ async fn recover_shop(storage: ObjectStorage, id: Uuid, port: NonZero<u16>, pass
 
 `docker port zirbana.shop.production.main-app-shop-db 5432` prints the port. The password is `POSTGRES_PASSWORD` in the environment of that container, which `docker inspect` shows.
 
-- `recover` builds the copy beside the live database, which keeps serving. It refuses a server without room for both
+- `recover` builds the copy beside the live database, which keeps serving
 - `switch` ends open sessions and exchanges the names. App logins and passwords stay as they are
 - Writes since the archive are in `shop_db_before` alone. Copy what you need, then drop it by hand
 - Schema of the archive comes back with it. If it is older than the definition, the next `apply` changes it
@@ -131,7 +126,7 @@ async fn recover_shop(storage: ObjectStorage, id: Uuid, port: NonZero<u16>, pass
 
 Without the library, unpack the archive with `tar`. `pg_restore` of PostgreSQL 19 reads the folder `postgres-snapshot/data`.
 
-When the disk itself is lost, `apply` refuses to start an empty server in place of the recorded volume. The [CLI guide](../../cli/README.md#049-machine_gone) has the steps that give the old volume up and start an empty database. Recover into it before users return.
+When the disk itself is lost, [give the old volume up](machines.md#07-loss) and start an empty database. Recover the archive beside it and switch before users return.
 
 ## [06]-[MOVES]
 
@@ -141,13 +136,8 @@ To move data, copy it out, take the app out of the definition, apply and delete 
 
 ## [07]-[NOT_BUILT]
 
-- Recovery commands restore beside the original and exchange names. The original stays, as it holds writes the archive lacks
-- Key-value archives come from `copy_dataset`, which reads a live server and keeps the expiry of each key
-- Recovery to a chosen time uses pgBackRest base copies and WAL, beside the archives above
-- Base copies stay while any WAL or increment needs them. A gap in the WAL ends the recoverable range until the next base copy
-- Credentials on a machine create archives and delete none, so whoever takes over the machine cannot delete its archives
+- Recovery to a chosen time keeps a base copy while any WAL or increment needs it. A gap in the WAL ends the recoverable range until the next one
 - Production data gets a backup by default, on another machine if there is one. The plan names a disk, host or site they share
-- Moves prepare the target, copy, follow later writes, stop writers, compare, switch and keep the source
 - Until the target accepts writes, a move is undone by letting the source write again. Afterwards, only a transfer back undoes it
 - PostgreSQL moves between versions or suppliers use logical replication. Equal versions on your machines use a base copy and WAL
 - Logical replication leaves out roles, large objects and unlogged tables. They are copied while writers are stopped

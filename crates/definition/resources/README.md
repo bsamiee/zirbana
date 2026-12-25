@@ -20,7 +20,6 @@ fn main() -> Result<(), Unset> {
 
 - `read` looks at the environment each time you call it and keeps nothing
 - Ports, whole numbers and flags have one spelling. `080`, `+80` and `True` are malformed, and an empty text is a value
-- `Unset` holds a `Fault` for each variable, with its name and the `Reason`
 - `Secret` derefs to `str` for a driver, prints `<hidden>` with `{:?}` and has no `Display`. Its memory is not erased
 
 After `read`, the message of `Unset` advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.

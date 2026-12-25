@@ -9438,7 +9438,6 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
- "nutype",
  "oci-spec",
  "petgraph",
  "regex",
@@ -9488,6 +9487,7 @@ dependencies = [
  "hyper-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "object_store",
  "reqwest",
  "rstest",
  "rust_decimal",
@@ -9917,6 +9917,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-backup",
  "zirbana-build",
  "zirbana-code-hosts",
@@ -10407,12 +10408,14 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-postgres",
+ "zirbana-valkey",
 ]
 
 [[package]]
 name = "zirbana-placement-tests"
 version = "0.0.0"
 dependencies = [
+ "http",
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
@@ -10472,6 +10475,7 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-registry",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -10836,6 +10840,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "percent-encoding",
  "redis",
  "secrecy",
  "serde",
