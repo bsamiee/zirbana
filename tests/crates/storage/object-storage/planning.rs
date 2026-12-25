@@ -199,6 +199,8 @@ fn locked(retention: Option<DefaultRetention>) -> ObjectLockConfiguration {
     ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build()
 }
 
+fn mostly<Drawn: Strategy>(drawn: Drawn) -> impl Strategy<Value = Option<Drawn::Value>> { option::weighted(0.8, drawn) }
+
 fn rule(id: &str, prefix: &str) -> LifecycleRuleBuilder { LifecycleRule::builder().id(id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix(prefix).build()) }
 
 fn policies() -> impl Strategy<Value = Option<Value>> {
@@ -230,10 +232,10 @@ fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<O
     let retention =
         (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![2 => select(vec![1, 30]).prop_map(|days| (Some(days), None)), 1 => Just((None, Some(1)))])
             .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
-    let retained = (option::of(select(vec![1, 30])), option::of(select(vec![1, 30]))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
+    let retained = (option::of(select(vec![1, 30])), mostly(select(vec![1, 30]))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
     prop_oneof![
-        select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
-        (option::of(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
+        1 => select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
+        2 => (mostly(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
     ]
 }
 
@@ -248,11 +250,12 @@ fn tenants() -> impl Strategy<Value = Held> {
     let status = select(vec![StatusType::Active, StatusType::Inactive]);
     let policy = select(vec![None, Some(json!({ "Statement": [{ "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::other/*"] }] }))]);
     let user = (btree_map(select(vec![KEY, "old", "older"]).prop_map(str::to_owned), status, 0..=3), policy).prop_map(|(keys, policy)| Identity { keys, policy });
-    (option::of(settings()), option::of(user)).prop_map(|(bucket, user)| Held { bucket, user, is_confirmed: false, is_cut_off: false })
+    (mostly(settings()), option::of(user)).prop_map(|(bucket, user)| Held { bucket, user, is_confirmed: false, is_cut_off: false })
 }
 
 fn specs() -> impl Strategy<Value = BucketSpec> {
-    let days = option::of(select(vec![1, 30, 366, LONGEST_ON_BACKBLAZE + 1, LONGEST, LONGEST + 1, u32::MAX]).prop_filter_map("a day", NonZero::new));
+    let days = prop_oneof![3 => select(vec![1, 30, 366]), 1 => select(vec![LONGEST_ON_BACKBLAZE + 1, LONGEST, LONGEST + 1, u32::MAX])];
+    let days = mostly(days.prop_filter_map("a day", NonZero::new));
     (any::<bool>(), select(vec![None, Some(true), Some(false)]), days, any::<bool>()).prop_map(|(public, versioned, expiration_days, append_only)| BucketSpec {
         public,
         versioned,
@@ -262,7 +265,7 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
 }
 
 fn changes(is_read: impl Strategy<Value = bool>) -> impl Strategy<Value = Change> {
-    let drawn = (tenants(), option::of((specs(), is_read)), option::of(Just("old")), option::of(0..12_usize));
+    let drawn = (tenants(), mostly((specs(), is_read)), option::of(Just("old")), option::of(0..12_usize));
     drawn.prop_map(|(first, stated, former, stop)| Change { first, stated, former, stop })
 }
 
@@ -351,7 +354,8 @@ fn objects_and_their_replaced_versions_expire_as_stated(#[strategy = finishable(
 
 #[property_test]
 fn a_locked_bucket_holds_every_version_for_at_least_the_days_asked(#[strategy = finishable(Just(false))] change: Change) {
-    let (_, after, spec) = change.buckets()?;
+    let stated = change.stated.map(|(spec, is_read)| (BucketSpec { append_only: true, ..spec }, is_read));
+    let (_, after, spec) = Change { stated, ..change }.buckets()?;
     let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
     prop_assert!(!spec.append_only || after.is_kept_for(wanted), "{:?} is not kept for {} days", after, wanted);
 }
