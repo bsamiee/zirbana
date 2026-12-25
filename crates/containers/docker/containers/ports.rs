@@ -1,3 +1,4 @@
+use core::convert::identity;
 use core::iter;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
@@ -8,8 +9,7 @@ use std::net::TcpListener;
 use bollard::models::{ContainerInspectResponse, HostConfig, PortBinding, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
 use rustix::io::Errno;
-use rustix::net::sockopt::set_socket_reuseaddr;
-use rustix::net::{SocketAddrAny, SocketType, bind};
+use tokio::net::TcpSocket;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -88,8 +88,7 @@ fn read(container: &str, bindings: &[PortBinding]) -> impl Iterator<Item = Publi
 }
 
 pub fn endpoint(held: &ContainerInspectResponse, port: NonZero<u16>, accepts: impl Fn(&IpAddr) -> bool) -> Option<SocketAddr> {
-    let sockets = served(held).filter(|published| published.container == ContainerPort::tcp(port)).filter_map(|published| published.socket());
-    { sockets }.find(|socket| accepts(&socket.ip()))
+    served(held).filter(|published| published.container == ContainerPort::tcp(port)).filter_map(|published| published.socket()).find(|socket| accepts(&socket.ip()))
 }
 
 #[must_use]
@@ -130,19 +129,14 @@ fn is_exclusive(port: NonZero<u16>) -> io::Result<bool> {
         target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
         _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
     };
-    let bound = addresses.into_iter().map(|address| SocketAddrAny::from(SocketAddr::new(address, port.get()))).try_for_each(|address| {
-        let opened = cfg_select! {
-            target_vendor = "apple" =>
-                rustix::net::socket(address.address_family(), SocketType::STREAM, None).and_then(|socket| rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map(|()| socket)),
-            _ => rustix::net::socket_with(address.address_family(), SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None),
-        };
-        match opened.and_then(|socket| set_socket_reuseaddr(&socket, true).and_then(|()| bind(&socket, &address))) {
-            Err(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL) => Ok(()),
-            outcome => outcome,
+    let is_free = |address: IpAddr| {
+        let opened = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+        let bound = opened.and_then(|socket| socket.set_reuseaddr(true).and_then(|()| socket.bind(SocketAddr::new(address, port.get()))));
+        match bound.as_ref().map_err(Errno::from_io_error) {
+            Err(Some(Errno::ADDRINUSE)) => Ok(false),
+            Err(Some(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL)) => Ok(true),
+            _ => bound.map(|()| true),
         }
-    });
-    match bound {
-        Err(Errno::ADDRINUSE) => Ok(false),
-        bound => Ok(bound.map(|()| true)?),
-    }
+    };
+    addresses.into_iter().map(is_free).process_results(|mut answers| answers.all(identity))
 }
