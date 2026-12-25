@@ -66,6 +66,4 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 
 - `Server::statistics` reads every field of `INFO` with the key counts of each database
 - `ServerSample::from_info` reads the same from text
-- `ServerSample::get` parses one field by its native name
-- `ServerSample::troubles` lists the fields that report a failed write or rewrite, a lost primary, loading or memory over its limit
 - `opentelemetry` maps the sample to metrics
