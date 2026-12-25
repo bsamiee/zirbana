@@ -137,6 +137,17 @@ fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Lang
 }
 
 #[rstest]
+#[case::typescript(Language::TypeScript, "import { app, backend, environment, node, route } from 'zirbana';\nconst api = app('api', node('api'));\nexport default backend('studio', api, environment('live', route(api)));\n")]
+#[case::python(Language::Python, "from zirbana import app, backend, environment, node, route\napi = app('api', node('api'))\nproject = backend('studio', api, environment('live', route(api)))\n")]
+fn an_app_without_processes_stands_for_the_one_it_implies(#[case] language: Language, #[case] text: &str) -> Result<(), Failure> {
+    let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    fs_err::write(project.path().join(language.file("backend")), text)?;
+    let (document, _) = language.evaluated(project.path())?;
+    assert_eq!(document.pointer("/environments/0/routes/0/target"), Some(&Value::from("app:api/process:web")));
+    Ok(())
+}
+
+#[rstest]
 fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
     let checked = language.checks(&Path::new(ROOT).join("tests/fixtures/definitions/queue-homes/moved"), &["backend", "misuse"])?;
     assert!(checked.status.success(), "{}", printed(&checked));
