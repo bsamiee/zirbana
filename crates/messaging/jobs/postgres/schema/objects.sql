@@ -101,6 +101,7 @@ create table jobs.outbox (
     acknowledged_at   timestamptz,
     accepted_position bigint,
     conflicted_at     timestamptz,
+    refusal           text,
     check (acknowledged_at is null or conflicted_at is null)
 );
 
@@ -166,13 +167,12 @@ create index job_ready on jobs.job (queue, stream_group, visible_at, id) where f
 create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where finished_at is null and ordering_key is not null;
 create index job_position on jobs.job (queue, stream_group, stream_position) where finished_at is null and stream_group <> '';
 create unique index job_key on jobs.job (queue, key) where finished_at is null and key is not null;
-create index job_finished on jobs.job (queue, finished_at, id) where outcome < 'failed';
+create index job_finished on jobs.job (queue, finished_at) where outcome < 'failed';
 create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where outcome >= 'failed';
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
 create index signal_expiry on jobs.signal (expires_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;
 create index outbox_position on jobs.outbox (queue, position);
-create index outbox_acknowledged on jobs.outbox (queue, acknowledged_at) where acknowledged_at is not null;
 create index outbox_accepted on jobs.outbox (queue, accepted_position) where accepted_position is not null;
 create index outbox_conflicts on jobs.outbox (queue, conflicted_at, id) where conflicted_at is not null;
 create index inbox_origin on jobs.inbox (origin, queue, outbox_position);
