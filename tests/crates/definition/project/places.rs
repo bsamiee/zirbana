@@ -2,8 +2,10 @@ use core::num::NonZero;
 
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
+use zirbana::decoding;
 use zirbana::diagnostics::{SourceMap, SourcePosition};
 use zirbana::errors::{Pointer, Segment};
+use zirbana::project::Version;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -12,9 +14,14 @@ pub struct Places {
     every: Vec<Pointer>,
     pub refused: Vec<Pointer>,
     pub related: Vec<Pointer>,
+    pub excluded: Vec<(Pointer, Value)>,
 }
 
 impl Places {
+    pub fn read(marked: &str) -> Result<(Value, Self), Error<serde_json::Error>> {
+        decoding::read::<Value>(marked.replace("<version>", Version::VERSION).as_bytes()).map(|document| Self::of(&document))
+    }
+
     #[must_use]
     pub fn of(marked: &Value) -> (Value, Self) {
         let mut places = Self::default();
@@ -34,6 +41,10 @@ impl Places {
 
     fn visit(&mut self, value: &Value, place: Pointer) -> Value {
         match value {
+            Value::Object(fields) if let (Some(admitted), Some(Value::Array(excluded))) = (fields.get("admitted"), fields.get("excluded")) => {
+                self.excluded.extend(excluded.iter().map(|wrong| (place.clone(), wrong.clone())));
+                self.visit(admitted, place)
+            }
             Value::Object(fields) if let Some(marked) = fields.get("refused") => {
                 self.refused.push(place.clone());
                 self.visit(marked, place)
@@ -56,24 +67,4 @@ impl Places {
             }
         }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[must_use]
-pub fn at<'document>(document: &'document Value, place: &Pointer) -> Option<&'document Value> {
-    place.0.iter().try_fold(document, |held, step| match step {
-        Segment::Index(index) => held.get(index),
-        Segment::Key(key) => held.get(key),
-    })
-}
-
-pub fn replaced(document: &Value, place: &Pointer, value: Value) -> Result<Value, String> {
-    let mut changed = document.clone();
-    let held = place.0.iter().try_fold(&mut changed, |held, step| match step {
-        Segment::Index(index) => held.get_mut(index),
-        Segment::Key(key) => held.get_mut(key),
-    });
-    *held.ok_or_else(|| format!("nothing stands at {place}"))? = value;
-    Ok(changed)
 }

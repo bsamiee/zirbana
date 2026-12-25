@@ -3,9 +3,9 @@ use core::str::FromStr;
 
 use croner::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
+use jiff::Timestamp;
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
@@ -80,32 +80,26 @@ impl Cron {
     pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
         let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
-        parsed.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(zone.clone()), true).map_err(refused)?;
+        parsed.find_next_occurrence(&Timestamp::now().to_zoned_datetime(zone.clone()), false).map_err(refused)?;
         DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
         Ok(Self { expression: Box::new(parsed), zone, dst })
     }
 
     #[must_use]
-    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_previous_occurrence(time, true)) }
+    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_previous_occurrence(&at.to_zoned_datetime(self.zone.clone()), true).ok().map(|slot| slot.timestamp()) }
 
     #[must_use]
-    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.slot(at, |schedule, time| schedule.find_next_occurrence(time, false)) }
-
-    fn slot(&self, at: Timestamp, search: impl FnOnce(&croner::Cron, &ZonedDateTime) -> Result<ZonedDateTime, CronError>) -> Option<Timestamp> {
-        search(&self.expression, &at.to_zoned_datetime(self.zone.clone())).ok().map(|slot| slot.timestamp())
-    }
+    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_next_occurrence(&at.to_zoned_datetime(self.zone.clone()), false).ok().map(|slot| slot.timestamp()) }
 }
 
 impl fmt::Display for Cron {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { expression, zone, dst } = self;
-        formatter.write_str(expression.as_str())?;
-        match (*zone == TimeZone::UTC, dst) {
-            (true, DstRule::SingleValue) => Ok(()),
-            (_, dst) => {
-                write!(formatter, " [{}]", DateTimePrinter::new().time_zone_to_string(zone).map_err(|_unnamed| fmt::Error)?)?;
-                (*dst != DstRule::default()).then(|| write!(formatter, " {dst}")).transpose().map(drop)
-            }
+        let name = DateTimePrinter::new().time_zone_to_string(zone).map_err(|_unnamed| fmt::Error)?;
+        match (name.as_str(), dst) {
+            ("UTC", DstRule::SingleValue) => write!(formatter, "{expression}"),
+            (name, DstRule::SingleValue) => write!(formatter, "{expression} [{name}]"),
+            (name, dst) => write!(formatter, "{expression} [{name}] {dst}"),
         }
     }
 }
@@ -114,19 +108,16 @@ impl FromStr for Cron {
     type Err = ScheduleError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text.rsplit_once(" [").and_then(|(expression, zoned)| Some((expression, zoned.split_once(']')?))) {
-            Some((expression, (name, rule))) => {
-                let zone = match name {
-                    "UTC" => TimeZone::UTC,
-                    name => DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?,
-                };
-                let dst = match rule.trim() {
-                    "" => DstRule::default(),
-                    rule => rule.parse().map_err(|_unknown| ScheduleError::DaylightSaving(rule.to_owned()))?,
-                };
-                Self::new(expression, zone, dst)
-            }
-            None => Self::new(text, TimeZone::UTC, DstRule::default()),
-        }
+        let zoned = text.rsplit_once(" [").and_then(|(expression, zoned)| Some((expression, zoned.split_once(']')?)));
+        let (expression, (name, rule)) = zoned.unwrap_or((text, ("UTC", "")));
+        let zone = match name {
+            "UTC" => TimeZone::UTC,
+            name => DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?,
+        };
+        let dst = match rule.trim() {
+            "" => DstRule::default(),
+            rule => rule.parse().map_err(|_unknown| ScheduleError::DaylightSaving(rule.to_owned()))?,
+        };
+        Self::new(expression, zone, dst)
     }
 }
