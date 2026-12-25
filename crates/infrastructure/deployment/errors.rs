@@ -397,6 +397,7 @@ converted! {
 foreign! {
     io::Error => FailureClass::from,
     Arc<PathError> => |_| FailureClass::Unavailable,
+    Arc<RegistryError> => |error: &Arc<RegistryError>| class::registry(error),
     Arc<PostgresError> => |error: &Arc<PostgresError>| class::postgres(error),
     DeviceError => class::device,
     PreparationError => |error: &PreparationError| class::machine(&error.source),

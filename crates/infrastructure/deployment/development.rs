@@ -299,7 +299,7 @@ impl<'run> LocalEnvironment<'run> {
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let (Self { host, resources, lifetime, bound, .. }, owner) = (self, self.owner()?);
         let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| &container.image), host, *bound).await?;
-        let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(|error| Arc::new(DeploymentError::from(error))))).collect::<HashMap<_, _>>();
+        let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
@@ -317,7 +317,7 @@ impl<'run> LocalEnvironment<'run> {
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            resolved.clone().map_err(DeploymentError::Shared)
+            Ok(resolved.clone()?)
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
