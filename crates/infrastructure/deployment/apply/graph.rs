@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
+use zirbana::app::process::Trigger;
 use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
 use zirbana::machine::assets::Asset;
@@ -23,7 +24,7 @@ use zirbana_state::Scope;
 
 use crate::application::application;
 use crate::application::container::process_name;
-use crate::application::task::{data, is_due};
+use crate::application::task::data_shares;
 use crate::changes::{Decisions, Evidence, Goal, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, retained_backends, routed};
 use crate::inventory::{Inventory, Provision, Reached};
@@ -322,9 +323,14 @@ impl<'plan> Planning<'plan> {
             };
             Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())
         });
-        let is_due = |run: &zirbana_placement::resources::Run| {
-            let data = data(&self.placement.dependencies, &resources.instances, &run.process.app).into_iter().map(|(_, share)| &share.owner);
-            is_due(self.state, &run.process, &run.trigger, data, self.contents.get(run.process.app.name()).map(|contents| contents.identity))
+        let is_held = |address: &Address| self.state.record(address).is_some_and(|record| record.standing.is_some());
+        let is_due = |run: &zirbana_placement::resources::Run| match &run.trigger {
+            Trigger::Continuous => false,
+            Trigger::Seed(database) => !is_held(&Address::from(&run.process.app).child(Segment::Database(database.clone()))),
+            Trigger::Release => self.contents.get(run.process.app.name()).is_some_and(|contents| {
+                let is_finished = self.state.last_runs.get(&Address::from(&run.process)).is_some_and(|last| last.has_finished(contents.identity));
+                !is_finished || data_shares(&self.placement.dependencies, &resources.instances, &run.process.app).into_iter().any(|(_, share)| !is_held(&share.owner))
+            }),
         };
         let deployed = apps(&self.placement.dependencies, self.deployed(), &self.placement.processes, is_due);
         hosted.chain(managed).chain([deployed]).collect::<Result<Vec<_>, DeploymentError>>().map(|wanted| wanted.concat())
