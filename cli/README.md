@@ -28,7 +28,9 @@ Name one or more apps after the environment to change those alone. Their process
 
 `plan` prints the changes `apply` runs. Each states its reason, settings, interruption, effect on data, cost and the changes it waits for. Unknown effects and missing prices are reported as unknown. A database change lists its [statements, hazards and locks](../docs/design/postgresql.md#03-declarative_schema), and a daemon change [what its host runs](../docs/design/processes.md#05-host_supervisors). Without an environment, `plan` covers this computer.
 
-`destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go. Each goes whatever else its server holds, and a volume goes with the last of them. A server that no longer runs is started alone on its volume to say what is on it. Data nobody recorded keeps the volume, and the report names both. `--delete instance:rows/runtime` deletes such a volume with everything on it. A managed server, network or zone goes only after it says what it holds, and anything there that you did not name keeps it. Repeat the command after an interruption.
+`destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go. Each goes whatever else its server holds, and a volume goes with the last of them. A server that no longer runs is started alone on its volume to say what is on it. Data nobody recorded keeps the volume, and the report names both. `--delete instance:rows/runtime` deletes such a volume with everything on it. A managed server, network or zone goes only after it says what it holds, and anything there that you did not name keeps it. Repeat the command after an interruption, or run the saved plan again. What is already gone is reported as absent. A machine that left the definition leaves the removal unresolved only while it still holds something, which the report names.
+
+`cost production` prints catalog prices for the machines and hosted databases this environment declares or still runs. It lists what has no known price, what does not exist yet, and what exists but is managed elsewhere. `--billed-from` and `--billed-until` add the charges of the accounts that hold the machines.
 
 Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
 
@@ -88,8 +90,9 @@ zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
 
 Run `state move` with the definition that names the old store, and supply the credentials of both. It moves every environment in that store, declared or not, and prints the value for `state`. `--to local` moves state back into plain files on this computer.
 
-- Environments held by another run stop the move. Environments that already moved stay in the new store
-- Run the same command again after an interruption. A move that was killed holds its claim for up to a minute
+- Environments held by another run stay in the old store, and the others move. The answer names them
+- Keep the definition and run the command again until no environment remains
+- The same command also continues after an interruption. A move that was killed holds its claim for up to a minute
 - Later commands with the old definition fail and name the new store
 
 To let another person or a runner read the state, collect the public key of each one with `age-keygen -y` in one file.
@@ -99,6 +102,15 @@ zirbana state share readers.txt
 ```
 
 `state share` seals every environment to those keys alone and refuses a file without your own. A removed reader can still read copies it already made. New environments and plans saved with `--out` take the same readers, and `apply --plan` opens such a plan with `ZIRBANA_ROOT_KEY`. Without a shared store, saved plans stay plain JSON.
+
+Killed runs can leave requests that nothing confirmed. `state repair` reads each at its supplier and records what happened. It finishes container replacements, orders nothing, and names the command that continues the rest. `--machine` limits it to one machine.
+
+```sh
+zirbana state repair production
+zirbana state adopt production machine:db
+```
+
+`state adopt` records a server the definition declares with `adopt` or `existing`, and the SSH host key of its first login. On a server already recorded it reads the key alone and changes nothing at the supplier.
 
 When a supplier never answered an order, `apply` waits for a decision where the order cannot be repeated safely. `state inspect` lists the open request. Look for its object at the supplier, then record what you found.
 

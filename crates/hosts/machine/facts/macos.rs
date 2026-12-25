@@ -53,7 +53,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
             disks: disks.and_then(|disks| {
                 let activity = disks.iter().map(|disk| {
                     let usage = disk.usage();
-                    (disk.name().display().to_string(), DiskActivity { reads: None, read_bytes: usage.total_read_bytes, writes: None, written_bytes: usage.total_written_bytes })
+                    (disk.name().display().to_string(), DiskActivity { number: None, reads: None, read_bytes: usage.total_read_bytes, writes: None, written_bytes: usage.total_written_bytes })
                 });
                 Ok(activity.collect())
             }),

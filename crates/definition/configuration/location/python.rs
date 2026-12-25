@@ -1,11 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use core::iter;
+use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_with::{OneOrMany, serde_as};
 use tokio::task::spawn_blocking;
 use toml::Value;
 use zirbana_filesystem::existing;
@@ -15,22 +14,10 @@ use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LISTED: &str = "tool.setuptools.packages";
 const MARKER: &str = "__init__.py";
 const RESOURCES: &str = "app_resources";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[serde_as]
-#[derive(Deserialize)]
-struct Names(#[serde_as(as = "OneOrMany<_>")] Vec<String>);
-
-#[derive(Deserialize)]
-struct PoetryPackage {
-    include: PathBuf,
-    #[serde(default)]
-    from: PathBuf,
-}
 
 struct Pyproject {
     file: PathBuf,
@@ -38,73 +25,39 @@ struct Pyproject {
 }
 
 impl Pyproject {
-    fn get(&self, path: &str) -> Option<&Value> { path.split('.').try_fold(&self.settings, |held, key| held.get(key)) }
-
     fn read<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, ProjectError> {
-        self.get(path).cloned().map(Value::try_into).transpose().map_err(|error| refused(&self.file, format_args!("holds another form of `{path}`: {error}")))
+        let held = path.split('.').try_fold(&self.settings, |held, key| held.get(key));
+        held.cloned().map(Value::try_into).transpose().map_err(|error| refused(&self.file, format_args!("holds another form of `{path}`: {error}")))
     }
 
-    fn names(&self, path: &str) -> Result<Vec<String>, ProjectError> {
-        match self.get(path) {
-            None | Some(Value::Table(_)) => Ok(Vec::new()),
-            Some(_) => Ok(self.read(path)?.map_or_default(|Names(names)| names)),
-        }
-    }
-
-    fn is_installed(&self) -> Result<bool, ProjectError> {
-        let built = self.read("tool.uv.package")?.unwrap_or_else(|| self.get("build-system").is_some());
-        Ok(built && self.read("tool.poetry.package-mode")? != Some(false))
-    }
+    fn is_installed(&self) -> Result<bool, ProjectError> { Ok(self.read("tool.uv.package")?.unwrap_or(self.read::<Value>("build-system")?.is_some())) }
 
     fn packages(&self) -> Result<Vec<PathBuf>, ProjectError> {
-        let mapped = self.read::<BTreeMap<String, PathBuf>>("tool.setuptools.package-dir")?.unwrap_or_default();
-        let mapped = mapped.into_iter().filter(|(name, _)| !name.is_empty()).map(|(_, folder)| folder);
-        let shipped = self.read::<Vec<PathBuf>>("tool.hatch.build.targets.wheel.packages")?.or(self.read("tool.hatch.build.packages")?);
-        let included = self.read::<Vec<PoetryPackage>>("tool.poetry.packages")?.unwrap_or_default().into_iter();
-        let included = included.map(|PoetryPackage { include, from }| from.join(include.iter().take_while(|part| !part.as_encoded_bytes().contains(&b'*')).collect::<PathBuf>()));
-
-        let public = self.names("project.import-names")?.into_iter().filter(|name| !name.contains(';')).collect();
-        let found = self.names("tool.setuptools.packages.find.include")?.iter().map(|name| name.trim_end_matches(['*', '.']).to_owned()).filter(|name| !name.is_empty()).collect();
-        let stated = [public, self.names("tool.uv.build-backend.module-name")?, self.names(LISTED)?, found, self.names("tool.flit.module.name")?].concat();
-        let distribution = self.read::<String>("project.name")?.or(self.read("tool.poetry.name")?);
-        let spelled = distribution.map(|name| name.split(['-', '_', '.']).filter(|word| !word.is_empty()).join("_").to_lowercase());
-        let names = if stated.is_empty() { spelled.into_iter().collect() } else { stated };
+        let shipped = self.read::<Vec<PathBuf>>("tool.hatch.build.targets.wheel.packages")?.unwrap_or_default();
+        let distribution = self.read::<String>("project.name")?.map(|name| name.split(['-', '_', '.']).filter(|word| !word.is_empty()).join("_").to_lowercase());
+        let module = self.read::<Value>("tool.uv.build-backend.module-name")?.and_then(|name| name.as_str().map(str::to_owned)).or(distribution);
         let roots = self.read("tool.uv.build-backend.module-root")?.map_or_else(|| vec![PathBuf::from("src"), PathBuf::new()], |root| vec![root]);
-        let conventional = names.iter().filter(|name| !name.ends_with(RESOURCES)).cartesian_product(&roots).map(|(name, root)| root.join(name.split('.').collect::<PathBuf>()));
-        Ok(mapped.chain(shipped.unwrap_or_default()).chain(included).chain(conventional).collect())
+        let named = module.iter().cartesian_product(&roots).map(|(name, root)| root.join(name.split('.').collect::<PathBuf>()));
+        Ok(shipped.into_iter().chain(named).collect())
     }
 
     fn parent(&self, folder: &Path) -> Result<PathBuf, ProjectError> {
-        let (installed, listed) = (self.is_installed()?, self.names(LISTED)?);
-        let unlisted = listed.first().filter(|_| installed && !listed.iter().any(|name| name.ends_with(RESOURCES)));
-        unlisted.map_or(Ok(()), |package| Err(refused(&self.file, format_args!("lists the packages a build holds. Add `{package}.{RESOURCES}` to `{LISTED}`"))))?;
-
-        let source = folder.join("src");
-        let packages = self.packages()?.into_iter().map(|package| Folder::read(folder.join(package))).collect::<Result<Vec<_>, _>>()?;
-        let held = packages.iter().find(|package| package.is_package).or_else(|| packages.iter().find(|package| package.is_present));
-        match (held, holds_modules(&source)?, holds_modules(folder)?) {
-            (Some(package), ..) => Ok(package.path.clone()),
-            (None, in_source, in_folder) if installed => {
-                let planned = packages.into_iter().next().filter(|_| !in_source && !in_folder).map(|package| package.path);
-                let found = [&source, folder].into_iter().map(|root| package_below(root, 1)).find_map(Result::transpose).transpose()?.or(planned);
-                found.ok_or_else(|| refused(&self.file, format_args!("installs no package for `{RESOURCES}`. Move its modules into one, or set `tool.uv.package = false`")))
-            }
-            (None, true, _) => Ok(source),
-            (None, false, _) => Ok(folder.to_owned()),
+        let packages = self.packages()?.into_iter().map(|package| folder.join(package)).collect::<Vec<_>>();
+        if let Some(package) = first(&packages, "", Metadata::is_dir)? {
+            return Ok(package.clone());
         }
-    }
-}
-
-struct Folder {
-    path: PathBuf,
-    is_present: bool,
-    is_package: bool,
-}
-
-impl Folder {
-    fn read(path: PathBuf) -> Result<Self, ProjectError> {
-        let (folder, marker) = (metadata(&path)?, metadata(&path.join(MARKER))?);
-        Ok(Self { path, is_present: folder.is_some_and(|held| held.is_dir()), is_package: marker.is_some_and(|held| held.is_file()) })
+        let source = folder.join("src");
+        let (sources, around) = (entries(&source)?, entries(folder)?);
+        let [in_source, in_folder] = [&sources, &around].map(|held| held.iter().any(|path| path.extension().is_some_and(|extension| extension == "py")));
+        if !self.is_installed()? {
+            return Ok(if in_source { source } else { folder.to_owned() });
+        }
+        let is_code = |path: &&PathBuf| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.') && !matches!(name, "test" | "tests" | RESOURCES));
+        let below = |held: &BTreeSet<PathBuf>| held.iter().filter(is_code).map(|child| entries(child)).flatten_ok().collect::<Result<Vec<_>, _>>();
+        let (inner, nested) = (below(&sources)?, below(&around)?);
+        let found = first(iter::chain(&sources, &inner).chain(&around).chain(&nested).filter(is_code), MARKER, Metadata::is_file)?;
+        let planned = packages.first().filter(|_| !in_source && !in_folder);
+        found.or(planned).cloned().ok_or_else(|| refused(&self.file, format_args!("installs no package for `{RESOURCES}`. Move its modules into one, or set `tool.uv.package = false`")))
     }
 }
 
@@ -117,30 +70,32 @@ pub(super) async fn locate(folder: PathBuf) -> Result<Option<GeneratedFile>, Pro
 
 fn place(folder: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
     let file = folder.join("pyproject.toml");
-    let text = match existing(fs_err::read_to_string(&file)).map_err(unread(&file))? {
-        Some(text) => text,
-        None if metadata(folder)?.is_some_and(|held| held.is_dir()) => String::new(),
-        None => return Ok(None),
-    };
-    let settings = toml::from_str(&text).map_err(|error| refused(&file, format_args!("holds no TOML: {error}")))?;
-    let resources = Pyproject { file, settings }.parent(folder)?.join(RESOURCES);
-    let module = resources.with_extension("py");
-    let taken = metadata(&module)?.is_some_and(|held| held.is_file()).then(|| ProjectError::Taken { target: resources.clone(), holder: format!("the Python module `{}`", module.display()) });
-    taken.map_or(Ok(Some(GeneratedFile { path: resources.join(MARKER), target: Target::Python })), Err)
-}
-
-fn package_below(folder: &Path, depth: usize) -> Result<Option<PathBuf>, ProjectError> {
-    let is_code = |path: &PathBuf| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.') && !matches!(name, "test" | "tests" | RESOURCES));
-    let folders = entries(folder)?.into_iter().filter(is_code).map(Folder::read).filter_ok(|child| child.is_present).collect::<Result<Vec<_>, _>>()?;
-    match (folders.iter().find(|child| child.is_package), depth.checked_sub(1)) {
-        (None, Some(depth)) => folders.iter().map(|child| package_below(&child.path, depth)).find_map(Result::transpose).transpose(),
-        (package, _) => Ok(package.map(|package| package.path.clone())),
+    let text = existing(fs_err::read_to_string(&file)).map_err(unread(&file))?;
+    if text.is_none() && !holds(folder, Metadata::is_dir)? {
+        return Ok(None);
     }
+    let settings = toml::from_str(&text.unwrap_or_default()).map_err(|error| refused(&file, format_args!("holds no TOML: {error}")))?;
+    let project = Pyproject { file, settings };
+    let parent = project.parent(folder)?;
+    let listed = project.read::<Value>("tool.setuptools.packages")?.and_then(|held| held.try_into::<Vec<String>>().ok()).unwrap_or_default();
+    let package = listed.iter().find(|name| parent.ends_with(name.replace('.', "/"))).or(listed.first());
+    let is_shipped = !project.is_installed()? || listed.iter().any(|name| name.ends_with(RESOURCES));
+    if let Some(package) = package.filter(|_| !is_shipped) {
+        return Err(refused(&project.file, format_args!("lists the packages a build holds. Add `{package}.{RESOURCES}` to `tool.setuptools.packages`")));
+    }
+    let resources = parent.join(RESOURCES);
+    let module = resources.with_extension("py");
+    if holds(&module, Metadata::is_file)? {
+        return Err(ProjectError::Taken { target: resources, holder: format!("the Python module `{}`", module.display()) });
+    }
+    Ok(Some(GeneratedFile { path: resources.join(MARKER), target: Target::Python }))
 }
 
-fn holds_modules(folder: &Path) -> Result<bool, ProjectError> { Ok(entries(folder)?.iter().any(|path| path.extension().is_some_and(|extension| extension == "py"))) }
+fn holds(path: &Path, is: fn(&Metadata) -> bool) -> Result<bool, ProjectError> { Ok(existing(fs_err::metadata(path)).map_err(unread(path))?.is_some_and(|held| is(&held))) }
 
-fn metadata(path: &Path) -> Result<Option<Metadata>, ProjectError> { existing(fs_err::metadata(path)).map_err(unread(path)) }
+fn first<'path>(paths: impl IntoIterator<Item = &'path PathBuf>, name: &str, is: fn(&Metadata) -> bool) -> Result<Option<&'path PathBuf>, ProjectError> {
+    paths.into_iter().map(|path| holds(&path.join(name), is).map(|held| held.then_some(path))).find_map(Result::transpose).transpose()
+}
 
 fn entries(folder: &Path) -> Result<BTreeSet<PathBuf>, ProjectError> {
     let entries = existing(fs_err::read_dir(folder)).map_err(unread(folder))?;

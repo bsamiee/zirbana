@@ -84,6 +84,10 @@ impl<T: Disclose> Disclose for Option<T> {
     fn disclosed(self) -> Self { self.map(Disclose::disclosed) }
 }
 
+impl<T: Disclose> Disclose for Box<T> {
+    fn disclosed(self) -> Self { Self::new((*self).disclosed()) }
+}
+
 impl<T: Disclose> Disclose for Vec<T> {
     fn disclosed(self) -> Self { self.into_iter().map(Disclose::disclosed).collect() }
 }
@@ -117,10 +121,13 @@ impl Disclose for Value {
     }
 }
 
-#[expect(clippy::expect_used, reason = "The origin and path of an HTTP address are an HTTP address")]
+#[expect(clippy::expect_used, reason = "The origin, path and names of an HTTP address are an HTTP address")]
 fn address<Stated: AsRef<Url> + FromStr<Err: fmt::Debug>>(stated: &Stated) -> Stated {
     let url = stated.as_ref();
-    format!("{}{}", url.origin().ascii_serialization(), url.path()).parse().expect("an HTTP address")
+    let mut shown = Url::parse(&url.origin().ascii_serialization()).expect("an HTTP address");
+    shown.set_path(url.path());
+    url.query().into_iter().for_each(|_| drop(shown.query_pairs_mut().extend_pairs(url.query_pairs().map(|(name, _)| (name, "withheld")))));
+    shown.as_str().parse().expect("an HTTP address")
 }
 
 // --- [RECORDS]

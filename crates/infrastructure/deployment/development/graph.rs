@@ -32,7 +32,7 @@ use crate::services::ServiceTarget;
 use crate::services::ports::{Operations, part};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{Reached, Review};
-use crate::state::Snapshot;
+use crate::state::{Snapshot, sealed};
 use crate::worker::exchanges;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,7 +64,7 @@ impl LocalEnvironment<'_> {
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, Reading { effects, live, leaving, refusals }: Reading) -> Result<Graph<Address, Value>, DeploymentError> {
         let (name, resources, record) = (&literal!(Name, LOCAL), &self.resources, &state.services);
-        let works = self.works(&state.key().unwrap_or_else(Snapshot::fresh_key))?;
+        let works = self.works(state)?;
         let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
         let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
         let left = leaving.into_iter().map(|address| Wanted { part_of: Some(here(Some(Segment::Daemons))), ..Wanted::new(address, Goal::Withdrawn, Value::Null) });
@@ -88,16 +88,15 @@ impl LocalEnvironment<'_> {
         Ok(Graph::new(stated, [])?)
     }
 
-    fn works(&self, key: &SecretString) -> Result<BTreeMap<Address, Value>, DeploymentError> {
-        let Self { document, resources, .. } = self;
+    fn works(&self, state: &Snapshot) -> Result<BTreeMap<Address, Value>, DeploymentError> {
+        let (Self { document, resources, .. }, key) = (self, state.key().unwrap_or_else(Snapshot::fresh_key));
         let runtimes = resources.instances.iter().map(|instance| {
             let settings = (instance.placed == ServiceEngine::Postgres).then_some(&document.local.postgres);
             Ok((instance.address().child(Segment::Runtime), json!({ "image": pinned(instance.placed.image()).reference, "settings": settings })))
         });
-        let environments = resources.containers.iter().map(|container| (Address::from(&container.id), json!(container.env)));
-        let environments = environments.chain(resources.daemons.iter().map(|daemon| (Address::from(&daemon.id), json!(daemon.env))));
-        let sealed = environments.map(|(address, environment)| Ok((address, json!({ "environment": Snapshot::sealed(key, environment)? }))));
-        runtimes.chain(sealed).collect()
+        let environments = resources.containers.iter().map(|container| ((&container.id).into(), sealed(&key, &container.env)));
+        let environments = environments.chain(resources.daemons.iter().map(|daemon| ((&daemon.id).into(), sealed(&key, &daemon.env))));
+        runtimes.chain(environments.map(|(address, environment)| Ok((address, json!({ "environment": environment? }))))).collect()
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
