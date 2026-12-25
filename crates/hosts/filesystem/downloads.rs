@@ -157,7 +157,7 @@ impl Download<'_> {
                     target.write_all(&chunk).await?;
                 }
                 target.flush().await?;
-                let found = hash.finalize();
+                let found = hash.finalize().into();
                 (found == sha256).then_some(target).ok_or_else(|| DownloadError::Digest { url: url.to_owned(), expected: sha256, found })
             }
             status => {

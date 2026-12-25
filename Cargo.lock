@@ -9596,7 +9596,6 @@ name = "zirbana-backup"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "aws-lc-rs",
  "aws-sdk-s3",
  "aws-smithy-types-convert",
  "fs-err",
@@ -9612,6 +9611,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-filesystem",
  "zirbana-object-storage",
 ]
 
@@ -10131,10 +10131,10 @@ dependencies = [
  "flate2",
  "fs-err",
  "hex",
- "hmac-sha256",
  "itertools 0.16.0",
  "reqwest",
  "rustix",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
