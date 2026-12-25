@@ -147,7 +147,7 @@ def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callab
 
 
 def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
-    """Return, throw, reject, delay and outlast a deadline side by side, then drain."""
+    """Return, throw, reject, delay and outlast a deadline side by side, then drain at a payload that nests past the depth a JSON reader accepts unless told otherwise."""
     seen, received = exchange(
         "work",
         """\
@@ -158,7 +158,7 @@ def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange
             read()
         emit({"cancel": {"id": "wait", "delivery": "wait", "attempt": 1, "reason": "timeout"}})
         read()
-        deliver("stop")
+        deliver("stop", json.loads("[" * 200 + "]" * 200))
         read()
         read()
         emit("shutdown")
@@ -214,21 +214,3 @@ def test_the_engine_is_read_while_handlers_outlast_their_slot(exchange: Callable
 
     assert seen == []
     assert sorted(line["complete"]["delivery"] for line in received[1:-1] if line != "shutdown") == ["first", "second", "stop"]
-
-
-def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
-    """Nest past the depth a JSON reader accepts unless told otherwise."""
-    seen, received = exchange(
-        "work",
-        """\
-        read()
-        deliver("deep", json.loads("[" * 200 + "]" * 200))
-        read()
-        read()
-        emit("shutdown")
-        read()
-        """,
-    )
-
-    assert seen == []
-    assert {"complete": {"id": "deep", "delivery": "deep", "outcome": "completed"}} in received

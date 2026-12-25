@@ -54,23 +54,17 @@ const scripted = async (context: TestContext, ...turns: readonly string[]) => {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-await test('siblings share one engine, and crossed replies reach their own requests', limit, async (context) => {
+await test('siblings and a later fixture share one engine, and crossed replies reach their own requests', limit, async (context) => {
     const crossed = `${reply(2, lease(41, 'second'))}; ${reply(1, lease(19, 'first'))}`;
-    const { engine, requests } = await scripted(context, held, '', crossed, reply(3, released), reply(4, released));
+    const { engine, requests, start } = await scripted(context, held, '', crossed, reply(3, released), reply(4, released), reply(5, lease(53, 'third')), reply(6, released));
     const [first, second] = await Promise.all([fixture(postgres(), { engine }), fixture(postgres(), { engine, instance: 'own' })]);
     assert.deepEqual([first.database, second.database], ['first', 'second']);
     await first[Symbol.asyncDispose]();
     await second[Symbol.asyncDispose]();
-    assert.deepEqual(await requests(), [{ request: { postgres: {} } }, { request: { postgres: {} }, instance: 'own' }, { handle: 19 }, { handle: 41 }, 'closed']);
-});
-
-await test('fixtures one after another ask one engine', limit, async (context) => {
-    const { engine, start } = await scripted(context, held, reply(1, lease(19, 'first')), reply(2, released), reply(3, lease(41, 'second')), reply(4, released));
-    const names = await Array.fromAsync([1, 2], async () => {
-        await using database = await fixture(postgres(), { engine });
-        return database.database;
-    });
-    assert.deepEqual([names, start.mock.callCount()], [['first', 'second'], 1]);
+    await (await fixture(postgres(), { engine }))[Symbol.asyncDispose]();
+    assert.equal(start.mock.callCount(), 1);
+    const [shared, own] = [{ request: { postgres: {} } }, { request: { postgres: {} }, instance: 'own' }];
+    assert.deepEqual(await requests(), [shared, own, { handle: 19 }, { handle: 41 }, shared, { handle: 53 }, 'closed']);
 });
 
 await test('a program ends with a fixture it never released, and its engine with it', limit, async (context) => {
