@@ -239,7 +239,6 @@ object_store = { version = "0.14.3", default-features = false, features = ["clou
 # --- [ARCHIVES]
 
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-rawzip = { version = "0.5.3", default-features = false, features = ["std"] }
 smol-tar = { version = "=0.2.0", default-features = false }
 tar = { version = "0.4.47", default-features = false }
 

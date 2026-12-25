@@ -1,5 +1,5 @@
 use core::error::Error;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -10,6 +10,7 @@ use oci_spec::image::Platform;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildError, Content, Ecosystem, Image, ImageDefinition, WorkingTree};
+use zirbana_registry::decode;
 use zirbana_registry::platforms::parse;
 
 use crate::{commit, wrote};
@@ -55,7 +56,7 @@ async fn equal_inputs_name_one_build_in_every_checkout_commit_and_parent_folder(
     commit(&checkout).await?;
     commit(&parent).await?;
     let first = defined(&folder, |_, _| Ok(())).await?;
-    let restated = serde_path_to_error::deserialize::<_, ImageDefinition>(&mut serde_json::Deserializer::from_slice(&serde_json::to_vec(&first)?))?;
+    let restated = decode::<ImageDefinition>(&serde_json::to_vec(&first)?)?;
     let reordered: Change = |_, image| {
         image.platforms = platforms(&["linux/arm64", "linux/amd64"]);
         Ok(())
@@ -139,5 +140,5 @@ fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() {
         evaluation("uv", ("uv.lock", b"1"), "/repo/services", "list").key(&amd),
         evaluation("uv", ("uv.lock", b"1"), "/repo", "export").key(&amd),
     ];
-    assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
+    assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
 }

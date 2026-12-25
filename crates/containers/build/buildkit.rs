@@ -67,8 +67,9 @@ impl Service<Request<Body>> for Connection {
 
 impl Builder {
     pub async fn docker(docker: &Docker) -> Result<Self, BuildError> {
-        let (_, socket) = future::try_join(docker.daemon(), docker.open_stream()).await?;
-        Self::connect(socket, Uri::from_static("http://localhost")).await
+        let (daemon, socket) = future::join(docker.daemon(), docker.open_stream()).await;
+        daemon?;
+        Self::connect(socket?, Uri::from_static("http://localhost")).await
     }
 
     pub async fn connect(socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, origin: Uri) -> Result<Self, BuildError> {
@@ -105,7 +106,7 @@ impl Builder {
         };
         let reports = stream::once(async move { watching.status(status).await.map(tonic::Response::into_inner) }).try_flatten();
         let reports = reports.take_until(answered.then(|_| time::sleep(LAST_REPORTS)));
-        let progress = reports.fold(Progress::new(name, observer), |progress, report| future::ready(progress.after(report)));
+        let progress = reports.fold(Progress::new(name, observer), |progress, report| core::future::ready(progress.after(report)));
         let (answer, progress) = future::join(answer, progress).await;
         progress.finish(answer)
     }

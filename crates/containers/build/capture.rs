@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::pin::pin;
 use core::{fmt, iter, ptr};
 use std::collections::BTreeMap;
 use std::io;
@@ -122,7 +123,7 @@ impl Capture {
     fn nearest<'builders>(&self, builders: &'builders [Builder], platform: &Platform) -> Result<(usize, &'builders Builder), BuildError> {
         let rank = |builder: &Builder| builder.platforms().iter().position(|offered| platforms::compare(offered, platform).is_some_and(Ordering::is_ge));
         let ranked = builders.iter().enumerate().map(|(index, builder)| (rank(builder), index, builder));
-        let nearest = ranked.filter(|(rank, ..)| rank.is_some() || self.definition.cross).min_by_key(|(rank, ..)| (rank.is_none(), *rank));
+        let nearest = ranked.filter(|(place, ..)| place.is_some() || self.definition.cross).min_by_key(|(place, ..)| (place.is_none(), *place));
         nearest.map(|(_, index, builder)| (index, builder)).ok_or_else(|| BuildError::Unoffered { platform: platforms::display(platform).to_string() })
     }
 
@@ -179,7 +180,10 @@ impl Capture {
                 (Some(image), _) => Ok(image.digest),
             }
         }));
-        let (capture, attempted) = future::try_join(self.publish(registry, build.repository), async { Ok(attempting.await) }).await?;
+        let (capture, attempted) = match future::select(pin!(self.publish(registry, build.repository)), pin!(attempting)).await {
+            future::Either::Left((published, attempting)) => (published?, attempting.await),
+            future::Either::Right((attempted, publishing)) => (publishing.await?, attempted),
+        };
         let settling = iter::zip(platforms, attempted).map(async |(platform, attempt)| match attempt {
             Err(unoffered @ BuildError::Unoffered { .. }) => registry.find(&tag(platform)).await?.map(|image| image.digest).ok_or(unoffered),
             settled => settled,
@@ -264,8 +268,8 @@ fn all<T>(outcomes: impl IntoIterator<Item = Result<T, BuildError>>) -> Result<V
 }
 
 async fn holding(docker: &Docker, name: &str, platforms: &NEVec<Platform>) -> Result<Option<Digest>, BuildError> {
-    let held = future::try_join_all(platforms.iter().map(|platform| docker.image(name, Some(platform)))).await?;
-    Ok(held.into_iter().collect::<Option<Vec<_>>>().and_then(|held| Some(held.into_iter().next()?.id)))
+    let held = future::join_all(platforms.iter().map(|platform| docker.image(name, Some(platform)))).await;
+    Ok(held.into_iter().collect::<Result<Option<Vec<_>>, _>>()?.and_then(|held| Some(held.into_iter().next()?.id)))
 }
 
 async fn release(docker: &Docker, name: &str) -> Result<(), BuildError> {

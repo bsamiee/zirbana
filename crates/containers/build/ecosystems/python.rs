@@ -85,12 +85,12 @@ pub(super) async fn read<E: From<EcosystemError>>(application: &Application, wor
     let at = PathBuf::from(in_repository(folder));
     let (id, app) = members.iter().find(|member| member.path == at).and_then(|member| resolution.get_key_value(&member.id)).ok_or_else(|| workspace.unlisted())?;
     let groups = app.dependency_groups.iter().filter(|group| group.name != "dev").map(|group| &group.id);
-    let linked = reachable_from(iter::once(id).chain(groups), |&id| {
-        Ok::<_, EcosystemError>(resolution.get(id).map_or_default(|node| node.dependencies.iter().map(|dependency| &dependency.id).collect()))
+    let linked = reachable_from(iter::once(id).chain(groups), |&package| {
+        Ok::<_, EcosystemError>(resolution.get(package).map_or_default(|node| node.dependencies.iter().map(|dependency| &dependency.id).collect()))
     })?;
-    let located = linked.into_iter().filter_map(|id| resolution.get(id)).filter_map(|node| node.source.folder().or(node.source.archives()));
+    let located = linked.into_iter().filter_map(|package| resolution.get(package)).filter_map(|node| node.source.folder().or(node.source.archives()));
     let sources = located.map(|path| from_repository(path)).collect::<Result<_, _>>()?;
-    let locked = resolution.values().filter_map(|node| node.source.folder().map(|folder| folder.join(MANIFEST)).or_else(|| node.source.archives().cloned()));
+    let locked = resolution.values().filter_map(|node| node.source.folder().map(|local| local.join(MANIFEST)).or_else(|| node.source.archives().cloned()));
     let locked = locked.map(|path| from_repository(&path)).collect::<Result<BTreeSet<_>, _>>()?;
     let manifests = locked.into_iter().filter(|path| !files.contains(path) && (held.contains_key(path) || !Path::new(path).ends_with(MANIFEST))).collect();
     let installed = app.source.r#virtual.is_none();

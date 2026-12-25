@@ -30,7 +30,7 @@ pub(super) async fn read<E: From<EcosystemError>>(
     run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
 ) -> Result<BuildInputs, E> {
     const SCRIPT: &str = r#"export RUSTC_BOOTSTRAP=1
-tr -d '\r' < Cargo.lock | awk -v RS= -F '"' '/^\[\[package\]\]/ && !/\nsource = / { print $2 "@" $4 }' | xargs -r -n 1 -P "$(nproc)" cargo pkgid --offline"#;
+tr -d '\r' < Cargo.lock | awk -v RS= -F '"|\n' '/^\[\[package\]\]/ && !/\nsource = / { print $3 "@" $6 }' | xargs -r -n 1 -P "$(nproc)" cargo pkgid --offline"#;
     let images = application.images(|| Ok([&IMAGES.rust, &IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
     let (_, lock) = workspace.lock(&[LOCK])?;

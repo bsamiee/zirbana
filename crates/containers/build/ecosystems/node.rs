@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use nodejs_semver::{Range, Version};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_with::{OneOrMany, serde_as};
+use serde_with::{Map, OneOrMany, serde_as};
 
 use crate::definition::{Steps, cache_mount, packaged};
 use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
@@ -57,7 +57,8 @@ struct Engine {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
-    include: BTreeMap<String, IgnoredAny>,
+    #[serde_as(as = "Map<_, _>")]
+    include: Vec<(String, IgnoredAny)>,
     #[serde_as(as = "OneOrMany<_>")]
     pnpmfile: Vec<String>,
     patched_dependencies: Option<Patches>,
@@ -67,7 +68,7 @@ impl Settings {
     fn files(self) -> impl Iterator<Item = String> {
         let patches = self.patched_dependencies.map_or_default(|(Patches::Ruled { rules } | Patches::Flat(rules))| rules);
         let patches = patches.into_values().map(|(Patch::Path(path) | Patch::Detailed { path })| path);
-        self.include.into_keys().filter(|source| source.starts_with('.')).chain(self.pnpmfile).chain(patches)
+        self.include.into_iter().map(|(source, _)| source).filter(|source| source.starts_with('.')).chain(self.pnpmfile).chain(patches)
     }
 }
 
@@ -164,8 +165,8 @@ pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Resu
     let settings = reachable_from(workspace.present(&[SETTINGS]), |path| {
         let at = Path::new(path);
         let stated = held.get(path).filter(|_| is_yaml(at)).map(|bytes| serde_saphyr::from_slice::<Option<Settings>>(bytes).map_err(EcosystemError::malformed(path))).transpose()?.flatten();
-        let named = stated.unwrap_or_default().files().filter(|file| !Path::new(file).iter().any(|part| part == "node_modules"));
-        named.map(|file| join_within(at.parent().and_then(Path::to_str).unwrap_or_default(), file)).collect::<Result<Vec<_>, EcosystemError>>()
+        let files = stated.unwrap_or_default().files().filter(|file| !Path::new(file).iter().any(|part| part == "node_modules"));
+        files.map(|file| join_within(at.parent().and_then(Path::to_str).unwrap_or_default(), file)).collect::<Result<Vec<_>, EcosystemError>>()
     })?;
     let members = projects.keys().filter(|at| *at != root && !copied.contains(at)).map(|at| join(at, MANIFEST));
     let configuration = held.keys().map(String::as_str).filter(|path| is_configuration(Path::new(path)) && Path::new(path).parent() == Some(Path::new(root))).map(str::to_owned);

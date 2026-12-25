@@ -1,6 +1,7 @@
 mod git;
 mod jujutsu;
 
+use core::sync::atomic::AtomicBool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
@@ -8,7 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::filter::plumbing::{Pipeline, pipeline};
@@ -77,7 +77,7 @@ pub enum SourceError {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     tree: ObjectId,
-    git: ThreadSafeRepository,
+    git: Arc<ThreadSafeRepository>,
     storage: Arc<TempDir>,
 }
 
@@ -149,7 +149,7 @@ impl Snapshot {
             };
             editor.upsert(path, kind, object)?;
         }
-        Ok(Self { tree: editor.write()?.detach(), git, storage: Arc::new(storage) })
+        Ok(Self { tree: editor.write()?.detach(), git: Arc::new(git), storage: Arc::new(storage) })
     }
 }
 
@@ -178,7 +178,7 @@ impl WorkingTree {
         let jujutsu = jujutsu::working_copy(&folder).await?;
         blocking(move || {
             let Captured { storage, tree, refused } = jujutsu.map_or_else(|| git::capture(&folder), WorkingCopy::capture)?;
-            let git = ThreadSafeRepository::open(storage.path())?;
+            let git = Arc::new(ThreadSafeRepository::open(storage.path())?);
             let files = git.to_thread_local().index_from_tree(&tree)?;
             let unread = files.entries().iter().filter(|entry| entry.mode.is_submodule()).map(|entry| (entry.path(&files).to_owned(), Refusal::Uninitialized));
             let refused = refused.into_iter().chain(unread).collect();
@@ -229,8 +229,8 @@ impl WorkingTree {
                 destination_is_initially_empty: true,
                 ..checkout::Options::new(filters)
             };
-            let objects = repository.objects.clone().into_arc()?;
-            let written = gix::worktree::state::checkout(&mut index, view.path(), objects, &Discard, &Discard, &AtomicBool::new(false), options)?;
+            let objects = repository.objects.into_arc()?;
+            let written = checkout(&mut index, view.path(), objects, &Discard, &Discard, &AtomicBool::new(false), options)?;
             for collision in written.collisions {
                 tracing::warn!(path = %collision.path, "the file system holds another file under this name");
             }

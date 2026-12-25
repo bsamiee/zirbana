@@ -91,10 +91,10 @@ fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).
 
 fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<[&'static PinnedImage; 2], EcosystemError> {
     let (wanted, roll) = match version {
-        Some(version) => (version, roll_forward.unwrap_or(RollForward::Nearest(Level::Patch))),
+        Some(stated) => (stated, roll_forward.unwrap_or(RollForward::Nearest(Level::Patch))),
         None => (Version::new(0, 0, 0), RollForward::Latest(Level::Major)),
     };
-    let band = |version: &Version| [version.major, version.minor, version.patch / 100];
+    let band = |release: &Version| [release.major, release.minor, release.patch / 100];
     let admits = |held: &Version| match roll {
         RollForward::Disable => *held == wanted,
         RollForward::Nearest(level) | RollForward::Latest(level) =>

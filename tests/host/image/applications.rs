@@ -106,7 +106,7 @@ async fn a_refused_build_returns_what_its_command_said_and_names_no_image() -> R
     let repository = repository(&docker)?;
     let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
     let refused = loaded(&docker, &capture, &repository).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Solve { step: Some(_), output, source, .. }) if output.as_ref() == "fixture refused the build" && source.message().contains("exit code: 17"));
+    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Solve { step: Some(_), output, status, .. }) if output.as_ref() == "fixture refused the build" && status.message().contains("exit code: 17"));
     assert_eq!(docker.image(&capture.definition().published_in(&repository).whole(), None).await?, None);
     Ok(())
 }

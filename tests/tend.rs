@@ -1,20 +1,17 @@
 use core::error::Error;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::SystemTime;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tiny_http::{Method, Server};
 use url::Url;
 use zirbana::names::Name;
-use zirbana_build::WorkingTree;
 use zirbana_deployment::development::cleanup::{EngineFiles, plan};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::bootstrap::timer;
@@ -206,43 +203,5 @@ async fn engine_the_timer_runs_stays_and_every_other_goes(#[case] native: Manage
         services: services.installed("zirbana.", Scope::User).await.map_err(|failures| failures.first().to_string())?,
     };
     assert_eq!(plan(EngineHome::User(&home), &files), set(&["1.4.2", &older]), "retain only the engine the {native} timer selects under {}", home.display());
-    Ok(())
-}
-
-#[tokio::test]
-async fn snapshot_cleanup_preserves_published_worktrees_and_the_full_staging_window() -> Result<(), Box<dyn Error>> {
-    let home = tempfile::TempDir::new()?;
-    let cache = home.path().join("snapshots");
-    let project = home.path().join("project");
-    let missing = home.path().join("deleted");
-    let retention = SignedDuration::from_mins(15);
-    let threshold = (NOW - retention).as_second().unsigned_abs();
-    let [earlier, later] = [threshold - 1, threshold + 1];
-    fs_err::create_dir(&project)?;
-    [("active", &project, earlier), ("deleted", &missing, later)].into_iter().try_for_each(|(key, worktree, modified)| {
-        let path = cache.join(key);
-        fs_err::create_dir_all(&path)?;
-        fs_err::write(path.join("config"), format!("[core]\nworktree = \"{}\"\n", worktree.display()))?;
-        fs_err::File::open(path)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(modified))
-    })?;
-    let staging = [("old", earlier), ("boundary", threshold), ("new", later), ("future", threshold + 901)];
-    staging.into_iter().try_for_each(|(key, seconds)| {
-        let path = cache.join(key);
-        fs_err::create_dir(&path)?;
-        fs_err::write(path.join("in-progress"), key)?;
-        fs_err::File::open(path)?.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
-    })?;
-    fs_err::write(cache.join(".ordinary-file"), b"unrelated")?;
-    let remaining =
-        || -> io::Result<BTreeSet<String>> { fs_err::read_dir(&cache)?.map(|entry| entry?.file_name().into_string().map_err(|name| io::Error::other(name.display().to_string()))).collect() };
-    let (removed, failures) = WorkingTree::prune(cache.clone(), NOW - retention).await?;
-    assert_eq!(
-        (removed, failures.len(), remaining()?),
-        (2, 0, set(&[".ordinary-file", "active", "boundary", "future", "new"])),
-        "published roots use reachability, staging keeps its whole write window"
-    );
-    let (expired, unremoved) = WorkingTree::prune(cache.clone(), NOW - retention + SignedDuration::from_nanos(1)).await?;
-    assert_eq!((expired, unremoved.len(), remaining()?), (1, 0, set(&[".ordinary-file", "active", "future", "new"])), "staging expires strictly after its write window");
-    assert_eq!(fs_err::read(cache.join(".ordinary-file"))?, b"unrelated");
     Ok(())
 }

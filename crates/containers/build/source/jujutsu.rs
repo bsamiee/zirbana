@@ -29,7 +29,7 @@ impl WorkingCopy {
         let mut index = repository.index_from_tree(&tree)?;
         index.entries_mut().iter_mut().for_each(|entry| entry.flags.insert(Flags::ASSUME_VALID));
         let (storage, _) = bare(repository.object_hash())?;
-        git::write(storage, repository, index.into(), &self.folder, self.conflicted)
+        git::write(storage, repository, &index.into(), &self.folder, self.conflicted)
     }
 }
 

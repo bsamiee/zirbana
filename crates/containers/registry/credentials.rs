@@ -1,4 +1,4 @@
-use core::net::{IpAddr, SocketAddr};
+use core::net::Ipv4Addr;
 use core::str::FromStr;
 use core::time::Duration;
 use std::borrow::Cow;
@@ -26,8 +26,8 @@ impl Host {
     pub(crate) const GOOGLE_MIRROR: Self = Self(Cow::Borrowed("mirror.gcr.io"));
 
     pub(crate) fn is_loopback(&self) -> bool {
-        let address = self.0.parse::<SocketAddr>().map(|socket| socket.ip()).or_else(|_| self.0.trim_matches(['[', ']']).parse::<IpAddr>());
-        address.map_or_else(|_| self.0.split(':').next() == Some("localhost"), |found| found.is_loopback())
+        let name = self.0.split(':').next().unwrap_or_default();
+        name == "localhost" || name.parse::<Ipv4Addr>().is_ok_and(|address| address.is_loopback())
     }
 }
 

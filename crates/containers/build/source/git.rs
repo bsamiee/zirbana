@@ -64,10 +64,10 @@ pub(super) fn capture(folder: &Path) -> Result<Captured, SourceError> {
         }
     };
     let index = repository.index_or_empty()?;
-    write(storage, repository, index.into(), folder, Vec::new())
+    write(storage, repository, &index.into(), folder, Vec::new())
 }
 
-pub(super) fn write(storage: TempDir, mut repository: Repository, index: IndexPersistedOrInMemory, folder: &Path, conflicted: Vec<(BString, Refusal)>) -> Result<Captured, SourceError> {
+pub(super) fn write(storage: TempDir, mut repository: Repository, index: &IndexPersistedOrInMemory, folder: &Path, conflicted: Vec<(BString, Refusal)>) -> Result<Captured, SourceError> {
     let root = repository.workdir().map(fs_err::canonicalize).transpose()?;
     let prefix = root.and_then(|root| folder.strip_prefix(root).ok().map(Path::to_path_buf)).unwrap_or_default();
     let mut config = repository.config_snapshot_mut();
@@ -76,13 +76,13 @@ pub(super) fn write(storage: TempDir, mut repository: Repository, index: IndexPe
 
     let own = Some(repository.common_dir().to_path_buf()).filter(|held| held != storage.path()).map(|held| held.join("objects"));
     borrow(&mut repository, storage.path(), own.iter())?;
-    let (working, links) = working_tree(&repository, index.clone(), &prefix)?;
+    let (working, links) = working_tree(&repository, index, &prefix)?;
     let (nested, dirty) = nested(&repository, links)?;
     borrow(&mut repository, storage.path(), own.iter().chain(nested.iter().map(|inner| &inner.objects)))?;
     let whole = edited(&repository, working, nested.into_iter().map(|inner| (inner.path, EntryKind::Tree, inner.tree)))?;
     let (whole, pointers) = with_large_files(&repository, whole, &prefix)?;
 
-    let unmerged = index.entries().iter().filter(|entry| entry.stage() != Stage::Unconflicted).map(|entry| (entry.path(&index).to_owned(), Refusal::Unmerged)).dedup();
+    let unmerged = index.entries().iter().filter(|entry| entry.stage() != Stage::Unconflicted).map(|entry| (entry.path(index).to_owned(), Refusal::Unmerged)).dedup();
     let refused = conflicted.into_iter().chain(unmerged).chain(dirty).chain(pointers);
     let refused = refused.filter_map(|(path, reason)| Some((named(located(&path).strip_prefix(&prefix).ok()?), reason))).collect();
     let tree = if prefix.as_os_str().is_empty() {
@@ -115,8 +115,8 @@ fn edited(repository: &Repository, tree: ObjectId, entries: impl IntoIterator<It
 
 // --- [WORKING_TREE]
 
-fn working_tree(repository: &Repository, index: IndexPersistedOrInMemory, prefix: &Path) -> Result<(ObjectId, Vec<Link>), SourceError> {
-    let changes = changes(repository, index.clone(), prefix)?;
+fn working_tree(repository: &Repository, index: &IndexPersistedOrInMemory, prefix: &Path) -> Result<(ObjectId, Vec<Link>), SourceError> {
+    let changes = changes(repository, index, prefix)?;
     let capabilities = repository.filesystem_options()?;
     let folders = capabilities.ignore_case.then(|| index.prepare_icase_backing());
     let spelled = |path: &BString| {
@@ -124,7 +124,7 @@ fn working_tree(repository: &Repository, index: IndexPersistedOrInMemory, prefix
             path.rfind_iter("/").find_map(|end| {
                 let (folder, rest) = path.split_at(end);
                 let held = index.entry_closest_to_directory_or_directory_icase(folder.as_bstr(), true, folders)?;
-                Some(BString::from([held.path(&index).get(..end)?, rest].concat()))
+                Some(BString::from([held.path(index).get(..end)?, rest].concat()))
             })
         });
         recorded.unwrap_or_else(|| path.clone())
@@ -136,11 +136,11 @@ fn working_tree(repository: &Repository, index: IndexPersistedOrInMemory, prefix
         (kind, _) => kind,
     };
 
-    let attributes = repository.attributes_only(&index, Source::WorktreeThenIdMapping)?.detach();
+    let attributes = repository.attributes_only(index, Source::WorktreeThenIdMapping)?.detach();
     let mut pipeline = gix::filter::Pipeline::new(repository, attributes)?;
     let files = changes.iter().filter_map(|(path, disk)| match disk {
         OnDisk::File { recorded } => {
-            let object = pipeline.worktree_file_to_object(path.as_bstr(), &index);
+            let object = pipeline.worktree_file_to_object(path.as_bstr(), index);
             object.map(|object| object.map(|(id, kind, _)| (spelled(path), kind_of(kind, *recorded), id))).transpose()
         }
         OnDisk::Absent | OnDisk::Repository => None,
@@ -154,7 +154,7 @@ fn working_tree(repository: &Repository, index: IndexPersistedOrInMemory, prefix
     });
     let ignored = ignored.collect::<Result<BTreeSet<_>, gix::Error>>()?;
     let staged = index.entries().iter().filter(|entry| entry.stage() == Stage::Unconflicted && !entry.flags.contains(Flags::INTENT_TO_ADD));
-    let kept = staged.map(|entry| (entry.path(&index).to_owned(), entry)).filter(|(path, _)| !changes.contains_key(path)).collect::<Vec<_>>();
+    let kept = staged.map(|entry| (entry.path(index).to_owned(), entry)).filter(|(path, _)| !changes.contains_key(path)).collect::<Vec<_>>();
     let recorded = kept.iter().filter(|(path, entry)| entry.mode.is_submodule() && located(path).starts_with(prefix));
     let recorded = recorded.map(|(path, entry)| Link { path: path.clone(), pinned: ignored.contains(path).then_some(entry.id) });
     let added = changes.iter().filter(|(_, disk)| matches!(disk, OnDisk::Repository)).map(|(path, _)| Link { path: spelled(path), pinned: None });
@@ -163,9 +163,9 @@ fn working_tree(repository: &Repository, index: IndexPersistedOrInMemory, prefix
     Ok((edited(repository, ObjectId::empty_tree(repository.object_hash()), entries.chain(files))?, links))
 }
 
-fn changes(repository: &Repository, index: IndexPersistedOrInMemory, prefix: &Path) -> Result<BTreeMap<BString, OnDisk>, SourceError> {
+fn changes(repository: &Repository, index: &IndexPersistedOrInMemory, prefix: &Path) -> Result<BTreeMap<BString, OnDisk>, SourceError> {
     let patterns = (!prefix.as_os_str().is_empty()).then(|| BString::from([b":(top,literal)".as_slice(), prefix.as_os_str().as_bytes()].concat()));
-    let status = repository.status(Discard)?.index(index).untracked_files(UntrackedFiles::Files).index_worktree_submodules(None).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
+    let status = repository.status(Discard)?.index(index.clone()).untracked_files(UntrackedFiles::Files).index_worktree_submodules(None).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
     Ok(status.filter_map(|item| item.map(change).transpose()).collect::<Result<_, gix::Error>>()?)
 }
 
