@@ -37,7 +37,7 @@ async fn up_serves_a_built_app_exec_reuses_its_database_and_interrupt_releases_t
     let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
     let definition = format!(
         r#"import {{ app, backend, node, postgres }} from "{sdk}";
-export default backend("{backend}", app("portfolio", node("./portfolio"), {{
+export default backend("{backend}", app("portfolio", node("./portfolio", {{ build: ["sh", "-c", "printf %s \\"$BUILD_LEVEL\\" > level"], env: {{ BUILD_LEVEL: "logLevel" }} }}), {{
     resources: {{ db: postgres() }},
     settings: {{ logLevel: "notice" }},
     processes: {{
@@ -56,6 +56,7 @@ export default backend("{backend}", app("portfolio", node("./portfolio"), {{
         app.join("server.js"),
         "import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
+import { readFileSync } from 'node:fs';
 import { resources } from './zirbana/resources.ts';
 const { db, logLevel } = resources();
 const direct = new URL(db.url);
@@ -75,7 +76,7 @@ createServer(async ({ url }, response) => {
         return url === '/ready'
             ? response.writeHead(204).end()
             : response.writeHead(200, { 'content-type': 'application/json' })
-                .end(JSON.stringify({ direct: server, pooled: pooler, log: logLevel, path: url }));
+                .end(JSON.stringify({ direct: server, pooled: pooler, log: logLevel, built: readFileSync('level', 'utf8'), path: url }));
     } catch (failure) {
         response.writeHead(503).end(failure.message);
     }
@@ -154,7 +155,7 @@ createServer(async ({ url }, response) => {
         );
 
         let received = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?.get(format!("http://127.0.0.1:{port}/portfolio")).send().await?.error_for_status()?.json::<Value>().await?;
-        assert_eq!(received, json!({"direct":server, "pooled":pooler, "log":"notice", "path":"/portfolio"}));
+        assert_eq!(received, json!({"direct":server, "pooled":pooler, "log":"notice", "built":"notice", "path":"/portfolio"}));
         let output = timeout(
             Duration::from_mins(1),
             run(&[

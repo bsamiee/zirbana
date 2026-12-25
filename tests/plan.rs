@@ -161,11 +161,14 @@ fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<
     assert_eq!((planned.action, planned.reason, planned.interruption), (Action::Update, reason, interruption), "{effects:?}");
 }
 
-#[test]
-fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent() -> Result<(), Box<dyn Error>> {
+#[rstest]
+#[case::alone(json!([]), 0, &[])]
+#[case::beside_an_app_that_asks_for_sign_in(json!([{ "id": "app:desk", "source": { "node": { "path": "apps/desk" } }, "resources": { "login": { "identity": {} } } }]), 69, &["app:desk"])]
+fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(#[case] beside: Value, #[case] status: i32, #[case] unresolved: &[&str]) -> Result<(), Box<dyn Error>> {
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in("/tmp")?);
     let shop = json!({ "id": "app:shop", "source": { "node": { "path": "apps/shop" } }, "resources": { "db": { "postgres": {} } } });
-    let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": [shop] });
+    let apps = [shop].into_iter().chain(beside.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": apps });
     fs_err::write(root.path().join("backend.ts"), format!("export default {definition};\n"))?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
     command.args(["plan", "--json"]).current_dir(&root).env("HOME", home.path()).env("DOCKER_HOST", format!("unix://{}", home.path().join("docker.sock").display()));
@@ -175,6 +178,7 @@ fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(
     let changes = report.get("changes").and_then(Value::as_array).into_iter().flatten().filter(|change| change.get("action") == Some(&json!("create")));
     let created = changes.filter_map(|change| change.get("address")?.as_str()).collect::<BTreeSet<_>>();
     let wanted = BTreeSet::from(["app:shop/database:db", "instance:main-app-shop-db/runtime"]);
-    assert_eq!((output.status.code(), report.get("observed"), created), (Some(0), Some(&Value::Null), wanted), "{failure}");
+    assert!(wanted.is_subset(&created) && unresolved.iter().all(|address| report.to_string().contains(address)), "{report}");
+    assert_eq!((output.status.code(), report.get("observed")), (Some(status), Some(&Value::Null)), "{failure}");
     Ok(())
 }
