@@ -64,7 +64,7 @@ impl Container<'_> {
     pub(super) fn specs(
         &self,
         password: &SecretString,
-        configuration: &Configuration<'_>,
+        configuration: &Configuration,
         published: Option<(NonZero<u16>, Option<NonZero<u16>>)>,
         keeps_data: bool,
     ) -> Result<NEVec<ContainerSpec>, PostgresError> {

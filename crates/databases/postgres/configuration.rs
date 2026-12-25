@@ -55,8 +55,7 @@ pub async fn plan(connection: &mut PgConnection, desired: &BTreeMap<String, Stri
         (!overridden.is_empty()).then(|| format!("overrides {} in postgresql.auto.conf or on its command line", overridden.iter().format(", "))),
         (!unavailable.is_empty()).then(|| format!("cannot configure {}", unavailable.iter().format(", "))),
     ];
-    let refusal = refusals.into_iter().flatten().join(", ");
-    refusal.is_empty().ok_or_else(|| PostgresError::refused("server", refusal))?;
+    PostgresError::unless("server", refusals.into_iter().flatten())?;
     Ok(SettingChanges { loaded: errors.is_empty() && stale.is_none(), ..changes })
 }
 
@@ -94,6 +93,5 @@ pub async fn reload(connection: &mut PgConnection, within: Duration) -> Result<V
 }
 
 async fn read(connection: &mut PgConnection, desired: &BTreeMap<String, String>) -> Result<Reading, PostgresError> {
-    let Json(reading) = sqlx::query_scalar(include_str!("configuration.sql")).bind(Json(desired)).bind(REVISION).fetch_one(connection).await?;
-    Ok(reading)
+    Ok(sqlx::query_scalar::<_, Json<Reading>>(include_str!("configuration.sql")).bind(Json(desired)).bind(REVISION).fetch_one(connection).await?.0)
 }
