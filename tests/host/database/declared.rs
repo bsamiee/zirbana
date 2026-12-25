@@ -2,7 +2,7 @@ use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
@@ -54,9 +54,9 @@ impl<'held> Declared<'held> {
 
     pub(super) async fn apply(&self, plan: &ServerPlan) -> Result<(), PostgresError> {
         let failed = Mutex::new(Vec::new());
-        let settled = async |_: &str, result: Result<(), PostgresError>| failed.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err());
+        let settled = async |_: &str, result: Result<(), PostgresError>| failed.lock().extend(result.err());
         let left = self.server.apply(plan, &BTreeSet::new(), &|role| self.credentials.get(role).copied(), async |_, _| Ok(()), settled).await;
-        failed.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().chain(left).next().map_or(Ok(()), Err)
+        failed.into_inner().into_iter().chain(left).next().map_or(Ok(()), Err)
     }
 
     pub(super) async fn dropped(&self) -> Result<(), PostgresError> { self.server.drop_database(&self.name, &self.roles).await }

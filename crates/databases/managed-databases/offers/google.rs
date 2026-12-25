@@ -28,11 +28,11 @@ impl Catalog for Project {
             listed.map_err(ProviderError::sdk(Provider::Google, "list the PostgreSQL parameters of Cloud SQL"))
         };
         let (tiers, flags) = join(tiers, flags).await;
-        let tiers = tiers?.items.into_iter().filter(|tier| tier.tier == size).collect::<Vec<_>>();
+        let tier = tiers?.items.into_iter().find(|tier| tier.tier == size).unwrap_or_default();
         let (vcpus, stated) = shape(size);
-        let memory_bytes = tiers.iter().find_map(|tier| u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0)).or(stated);
-        let is_placed = tiers.iter().any(|tier| tier.region.iter().any(|listed| listed == region));
-        let is_unplaced = memory_bytes.is_some() && tiers.iter().all(|tier| tier.region.is_empty());
+        let memory_bytes = u64::try_from(tier.ram).ok().filter(|bytes| *bytes > 0).or(stated);
+        let is_placed = tier.region.iter().any(|listed| listed == region);
+        let is_unplaced = memory_bytes.is_some() && tier.region.is_empty();
         let missing = "Cloud SQL lists no release compatibility, zones, storage types, price or extensions for a tier".to_owned();
         let unplaced = (!is_placed).then(|| format!("Cloud SQL does not state whether {region} offers {size}"));
         let warnings = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
@@ -52,11 +52,10 @@ impl Catalog for Project {
 }
 
 fn shape(size: &str) -> (Option<u32>, Option<u64>) {
-    match *size.split('-').collect::<Vec<_>>() {
-        ["db", "custom", cpus, memory] | ["db", "custom", _, cpus, memory] => (cpus.parse().ok(), memory.parse::<u64>().ok().and_then(|mebibytes| mebibytes.checked_mul(MIB))),
+    match size.split('-').collect::<Vec<_>>().as_slice() {
+        ["db", "custom", .., cpus, memory] => (cpus.parse().ok(), memory.parse::<u64>().ok().and_then(|mebibytes| mebibytes.checked_mul(MIB))),
         ["db", "f1" | "g1", _] => (Some(1), None),
-        [.., cpus] => (cpus.parse().ok(), None),
-        [] => (None, None),
+        parts => (parts.last().and_then(|cpus| cpus.parse().ok()), None),
     }
 }
 

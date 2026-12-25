@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::error::Report;
 
 use async_trait::async_trait;
@@ -34,11 +35,15 @@ impl Catalog for Account {
         let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
         let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
         let attribute = |name: &str| listing.products.iter().map(|product| product.attributes.get(name)).all_equal_value().ok().flatten();
-        let (prices, unpriced) =
-            listing.quote(terms.size, |product| !product.attributes.contains_key("group") && ["Single-AZ", "Multi-AZ"].into_iter().any(|deployment| product.has("deploymentOption", deployment)));
+        let deployment = match terms.nodes.map_or(1, NonZero::get) {
+            1 => Some("Single-AZ"),
+            2 => Some("Multi-AZ"),
+            _ => None,
+        };
+        let (prices, unpriced) = listing.quote(terms.size, |product| !product.attributes.contains_key("group") && deployment.is_some_and(|option| product.has("deploymentOption", option)));
         let catalog = settings.iter().find(|setting| setting.parameter_name() == Some("rds.extensions")).and_then(types::Parameter::parameter_value);
         let extensions = catalog.map(|names| names.split(',').map(|name| name.trim().to_owned()).collect());
-        let uncatalogued = extensions.is_none().then(|| "RDS reports no extension catalog for the requested version".to_owned());
+        let uncatalogued = extensions.is_none().then(|| "RDS catalogs extensions for some major versions alone, and for none without a stated one".to_owned());
         let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
         let failures = [incomplete, unread].into_iter().flatten().map(|error| Report::new(error).to_string());
         Ok(Some(Offer {

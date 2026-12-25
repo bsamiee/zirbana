@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
@@ -28,9 +27,9 @@ pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Cluster {
-    pub id: Uuid,
+    pub id: String,
     name: String,
     pub engine: String,
     version: Option<String>,
@@ -64,7 +63,7 @@ impl From<Rule> for Source {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Connections {
     #[serde(rename = "connection")]
     pub public: Option<Credentials>,
@@ -127,7 +126,7 @@ impl Kind<Team> for Server {
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let cluster = PROVIDER.decode::<Cluster>(native)?;
-        let (id, is_online) = (cluster.id.to_string(), cluster.status.as_deref() == Some("online"));
+        let (id, is_online) = (cluster.id, cluster.status.as_deref() == Some("online"));
         let (owner, location) = (marked(cluster.tags.iter().flatten()), Location { region: Some(cluster.region), zone: None });
         let (engine, edition) = engine(&cluster.engine);
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
@@ -153,27 +152,31 @@ impl Kind<Team> for Server {
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Capacity { size, nodes, storage_bytes } = request.capacity;
-        let origin = match request.origin {
-            Origin::Empty { administrator: Some(login), .. } => Err(PROVIDER.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
-            Origin::Empty { edition, version, administrator: None } => Ok(vec![("engine", json!(slug(&request.engine, edition))), ("version", json!(version))]),
-            Origin::Backup { server, backup } => copied(team, &request, server, backup).await,
-            Origin::Time { server, at } => copied(team, &request, server, &at.to_string()).await,
-        }?;
+        let (region, admitted) = (team.region()?, request.sources.map(rules).transpose()?);
         let network = match request.network {
             Some(Network { dns_zone: Some(zone), .. }) => Err(PROVIDER.refuse(zone, Refusal::Unsupported("DigitalOcean names a cluster in its own DNS zone"))),
-            network => Ok(network.map(|network| &network.id)),
+            network => Ok(network.map(|network| network.id.clone())),
         }?;
-        let wanted = [
-            ("name", json!(request.name)),
-            ("size", json!(size)),
-            ("num_nodes", json!(nodes.unwrap_or(NonZero::<u32>::MIN))),
-            ("storage_size_mib", json!(storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)))),
-            ("region", json!(team.region()?)),
-            ("private_network_uuid", json!(network)),
-            ("rules", json!(request.sources.map(rules).transpose()?)),
-            ("tags", json!([owner_tag(owner)])),
-        ];
-        team.post(&["databases"], iter::chain(origin, wanted).filter(|(_, value)| !value.is_null()).collect()).await
+        let (source, at) = match request.origin {
+            Origin::Empty { administrator: Some(login), .. } => Err(PROVIDER.refuse(&login.user, Refusal::Unsupported("DigitalOcean issues the administrator"))),
+            Origin::Empty { edition, version, .. } => Ok((Cluster { engine: slug(&request.engine, edition), version: version.map(str::to_owned), ..Cluster::default() }, None)),
+            Origin::Backup { server, backup } => copied(team, &request, server).await.map(|source| (source, Some(backup.to_owned()))),
+            Origin::Time { server, at } => copied(team, &request, server).await.map(|source| (source, Some(at.to_string()))),
+        }?;
+        let body = json!({
+            "name": request.name,
+            "engine": source.engine,
+            "version": source.version,
+            "size": size,
+            "num_nodes": nodes.unwrap_or(NonZero::<u32>::MIN),
+            "storage_size_mib": storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)).or(source.storage_size_mib),
+            "region": region,
+            "private_network_uuid": network.or(source.private_network_uuid),
+            "rules": admitted.or(source.rules),
+            "tags": [owner_tag(owner)],
+            "backup_restore": at.map(|at| json!({ "database_name": source.name, "backup_created_at": at })),
+        });
+        team.post(&["databases"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -228,19 +231,16 @@ async fn trusted(team: &Team, id: &str, held: Option<Vec<Rule>>) -> Result<Optio
     }
 }
 
-async fn copied(team: &Team, request: &Request<'_>, server: &str, at: &str) -> Result<Vec<(&'static str, Value)>, ProviderError> {
+async fn copied(team: &Team, request: &Request<'_>, server: &str) -> Result<Cluster, ProviderError> {
     let source = cluster(team, server).await?;
     (engine(&source.engine).0 == request.engine).ok_or_else(|| PROVIDER.refuse(server, "it runs another engine than the request names"))?;
-    let storage = source.storage_size_mib.filter(|_| source.size.as_ref() == Some(&request.capacity.size));
-    let network = source.private_network_uuid.filter(|id| !id.is_empty() && team.location.region.as_ref() == Some(&source.region));
-    Ok(vec![
-        ("engine", json!(source.engine)),
-        ("version", json!(source.version)),
-        ("storage_size_mib", json!(storage)),
-        ("private_network_uuid", json!(network)),
-        ("rules", json!(trusted(team, server, source.rules).await?)),
-        ("backup_restore", json!({ "database_name": source.name, "backup_created_at": at })),
-    ])
+    let storage_size_mib = source.storage_size_mib.filter(|_| source.size.as_ref() == Some(&request.capacity.size));
+    let private_network_uuid = source.private_network_uuid.filter(|_| team.location.region.as_ref() == Some(&source.region));
+    let rules = match request.sources {
+        Some(_) => None,
+        None => trusted(team, server, source.rules).await?,
+    };
+    Ok(Cluster { storage_size_mib, private_network_uuid, rules, ..source })
 }
 
 fn rules(sources: &BTreeSet<Source>) -> Result<Vec<Rule>, ProviderError> {
@@ -263,21 +263,17 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Vec<Rule>, ProviderError> {
     }
 }
 
-pub(crate) fn engine(slug: &str) -> (Engine, Option<&str>) {
-    let (edition, engine) = slug.split_once('_').map_or((None, slug), |(edition, engine)| (Some(edition), engine));
-    let engine = match engine {
-        "pg" => Engine::Postgres,
-        "valkey" => Engine::Valkey,
-        engine => Engine::Other(engine.to_owned()),
-    };
-    (engine, edition)
+pub(crate) fn engine(native: &str) -> (Engine, Option<&str>) {
+    let (edition, name) = native.split_once('_').map_or((None, native), |(edition, name)| (Some(edition), name));
+    let known = [Engine::Postgres, Engine::Valkey].into_iter().find(|known| slug(known, None) == name);
+    (known.unwrap_or_else(|| Engine::Other(name.to_owned())), edition)
 }
 
 pub(crate) fn slug(engine: &Engine, edition: Option<&str>) -> String {
-    let engine = match engine {
+    let name = match engine {
         Engine::Postgres => "pg",
         Engine::Valkey => "valkey",
-        Engine::Other(engine) => engine,
+        Engine::Other(name) => name,
     };
-    edition.map_or_else(|| engine.to_owned(), |edition| format!("{edition}_{engine}"))
+    edition.map_or_else(|| name.to_owned(), |edition| format!("{edition}_{name}"))
 }

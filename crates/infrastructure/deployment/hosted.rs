@@ -2,7 +2,7 @@ use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
 use futures::future::OptionFuture;
@@ -22,7 +22,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::offers::Offer;
-use zirbana_managed_databases::pools::{self, Pool};
+use zirbana_managed_databases::pools::{self, Pool, Pooler};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::Generated;
@@ -209,11 +209,11 @@ pub(crate) async fn share(
     let failed = refused.into_iter().filter(|(database, _)| is_selected(database));
     let failed = failed.map(|(database, failure)| (database.clone(), postgres::refused(failure, name, postgres::owner(&requests, &database))));
     let failed = Mutex::new(failed.collect::<BTreeMap<_, _>>());
-    let fail = |database: &str, failure| drop(failed.lock().unwrap_or_else(PoisonError::into_inner).insert(database.to_owned(), failure));
+    let fail = |database: &str, failure| drop(failed.lock().insert(database.to_owned(), failure));
     let settled = async |database: &str, result: Result<(), DeploymentError>| result.err().into_iter().for_each(|failure| fail(database, failure));
     let left = server.apply(&planned.of(&spec, is_selected), &BTreeSet::new(), &|role| record.share_secret(role, Generated::Password), async |_, _| Ok(()), settled).await;
     DeploymentError::all(left)?;
-    let open = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
+    let open = team.pools(&cluster.identity.id).await?;
     let (sizes, stored) = (spec.pooled_connections(&observed, bound), InstanceRecord { name, instance: record });
     let pooled = async |database: &str, user: &str| {
         let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
@@ -232,13 +232,13 @@ pub(crate) async fn share(
     let mut named = BTreeMap::new();
     for &DatabaseSpec { name: database, roles, .. } in databases.iter().filter(|wanted| is_selected(wanted.name)) {
         let user = roles.writer.as_str();
-        let is_failed = failed.lock().unwrap_or_else(PoisonError::into_inner).contains_key(database);
+        let is_failed = failed.lock().contains_key(database);
         match OptionFuture::from((!is_failed).then(|| pooled(database, user))).await.transpose() {
             Ok(pool) => named.extend(pool.map(|pool| (database.to_owned(), BTreeMap::from([(user.to_owned(), pool)])))),
             Err(failure) => fail(database, failure),
         }
     }
-    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter();
+    let failed = failed.into_inner().into_iter();
     let failed = failed.map(|(database, failure)| (postgres::owner(&requests, &database).cloned().unwrap_or_else(|| instance.address()), failure)).collect();
     Ok((HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls: Tls::Require }, failed))
 }
@@ -253,7 +253,7 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
     let (identity, owner) = (&held.identity, change.configuration.holder(&held));
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
-    for pool in pools.discover().try_filter(|pool| ready(pool.observed.server == identity.id)).try_collect::<Vec<_>>().await? {
+    for pool in team.pools(&identity.id).await? {
         let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
         if holder.is_some() {
             pools.remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;
