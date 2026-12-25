@@ -95,7 +95,7 @@ route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 - Tunnel routes have to be public, with their zone at Cloudflare. All tunnel routes of a zone share one tunnel
 - Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
 - `cache: true` lets Cloudflare cache what `Cache-Control` of the app permits. Responses without that header are not cached
-- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address `CF-Connecting-IP`
+- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
 Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
 
