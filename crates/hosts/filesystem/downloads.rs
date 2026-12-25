@@ -1,16 +1,18 @@
-use std::fs::Permissions;
-use std::io::{self, BufRead, BufReader, ErrorKind, Seek};
+use core::time::Duration;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{self, Component, Path, PathBuf};
+use std::path::{self, Path, PathBuf};
+use std::sync::OnceLock;
 
-use flate2::bufread::GzDecoder;
+use backon::{ExponentialBuilder, Retryable};
+use flate2::bufread::MultiGzDecoder;
 use hmac_sha256::Hash;
 use reqwest::{Client, StatusCode};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tar::Archive;
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
-use walkdir::WalkDir;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+use crate::locks::{Access, Lock};
+use crate::replacement::Taken;
 use crate::{blocking, directories, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -41,51 +43,116 @@ pub enum DownloadError {
     Io(#[from] io::Error),
 }
 
+impl DownloadError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Request { source, .. } => !source.is_builder() && !source.is_redirect(),
+            Self::Status { status, .. } => status.is_server_error() || matches!(*status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS),
+            Self::Digest { .. } | Self::MissingExecutable { .. } | Self::Io(_) => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Release {
+    root: PathBuf,
+    executable: PathBuf,
+    sha256: [u8; 32],
+}
+
+impl Release {
+    fn staged(&self) -> PathBuf { self.root.with_added_extension("staged") }
+
+    fn is_installed(&self) -> io::Result<bool> {
+        let receipt = existing(fs_err::read(self.root.join(".sha256")))?;
+        Ok(receipt.is_some_and(|held| held == self.sha256) && has_executable(&self.root, &self.executable)? && !fs_err::exists(self.staged())?)
+    }
+
+    fn place(&self, archive: impl Read) -> io::Result<bool> {
+        let path = self.staged();
+        let staged = tempfile::Builder::new().prefix(path.file_name().unwrap_or_default()).rand_bytes(0).tempdir_in(path.parent().unwrap_or(&path))?;
+        Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&staged)?;
+        let complete = has_executable(staged.path(), &self.executable)?;
+        if complete {
+            replacement::replace(&staged.path().join(".sha256"), 0o644, self.sha256.as_slice())?;
+            replacement::publish(staged, &self.root, Taken::Exchange)?;
+        }
+        Ok(complete)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Download<'_> {
-    pub async fn read(&self, client: &Client) -> Result<Vec<u8>, DownloadError> { self.write(client, Vec::new()).await }
+    pub async fn read(&self) -> Result<Vec<u8>, DownloadError> { self.write(|| Ok(Vec::new())).await }
 
-    pub async fn install(&self, client: &Client, artifact: Artifact<'_>) -> Result<(), DownloadError> {
+    pub async fn install(&self, artifact: Artifact<'_>) -> Result<(), DownloadError> {
+        let sha256 = self.sha256;
         match artifact {
             Artifact::Executable(file) => {
-                let file = file.to_owned();
-                let digest = self.sha256;
-                let staged = blocking(move || if executable_digest(&file)? == Some(digest) { Ok(None) } else { replacement::stage(&file, 0o755).map(Some) }).await?;
-                let Some(staged) = staged else { return Ok(()) };
-                let output = tokio::fs::File::from_std(staged.try_clone()?);
-                drop(self.write(client, BufWriter::new(output)).await?);
-                let committing = blocking(move || {
-                    staged.set_permissions(Permissions::from_mode(0o755))?;
-                    staged.commit()
-                });
-                Ok(committing.await?)
-            }
-            Artifact::Archive { root, executable } => {
-                let missing = || DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() };
-                let relative = executable.file_name().is_some() && executable.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-                relative.ok_or_else(missing)?;
-                let (root, executable, digest) = (root.to_owned(), executable.to_owned(), self.sha256);
-                let (folder, program) = (root.clone(), executable.clone());
-                let installed = blocking(move || Ok(existing(fs_err::read(folder.join(".sha256")))?.is_some_and(|held| held == digest) && executable_in(&folder, &program)?));
-                if installed.await? {
+                let file = path::absolute(file)?;
+                let held = file.clone();
+                if blocking(move || is_program(&held, sha256)).await? {
                     return Ok(());
                 }
-                let scratch = tokio::fs::File::from_std(tempfile::tempfile()?);
-                let archive = self.write(client, BufWriter::new(scratch)).await?.into_inner().into_std().await;
-                blocking(move || unpack(&root, &executable, digest, archive)).await?.ok_or_else(missing)
+                let program = self.fetch(&file).await?;
+                Ok(blocking(move || replacement::create(&file, 0o755, program)).await?)
+            }
+            Artifact::Archive { root, executable } => {
+                let root = path::absolute(root)?;
+                root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
+                let release = Release { root, executable: executable.to_owned(), sha256 };
+                let (found, recovered) = (release.clone(), release.clone());
+                if blocking(move || found.is_installed()).await? {
+                    return Ok(());
+                }
+                let waited = Lock::acquire_async(release.root.with_added_extension("lock"), Access::Exclusive).await?;
+                let recovering = blocking(move || {
+                    existing(fs_err::remove_dir_all(recovered.staged()))?;
+                    recovered.is_installed().map(|installed| (waited, installed))
+                });
+                let (installing, installed) = recovering.await?;
+                if installed {
+                    return Ok(());
+                }
+                let archive = self.fetch(&release.root).await?;
+                let placing = blocking(move || {
+                    let _installing = installing;
+                    release.place(archive)
+                });
+                placing.await?.ok_or_else(|| DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() })
             }
         }
     }
 
-    async fn write<W: AsyncWrite + Unpin>(&self, client: &Client, mut target: W) -> Result<W, DownloadError> {
+    async fn fetch(&self, destination: &Path) -> Result<fs_err::File, DownloadError> {
+        let folder = destination.parent().unwrap_or(destination).to_owned();
+        let created = folder.clone();
+        blocking(move || directories::create(&created)).await?;
+        let scratch = || tempfile::tempfile_in(&folder).map(|file| fs_err::tokio::File::from_std(fs_err::File::from_parts(file, destination)));
+        let mut fetched = self.write(scratch).await?.into_std().await;
+        fetched.rewind()?;
+        Ok(fetched)
+    }
+
+    async fn write<W: AsyncWrite + Unpin>(&self, target: impl Fn() -> io::Result<W>) -> Result<W, DownloadError> {
+        static CLIENT: OnceLock<Client> = OnceLock::new();
+        let build = || {
+            let named = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")));
+            let limited = named.connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(30));
+            limited.no_gzip().no_brotli().no_zstd().no_deflate().build()
+        };
+        let client = CLIENT.get_or_try_init(build).map_err(|source| self.failed(source))?;
+        (|| self.attempt(client, &target)).retry(ExponentialBuilder::default().with_jitter()).when(DownloadError::is_transient).await
+    }
+
+    async fn attempt<W: AsyncWrite + Unpin>(&self, client: &Client, target: &impl Fn() -> io::Result<W>) -> Result<W, DownloadError> {
         let Self { url, sha256 } = *self;
-        let failed = |source| DownloadError::Request { url: url.to_owned(), source };
-        let mut answer = client.get(url).send().await.map_err(failed)?;
+        let mut answer = client.get(url).send().await.map_err(|source| self.failed(source))?;
         match answer.status() {
             StatusCode::OK => {
-                let mut hash = Hash::new();
-                while let Some(chunk) = answer.chunk().await.map_err(failed)? {
+                let (mut target, mut hash) = (target()?, Hash::new());
+                while let Some(chunk) = answer.chunk().await.map_err(|source| self.failed(source))? {
                     hash.update(&chunk);
                     target.write_all(&chunk).await?;
                 }
@@ -94,16 +161,20 @@ impl Download<'_> {
                 (found == sha256).then_some(target).ok_or_else(|| DownloadError::Digest { url: url.to_owned(), expected: sha256, found })
             }
             status => {
-                let body = answer.bytes().await.unwrap_or_default();
+                const SHOWN: usize = 4096;
+                let mut body = Vec::new();
+                while body.len() < SHOWN
+                    && let Ok(Some(chunk)) = answer.chunk().await
+                {
+                    body.extend_from_slice(&chunk);
+                }
+                body.truncate(SHOWN);
                 Err(DownloadError::Status { url: url.to_owned(), status, body: String::from_utf8_lossy(&body).into_owned() })
             }
         }
     }
-}
 
-pub fn executable_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
-    let held = existing(fs_err::symlink_metadata(path))?;
-    if held.is_some_and(|held| held.is_file() && held.permissions().mode() & 0o7777 == 0o755) { digest(path) } else { Ok(None) }
+    fn failed(&self, source: reqwest::Error) -> DownloadError { DownloadError::Request { url: self.url.to_owned(), source } }
 }
 
 pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
@@ -122,39 +193,13 @@ pub fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     }
 }
 
-fn unpack(root: &Path, executable: &Path, digest: [u8; 32], mut archive: std::fs::File) -> io::Result<bool> {
-    archive.rewind()?;
-    let root = path::absolute(root)?;
-    let parent = root.parent().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
-    directories::create(parent)?;
-    let staged = tempfile::tempdir_in(parent)?;
-    Archive::new(GzDecoder::new(BufReader::new(archive))).unpack(staged.path())?;
-    if !executable_in(staged.path(), executable)? {
-        return Ok(false);
-    }
-    replacement::replace(&staged.path().join(".sha256"), 0o644, digest.as_slice())?;
-    WalkDir::new(staged.path()).contents_first(true).into_iter().try_for_each(|entry| match entry? {
-        held if held.file_type().is_dir() || held.file_type().is_file() => directories::sync(held.path()),
-        _ => Ok(()),
-    })?;
-    match fs_err::rename(staged.path(), &root) {
-        Ok(()) => drop(staged.keep()),
-        Err(error) if matches!(error.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => {
-            renameat_with(CWD, staged.path(), CWD, &root, RenameFlags::EXCHANGE)?;
-            directories::sync(parent)?;
-            staged.close()?;
-        }
-        Err(error) => return Err(error),
-    }
-    directories::sync(parent).map(|()| true)
+fn is_program(path: &Path, sha256: [u8; 32]) -> io::Result<bool> {
+    let held = existing(fs_err::symlink_metadata(path))?;
+    Ok(held.is_some_and(|held| held.is_file() && held.permissions().mode() & 0o7777 == 0o755) && digest(path)? == Some(sha256))
 }
 
-fn executable_in(root: &Path, executable: &Path) -> io::Result<bool> {
-    let resolved = || -> io::Result<bool> {
-        let root = fs_err::canonicalize(root)?;
-        let executable = fs_err::canonicalize(root.join(executable))?;
-        let held = fs_err::metadata(&executable)?;
-        Ok(executable.starts_with(root) && held.is_file() && held.permissions().mode() & 0o111 != 0)
-    };
-    Ok(existing(resolved())? == Some(true))
+fn has_executable(root: &Path, executable: &Path) -> io::Result<bool> {
+    let Some(path) = existing(fs_err::canonicalize(root.join(executable)))? else { return Ok(false) };
+    let held = fs_err::metadata(&path)?;
+    Ok(path.starts_with(fs_err::canonicalize(root)?) && held.is_file() && held.permissions().mode() & 0o111 != 0)
 }

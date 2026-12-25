@@ -43,9 +43,9 @@ impl Client {
         let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
         let first = self.request(Method::GET, path).and_then(|request| request.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request")));
         stream::iter([first])
-            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Vec<Item>>| page.links.pages.take()?.next))
+            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
             .try_flatten()
-            .map_ok(|page| stream::iter(page.item.into_iter().map(Ok)))
+            .map_ok(|page| stream::iter(page.item.into_iter().flatten().map(Ok)))
             .try_flatten()
             .boxed()
     }
