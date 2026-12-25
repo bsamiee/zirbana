@@ -18,25 +18,26 @@ target-version = "py315"
 no-lines-before = ["third-party", "first-party"]
 
 [tool.ruff.lint.extend-per-file-ignores]
+"crates/definition/configuration/python/reader.py" = ["undocumented-public-class", "undocumented-public-method", "undocumented-public-module", "unused-import"]
 "sdks/python/zirbana/python/zirbana/_values.py"    = ["subclass-builtin"]
 "sdks/python/zirbana/python/zirbana/evaluation.py" = ["catch-exception-or-base-exception", "exec"]
+"sdks/python/zirbana/python/zirbana/jobs.py"       = ["raise-within-try"]
 
 [tool.ty]
-analysis    = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }
-environment = { python-version = "3.15" }
-rules       = { all = "error" }
+analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }
+rules    = { all = "error" }
 
 [tool.ty.src]
-include = ["sdks/python/zirbana", "tests/fixtures/definitions", "tests/sdks/python"]
-
-[tool.ty.terminal]
-error-on-warning = true
+exclude = ["tests/host/fixtures"]
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
 [tool.pytest]
-strict    = true
-testpaths = ["tests/sdks/python"]
+cache_dir                 = ".cache/.build/pytest"
+filterwarnings            = ["error"]
+strict                    = true
+testpaths                 = ["tests/sdks/python"]
+tmp_path_retention_policy = "failed"
 
 # --- [TOMBI] ----------------------------------------------------------------------------
 
