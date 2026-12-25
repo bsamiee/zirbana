@@ -4,7 +4,7 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
@@ -56,17 +56,18 @@ impl QueueRequest {
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
     ) -> Result<Self, DeploymentError> {
-        let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
+        let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Resource(ResourceKind::Stream))]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
             .map(|(MessageBinding { name, native_name, delivery }, category)| {
-                let stream = (category == ServiceKind::Stream).then(StreamStorage::default);
-                let (stream, location, producers) = match delivery {
+                let is_stream = category == ServiceKind::Resource(ResourceKind::Stream);
+                let (senders, location, producers) = match delivery {
                     DeliveryMode::Stored { retention, partition, size, senders } => {
-                        let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
-                        let producers = senders.iter().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::RelationalDatabase), replicas)).collect::<Vec<_>>();
+                        let storage = StreamStorage::default();
+                        let stream = is_stream.then(|| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
+                        let producers = senders.iter().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)), replicas)).collect::<Vec<_>>();
                         let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
-                        (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
+                        (producers.iter().map(|(role, _)| role.clone()).sorted().collect(), QueueLocation::Local { retention, stream }, producers)
                     }
                     DeliveryMode::Forwarded(app) => {
                         let (instance, share) = bindings
@@ -74,10 +75,10 @@ impl QueueRequest {
                             .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
                         let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
                         let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
-                        (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
+                        (vec![database.to_owned()], QueueLocation::Remote { destination, is_stream }, Vec::new())
                     }
                 };
-                Ok::<_, DeploymentError>((QueueDefinition { name: native_name.clone(), stream, location }, producers))
+                Ok::<_, DeploymentError>((QueueDefinition { name: native_name.clone(), senders, location }, producers))
             })
             .process_results(|requests| requests.unzip())?;
         Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })
@@ -85,11 +86,8 @@ impl QueueRequest {
 }
 
 fn producers(definitions: &[QueueDefinition]) -> BTreeSet<&str> {
-    let local = definitions.iter().filter_map(|queue| match &queue.location {
-        QueueLocation::Local { senders, .. } => Some(senders),
-        QueueLocation::Remote { .. } => None,
-    });
-    local.flatten().map(String::as_str).collect()
+    let local = definitions.iter().filter(|queue| matches!(queue.location, QueueLocation::Local { .. }));
+    local.flat_map(|queue| &queue.senders).map(String::as_str).collect()
 }
 
 pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
@@ -98,7 +96,7 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
         DeliveryMode::Stored { senders, .. } => Some(senders.keys()),
         DeliveryMode::Forwarded(_) => None,
     });
-    relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::RelationalDatabase))).unique()
+    relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)))).unique()
 }
 
 pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
@@ -172,7 +170,7 @@ pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request
 pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(&str) -> bool + Sync)) -> Result<(), DeploymentError> {
     let QueueWork { roles, wanted, is_draining, is_current, .. } = *work;
     let writer = roles.writer.as_str();
-    let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.iter().any(|sender| sender == writer)));
+    let sends = wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Remote { .. }) && queue.senders.iter().any(|sender| sender == writer));
     let expected = producers(wanted).into_iter().chain(sends.then_some(writer)).collect::<BTreeSet<_>>();
     let Some(relay) = roles.additional.first().filter(|relay| expected.iter().copied().chain([writer, relay.as_str()]).all(is_ready)) else { return Ok(()) };
     let schema = Schema::default();

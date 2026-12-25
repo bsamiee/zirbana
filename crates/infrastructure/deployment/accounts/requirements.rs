@@ -6,17 +6,15 @@ use std::error::Report;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::app::Setting;
 use zirbana::environment::{Backups, Environment};
 use zirbana::errors::{Refusal, Site, Subject};
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::literal;
-use zirbana::machine::Identity;
+use zirbana::machine::{Identity, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
-use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{ServicePlacement, hosted_service};
+use zirbana_placement::services::{Instance, ServicePlacement, hosted_service};
 use zirbana_registry::AuthConfig;
 use zirbana_secret_stores::doppler;
 
@@ -65,14 +63,14 @@ pub enum Scope<'placement> {
 
 impl<'placement> Scope<'placement> {
     #[must_use]
-    pub fn deploy<Machines, Processes>(placement: &'placement Placement<Machines, Processes>) -> Self {
-        Self::Deploy(placement.resources.instances.iter().filter_map(|instance| Some((instance.name(), instance.placed.provider()?))).collect())
+    pub fn deploy(instances: &'placement [Instance<impl ServicePlacement>]) -> Self {
+        Self::Deploy(instances.iter().filter_map(|instance| Some((instance.name(), instance.placed.provider()?))).collect())
     }
 }
 
 #[must_use]
 pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>) -> BTreeSet<(Secret, Subject)> {
-    let logins = environment.machines.iter().filter(|machine| machine.uses_ssh() && !matches!(machine.connection.identity, Some(Identity::Agent { .. })));
+    let logins = environment.machines.iter().filter(|machine| machine.reach() != Reach::Priced && !matches!(machine.connection.identity, Some(Identity::Agent { .. })));
     let logins = logins.map(|machine| (Secret::Named(machine_variable(&machine.id)), Subject::from(&machine.id)));
     let declared = environment.machines.iter().map(|machine| (&machine.id, &machine.capacity));
     let capacities = declared.chain(environment.retire_machines.iter().map(|retired| (&retired.machine, &retired.capacity)));
@@ -82,7 +80,8 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         let machine = environment.machines.iter().find(|machine| Some(&machine.id) == located.machine())?;
         Some((Secret::of_capacity(&machine.capacity, located.credential_scope())?, Subject::from(asset.address())))
     });
-    let zones = environment.served_zones(&document.apps).into_iter().chain(dns::adopted(environment).map(|(_, zone, _)| zone));
+    let (routes, _) = environment.addressed_routes(&document.apps);
+    let zones = environment.served_zones(routes.iter().map(|(_, route)| route)).into_iter().chain(dns::adopted(environment).map(|(_, zone, _)| zone));
     let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
     let tunnels = edge::tunnels(environment).into_values().map(|(zone, tunnel)| (Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(zone.id())));
     let networks = environment.networks.iter().filter_map(|network| Some((Secret::from(network.provider.as_ref()?), Subject::from(&network.id))));
@@ -91,7 +90,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
         Scope::Access => Vec::new(),
         Scope::Backup => environment.backup.iter().map(copies).collect(),
         Scope::Repair => {
-            let relational = ServiceKind::RelationalDatabase;
+            let relational = ServiceKind::Resource(ResourceKind::Postgres);
             let stated = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|offering| offering.serves() == relational);
             let offerings = hosted_service(document, environment, relational).into_iter().chain(stated);
             offerings.map(|offering| (Secret::from(offering), Subject::from(&environment.id))).chain(networks).chain(environment.backup.iter().map(copies)).collect()
@@ -100,8 +99,8 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
             let services = offerings.into_iter().map(|(name, offering)| (Secret::from(offering), Subject::from(Segment::Instance(name.clone()))));
             let scheduled = environment.backup.iter().filter(|backups| backups.schedule.is_some()).map(copies);
             let mesh = document.network.iter().map(|mesh| (Secret::from(mesh), Subject::Backend));
-            let apps = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|apps| apps.contains(&app.id)));
-            let settings = apps.flat_map(|app| app.exposed_settings().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(move |(key, _)| (app, key)));
+            let apps = document.apps.iter().filter(|app| environment.runs(&app.id));
+            let settings = apps.flat_map(|app| app.secrets().map(move |key| (app, key)));
             let settings = settings.map(|(app, key)| (Secret::Named(app_variable(&app.id, key)), Subject::from(Address::from(&app.id).child(Segment::Setting(key.clone())))));
             services.chain(scheduled).chain(mesh).chain(networks).chain(settings).collect()
         }

@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 
@@ -9,11 +10,12 @@ use opentelemetry::global::get_text_map_propagator;
 use opentelemetry::trace::TraceContextExt;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
+use serde_with::As;
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
 
-use crate::duration::PositiveDuration;
+use crate::duration::{FixedLength, PositiveDuration};
 use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -110,8 +112,15 @@ impl Envelope {
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     Completed,
-    Retry { delay: Option<PositiveDuration>, reason: Option<String> },
-    Failed { reason: Option<String> },
+    Retry {
+        #[serde(default, deserialize_with = "As::<Option<FixedLength>>::deserialize")]
+        #[cfg_attr(feature = "bindings", schemars(with = "Option<String>"))]
+        delay: Option<Duration>,
+        reason: Option<String>,
+    },
+    Failed {
+        reason: Option<String>,
+    },
     Diverged,
 }
 
@@ -152,8 +161,8 @@ pub enum CancellationReason {
 
 // --- [RESULTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum JobStatus {
     Pending {
         leased: bool,
@@ -172,24 +181,18 @@ pub enum JobStatus {
     },
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadLetter {
     pub id: Uuid,
-    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
     pub cause: DeadLetterCause,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub enqueued: Timestamp,
-    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
     pub finished: Timestamp,
-    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "postgres", sqlx(json(nullable)))]
     pub stream: Option<StreamOrigin>,
 }
 
@@ -197,8 +200,7 @@ impl DeadLetter {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum DeadLetterCause {
@@ -231,4 +233,13 @@ pub enum Replay {
     Queued,
     Unavailable,
     KeyInUse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
+#[serde(rename_all = "lowercase")]
+pub enum GroupChange {
+    Applied,
+    Absent,
+    Busy,
 }

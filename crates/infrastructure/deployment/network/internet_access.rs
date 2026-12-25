@@ -1,5 +1,4 @@
 use core::fmt;
-use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
@@ -46,14 +45,14 @@ impl fmt::Display for InternetAccess {
         desired.iter().try_for_each(|rule| writeln!(out, "  {} {rule}", if self.ready && observed.admits(rule) { "keep" } else { "open" }))?;
         observed.ingress.difference(desired).try_for_each(|rule| writeln!(out, "  close {rule}"))?;
         observed.unmanaged.difference(desired).try_for_each(|rule| writeln!(out, "  keep {rule}, opened by another owner"))?;
-        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}`, opened by another owner. It may reach SSH"))
+        observed.undecoded.iter().try_for_each(|rule| writeln!(out, "  keep `{rule}` of another owner. It can change who reaches SSH"))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn operators(environment: &Environment, network: &Vpc) -> BTreeSet<IngressRule> {
-    let ports = environment.public_ssh_ports(network).map(NonZero::get).collect::<BTreeSet<_>>();
+    let ports = environment.public_ssh(network).map(|(_, port)| port.get()).collect::<BTreeSet<_>>();
     ports.into_iter().cartesian_product(network.operators.iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source }).collect()
 }
 

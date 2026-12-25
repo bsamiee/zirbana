@@ -169,7 +169,7 @@ fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin
 }
 
 fn is_metered(address: &Address) -> bool {
-    !matches!(address.kind(), Kind::Network | Kind::Subnet | Kind::StaticRoute | Kind::RouteTable | Kind::Forwarding | Kind::Ingress | Kind::Attachment | Kind::Route)
+    !matches!(address.kind(), Kind::Network | Kind::Subnet | Kind::RouteTable | Kind::Forwarding | Kind::Ingress | Kind::Attachment | Kind::Route)
 }
 
 async fn bill<'document>(accounts: &Accounts, named: &'document Environment, standing: &Environment, dates: Range<Date>, at: Timestamp, bound: NonZero<usize>) -> Billing<'document> {

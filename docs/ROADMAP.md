@@ -105,7 +105,7 @@ Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds a
 Missing:
 - Declared disks that are formatted, mounted at boot and grown together with their filesystem
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
-- Memory, processors, settings and volume per service instance, and sizes that differ by environment
+- Memory, processors, settings and volume per service instance
 - Limits for containers, and memory and ports that other programs of a host hold, counted by placement
 - Reports that name the volumes a removal deletes. `destroy` lists anonymous volumes of a container as kept and deletes them
 
@@ -1039,4 +1039,4 @@ No company of the brief needs these capabilities. Each waits for the event that 
 |  [13]   | RustFS, Garage, Neon, Supabase                       | Guarantee that a supported supplier lacks            |
 |  [14]   | Public status page                                   | Customer that asks for one                           |
 
-Clusters are a target in the scope of the brief. Their one trace in the code is the refused value `cluster` of `scheduling`.
+Clusters are a target in the scope of the brief, and the code has no trace of them.
