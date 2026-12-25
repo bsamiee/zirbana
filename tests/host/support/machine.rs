@@ -3,13 +3,14 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 use std::{env, io};
 
 use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use bollard::models::ExecConfig;
 use hyper::{Method, Uri};
+use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -101,7 +102,7 @@ impl Machine {
     pub(crate) fn through(&self, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
         let Host::Socket(engine) = self.docker.host() else { return Err("the machine needs a local Docker socket".into()) };
         let socket = self.folder.path().join("relay/docker.sock");
-        let mut relay = self.relay.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut relay = self.relay.lock();
         if relay.take().is_some() {
             fs_err::remove_file(&socket)?;
         }
@@ -109,15 +110,10 @@ impl Machine {
         Ok(())
     }
 
-    pub(crate) fn named(&self, id: &str) -> Value {
-        let mut machine = self.connection.clone();
-        machine["id"] = json!(id);
-        machine
-    }
+    pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
 
     pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> {
-        let mut production = json!({ "id": "environment:production", "machines": [self.named("machine:web")] });
-        production.as_object_mut().into_iter().for_each(|fields| fields.extend(environment.as_object().cloned().unwrap_or_default()));
+        let production = with(json!({ "id": "environment:production", "machines": [self.named("machine:web")] }), environment);
         let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "apps": apps, "environments": [production] });
         fs_err::write(self.author.path().join("backend.ts"), format!("export default {document};\n"))
     }
@@ -147,7 +143,7 @@ impl Machine {
     }
 
     pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> {
-        let Report { withheld, failures, .. } = self.apply().await?;
+        let Report { withheld, failures } = self.apply().await?;
         (failures.is_empty() && withheld.is_empty()).ok_or_else(|| format!("{failures:?} hold back {withheld:?}").into())
     }
 
@@ -164,14 +160,19 @@ impl Machine {
         Ok(String::from_utf8_lossy_owned(answer))
     }
 
-    pub(crate) fn changes(&self, since: SystemTime) -> Result<String, Box<dyn Error>> {
-        let [since, until] = [since, SystemTime::now()].map(|at| at.duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_secs_f64().to_string()));
-        let label = format!("label={}={}", NAMESPACE.key(Label::Project), self.project.name);
-        let printed = native(&["events", "--since", &since?, "--until", &until?, "--filter", "type=container", "--filter", &label, "--format", "{{.Action}} {{.Actor.Attributes.name}}"], "")?;
-        Ok(printed.lines().filter(|event| !event.starts_with("exec_") && !event.starts_with("health_status")).collect::<Vec<_>>().join("\n"))
+    pub(crate) fn changes(&self, since: Timestamp) -> io::Result<Vec<String>> {
+        let ([since, until], label) = ([since, Timestamp::now()].map(|at| at.to_string()), format!("label={}={}", NAMESPACE.key(Label::Project), self.project.name));
+        let printed =
+            native(&["events", "--since", &since, "--until", &until, "--filter", "type=container", "--filter", &label, "--format", "{{.Action}} {{.Actor.ID}} {{.Actor.Attributes.name}}"], "")?;
+        Ok(printed.lines().filter(|event| !event.starts_with("exec_") && !event.starts_with("health_status")).map(str::to_owned).collect())
     }
 
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { native(&[&["exec", self.container.as_str()], command].concat(), "") }
+}
+
+pub(crate) fn with(mut stated: Value, fields: &Value) -> Value {
+    stated.as_object_mut().into_iter().for_each(|held| held.extend(fields.as_object().cloned().unwrap_or_default()));
+    stated
 }
 
 pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {

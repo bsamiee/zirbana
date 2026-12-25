@@ -1,11 +1,14 @@
 use core::error::Error;
-use std::time::SystemTime;
+use std::sync::Arc;
 
+use hyper::Method;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, answering, app, routed};
+use crate::support::machine::{Machine, answering, app, routed, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,19 +32,23 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
         "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
     });
     let web = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
-    let mut environment = routed("app:web/process:serve");
-    environment["daemons"] = json!([{ "id": "daemon:agent", "command": ["sleep", "infinity"] }]);
+    let environment = with(routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
     machine.define(&Value::from(vec![web, app("notes", &json!({}), &json!({ "serve": answering("notes") }))]), &environment)?;
     let unit = format!("{}agent.service", service_prefix(&machine.project));
     let daemon = || machine.exec(&["systemctl", "show", "--property=ActiveState,MainPID,NRestarts", &unit]);
 
+    let started = Timestamp::now();
     machine.converge().await?;
     let (running, supervised) = (machine.running().await?, daemon()?);
     assert_eq!(machine.served("example.org").await?.trim_end(), "migrated", "the route answers with what the app reads from its database");
     assert!(supervised.contains("ActiveState=active"), "{supervised}");
+    let made = machine.changes(started)?;
+    assert!(running.values().all(|id| made.iter().any(|event| event.starts_with(&format!("start {id}")))), "{made:?}");
 
-    let settled = SystemTime::now();
+    let (line, settled) = (Arc::new(Line::intact()), Timestamp::now());
+    machine.through(&line, |method, uri| *method != Method::GET && *method != Method::HEAD && !uri.path().contains("/containers/") && !uri.path().contains("/exec/"))?;
     machine.converge().await?;
-    assert_eq!((machine.running().await?, daemon()?, machine.changes(settled)?), (running, supervised, String::new()), "a second apply leaves every container and the daemon alone");
+    assert_eq!((machine.running().await?, daemon()?), (running, supervised), "a second apply leaves every container and the daemon alone");
+    assert_eq!((machine.changes(settled)?, line.met()), (Vec::new(), 0), "it touches no container of the project and writes no image, network or volume");
     Ok(())
 }
