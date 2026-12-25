@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Submission, Supplier};
 
 use super::{Zone, ZoneProvider, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
@@ -57,6 +56,8 @@ struct Post {
 
 #[async_trait]
 impl Kind<Team> for Zone {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "domains", listings: &[("domains", &[])], tagged_as: None };
     const MARKS: bool = false;
 
@@ -73,10 +74,7 @@ impl Kind<Team> for Zone {
         team.client.submit(Method::POST, ["domains"], Some(&json!({ "name": domain }))).await.map(|()| Submission::new(domain, None))
     }
 
-    async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        unused(team, found).await?;
-        team.erase(<Self as Kind<Team>>::ENDPOINT, &found.identity.id, None, request).await
-    }
+    async fn check_removal(team: &Team, found: &Observation<Self>) -> Result<(), ProviderError> { unused(team, found).await }
 }
 
 #[async_trait]

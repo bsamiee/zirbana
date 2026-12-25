@@ -14,8 +14,7 @@ use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
 use super::{Networks, named, named_owner};
 use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
@@ -64,6 +63,8 @@ impl Vpc {
 
 #[async_trait]
 impl Kind<Team> for Network {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
     const MARKS: bool = false;
 
@@ -115,6 +116,8 @@ struct NativePeering {
 
 #[async_trait]
 impl Kind<Team> for Peering {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_peerings", listings: &[("vpc_peerings", &[])], tagged_as: None };
     const MARKS: bool = false;
 
@@ -174,6 +177,8 @@ struct PublicGateway {
 
 #[async_trait]
 impl Kind<Team> for NatGateway {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_nat_gateways", listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
     const MARKS: bool = false;
 

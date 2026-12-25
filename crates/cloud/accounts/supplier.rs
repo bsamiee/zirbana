@@ -52,6 +52,8 @@ pub trait Scope: Debug + Send + Sync {
     fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 #[async_trait]
@@ -73,8 +75,6 @@ pub trait Supplier<T: Resource>: Scope {
     async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
 
     async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 impl<T: Resource> dyn Supplier<T> + '_ {

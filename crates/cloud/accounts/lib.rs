@@ -9,8 +9,10 @@ pub mod aws;
 pub mod aws_sdk;
 #[cfg(feature = "azure")]
 pub mod azure;
-#[cfg(any(feature = "azure", feature = "google"))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 mod cache;
+#[cfg(feature = "google-dns")]
+pub mod cloud_dns;
 #[cfg(feature = "google-sql")]
 pub mod cloud_sql;
 #[cfg(feature = "cloudflare")]
@@ -29,13 +31,16 @@ pub mod hostinger;
 pub mod http;
 #[cfg(feature = "incus")]
 pub mod incus;
+mod kind;
 mod provider;
 mod resource;
-pub mod rest;
+#[cfg(feature = "aws-dns")]
+pub mod route53;
 mod supplier;
 mod survey;
 
 pub use errors::{Call, ProviderError, Refusal};
+pub use kind::{Kind, Natives};
 pub use provider::{Operation, Progress, Provider, Replay, Submission};
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};
