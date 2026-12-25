@@ -1,7 +1,8 @@
+use core::error::Error;
 use core::num::NonZero;
 use core::{assert_matches, fmt};
 use std::collections::BTreeSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
@@ -9,22 +10,21 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::property_test;
 use rstest::rstest;
-use tokio::runtime::{Builder, Runtime};
 use uuid::Uuid;
 use zirbana_accounts::Provider;
 use zirbana_backup::{Objects, Repository, RepositoryError, Store, Subject};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, contents, file, opened, subject};
-use zirbana_faults::{Broken, Fault, Line, sweep};
+use zirbana_faults::{Broken, Fault, Line, ran, sweep};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Builder::new_current_thread().enable_all().build().expect("a runtime"));
+type Failure = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct Cut {
@@ -36,7 +36,7 @@ impl fmt::Display for Cut {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.line.fmt(out) }
 }
 
-fn lost() -> Error { Error::Generic { store: "cut", source: "the connection was reset".into() } }
+fn lost() -> object_store::Error { object_store::Error::Generic { store: "cut", source: "the connection was reset".into() } }
 
 #[async_trait]
 impl ObjectStore for Cut {
@@ -110,7 +110,7 @@ async fn an_id_stands_for_its_first_contents() -> Result<(), RepositoryError> { 
 
 #[property_test]
 fn retention_leaves_the_newest_complete_archives_and_everything_it_cannot_judge(#[strategy = vec(any::<bool>(), 0..8)] archives: Vec<bool>, #[strategy = 1..5_usize] keep: usize) {
-    let kept = RUNTIME.block_on(async {
+    let kept = ran(async {
         let store = Arc::new(InMemory::new());
         let (repository, orders, source) = (repository(Arc::clone(&store)), subject("orders"), file(b"archive")?);
         for (id, is_complete) in (0..).map(Uuid::from_u128).zip(&archives) {
@@ -121,37 +121,35 @@ fn retention_leaves_the_newest_complete_archives_and_everything_it_cannot_judge(
             }
         }
         repository.retain(&orders, NonZero::new(keep).ok_or("an archive to keep")?, NonZero::<usize>::MIN).await?;
-        Ok::<_, Box<dyn core::error::Error>>(repository.list(Some(&orders)).await?.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>())
-    });
+        Ok(repository.list(Some(&orders)).await?.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>())
+    })?;
     let (complete, incomplete): (Vec<_>, Vec<_>) = (0_u128..).zip(&archives).partition(|(_, is_complete)| **is_complete);
     let expected = complete.into_iter().rev().take(keep).chain(incomplete).map(|(id, _)| id).collect::<BTreeSet<_>>();
-    prop_assert_eq!(kept.map_err(|failure| TestCaseError::fail(failure.to_string()))?, expected);
+    prop_assert_eq!(kept, expected);
 }
 
 #[property_test]
 fn every_saved_archive_is_listed_under_its_own_name(#[strategy = "[a-z0-9 ./=%é-]{1,6}"] service: String, #[strategy = "\\PC{1,6}"] name: String) {
     let saved = Subject { service, name };
-    let listed = RUNTIME.block_on(async {
+    let (own, all) = ran(async {
         let repository = repository(Arc::new(InMemory::new()));
         repository.save(&saved, Uuid::nil(), &"primary".to_owned(), file(b"archive")?.path(), None).await?;
-        Ok::<_, RepositoryError>((repository.list(Some(&saved)).await?, repository.list(None).await?))
-    });
-    let (own, all) = listed.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+        Ok((repository.list(Some(&saved)).await?, repository.list(None).await?))
+    })?;
     prop_assert_eq!(own.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&saved]);
     prop_assert_eq!(own, all);
 }
 
 #[tokio::test]
-async fn an_archive_whose_bytes_changed_in_the_store_is_not_opened() -> Result<(), Box<dyn core::error::Error>> {
+async fn an_archive_whose_bytes_changed_in_the_store_is_not_opened() -> Result<(), Failure> {
     let store = Arc::new(InMemory::new());
     let (repository, orders, id) = (repository(Arc::clone(&store)), subject("orders"), Uuid::nil());
-    let original = contents(200_001);
-    repository.save(&orders, id, &"primary".to_owned(), file(&original)?.path(), None).await?;
+    let mut bytes = contents(200_001);
+    repository.save(&orders, id, &"primary".to_owned(), file(&bytes)?.path(), None).await?;
     let key = Path::from(repository.key(&orders, id));
     let attributes = store.get(&key).await?.attributes;
-    let mut rotten = original;
-    rotten[100_000] ^= 1;
-    store.put_opts(&key, rotten.into(), PutOptions { attributes, ..PutOptions::default() }).await?;
+    bytes.iter_mut().skip(100_000).take(1).for_each(|byte| *byte ^= 1);
+    store.put_opts(&key, bytes.into(), PutOptions { attributes, ..PutOptions::default() }).await?;
     assert_matches!(opened(&repository, &orders, id).await, Err(RepositoryError::Conflict { .. }));
     Ok(())
 }

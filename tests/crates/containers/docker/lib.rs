@@ -1,5 +1,5 @@
-mod cloud;
 mod reaper;
+mod servers;
 
-pub use cloud::{Store, cloud, store};
 pub use reaper::{Object, docker, named, own};
+pub use servers::{Store, cloud, registry, store};

@@ -1,7 +1,7 @@
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use std::io::Read;
+use std::io::{self, Read};
 
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
@@ -24,15 +24,15 @@ use crate::fixtures::{Failure, SECOND, at, attributes, gauge, history, line, log
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const LIMIT: u32 = 4096;
+const LIMIT: NonZero<u32> = NonZero::new(4096).unwrap();
 const PROTOBUF: &str = "application/x-protobuf";
 
-fn limits() -> Limits { Limits { body_bytes: NonZero::new(LIMIT).expect("a limit"), requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
+const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
 
-fn gzip(plain: &[u8]) -> Vec<u8> {
+fn gzip(plain: &[u8]) -> io::Result<Vec<u8>> {
     let mut packed = Vec::new();
-    GzEncoder::new(plain, Compression::default()).read_to_end(&mut packed).expect("memory to compress in");
-    packed
+    GzEncoder::new(plain, Compression::default()).read_to_end(&mut packed)?;
+    Ok(packed)
 }
 
 async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
@@ -62,17 +62,22 @@ async fn every_signal_arrives_as_it_was_sent(
 }
 
 #[rstest]
-#[case::bytes_of_no_message(PROTOBUF, "identity", vec![0x0F], StatusCode::BAD_REQUEST)]
-#[case::text_after_the_message("application/json", "identity", b"{} {}".to_vec(), StatusCode::BAD_REQUEST)]
-#[case::media_type("text/plain", "identity", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::encoding(PROTOBUF, "br", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
-#[case::size(PROTOBUF, "identity", vec![0; LIMIT as usize + 1], StatusCode::PAYLOAD_TOO_LARGE)]
-#[case::size_once_unpacked(PROTOBUF, "gzip", gzip(&[0; 1 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
+#[case::bytes_of_no_message(PROTOBUF, "identity", Ok(vec![0x0F]), StatusCode::BAD_REQUEST)]
+#[case::text_after_the_message("application/json", "identity", Ok(b"{} {}".to_vec()), StatusCode::BAD_REQUEST)]
+#[case::media_type("text/plain", "identity", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
+#[case::encoding(PROTOBUF, "br", Ok(Vec::new()), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
+#[case::size(PROTOBUF, "identity", Ok(vec![0; LIMIT.get() as usize + 1]), StatusCode::PAYLOAD_TOO_LARGE)]
+#[case::size_once_unpacked(PROTOBUF, "gzip", gzip(&vec![0; 1 << 20]), StatusCode::PAYLOAD_TOO_LARGE)]
 #[tokio::test]
-async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[case] media: &str, #[case] encoding: &str, #[case] body: Vec<u8>, #[case] expected: StatusCode) -> Result<(), Failure> {
+async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(
+    #[case] media: &str,
+    #[case] encoding: &str,
+    #[case] body: io::Result<Vec<u8>>,
+    #[case] expected: StatusCode,
+) -> Result<(), Failure> {
     let (_folder, store) = history()?;
     let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), limits()).router()).await?;
-    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body).send().await?;
+    let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body?).send().await?;
     let stated = if media == "application/json" { media } else { PROTOBUF };
     assert_eq!((answer.status(), answer.headers()[CONTENT_TYPE].to_str()?), (expected, stated));
     assert_eq!(held(&store).await?, [""; 0]);
@@ -83,17 +88,17 @@ async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[
 async fn a_sender_is_asked_to_retry_while_the_receiver_cannot_store() -> Result<(), Failure> {
     let (folder, store) = history()?;
     let body = logs(&[], vec![line(1, "declined")]).encode(Protocol::HttpProtobuf)?;
-    let ask = async |endpoint: &str, body: Body| Ok::<_, Failure>(Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(body).send().await?.status());
+    let ask = async |endpoint: &str, sent: Body| Ok::<_, Failure>(Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(sent).send().await?.status());
 
     let (stuck, _stuck) = served(OtlpReceiver::new(TelemetryStore::new(folder.path()), limits()).router()).await?;
     assert_eq!(ask(&stuck, body.clone().into()).await?, StatusCode::SERVICE_UNAVAILABLE, "the history is a folder");
 
     let brief = Limits { timeout: Duration::from_millis(300), ..limits() };
     let (busy, _busy) = served(OtlpReceiver::new(store.clone(), brief).router()).await?;
-    let (began, begun) = tokio::sync::oneshot::channel();
-    let endless = Body::wrap_stream(stream::once(async move { began.send(()).map(|()| body[..1].to_vec()).map_err(|()| "nobody waits") }).chain(stream::once(pending())));
+    let (starting, started) = tokio::sync::oneshot::channel();
+    let endless = Body::wrap_stream(stream::once(async move { starting.send(()).map(|()| body.into_iter().take(1).collect::<Vec<_>>()).map_err(|()| "nobody waits") }).chain(stream::once(pending())));
     let (slow, second) = tokio::join!(ask(&busy, endless), async {
-        begun.await?;
+        started.await?;
         ask(&busy, Vec::new().into()).await
     });
     assert_eq!((slow?, second?), (StatusCode::SERVICE_UNAVAILABLE, StatusCode::SERVICE_UNAVAILABLE), "one request holds the only slot until it times out");
@@ -132,7 +137,7 @@ async fn a_query_answers_as_json_or_names_what_it_cannot_apply(#[case] path: &st
     let (endpoint, _serving) = served(OtlpReceiver::new(store, limits()).router()).await?;
     let answer = Client::new().get(format!("{endpoint}{path}")).send().await?;
     assert_eq!(answer.status(), status);
-    let held = answer.json::<serde_json::Value>().await.ok().and_then(|page| page["records"].as_array().map(Vec::len));
+    let held = answer.json::<serde_json::Value>().await.ok().and_then(|page| page.get("records")?.as_array().map(Vec::len));
     assert_eq!(held.unwrap_or_default(), records);
     Ok(())
 }

@@ -1,10 +1,9 @@
 use core::error::Error;
 use core::net::Ipv4Addr;
 use std::io;
-use std::sync::LazyLock;
 
 use axum::Router;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -17,7 +16,6 @@ use opentelemetry_proto::tonic::trace::v1::Span;
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
@@ -29,15 +27,13 @@ pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
-pub(crate) static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Builder::new_current_thread().enable_all().build().expect("a runtime"));
-
 pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
     let folder = TempDir::new()?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
     Ok((folder, store))
 }
 
-pub(crate) fn at(second: u64) -> Timestamp { Timestamp::from_second(second.cast_signed()).expect("a time") }
+pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
 pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
     Attributes::from(pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned()))).0

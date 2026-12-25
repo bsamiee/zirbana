@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeMap;
 
 use axum::Router;
 use axum::http::header::CONTENT_TYPE;
@@ -13,9 +14,10 @@ use proptest::property_test;
 use prost::Message;
 use reqwest::Client;
 use rstest::rstest;
+use zirbana_faults::ran;
 use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, scrape};
 
-use crate::fixtures::{Failure, RUNTIME, attributes, served};
+use crate::fixtures::{Failure, attributes, served};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,17 +83,17 @@ async fn scraped(media: &'static str, exposition: Vec<u8>, limit: usize) -> Resu
 fn upper(schema: i32, index: i32) -> f64 { (f64::from(index) * (-f64::from(schema)).exp2()).exp2() }
 
 fn sparse(schema: i32, magnitudes: &[f64]) -> (Vec<Span>, Vec<i64>) {
-    let mut held = magnitudes.iter().map(|value| (-9_999..9_999).find(|&index| *value <= upper(schema, index)).expect("a bucket")).collect::<Vec<_>>();
-    held.sort_unstable();
+    let mut held = BTreeMap::<i32, i64>::new();
+    let buckets = magnitudes.iter().filter_map(|value| (-9_999..9_999).find(|&index| *value <= upper(schema, index)));
+    buckets.for_each(|index| *held.entry(index).or_default() += 1);
     let (mut spans, mut deltas, mut end, mut last) = (Vec::<Span>::new(), Vec::new(), 0, 0);
-    for bucket in held.chunk_by(|left, right| left == right) {
+    for (index, count) in held {
         match spans.last_mut() {
-            Some(span) if bucket[0] == end => span.length = span.length.map(|length| length + 1),
-            _ => spans.push(Span { offset: Some(bucket[0] - end), length: Some(1) }),
+            Some(span) if index == end => span.length = span.length.map(|length| length + 1),
+            _ => spans.push(Span { offset: Some(index - end), length: Some(1) }),
         }
-        let count = i64::try_from(bucket.len()).expect("a count");
         deltas.push(count - last);
-        (end, last) = (bucket[0] + 1, count);
+        (end, last) = (index + 1, count);
     }
     (spans, deltas)
 }
@@ -119,13 +121,13 @@ fn a_native_histogram_keeps_every_observation_between_its_bounds(
         schema: Some(schema),
         zero_threshold: Some(ZERO),
         zero_count: Some(zeros),
-        positive_span,
-        positive_delta,
         negative_span,
         negative_delta,
+        positive_span,
+        positive_delta,
         ..Native::default()
     };
-    let scraped = RUNTIME.block_on(scraped(PROTOBUF, family(native), 1 << 20)).map_err(|failure| TestCaseError::fail(failure.to_string()))??;
+    let scraped = ran(scraped(PROTOBUF, family(native), 1 << 20))??;
     prop_assert!(scraped.refused.is_empty(), "{:?}", scraped.refused);
     let point = exponential(&scraped).ok_or_else(|| TestCaseError::fail("no exponential histogram"))?;
     prop_assert_eq!((point.count, point.sum, point.zero_count, point.zero_threshold), (observed.len() as u64, Some(observed.iter().sum()), zeros, ZERO));
@@ -157,13 +159,13 @@ wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"
     core::assert_matches!(scraped(media, text.into(), text.len() - 1).await?, Err(ScrapeError::Size(limit)) if limit == text.len() as u64 - 1);
     let read = scraped(media, text.into(), text.len()).await??;
     let zirbana_telemetry::Batch::Metrics(request) = &read.batch else { return Err("a scrape holds metrics".into()) };
-    let scope = request.resource_metrics[0].scope_metrics[0].scope.clone().unwrap_or_default();
+    let scope = request.resource_metrics.iter().flat_map(|group| &group.scope_metrics).find_map(|scope| scope.scope.clone()).unwrap_or_default();
     assert_eq!((scope.name.as_str(), scope.version.as_str()), ("checkout", "2"));
     let (_, metric) = read.batch.metrics().next().ok_or("one metric")?;
     let Some(Data::Histogram(held)) = &metric.data else { return Err(format!("{metric:?} is no histogram").into()) };
-    let point = &held.data_points[0];
+    let [point] = &*held.data_points else { return Err(format!("{held:?} is no single point").into()) };
     assert_eq!((metric.unit.as_str(), point.time_unix_nano, point.count, point.sum), ("s", 25_500_000_000, 11, Some(17.5)));
-    assert_eq!((&point.attributes, &point.explicit_bounds[..], &point.bucket_counts[..]), (&attributes(&[("route", "/cart")]), &[0.25, 1.0][..], &[2, 5, 4][..]));
+    assert_eq!((&point.attributes, &*point.explicit_bounds, &*point.bucket_counts), (&attributes(&[("route", "/cart")]), &[0.25, 1.0][..], &[2, 5, 4][..]));
     Ok(())
 }
 
@@ -177,13 +179,13 @@ wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"
 async fn a_family_that_cannot_be_read_is_named_and_costs_no_other(#[case] odd: &str) -> Result<(), Failure> {
     let text = format!("# TYPE before gauge\nbefore 1.5\n{odd}# TYPE jobs counter\njobs_total 7\n# EOF\n");
     let read = scraped("application/openmetrics-text; version=1.0.0", text.into(), 1 << 20).await??;
-    core::assert_matches!(&read.refused[..], [FamilyError::Value { name, .. }] if name == "odd");
+    core::assert_matches!(&*read.refused, [FamilyError::Value { name, .. }] if name == "odd");
     let values = read.batch.metrics().map(|(_, metric)| {
         (
             metric.name.as_str(),
             match &metric.data {
-                Some(Data::Gauge(held)) => held.data_points[0].value,
-                Some(Data::Sum(held)) => held.data_points[0].value,
+                Some(Data::Gauge(held)) => held.data_points.first().and_then(|point| point.value),
+                Some(Data::Sum(held)) => held.data_points.first().and_then(|point| point.value),
                 _ => None,
             },
         )
@@ -199,7 +201,7 @@ async fn a_family_that_cannot_be_read_is_named_and_costs_no_other(#[case] odd: &
 #[tokio::test]
 async fn a_native_histogram_otlp_cannot_hold_is_named(#[case] native: Native) -> Result<(), Failure> {
     let read = scraped(PROTOBUF, family(native), 1 << 20).await??;
-    core::assert_matches!(&read.refused[..], [FamilyError::Value { name, .. }] if name == "wait_seconds", "{read:?}");
+    core::assert_matches!(&*read.refused, [FamilyError::Value { name, .. }] if name == "wait_seconds", "{read:?}");
     Ok(())
 }
 

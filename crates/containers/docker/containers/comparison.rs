@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
@@ -57,6 +58,7 @@ impl ContainerSpec {
             match name {
                 "NetworkingConfig" | "Env" | "PortBindings" => true,
                 "User" | "WorkingDir" | "StopSignal" if empty(value) => true,
+                "WorkingDir" => value.as_str().zip(live.as_str()).is_some_and(|(stated, live)| Path::new(stated) == Path::new(live)),
                 "Cmd" if empty(value) && self.body.entrypoint.as_ref().is_none_or(Vec::is_empty) => true,
                 "Entrypoint" if *value == json!([""]) => empty(live),
                 "Cmd" | "Entrypoint" | "OnBuild" | "Shell" => value == live || empty(value) && empty(live),
@@ -144,10 +146,9 @@ fn updatable(host: &HostConfig) -> Result<Map<String, Value>, DockerError> {
 pub(crate) fn live_update(wanted: &HostConfig, held: &HostConfig) -> Result<Option<ContainerUpdateBody>, DockerError> {
     let memory = wanted.memory.filter(|&limit| limit > 0);
     let default_swap = match held.memory_swap {
-        None | Some(0) => None,
         Some(-1) => Some(-1),
-        Some(swap) if Some(swap) == held.memory => memory,
-        Some(_) => memory.and_then(|limit| limit.checked_mul(2)),
+        Some(swap) if swap > 0 && Some(swap) == held.memory => memory,
+        _ => memory.and_then(|limit| limit.checked_mul(2)),
     };
     let swap = wanted.memory_swap.filter(|&limit| limit != 0).or(default_swap);
     let restarts = |host: &HostConfig| {

@@ -10,6 +10,11 @@
                 "inbox": { "receive": { "queue": { "name": "uploads" } } }
             }
         },
+        {
+            "id": "app:mail",
+            "source": { "node": { "path": "./mail" } },
+            "resources": { "inbox": { "receive": { "queue": { "name": "mail" } } } }
+        },
         { "id": "app:docs", "source": { "files": { "folder": "./docs" } } }
     ],
     "local": {
@@ -21,19 +26,28 @@
             "pg stat": { "refused": 1 },
             "Port": { "refused": 5433 }
         },
+        "selfHosted": [{ "related": "redis" }, "rustfs", { "refused": "redis" }],
         "instances": [
             {
                 "id": "instance:main",
                 "service": "postgres",
-                "serves": [{ "related": "app:shop" }, "queue:uploads", { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "refused": "bucket:media" }, { "refused": "app:shop" }]
+                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "refused": "bucket:media" }, { "related": "app:shop" }]
             },
+            { "id": "instance:other", "service": "postgres", "serves": [{ "refused": "app:shop" }, "app:mail"] },
+            { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
+            { "related": { "id": "instance:rest", "service": "cache" } },
+            { "refused": { "id": "instance:more", "service": "cache" } },
             { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } } }
         ],
         "containers": [
             { "id": "container:task", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": { "refused": "on-failure" } } },
             { "id": "container:once", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": "never" } },
             { "id": "container:session", "image": "busybox:1.37.0", "lifetime": "ephemeral" },
-            { "id": "container:search", "image": "busybox:1.37.0", "keep": { "restart": "always" } }
+            { "id": "container:search", "image": "busybox:1.37.0", "keep": { "restart": "always" } },
+            { "id": "container:login", "image": "busybox:1.37.0", "keep": { "start": { "refused": "login" }, "attempts": { "refused": 3 }, "ready": { "refused": "notify" } } },
+            { "id": "container:stopped", "image": "busybox:1.37.0", "keep": { "refused": { "restart": "never", "ready": { "refused": { "http": "/health" } } } } },
+            { "id": "container:counted", "image": "busybox:1.37.0", "keep": { "start": "manual", "restart": "on-failure", "attempts": 3, "ready": { "http": ":9100/health" } } },
+            { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [
             { "id": "daemon:sync", "command": ["sync"], "after": { "refused": ["daemon:vpn", "daemon:net"] } },

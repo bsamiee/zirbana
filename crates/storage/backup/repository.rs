@@ -74,8 +74,8 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         match (self.read(subject, id).await, uploaded) {
             (Ok(Some((object, Some((held, stored))))), _) if object.bytes == bytes && held == *metadata && stored == digest => {
                 let archive = Archive::new(subject.clone(), id, &object);
-                let held = ObjectVersion { key: object.key, version: object.version };
-                OptionFuture::from(retain_until.map(|until| self.store.retain_until(&held, until))).await.transpose()?;
+                let version = ObjectVersion { key: object.key, version: object.version };
+                OptionFuture::from(retain_until.map(|until| self.store.retain_until(&version, until))).await.transpose()?;
                 Ok(archive)
             }
             (Ok(Some(_)), _) => Err(RepositoryError::Conflict { subject: subject.clone(), id }),

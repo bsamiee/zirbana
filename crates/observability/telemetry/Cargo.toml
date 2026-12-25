@@ -108,6 +108,7 @@ derive_more = { workspace = true, features = ["display", "error", "from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
 hex.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 proptest.workspace = true
 prost = { workspace = true, features = ["derive"] }
 rcgen.workspace = true

@@ -187,7 +187,7 @@ impl Firewall {
     }
 
     #[must_use]
-    pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.iter().chain(&self.unmanaged).any(|held| held.covers(rule)) }
+    pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.contains(rule) || self.unmanaged.iter().any(|held| held.covers(rule)) }
 
     pub(crate) fn covers(&self, subnets: &BTreeMap<IpNet, &str>) -> bool { self.subnets.as_ref().is_some_and(|held| subnets.keys().all(|range| held.contains(range))) }
 }

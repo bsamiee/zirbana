@@ -1,5 +1,6 @@
 use core::future::ready;
 use core::mem;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::pin;
 use std::io;
 use std::path::Path;
@@ -18,6 +19,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinSet;
+use tokio_util::net::Listener;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::Line;
@@ -25,26 +27,46 @@ use crate::Line;
 // --- [HTTP] ----------------------------------------------------------------------------
 
 pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: fn(&Method) -> bool) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
-    let (listener, upstream, line) = (UnixListener::bind(socket)?, upstream.to_owned(), Arc::clone(line));
-    Ok(AbortOnDropHandle::new(tokio::spawn(async move {
+    let upstream = upstream.to_owned();
+    Ok(relayed(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), line, is_effect))
+}
+
+pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn(&Method) -> bool) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    Ok((listener.local_addr()?, relayed(listener, move || TcpStream::connect(upstream), line, is_effect)))
+}
+
+fn relayed<S, D>(
+    mut listener: impl Listener<Io: AsyncRead + AsyncWrite + Send + Unpin + 'static, Addr: Send> + Send + 'static,
+    dial: impl Fn() -> D + Clone + Send + Sync + 'static,
+    line: &Arc<Line>,
+    is_effect: fn(&Method) -> bool,
+) -> AbortOnDropHandle<io::Result<()>>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    D: Future<Output = io::Result<S>> + Send + 'static,
+{
+    let line = Arc::clone(line);
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut serving = JoinSet::new();
         loop {
             let (stream, _) = listener.accept().await?;
-            let (upstream, line) = (upstream.clone(), Arc::clone(&line));
+            let (dial, line) = (dial.clone(), Arc::clone(&line));
             serving.spawn(async move {
                 let answer = service_fn(async |request: Request<Incoming>| {
                     let is_counted = is_effect(request.method());
-                    let sending = forwarded(&upstream, request);
+                    let sending = forwarded(dial(), request);
                     if is_counted { line.call(sending, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { sending.await }
                 });
                 server::Builder::new().serve_connection(TokioIo::new(stream), answer).with_upgrades().await
             });
         }
-    })))
+    }))
 }
 
-async fn forwarded(upstream: &Path, mut request: Request<Incoming>) -> io::Result<Response<Incoming>> {
-    let (mut sender, connection) = client::handshake(TokioIo::new(UnixStream::connect(upstream).await?)).await.map_err(io::Error::other)?;
+async fn forwarded<S>(dialed: impl Future<Output = io::Result<S>>, mut request: Request<Incoming>) -> io::Result<Response<Incoming>>
+where S: AsyncRead + AsyncWrite + Send + Unpin + 'static {
+    let (mut sender, connection) = client::handshake(TokioIo::new(dialed.await?)).await.map_err(io::Error::other)?;
     tokio::spawn(connection.with_upgrades());
     let caller = hyper::upgrade::on(&mut request);
     let mut response = sender.send_request(request).await.map_err(io::Error::other)?;

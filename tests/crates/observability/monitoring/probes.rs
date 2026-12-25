@@ -73,7 +73,7 @@ async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] scheme: &str
     let target = Target::try_from(format!("{scheme}://{address}{path}").parse::<Url>()?)?;
     let limit = if failure == Some("timeout") { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, target, &[], PATIENCE)?.timeout(limit).check().await;
-    assert_eq!((check.answer.status, check.answer.failure.as_ref().map(|failure| failure.kind.as_str())), (status, failure), "{check:?}");
+    assert_eq!((check.answer.status, check.answer.failure.as_ref().map(|found| found.kind.as_str())), (status, failure), "{check:?}");
     Ok(())
 }
 
