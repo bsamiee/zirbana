@@ -36,7 +36,7 @@ use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::NAMESPACE;
 use crate::plan::{Target, placement};
-use crate::requests::ArchiveId;
+use crate::requests::backups::ArchiveId;
 use crate::services::ServiceTarget;
 use crate::state::{Claim, claimed};
 

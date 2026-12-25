@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use std::path::{Path, PathBuf};
 
@@ -23,19 +22,6 @@ use crate::rollout::Applied;
 use crate::{DeploymentError, delivery, inspection, report, rollback};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
-#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-pub struct Generate {}
-
-#[derive(Debug, Serialize)]
-struct GeneratedFiles {
-    files: Vec<PathBuf>,
-}
-
-impl fmt::Display for GeneratedFiles {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.files.iter().try_for_each(|path| writeln!(out, "{}", path.display())) }
-}
 
 #[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 pub struct Selected {
@@ -134,11 +120,6 @@ enum Saved {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    declared(lifetime, host, None, async |run, document| reply.send(&GeneratedFiles { files: run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await? }))
-        .await
-}
 
 pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, environment.name(), async |run, document| {

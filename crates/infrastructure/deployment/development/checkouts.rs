@@ -12,7 +12,7 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{Docker, Host as Endpoint, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
-use zirbana_state::{Holder, Scope};
+use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::entries;
 use crate::application::image::{built, built_app};
@@ -79,9 +79,20 @@ impl Checkout {
 
 pub(crate) async fn locked(home: &Path, project: &str) -> io::Result<Lock> { Lock::acquire_async(EngineHome::User(home).path(Location::CheckoutLock { project }), Access::Exclusive).await }
 
+async fn opened(store: &ClaimStore, _holding: &Lock, holder: &Holder) -> Result<Claim, StateFailure> {
+    let (local, scope) = (literal!(Name, LOCAL), Scope::everything());
+    match store.open(&local, scope.clone(), holder).await {
+        Err(StateFailure::Held { .. }) => {
+            store.environment(&local).take_over(&scope).await?;
+            store.open(&local, scope, holder).await
+        }
+        opened => opened,
+    }
+}
+
 pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = locked(&host.home, &project.name).await?;
-    let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
+    let claim = opened(&store, &holding, &host.claimant("run the local environment")).await?;
     if claim.state().checkout.is_none() {
         let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
         let registering = claim.update(|state| {
@@ -94,6 +105,9 @@ pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -
 }
 
 pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
+    if registered(&host.home, &project.name).await?.is_some() {
+        return Ok(());
+    }
     let (_holding, claim) = claimed(host, project, ClaimStore::checkout(&host.home, &project.name)).await?;
     released(claim, Ok(())).await
 }
@@ -107,7 +121,8 @@ pub(super) async fn reclaimed(home: &Path, project: &str, holder: &Holder) -> Re
     if !is_registered().await? {
         return Ok(None);
     }
-    Ok(Some((holding, ClaimStore::checkout(home, project).open(&literal!(Name, LOCAL), Scope::everything(), holder).await?)))
+    let claim = opened(&ClaimStore::checkout(home, project), &holding, holder).await?;
+    Ok(Some((holding, claim)))
 }
 
 pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> { Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.checkout) }

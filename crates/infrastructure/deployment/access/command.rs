@@ -31,14 +31,12 @@ use crate::{Cancel, DeploymentError};
 
 #[async_trait(?Send)]
 impl requests::Command for Exec {
-    const NAME: &'static str = "exec";
-    const ABOUT: &'static str = "Run a local command with the app's settings and service connections";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
+            let open = lifetime.unlimited();
             let interrupted = async {
-                match select(pin!(session.wait()), pin!(lifetime.cancelled())).await {
+                match select(pin!(session.wait()), pin!(open.cancelled())).await {
                     Either::Left((failure, _)) => failure,
                     Either::Right((cancel, _)) => lifetime.ended(cancel),
                 }

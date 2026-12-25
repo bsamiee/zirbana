@@ -4,6 +4,7 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::str::FromStr;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser, ValueParser};
 use futures::StreamExt;
@@ -14,25 +15,73 @@ use jiff::fmt::friendly::SpanPrinter;
 use jiff::{SignedDuration, Timestamp};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
-use serde_with::{DisplayFromStr, serde_as};
+use serde_with::{DeserializeFromStr, DisplayFromStr, serde_as};
 use strum::VariantArray;
 use url::Url;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
 use zirbana_monitoring::alerts::BurnRateRule;
-use zirbana_monitoring::probes::{Check, HttpRequest, Target};
+use zirbana_monitoring::probes::{Check, HttpRequest, ProbeIdentity, Target};
 use zirbana_monitoring::storage::{Webhook, WebhookError};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::storage::{self, QueryKind, Severity};
 use zirbana_telemetry::{Signal, TelemetryStore};
 
-use super::{HeaderArgument, History, Moment, ProbeArguments, Reply, declared};
+use super::{Moment, Reply, declared};
 use crate::errors::class::FailureClass;
 use crate::host::{Host, Run};
+use crate::observation::history_path;
 use crate::{DeploymentError, metrics, observation, plan};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "An HTTP request header as name:value")]
+pub struct HeaderArgument(pub http::HeaderName, pub http::HeaderValue);
+
+impl FromStr for HeaderArgument {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (name, value) = text.split_once(':').ok_or("expected a header name followed by a colon and value")?;
+        Ok(Self(name.parse::<http::HeaderName>().map_err(|error| error.to_string())?, value.trim().parse::<http::HeaderValue>().map_err(|error| error.to_string())?))
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProbeArguments {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub location: String,
+    #[arg(long)]
+    pub namespace: String,
+    #[arg(long)]
+    pub environment: String,
+    #[arg(long, default_value_t = ProbeArguments::cadence())]
+    #[serde(default = "ProbeArguments::cadence")]
+    pub every: Duration,
+}
+
+impl ProbeArguments {
+    const fn cadence() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
+
+    #[must_use]
+    pub fn identity(&self) -> ProbeIdentity<'_> { ProbeIdentity { namespace: &self.namespace, environment: &self.environment, name: &self.name, location: &self.location } }
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+pub struct History {
+    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
+    pub history: Option<PathBuf>,
+}
+
+impl History {
+    #[must_use]
+    pub fn path(self, host: &Host) -> PathBuf { history_path(host, self.history) }
+}
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]

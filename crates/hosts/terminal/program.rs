@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind, Write};
 use std::process::{self, Termination};
 
 use clap::Parser;
+use clap::error::{ContextKind, ContextValue};
 use sysexits::ExitCode;
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
@@ -50,7 +51,12 @@ pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: i
             let next = fmt::from_fn(|out| error.next_command().map_or(Ok(()), |command| write!(out, "\nnext: {command}")));
             writeln!(io::stderr(), "error: {}{next}", Report::new(&error)).map_or_else(ExitCode::from, |()| error.exit_code()).report()
         }
-        Err(usage) if usage.use_stderr() => usage.print().map_or_else(ExitCode::from, |()| ExitCode::Usage).report(),
+        Err(mut usage) if usage.use_stderr() => {
+            if usage.kind() == clap::error::ErrorKind::ValueValidation {
+                usage.insert(ContextKind::InvalidValue, ContextValue::String("…".to_owned()));
+            }
+            usage.print().map_or_else(ExitCode::from, |()| ExitCode::Usage).report()
+        }
         Err(help) => ignore_broken_pipe(help.print()).map_or_else(ExitCode::from, |()| ExitCode::Ok).report(),
     }
 }
