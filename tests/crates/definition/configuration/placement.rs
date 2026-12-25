@@ -7,7 +7,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::{Library, GeneratedFile, ProjectError, SourceTree, Target, Toolchain};
+use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain};
 
 use super::{DOTNET_FRAMEWORK, Failure, ROOT, dotnet, passed, write_csproj};
 
@@ -291,9 +291,8 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(),
 async fn csharp_shares_the_connection_types_an_app_already_references(#[case] references: &str, #[case] shared: Library) -> Result<(), Failure> {
     let (_temp, root) = project_tree(&[])?;
     write_csproj(&root.join("Api.csproj"), "Library", references)?;
-    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"path": "Api.csproj"}}))?;
-    let located = source_tree(&root).locate(&source).await?.map(|file| file.target);
-    assert_eq!(located, Some(Target::CSharp { namespace: "Api".to_owned(), library: shared }), "{references}");
+    let found = located(&root, &app(&json!({"dotnet": {"path": "Api.csproj"}}))?).await?.map(|file| file.target);
+    assert_eq!(found, Some(Target::CSharp { namespace: "Api".to_owned(), library: shared }), "{references}");
     Ok(())
 }
 
