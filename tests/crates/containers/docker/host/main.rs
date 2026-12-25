@@ -24,6 +24,7 @@ mod conflicts;
 mod expiry;
 mod files;
 mod helpers;
+mod images;
 mod replacement;
 mod scopes;
 mod storage;
