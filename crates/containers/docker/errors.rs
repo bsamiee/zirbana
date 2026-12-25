@@ -16,6 +16,7 @@ use zirbana_ssh::SshError;
 
 use crate::containers::health::NotReady;
 use crate::containers::ports;
+use crate::projects::Owner;
 use crate::projects::plan::Resource;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,6 +32,7 @@ pub enum ConflictOwner {
     Container(Option<String>),
     Network(Option<String>),
     NetworkSettings(NEVec<String>),
+    Session(Owner),
     ForeignEndpoint(String),
     ForeignNetwork { container: String },
     Volume,
@@ -49,6 +51,7 @@ impl fmt::Display for Conflict {
             ConflictOwner::Container(id) => outside("container", id.as_ref()),
             ConflictOwner::Network(id) => outside("network", id.as_ref()),
             ConflictOwner::Volume => outside("volume", None),
+            ConflictOwner::Session(Owner { session, engine, .. }) => write!(out, "`{name}` belongs to the session `{session}` of version {engine}. End that session, then repeat this"),
             ConflictOwner::NetworkSettings(settings) => write!(out, "network `{name}` differs in {}", settings.iter().format(", ")),
             ConflictOwner::ForeignEndpoint(id) => write!(out, "network `{name}` has an endpoint of container `{id}` outside this change"),
             ConflictOwner::ForeignNetwork { container } => write!(out, "container `{container}` is attached to network `{name}`, which this project does not own"),

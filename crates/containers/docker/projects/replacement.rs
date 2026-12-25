@@ -137,7 +137,7 @@ impl Docker {
         let (current, stated) = future::join(self.container(&spec.name), OptionFuture::from(stated.map(|id| self.container(id)))).await;
         let (current, stated) = (current?, stated.transpose()?.flatten());
         if let Some(foreign) = [&current, &stated].into_iter().flatten().find(|held| !spec.project.shares(labels(held))) {
-            return Err(Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(foreign.id.clone()) }.into());
+            return Err(Conflict { name: spec.name.clone(), owner: spec.project.holder(labels(foreign), ConflictOwner::Container(foreign.id.clone())) }.into());
         }
         let is_expected = current.is_none_or(|current| stated.as_ref().is_some_and(|stated| stated.id == current.id));
         is_expected.ok_or_else(|| DockerError::InputChanged { resource: Resource::Container(spec.name.clone()) })?;

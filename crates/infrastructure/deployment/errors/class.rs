@@ -6,7 +6,7 @@ use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_docker::devices::DeviceError;
-use zirbana_docker::{ConnectionError, DockerError};
+use zirbana_docker::{ConflictOwner, ConnectionError, DockerError};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
@@ -220,6 +220,7 @@ pub(super) fn registry(error: &RegistryError) -> FailureClass {
 
 pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
+        DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| matches!(conflict.owner, ConflictOwner::Session(_))) => FailureClass::Retry,
         DockerError::Cleanup { failure, .. } => docker(failure),
         DockerError::Io(source) => source.into(),
         DockerError::Unreachable(ConnectionError::Socket { source, .. }) => source.as_ref().into(),

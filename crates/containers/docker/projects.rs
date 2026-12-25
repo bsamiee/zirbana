@@ -18,7 +18,7 @@ use validated::Validated;
 
 use crate::client::Docker;
 use crate::containers::summary_id;
-use crate::errors::DockerError;
+use crate::errors::{ConflictOwner, DockerError};
 use crate::networks::Membership;
 use crate::volumes::Inventory;
 
@@ -56,6 +56,14 @@ impl Namespace {
         (is_unowned || self.owner(held) == self.owner(requested))
             && self.value(held, Label::Project) == self.value(requested, Label::Project)
             && others.all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value))
+    }
+
+    pub(crate) fn holder(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> ConflictOwner {
+        let is_ours = self.value(held, Label::Project) == self.value(requested, Label::Project) && self.owner(held) != self.owner(requested);
+        match self.owner(held).map(|label| label.filter(|_| is_ours).map(str::to_owned)) {
+            [Some(home), Some(session), Some(engine)] => ConflictOwner::Session(Owner { home, session, engine }),
+            _ => foreign,
+        }
     }
 }
 
@@ -142,6 +150,8 @@ impl Project {
     where S: BuildHasher {
         self.namespace.value(labels, Label::Project) == Some(&self.name)
     }
+
+    pub(crate) fn holder(&self, held: Option<&HashMap<String, String>>, foreign: ConflictOwner) -> ConflictOwner { self.namespace.holder(Some(&self.labels()), held, foreign) }
 
     pub(crate) fn shares(&self, labels: Option<&HashMap<String, String>>) -> bool { self.namespace.accepts(Some(&self.labels()), labels) }
 

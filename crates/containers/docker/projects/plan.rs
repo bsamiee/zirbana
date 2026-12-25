@@ -236,9 +236,9 @@ impl<'plan> Index<'plan> {
             let managers = [spec.body.labels.as_ref(), held.labels].map(|labels| self.ownership.project.namespace.value(labels, Label::Manager));
             spec.project.shares(held.labels) && managers.iter().all_equal()
         };
-        let taken = self.named().filter(|held| self.specs.iter().any(|spec| spec.name == held.name && !holds(spec, held)));
-        let taken = taken.unique_by(|held| held.name).sorted_by_key(|held| held.name);
-        taken.map(|held| Conflict { name: held.name.to_owned(), owner: ConflictOwner::Container(held.id.map(str::to_owned)) })
+        let taken = self.named().filter_map(|held| Some((self.specs.iter().find(|spec| spec.name == held.name && !holds(spec, &held))?, held)));
+        let taken = taken.unique_by(|(spec, _)| &spec.name).sorted_by_key(|(spec, _)| &spec.name);
+        taken.map(|(spec, held)| Conflict { name: spec.name.clone(), owner: spec.project.holder(held.labels, ConflictOwner::Container(held.id.map(str::to_owned))) })
     }
 
     fn differing_networks(&self) -> Result<Vec<Conflict>, DockerError> {
