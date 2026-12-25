@@ -96,6 +96,8 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
 
 #[rstest]
 #[case::large_file(&[POINTER], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
+#[case::large_file_by_a_rule_not_added(&[POINTER, "git rm -q --cached .gitattributes"], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
+#[case::large_file_by_a_rule_on_disk_alone(&[POINTER, "cp .gitattributes ..; : > .gitattributes; git add .gitattributes; mv ../.gitattributes ."], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_in_jujutsu(&[POINTER, JUJUTSU], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::conflict(&[DIVERGED, "! git merge -q other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
 #[case::conflict_in_jujutsu(&[DIVERGED, "jj git init --colocate; jj new main other"], &[""], &[("web/index.js", Refusal::Conflicted)])]
