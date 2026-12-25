@@ -227,8 +227,9 @@ async fn a_session_starts_while_the_former_session_of_its_checkout_ends() -> Res
         drop(holding);
         Ok::<_, Box<dyn core::error::Error>>(())
     };
-    let starting = async { Ok(Box::pin(Session::start(&run, &document, host)).await?) };
-    let (session, ()) = time::timeout(2 * WAIT, async { tokio::try_join!(starting, ending) }).await??;
+    let starting = Box::pin(Session::start(&run, &document, host));
+    let (session, ended) = time::timeout(2 * WAIT, async { tokio::join!(starting, ending) }).await?;
+    let (session, ()) = (session?, ended?);
     let started = search().await?.ok_or("the next session started no container")?;
     assert_ne!(started, replaced, "the next session starts its own container");
     drop(session);
