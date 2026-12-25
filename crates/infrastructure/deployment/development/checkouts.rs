@@ -64,9 +64,11 @@ pub struct Rebound {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CheckoutError {
-    #[error("checkout `{0}` uses Docker engine `{expected}`, last reached at `{1}`. Found instead: {observed}. Start the engine, or select its socket with DOCKER_HOST. If it was reset or removed, `zirbana rebind {expected} --folder '{0}'` gives up its data", .root.display(), .socket.display())]
+    #[error("checkout `{0}` uses Docker engine `{expected}`, last reached at `{1}`. Found instead: {observed}. \
+        Start the engine, or select its socket with DOCKER_HOST. If it was reset or removed, `zirbana rebind {expected} --folder '{0}'` gives up its data", .root.display(), .socket.display())]
     Daemon { root: PathBuf, expected: String, socket: PathBuf, observed: String },
-    #[error("Docker engine `{}` answers at `{}` and still holds {objects} of checkout `{}`. Select that socket with DOCKER_HOST to keep the data, or remove these objects there first", .docker.daemon, .docker.socket.display(), .root.display())]
+    #[error("Docker engine `{}` answers at `{}` and still holds {objects} of checkout `{}`. \
+        Select that socket with DOCKER_HOST to keep the data, or remove these objects there first", .docker.daemon, .docker.socket.display(), .root.display())]
     Held { root: PathBuf, docker: CheckoutDocker, objects: String },
     #[error("no readable record binds checkout `{}` to Docker engine `{engine}`", .root.display())]
     Unbound { root: PathBuf, engine: String },

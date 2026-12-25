@@ -123,7 +123,15 @@ async fn remains(services: &ServiceManager, scope: Scope, prefix: &str, expires:
 // --- [REMOVAL]
 
 impl Emptying {
-    pub(crate) async fn complete(&self, changed: impl FnOnce() -> DeploymentError, services: &ServiceManager, project: &Project, docker: Option<&Docker>, within: Duration, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    pub(crate) async fn complete(
+        &self,
+        changed: impl FnOnce() -> DeploymentError,
+        services: &ServiceManager,
+        project: &Project,
+        docker: Option<&Docker>,
+        within: Duration,
+        bound: NonZero<usize>,
+    ) -> Result<(), DeploymentError> {
         let machine = &services.machine;
         let removing = async {
             let found = Self::observe(services, project, docker, &BTreeSet::new()).await?;

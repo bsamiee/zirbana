@@ -180,7 +180,10 @@ async fn a_server_of_the_team_that_left_the_definition_stays_recorded_until_it_a
 #[rstest]
 #[case::a_database(DATABASE, DATABASE, |protect| (json!({ "db": { "postgres": { "protect": protect } } }), json!([])))]
 #[case::a_bucket_of_one_app(BUCKET, BUCKET, |protect| (json!({ "media": { "bucket": { "protect": protect } } }), json!([])))]
-#[case::a_database_of_a_protected_server(DATABASE, SERVER, |protect| (json!({ "db": { "postgres": {} } }), json!([{ "service": "postgres", "id": SERVER, "serves": ["app:shop"], "protect": protect }])))]
+#[case::a_database_of_a_protected_server(DATABASE, SERVER, |protect| (
+    json!({ "db": { "postgres": {} } }),
+    json!([{ "service": "postgres", "id": SERVER, "serves": ["app:shop"], "protect": protect }])
+))]
 #[tokio::test]
 async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it(
     #[case] data: &str,

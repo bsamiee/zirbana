@@ -132,7 +132,14 @@ impl Removing<'_> {
             let host = Machine::from(self.suppliers.connections.open(machine, state.into()).await?);
             let services = manager(host.clone(), &host.home().await?);
             claim.admit().await?;
-            let emptying = reviewed.complete(|| self.plan.stale(Difference::Observed).into(), &services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), within(address) / 2, self.bound);
+            let emptying = reviewed.complete(
+                || self.plan.stale(Difference::Observed).into(),
+                &services,
+                self.suppliers.connections.project,
+                runtime.map(|runtime| &runtime.docker),
+                within(address) / 2,
+                self.bound,
+            );
             step.bounded(Box::pin(emptying)).await??;
         }
         let is_forgotten = matches!(effect, Effect::Abandoned(_));
