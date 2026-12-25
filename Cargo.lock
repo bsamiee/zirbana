@@ -10001,7 +10001,6 @@ dependencies = [
  "petgraph",
  "procfs-core",
  "proptest",
- "regex-syntax",
  "rstest",
  "rustix",
  "secrecy",

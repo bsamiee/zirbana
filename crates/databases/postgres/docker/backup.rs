@@ -49,7 +49,7 @@ impl Server<'_> {
         }
         let Container { docker, .. } = self.container()?;
         let id = self.container()?.image().await?;
-        let digests = docker.image(&id, None).await?.ok_or_else(|| DockerError::ImageMissing { image: id.clone() })?.digests;
+        let digests = docker.image(&id, None).await?.ok_or_else(|| DockerError::Missing { subject: format!("image {id}") })?.digests;
         let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0")]);
         let capturing = self.with_client(async |helper| {
             let session = helper.administrator("127.0.0.1", database, self.endpoints.password);

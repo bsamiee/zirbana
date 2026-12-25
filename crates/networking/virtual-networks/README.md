@@ -1,18 +1,8 @@
 # [VIRTUAL_NETWORKS]
 
-`zirbana-virtual-networks` finds, adopts, creates, changes and removes private networks at cloud providers: networks, subnets, firewalls, peerings, NAT gateways, IP forwarding and route tables.
+`zirbana-virtual-networks` creates and changes private networks at AWS, Azure, DigitalOcean and Google Cloud from one declaration. A `Topology` names networks with their subnets, firewall rules, peerings and routes. `reconcile` brings the accounts to that state, and runs again after an interruption.
 
-Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. A feature makes the account type of `zirbana-accounts` a `Supplier` of every resource in the table, and `Networks` joins those suppliers. Implement them for a type of your own to add another provider. `Networks::nat_gateways` returns a supplier where the provider has the resource.
-
-| [INDEX] | [RESOURCE]    | [AWS] | [AZURE] | [DIGITALOCEAN] | [GOOGLE_CLOUD] |
-| :-----: | :------------ | :---: | :-----: | :------------: | :------------: |
-|  [01]   | Network       |  Yes  |   Yes   |      Yes       |      Yes       |
-|  [02]   | Subnet        |  Yes  |   Yes   |      Yes       |      Yes       |
-|  [03]   | Firewall      |  Yes  |   Yes   |      Yes       |      Yes       |
-|  [04]   | Peering       |  Yes  |   Yes   |      Yes       |      Yes       |
-|  [05]   | NAT gateway   |  No   |   No    |      Yes       |       No       |
-|  [06]   | IP forwarding |  Yes  |   Yes   |     Always     |      Yes       |
-|  [07]   | Route table   |  Yes  |   Yes   |     Routes     | Tagged routes  |
+Suppliers are features: `aws`, `azure`, `digitalocean` and `google`. No feature is on by default. The library needs a nightly Rust toolchain and a Tokio runtime. Implement `Networks` for a type of your own to add a supplier. What a Zirbana deployment does with networks stands in [its design](../../../docs/design/networks.md).
 
 ## [01]-[USE]
 
@@ -24,79 +14,165 @@ zirbana-accounts = { version = "0.0.0", features = ["aws"] }
 zirbana-virtual-networks = { version = "0.0.0", features = ["aws"] }
 ```
 
+This function creates a network that answers HTTPS for everyone over IPv4 and SSH for one office. It prints each change before it makes any.
+
 ```rust
+use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana_accounts::ProviderError;
-use zirbana_accounts::aws::Account;
-use zirbana_virtual_networks::Topology;
+use zirbana_accounts::Location;
+use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
 use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec};
+use zirbana_virtual_networks::{Networks, Topology};
 
-pub async fn shop(account: Account, owner: Uuid, office: IpNet) -> Result<Observed, ProviderError> {
-    let range = |text: &str| text.parse::<IpNet>().map_err(ProviderError::sdk(zirbana_accounts::Provider::Aws, "read the range"));
-    let web = IngressRule { protocol: Protocol::Tcp(443.into()), source: range("0.0.0.0/0")? };
+pub async fn create_shop(owner: Uuid, office: IpNet) -> Result<Observed, Box<dyn Error>> {
+    let config = connect(Credential::Environment, Some("us-west-2")).await;
+    let account = Account::new(&config, Location { region: Some("us-west-2".to_owned()), zone: None });
+    let https = IngressRule { protocol: Protocol::Tcp(443.into()), source: "0.0.0.0/0".parse()? };
     let ssh = IngressRule { protocol: Protocol::Tcp(22.into()), source: office };
     let network = NetworkSpec {
         owner,
         source: Source::Create,
-        prefixes: BTreeSet::from([range("10.20.0.0/16")?]),
-        subnets: BTreeMap::from([(range("10.20.1.0/24")?, SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() })]),
+        prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
+        subnets: BTreeMap::from([("10.20.1.0/24".parse()?, SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() })]),
         peers: BTreeSet::new(),
-        ingress: Some(BTreeSet::from([web, ssh])),
+        ingress: Some(BTreeSet::from([https, ssh])),
     };
-    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as _, network)], BTreeMap::new())?;
-    topology.reconcile(None, Duration::from_mins(5)).await
+    let topology = Topology::new([("shop".to_owned(), Arc::new(account) as Arc<dyn Networks>, network)], BTreeMap::new())?;
+    let observed = topology.observe(topology.keys()).await?;
+    for (key, action) in topology.changes("shop", &observed)? {
+        println!("{action} {key}");
+    }
+    Ok(topology.reconcile(None, Duration::from_mins(5)).await?)
 }
 ```
 
-`reconcile` is the one way to run a `Topology`. It reads the account and refuses what cannot be done before it changes anything. It then creates what is missing, opens rules before it closes others, and removes what `previous` holds and the new `Topology` no longer names. Resources that do not depend on each other change at the same time. Call it again with the same values after an interruption.
+Store `owner` before the first call. It marks the network and everything made in it, and a later run finds them by it.
 
-Networks can change their name, supplier account or `Source` between `previous` and the new `Topology`. Resources found again under their native ID stay. Drop a subnet in one run and declare another over its range in the next, because removals come last.
+## [02]-[RUNS]
 
-## [02]-[OWNERSHIP]
+`reconcile` reads the accounts, works out all changes and makes them in this order:
+1. Networks, then their subnets and peerings
+2. NAT gateways, forwarding on machines and new firewall rules, once their subnets stand
+3. Route tables, and the end of firewall rules you no longer state, once the new rules stand
+4. Removal of what left the declaration, once every other change succeeded
 
-- `NetworkSpec::owner` identifies one network and everything made in it. Each network of a `Topology` has its own
-- Tags record the owner on AWS and Azure, descriptions on Google Cloud and names on DigitalOcean
-- Names also record it on Azure subnets and on Azure and Google Cloud peerings
-- `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
-- DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
-- Every change and removal refuses a resource with another owner
-- `discover` on `dyn Networks` streams every resource of the account and location, including those of other owners
+Independent changes run at the same time, and `limit` bounds each one, not the whole run. When one fails, the others go on without those that need it. `reconcile` then returns a single error, which says nothing about the rest.
 
-## [03]-[STEPS]
+Pass the `Topology` of the last successful run as `previous`. The library keeps no record of its own, so without it, networks, subnets, gateways and peerings you dropped stay. `NetworkSpec` serializes: store the specifications, and replace them only after a run returned `Ok`.
 
-Callers that record each step run it through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md):
-- `keys` lists the resources of the `Topology`, and `dependencies` names what each one needs first
-- `observe` reads a set of keys with the resources they refer to, and `changes` returns what remains to do for one network
-- `Group` is a `Supplier` over the keys one recorded request covers, such as both sides of a peering. `Step::create`, `change` and `remove` take it
-- `Goal::Stated` brings the keys to their declaration, `Goal::Usable` stops once they serve, and `Goal::Absent` removes them with what they enclose
-- `ProviderError::rejected` is false after a lost reply. The next read decides what is left to do
+After an error, a lost reply or a stopped program, call `reconcile` again with the same values. It reads what exists and continues. Until then, this stands:
+
+| [INDEX] | [CUT_AFTER]                | [STATE]                                                                                        |
+| :-----: | :------------------------- | :--------------------------------------------------------------------------------------------- |
+|  [01]   | Network and subnets        | AWS and Google Cloud admit nothing from outside, Azure and DigitalOcean have no firewall there |
+|  [02]   | Firewall, not yet attached | Subnets at Azure or Droplets at DigitalOcean without a firewall                                |
+|  [03]   | New rules                  | Old and new rules open together                                                                |
+|  [04]   | All changes                | Dropped networks, subnets and gateways that still exist and cost money                         |
+
+Let one process at a time reconcile a network, as nothing here holds a lock. Simultaneous runs can create an AWS network twice. Later runs then stop with `more than one resource`, until you delete one of them at AWS.
+
+## [03]-[OWNERSHIP]
+
+`Source` says how a network, subnet or NAT gateway comes into the declaration:
+- `Create` makes it, and finds it again by its owner
+- `Read` uses the one with this native ID and never deletes it. State all ranges it has
+- `Adopt` takes over the one with this native ID. When it later leaves the declaration, it is deleted
+
+Firewall rules, routes and peerings you state for a `Read` network are written all the same. To keep a network and stop managing it, leave it out of `previous` too. Names and `Source` can change between runs, as long as the owner stays.
+
+Owners are recorded in tags on AWS and Azure, in descriptions on Google Cloud and in names on DigitalOcean. Rules on AWS and Azure hold them in their description. Do not edit these, since the library then takes the resource for somebody else's. DigitalOcean, Google Cloud and Azure subnets keep no mark of an adoption, so nothing stops a second program from adopting the same one.
 
 ## [04]-[FIREWALLS]
 
-- New firewalls hold every stated rule before they filter traffic
-- `Part::Firewall` opens rules, and `Part::Ingress` then closes those of the owner that are no longer stated
-- Traffic inside the network and from its peers is admitted. `Topology::ingress` returns the stated rules with the ranges a provider needs for it
-- `Firewall::ingress` holds rules of the owner. `unmanaged` holds those of others for every machine, and a wider one satisfies a request
-- `undecoded` describes each rule the package cannot compare. It can open or close more than the listed rules
-- `ingress: None` leaves the firewall alone. After a declaration that had rules, it closes them and keeps the firewall in place
-- AWS writes to the default security group and attaches an internet gateway. Public subnets get a route to it and public addresses
-- AWS subnets with a default route of their own get the rules alone
-- Azure writes to one network security group and attaches it to subnets that have none
-- Google Cloud writes one firewall rule per protocol and IP family, which lists every source
-- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from it, or at creation from `zirbana-compute`
-- DigitalOcean firewalls stay while a Droplet would stand without one, and their removal is refused
+`NetworkSpec::ingress` lists the traffic that may enter. Outgoing traffic is not restricted.
 
-## [05]-[ROUTES]
+| [INDEX] | [SUPPLIER]   | [WRITES]                                                           | [GUARDS]                                        |
+| :-----: | :----------- | :----------------------------------------------------------------- | :---------------------------------------------- |
+|  [01]   | AWS          | Rules in the default security group                                | Instances launched without another group        |
+|  [02]   | Azure        | One security group, attached to each declared subnet               | Every machine in these subnets                  |
+|  [03]   | DigitalOcean | One cloud firewall for the tag `vpc:<ID>`                          | Every Droplet in the network, tagged by the run |
+|  [04]   | Google Cloud | One rule per protocol, port range and IP version, with all sources | Every instance in the network                   |
 
-- `SubnetSpec::routes` maps a destination to the machine that forwards it, and `None` removes the route to that destination
-- Pass each forwarding machine to `Topology::new` once it exists. Until then `reconcile` skips route tables that lead to it
-- NAT gateways and peerings route themselves where the provider needs a route
-- Forwarding of a running machine is turned on at AWS, Azure and Google Cloud. Azure records who did it in the tag `ip-forwarding` of the interface
-- Google Cloud keeps the earlier route for a minute after its replacement was made, until every machine follows the new one
-- DigitalOcean records no owner on a route. State a dropped destination as `None`, or pass the previous `Topology` to `reconcile`
+You can lock yourself out or open too much:
+- Nothing compares the rules with your own address. Before a run, look for a rule in `Topology::ingress` that `covers` it
+- New rules open before old ones close, but the old ones do close, even when the new ones do not admit you
+- `0.0.0.0/0` admits IPv4 alone. Add `::/0` for IPv6
+- Azure and DigitalOcean refuse all other traffic from outside once the firewall is attached, also to machines that already run
+- Droplets somebody creates by hand in the network have no firewall of this library until the next run
+- `ingress: None` closes the rules that `previous` stated, and leaves the rest alone. Without `previous`, your old rules stay open
+- `Some` with an empty set closes all your rules and admits only traffic inside the network and from `peers`
+
+On AWS, `Some` also connects the network to the internet, even with an empty set. The run attaches an internet gateway unless there is one, and gives new instances in the declared subnets a public IPv4 address. It leads `0.0.0.0/0` of the main route table to the gateway, which also applies to subnets you did not declare. Declared subnets with a default route through a machine stay private.
+
+With `Some`, machines of a network and of its `peers` reach each other. The library writes rules for that at DigitalOcean and Google Cloud, and on AWS for the peers. Otherwise it relies on what the supplier made: the default security group's rule for itself on AWS, and `AllowVnetInBound` at Azure. Google Cloud networks created with `None` admit nothing, not even between their machines.
+
+Rules somebody else made are never changed or closed. `Firewall` reports them beside yours, which are in `ingress`:
+- `unmanaged` holds those that apply to the whole network
+- `undecoded` describes those the library cannot compare: for single machines, for other security groups, and all that deny
+
+If an unmanaged rule covers one of yours, yours is not written. When its owner deletes it, that traffic is shut out until your next run. Read `undecoded` before you rely on the rest, since rules there can open more, and a denial can shut out what `ingress` lists.
+
+## [05]-[ROUTES_AND_PEERINGS]
+
+`SubnetSpec::routes` leads a destination through a machine, and `None` removes the route. The machine must be in the `machines` of one subnet. Pass its identity to `Topology::new` once it exists. Until then `reconcile` skips the route table and returns `Ok`, while `changes` keeps listing it.
+
+At AWS, Azure and Google Cloud the run allows the machine to forward. Its operating system has to forward too, which you configure yourself.
+
+- AWS and Azure give the subnet a route table. AWS loses routes that others add to that table, and Azure keeps them
+- DigitalOcean records no owner on routes. Pass `previous`, or state a dropped destination as `None`
+- Google Cloud applies routes by a network tag. The run tags only machines of the subnet that you passed to `Topology::new`
+- Google Cloud keeps a replaced route for a minute beside the new one, so set `limit` well above that
+
+`peers` connects networks of one `Topology` at the same supplier, and it is enough when one of them names the other. AWS also needs routes for a peering. The run writes them only between subnets that name a machine in `machines`.
+
+`SubnetSpec::nat` gives a DigitalOcean subnet a NAT gateway and the route to it.
+
+## [06]-[REFUSALS]
+
+`Topology::new` sends no request. It refuses networks that share an owner, new subnets outside their network, repeated destinations of routes, and peers with overlapping ranges or at different suppliers. It does not compare the subnets of a network with each other. What the run creates also has to meet these limits:
+
+| [INDEX] | [SUPPLIER]   | [NETWORK]                                  | [SUBNET]                         | [REFUSED_BESIDES]                         |
+| :-----: | :----------- | :----------------------------------------- | :------------------------------- | :---------------------------------------- |
+|  [01]   | AWS          | IPv4, `/16` to `/28`, one private block    | Same, or IPv6 `/44` to `/64`     | NAT gateway                               |
+|  [02]   | Azure        | At least one IPv4 range                    | IPv4, `/2` to `/29`              | NAT gateway, ICMP from an IPv6 source     |
+|  [03]   | DigitalOcean | Private IPv4, `/16` to `/28`               | Same                             | IPv6 routes, NAT gateway without `size`   |
+|  [04]   | Google Cloud | Not compared, as subnets alone hold ranges | IPv4, `/4` to `/29`, in a region | NAT gateway, route into a declared subnet |
+
+`reconcile` stops before the first change when a resource has another owner, is outside the selected region, or would lose a range or move. Networks can gain ranges at AWS and Azure.
+
+Some conflicts show only during the run, when other changes are already made:
+- Azure subnet with a security group or route table of somebody else
+- AWS subnet with a default route that leads elsewhere than to the internet gateway, or with a route table of somebody else that has none
+- AWS subnet that needs its own route table, while the main one holds routes you do not state
+
+Resolve the conflict at the supplier or change the declaration, and run again.
+
+## [07]-[REMOVAL]
+
+Remove the machines first. Suppliers refuse to delete a network in use, and the DigitalOcean firewall stays while a Droplet would be left without any. Forwarding stays on while a route leads to the machine.
+
+`reconcile` does not look for things of others inside a network. Before you drop one, call `contents` on `dyn Networks`, which lists all its subnets, peerings and NAT gateways. Azure deletes a virtual network together with every subnet no machine uses.
+
+DigitalOcean's default networks are never deleted. On AWS, the internet gateway the run made goes with the network.
+
+To replace a subnet by another over the same addresses, drop the old one in one run and declare the new one in the next, because removals come last.
+
+## [08]-[RECORDED_STEPS]
+
+`reconcile` keeps no history. To record each step, run a `Group` through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md). It stands for the parts one record covers, such as both sides of a peering, and works with `create`, `change` and `remove` of `Step`. `Topology::keys` lists the parts, and `dependencies` what each needs first. `Part::Ingress` closes the old rules, so give it a step of its own.
+
+## [09]-[PERMISSIONS]
+
+- AWS: `ec2:Describe*`, `ec2:CreateTags`, and the EC2 actions that create, change and delete what you declare
+- AWS with `ingress`: `ec2:ModifySubnetAttribute` and the actions for internet gateways and routes
+- AWS with a route through a machine: `ec2:ModifyNetworkInterfaceAttribute`
+- Azure: `Network Contributor` on the resource group, and `Microsoft.Compute/virtualMachines/read` for a route through a machine
+- DigitalOcean: `vpc`, `firewall`, `tag` and `droplet:read`, with `vpc_peering` for peerings and `nat_gateway` for NAT gateways
+- Google Cloud: `roles/compute.networkAdmin`, and `roles/compute.securityAdmin` for firewall rules
+- Google Cloud with a route through a machine: `roles/compute.instanceAdmin.v1`
