@@ -12,19 +12,19 @@ Group packages by field, modules by subject and declarations by their role in th
 
 ## [02]-[MODULES]
 
-- Put a model, its invariants and its operations in one module. A private step stays with its caller unless it is an operation of its own
+- Put a model, its invariants and its operations in one module. A private step stays with its caller unless it owns a separate operation
 - Use `name.rs` for a module and `name/child.rs` for its child. Lift a sole child that shares its parent's subject
 - Keep sparse packages flat. Add a directory when sibling modules share a distinct subject or public path
-- Put an implementation beside its contract or in a child module. The DNS providers are in `zones/`, beside the `ZoneProvider` trait in `zones.rs`
+- Put an implementation beside its contract or in a child module, as `zones/` has the DNS providers of the trait in `zones.rs`
 - When a parameter can express the choice, keep the variants of an operation in its module
-- Put an embedded asset beside its reader, as `reaper.sh` is beside `removal.rs`
+- Put an embedded asset beside its reader
 - Give each Rust file one declaring module or target. A binary imports the library of its package by crate name
 
-`accounts/aws/pricing.rs` is a sole child that stays, as reading a price list is another subject than connecting to an account.
+`accounts/aws/pricing.rs` stays a sole child, as a price list is another subject than the connection to an account.
 
 ## [03]-[DECLARATIONS]
 
-Put the preamble and imports first, then each section that applies, in this order. The order gives way to what the language requires, to initialization order, to field layout and to the order of generated output.
+Put the preamble and imports first, then each section that applies, in this order. Language requirements, initialization order and field layout come before it. Generated code and literal inputs keep the format of their producer.
 
 | [INDEX] | [LABEL]          | [CONTENTS]                                                 |
 | :-----: | :--------------- | :--------------------------------------------------------- |
@@ -38,19 +38,16 @@ Put the preamble and imports first, then each section that applies, in this orde
 |  [08]   | `[ENTRY_POINTS]` | Executable and host entry points                           |
 |  [09]   | `[EXPORTS]`      | Separate lists of public names                             |
 
-- Keep an error with its operation, or under `[TYPES]` when modules share it
-- Keep a value with the operation that defines it, as `sought_rows` does with its `CONCURRENT_READS`
+- Keep a value with the operation that defines it. Do the same with an error, or put it under `[TYPES]` when modules share it
 - Order operations by lifecycle. Place constructors and derived properties before their users. Alphabetize interchangeable names
 
-A section divider fills its line to column 90. A subsection divider ends at its bracket, and its subject name tells it from the other groups. Both have a blank line on each side.
+Section dividers fill the line to column 90. Subsection dividers end at the bracket, with a subject name that tells the groups apart. Leave a blank line on both sides.
 
 ```rust
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ZONES]
 ```
-
-Generated code and literal inputs keep the format of their producer.
 
 ## [04]-[CONFIGURATION]
 

@@ -20,7 +20,7 @@ Host suites use a real Docker Engine with API 1.57 or later. All other tests are
 |  [10]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts`                           |
 |  [11]   | TypeScript lint and types   | `oxlint` and `tsc -p tests/tsconfig.json`                                       |
 
-- Rows 01, 02 and 06 skip every host suite, so a change can break one unseen. Run rows 03, 05 and 07 as well
+- Rows 01, 02 and 06 skip every host suite. Run rows 03, 05 and 07 as well, or a broken one stays unseen
 - The host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`
 - The `host` profile leaves out the cases of `remote::build`. Add `--ignore-default-filter` to run them
 - Property tests draw more cases with `--config 'env.PROPTEST_CASES="3000"'` after `cargo nextest run`
@@ -29,9 +29,9 @@ Host suites use a real Docker Engine with API 1.57 or later. All other tests are
 
 When an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` or `oxlint`, the program runs in the Boat sandbox of the checkout, and the files it changes come back. `devSandbox` in [`flake.nix`](../../flake.nix) defines the sandbox.
 
-- Type each command as you would on this machine. `node`, `ruff` and `git` run here, and so do calls that need sources alone, such as `cargo fmt`
+- Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
-- Variables set in front of a command stay on this machine. The sandbox does not see them
+- Variables set in front of a command never reach the sandbox
 - Run a whole shell line in the sandbox with `boatparty run sh -c '<line>'`
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine
 - After you merge a change of `flake.nix` or `flake.lock`, the first command can still use the old sandbox file. The second uses the new one

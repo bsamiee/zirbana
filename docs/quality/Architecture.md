@@ -1,17 +1,17 @@
 # [ARCHITECTURE]
 
-These rules decide what a package holds and where a new operation goes. [Architecture](../ARCHITECTURE.md) names the packages, the decisions each one owns, and the reasons behind the rules on effects.
+[Architecture](../ARCHITECTURE.md) names the packages and the decisions each one owns. These rules say where new code goes.
 
 ## [01]-[PACKAGES]
 
-- Give a package every operation a caller installs it for, including those the engine does not use
+- Give a package every operation a caller installs it for, also those the engine does not use
 - Keep the model, invariants and operations of a capability together when they share private state or form one operation for a caller
-- Split a package where one part is useful alone. Publish it with the dependencies and assets its operations need
-- When `deployment` assembles steps that outside callers need together, give the capability an operation that owns those steps
+- Split a package where one part is useful alone, with the dependencies and assets its operations need
+- When `deployment` assembles steps that outside callers need too, give the capability an operation that owns them
 - Take plain inputs, never a project document. The packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
 - Keep the definition model and its schema in `definition/project`. Keep process arguments, exit status and terminal output in `cli/`
 
-For example, [`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows nothing of routes. `deployment` turns routes into records, and then calls the package as any other program would.
+[`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows no routes. `deployment` turns routes into records, then calls the package as any other program would.
 
 ## [02]-[IMPLEMENTATIONS]
 
@@ -22,11 +22,11 @@ For example, [`networking/dns`](../../crates/networking/dns/README.md) compares 
 - Keep the wire types, request construction, ID rules and recovery guarantees of a provider in its implementation module
 - Take inputs that one provider alone has through its module, such as `machines::aws::Launch`
 - State through the shared contract what an implementation supports, as `ZoneProvider::capabilities` and `Supplier::replay` do
-- Put a provider client that several capabilities use in `cloud/accounts`. What it does to a resource stays with the capability
+- Put a provider client that capabilities share in `cloud/accounts`. What it does to a resource stays with the capability
 
 ## [03]-[OPERATIONS]
 
-- Compute changes from desired, observed and recorded values. Each change keeps its resource identity and dependencies until it is done
+- Compute changes from desired, observed and recorded values, and keep each one's resource identity and dependencies until it is done
 - Make the owner of an effect complete it and clean up after it
 - Record a request before you send it, its receipt when it arrives, and completed work as it happens. A later run resumes from these records
 - After a lost reply, resume the recorded operation or find it by the identity its provider supports. Report uncertainty when neither works

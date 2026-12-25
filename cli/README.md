@@ -51,7 +51,7 @@ zirbana apply --plan release.json
 - With a [`registry`](../docs/design/builds.md#04-delivery), `plan --out` uploads the source of each app. Without one, both need the same files
 - A plan of chosen apps stays valid when other apps are released
 - After an interruption, the same file continues. After its completion, it changes nothing and prints the release
-- `rollback --out` and `destroy --out` save such a file too. When one of those stops halfway, plan again
+- `rollback --out` and `destroy --out` save such a file too. A cut removal continues from its file, and a cut rollback is planned again
 
 `delivery` chooses by the GitHub event it runs in. `delivery promote`, `delivery preview <number>` and `delivery drift` do one part by hand, and `delivery pipeline` prints the workflow. [Delivery](../docs/design/releases.md#06-delivery)
 
@@ -84,7 +84,7 @@ State records what the engine made, which releases an environment had and who ch
 |  [03]   | `state repair production`            | Completes requests and container changes that were cut off, orders nothing |
 |  [04]   | `state settle production <id>`       | Records what became of a request without an answer                         |
 |  [05]   | `state unlock production [address]`  | Ends claims, so that their holders can no longer write                     |
-|  [06]   | `state adopt production machine:web` | Records the host key of a declared machine, as the first `apply` also does |
+|  [06]   | `state adopt production machine:web` | Records a declared machine or its new host key, and changes nothing there  |
 |  [07]   | `state move --to <store>`            | Moves the state of all environments and closes the old store               |
 |  [08]   | `state share <file>`                 | Replaces the list of keys that open the state                              |
 
@@ -105,7 +105,7 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 
 | [INDEX] | [COMMAND]                                  | [EFFECT]                                                                     |
 | :-----: | :----------------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `cost production`                          | Prints list prices, and bills with `--billed-from` and `--billed-until`      |
+|  [01]   | `cost production`                          | Prints prices, and bills with `--billed-from` and `--billed-until`           |
 |  [02]   | `metrics production`                       | Prints one sample. `--retain` stores it, `--otlp` sends it to your collector |
 |  [03]   | `telemetry serve`                          | Receives OpenTelemetry data and shows it at `127.0.0.1:4318`                 |
 |  [04]   | `telemetry query errors`                   | Prints stored `errors`, `series`, `services` or `batches` of the last hour   |
@@ -251,7 +251,7 @@ export ZIRBANA_ROOT_KEY="$(cat root-key.txt)"
 zirbana state move --to '{"google.storage":{"bucket":"studio-state"}}'
 ```
 
-The command prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. It moves all environments and stops at one that another run holds. After an interruption, repeat it. `--to local` moves the state back into plain files on this computer.
+The command prints the value for `state` in the definition. From then on, commands with the old definition fail and name the new store. Environments that another run holds stay behind, and the answer names them. Keep the old definition and repeat the command until none is left, also after an interruption. `--to local` moves the state back into plain files on this computer.
 
 Teammates and runners make a key the same way and send you the line that `age-keygen -y root-key.txt` prints. Put all lines into one file, yours included, and run `share`.
 
