@@ -7,8 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission, Supplier};
 
 use super::Image;
 use crate::hardware::architecture;
@@ -45,6 +44,8 @@ struct Alias {
 
 #[async_trait]
 impl Kind<Project> for Image {
+    type Native = Row;
+
     const ENDPOINT: Endpoint = Endpoint { names: &["images"], query: &[] };
     const REPLAY: Replay = Replay::Mark;
 

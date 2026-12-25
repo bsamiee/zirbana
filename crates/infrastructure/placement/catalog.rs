@@ -50,23 +50,23 @@ impl ServiceEngine {
     const fn offering(self) -> Offering {
         match self {
             Self::Postgres => Offering {
-                serves: &[ServiceKind::Resource(ResourceKind::Postgres)],
+                serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] },
                 ports: &[PORT, POOLER_PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
             },
             Self::Valkey | Self::Redis => Offering {
-                serves: &[ServiceKind::Resource(ResourceKind::Cache), ServiceKind::Resource(ResourceKind::Kv)],
+                serves: const { &[(ServiceKind::Resource(ResourceKind::Cache), Some(Size(NonZero::new(512 << 20).unwrap()))), (ServiceKind::Resource(ResourceKind::Kv), Some(Size(NonZero::new(1024 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(6379).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
             },
             Self::Seaweedfs => Offering {
-                serves: &[ServiceKind::Resource(ResourceKind::Bucket)],
+                serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
             },
-            Self::Traefik => Offering { serves: &[ServiceKind::ReverseProxy], requirements: Some(Requirements { .. }), .. },
-            Self::Rustfs => Offering { serves: &[ServiceKind::Resource(ResourceKind::Bucket)], .. },
-            Self::Zitadel => Offering { serves: &[ServiceKind::Resource(ResourceKind::Identity)], .. },
+            Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
+            Self::Rustfs => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Bucket), None)], .. },
+            Self::Zitadel => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Identity), None)], .. },
             Self::Cloudflared => Offering { serves: &[], .. },
         }
     }
@@ -103,7 +103,7 @@ pub struct Requirements {
 }
 
 struct Offering {
-    serves: &'static [ServiceKind],
+    serves: &'static [(ServiceKind, Option<Size>)],
     ports: &'static [NonZero<u16>] = &[],
     requirements: Option<Requirements> = None,
 }
@@ -115,7 +115,7 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
         SelfHostedService::Redis => ServiceEngine::Redis,
         SelfHostedService::Rustfs => ServiceEngine::Rustfs,
     };
-    engine.offering().serves.iter().map(move |&kind| (kind, engine))
+    engine.offering().serves.iter().map(move |&(kind, _)| (kind, engine))
 }
 
 #[must_use]
@@ -150,14 +150,8 @@ pub fn instance(category: ServiceKind) -> Name {
 #[must_use]
 pub fn requirements(category: ServiceKind, engine: ServiceEngine) -> Option<Requirements> {
     let Offering { serves, requirements, .. } = engine.offering();
-    requirements.filter(|_| serves.contains(&category))
+    requirements.filter(|_| serves.iter().any(|(kind, _)| *kind == category))
 }
 
 #[must_use]
-pub const fn memory_limit(category: ServiceKind) -> Option<Size> {
-    match category {
-        ServiceKind::Resource(ResourceKind::Cache) => Some(Size(const { NonZero::new(512 << 20).unwrap() })),
-        ServiceKind::Resource(ResourceKind::Kv) => Some(Size(const { NonZero::new(1 << 30).unwrap() })),
-        _ => None,
-    }
-}
+pub fn service_memory(category: ServiceKind, engine: ServiceEngine) -> Option<Size> { engine.offering().serves.iter().find(|(kind, _)| *kind == category).and_then(|(_, memory)| *memory) }

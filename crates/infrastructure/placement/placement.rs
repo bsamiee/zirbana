@@ -21,7 +21,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 pub use zirbana::route::Addressed;
 use zirbana::route::Target;
 
-use crate::catalog::ServiceEngine;
+use crate::catalog::{ServiceEngine, service_memory};
 use crate::connection::{Binding, Bindings};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::PlacementConflict;
@@ -58,16 +58,15 @@ impl Placement {
 
     #[must_use]
     pub fn service_memory(&self, instance: &Address, capacity: Option<Size>) -> Option<Size> {
-        let own = self.allocations().find(|allocation| allocation.workload == instance)?;
-        let reserved = own.compute.memory.map_or(0, |Size(bytes)| bytes.get());
-        let growing = self.resources.instances.iter().filter(|other| other.placed.engine() == Some(ServiceEngine::Postgres) && other.placed.machine() == Some(own.machine));
-        let growing = growing.map(Instance::address).collect::<BTreeSet<_>>();
-        let share = capacity.filter(|_| growing.contains(instance)).map_or(0, |Size(total)| {
-            let beside = self.allocations().filter(|allocation| allocation.machine == own.machine);
-            let held = beside.map(|allocation| allocation.compute.memory.map_or(0, |Size(bytes)| bytes.get()).saturating_mul(allocation.copies as u64));
-            held.fold(total.get(), u64::saturating_sub) / growing.len() as u64
+        let least = self.resources.instances.iter().find(|held| held.address() == *instance).and_then(|held| service_memory(held.category, held.placed.engine()?));
+        let own = self.allocations().find(|allocation| allocation.workload == instance);
+        let grown = own.zip(capacity).and_then(|(own, Size(total))| {
+            let servers = self.resources.instances.iter().filter(|held| held.placed.engine() == Some(ServiceEngine::Postgres) && held.placed.machine() == Some(own.machine));
+            let servers = servers.map(Instance::address).collect::<BTreeSet<_>>();
+            let free = total.get().saturating_sub(self.workloads.memory_on(own.machine)).checked_div(servers.len() as u64).filter(|_| servers.contains(instance))?;
+            NonZero::new(own.compute.memory.map_or(0, |Size(bytes)| bytes.get()).saturating_add(free)).map(Size)
         });
-        NonZero::new(reserved.saturating_add(share)).map(Size)
+        least.max(grown)
     }
 
     pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
