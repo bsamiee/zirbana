@@ -43,6 +43,7 @@ Jobs run at least once. Write each handler so that it can run again for the same
 - `complete_in_transaction` and `step_in_transaction` commit your rows in the same database with the record, so those are written once
 - Recorded steps are read back on a later attempt. Steps that ended before their result was recorded run again
 - `idempotency_key` gives an outside service the same key on every attempt
+- Handlers that run again also send their messages again, each with an ID of its own
 
 Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends streams, removes finished work past its retention and stops when its pool closes. The program runs nothing else.
 
