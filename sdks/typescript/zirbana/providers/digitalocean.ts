@@ -76,6 +76,7 @@ function spaces(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, stated);
 }
 
+/** DigitalOcean VPC network in one region. */
 function vpc(region: string, options?: {
     readonly credential?: string;
 }): {

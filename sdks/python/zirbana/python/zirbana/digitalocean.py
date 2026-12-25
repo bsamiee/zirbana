@@ -4,17 +4,31 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
+from typing import TypedDict
 from zirbana._values import Declaration, build
 import zirbana
 
+lazy from typing import NotRequired
 lazy from zirbana._lists import ListOf
 
-__all__ = ["Droplet", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
+__all__ = ["Droplet", "Launch", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
 
+
+
+class Launch(TypedDict):
+    """Image and network of a Droplet to create."""
+
+    image: str
+    """An image slug or numeric ID in the region."""
+    ipv6: NotRequired[bool]
+    subnet: NotRequired[str]
+    """UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine."""
+    vpc: NotRequired[str]
+    """VPC UUID. Omit to use the regional default VPC."""
 
 
 class Droplet(Declaration):
-    """A Droplet size and region. Without `image`, the plan prices the offering and creates nothing."""
+    """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
 
@@ -23,33 +37,20 @@ def droplet(
     *,
     size: str,
     credential: str | None = None,
-    image: str | None = None,
-    ipv6: bool | None = None,
+    launch: Launch | None = None,
     region: str | None = None,
-    subnet: str | None = None,
-    vpc: str | None = None,
 ) -> Droplet:
-    """A Droplet size and region. Without `image`, the plan prices the offering and creates nothing.
+    """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
         size: The size slug of the Droplet.
         credential: Credential variable prefix for DigitalOcean.
-        image: An image slug or numeric ID in the region.
-        region: A region slug. Omit it to discover the size in every offered region. Required with `image`.
-        subnet: An existing subnet UUID. Omit when a declared subnet assigns this machine.
-        vpc: VPC UUID. Omit to use the regional default VPC.
+        launch: Image and network of the Droplet to create.
+        region: A region slug. Omit it to discover the size in every offered region. Required with `launch`.
     """
     return build(
         Droplet,
-        {
-            "size": size,
-            "credential": credential,
-            "image": image,
-            "ipv6": ipv6,
-            "region": region,
-            "subnet": subnet,
-            "vpc": vpc,
-        },
+        {"size": size, "credential": credential, "launch": launch, "region": region},
         tag="digitalocean.droplet",
     )
 
@@ -60,14 +61,25 @@ class Postgres(Declaration):
     __slots__ = ()
 
 
-def postgres(*, region: str, size: str, credential: str | None = None) -> Postgres:
+def postgres(
+    *,
+    region: str,
+    size: str,
+    credential: str | None = None,
+    operators: ListOf[zirbana.IpNet] | None = None,
+) -> Postgres:
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
 
     Args:
         region: The DigitalOcean region slug.
         size: The database plan size slug.
+        operators: Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address.
     """
-    return build(Postgres, {"region": region, "size": size, "credential": credential}, tag="digitalocean.postgres")
+    return build(
+        Postgres,
+        {"region": region, "size": size, "credential": credential, "operators": operators},
+        tag="digitalocean.postgres",
+    )
 
 
 class Spaces(Declaration):
@@ -87,13 +99,13 @@ def spaces(*, region: str, credential: str | None = None) -> Spaces:
 
 
 class Vpc(Declaration):
-    """Declaration that `digitalocean.vpc()` makes."""
+    """DigitalOcean VPC network in one region."""
 
     __slots__ = ()
 
 
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
-    """Declaration that `digitalocean.vpc()` makes."""
+    """DigitalOcean VPC network in one region."""
     return build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
 
 

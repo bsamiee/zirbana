@@ -95,6 +95,7 @@ function flexibleServer(...stated: unknown[]): unknown {
     return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
 }
 
+/** Azure virtual network in one region of a resource group. */
 function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: {
     readonly credential?: string;
 }): {

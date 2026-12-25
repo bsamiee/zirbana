@@ -18,6 +18,7 @@ export type AccountBucket = {
     readonly credential?: string;
 };
 
+/** ACME account that orders the TLS certificates of public routes. */
 declare class Acme extends Declared<"acme"> {
     /** The ACME directory URL over HTTPS. Omit it to use the ingress provider's default. */
     readonly directory?: string;
@@ -197,7 +198,7 @@ export type Crate = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
-    /** Package folder, or a .NET project file, relative to the repository root. */
+    /** Path of the project relative to the repository root. */
     readonly path: string;
 };
 
@@ -444,6 +445,7 @@ export type Image = {
 /** Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`. */
 export type ImageRepository = string;
 
+/** Machine that receives the requests for every route, and the addresses that DNS records lead to. */
 declare class Ingress extends Declared<"ingress"> {
     /** Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at. */
     readonly addresses?: ReadonlyArray<string>;
@@ -625,6 +627,7 @@ export type Mesh = {
     };
 };
 
+/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
 declare class Nat extends Declared<"nat"> {
     /** An allocated, unassigned public IPv4 address from the provider account. */
     readonly address?: string;
@@ -681,6 +684,7 @@ export type Origin = {
     readonly existing?: string;
 };
 
+/** OTLP endpoint that receives one signal in place of the collector. */
 export type Otlp = {
     /** Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
     readonly endpoint: string;
@@ -709,7 +713,7 @@ export type Package = {
     readonly cache?: ReadonlyArray<string>;
     /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
     readonly env?: { readonly [key: string]: string };
-    /** Package folder, or a .NET project file, relative to the repository root. */
+    /** Path of the project relative to the repository root. */
     readonly path: string;
 };
 
@@ -903,6 +907,7 @@ export type ResourceOptions = {
 /** Restart policy after a daemon or container exits. */
 export type Restart = "never" | "on-failure" | "always";
 
+/** Server to remove from its provider account, declared where its machine was. */
 declare class RetireMachine extends Declared<"retireMachine"> {
     /** Account and location of the server to retire. */
     readonly capacity: Capacity;
@@ -1029,6 +1034,7 @@ export type SshIdentity = {
 /** When a daemon or container starts. */
 export type Start = "boot" | "login" | "manual";
 
+/** Range of addresses that a subnet reaches through a machine of its network. */
 declare class StaticRoute extends Declared<"staticRoute"> {
     readonly to: IpNet;
     /** The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
@@ -1091,6 +1097,7 @@ export type Structure = {
     readonly lockTimeout?: Duration;
 };
 
+/** Address range of a network, with the machines and routes in it. */
 declare class Subnet extends Declared<"subnet"> {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
@@ -1126,6 +1133,7 @@ export type Supervision = {
     readonly stop?: Stop;
 };
 
+/** OpenTelemetry collector that receives the metrics, logs and traces of every app. */
 declare class Telemetry extends Declared<"telemetry"> {
     /** Collector base URL. HTTP exporters append the path for each signal. */
     readonly endpoint: string;
@@ -1230,7 +1238,11 @@ declare class ProcessHandle extends Declared<"process"> {
 }
 export type { ProcessHandle };
 
-/** @param email Contact address for the ACME account. */
+/**
+ * ACME account that orders the TLS certificates of public routes.
+ *
+ * @param email Contact address for the ACME account.
+ */
 export function acme(email: string, options?: Pick<Acme, "directory">): Acme;
 export function acme(...stated: unknown[]): unknown {
     return build({"builder":"acme","kind":"acme","arguments":["email"]}, stated);
@@ -1292,7 +1304,7 @@ export function backups(...stated: unknown[]): unknown {
 /**
  * A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function node(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly node: Package;
@@ -1304,7 +1316,7 @@ export function node(...stated: unknown[]): unknown {
 /**
  * A project folder of a uv workspace. Each process states its `entry`.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function python(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly python: Package;
@@ -1316,7 +1328,7 @@ export function python(...stated: unknown[]): unknown {
 /**
  * A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function dotnet(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
     readonly dotnet: Package;
@@ -1328,7 +1340,7 @@ export function dotnet(...stated: unknown[]): unknown {
 /**
  * A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
  *
- * @param path Package folder, or a .NET project file, relative to the repository root.
+ * @param path Path of the project relative to the repository root.
  */
 export function rust(path: string, options?: Pick<Crate,
     | "bin"
@@ -1487,6 +1499,8 @@ export function environment(...stated: unknown[]): unknown {
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
 
 /**
+ * Machine that receives the requests for every route, and the addresses that DNS records lead to.
+ *
  * @param machine The machine holding the stable route endpoint.
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
@@ -1585,6 +1599,7 @@ export function machineImage(...stated: unknown[]): unknown {
     return build({"builder":"machineImage","kind":"machineImage","arguments":["id","machine"],"identity":["id","image"]}, stated);
 }
 
+/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
 export function nat(options?: Pick<Nat,
     | "address"
     | "adopt"
@@ -1597,7 +1612,11 @@ export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
 }
 
-/** @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
+/**
+ * OTLP endpoint that receives one signal in place of the collector.
+ *
+ * @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP.
+ */
 export function otlp(endpoint: string, options?: Pick<Otlp, "protocol">): Otlp;
 export function otlp(...stated: unknown[]): unknown {
     return build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, stated);
@@ -1758,6 +1777,8 @@ export function reservedAddress(...stated: unknown[]): unknown {
 }
 
 /**
+ * Server to remove from its provider account, declared where its machine was.
+ *
  * @param capacity Account and location of the server to retire.
  * @param providerId Provider-assigned ID of the server to retire. The environment must already manage it.
  */
@@ -1862,7 +1883,11 @@ export function sshCertificate(...stated: unknown[]): unknown {
     return build({"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate","arguments":["certificate"]}, stated);
 }
 
-/** @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
+/**
+ * Range of addresses that a subnet reaches through a machine of its network.
+ *
+ * @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet.
+ */
 export function staticRoute(to: IpNet, via: Machine): StaticRoute;
 export function staticRoute(...stated: unknown[]): unknown {
     return build({"builder":"staticRoute","kind":"staticRoute","arguments":["to","via"]}, stated);
@@ -1894,6 +1919,8 @@ export type SubnetOptions = Pick<Subnet,
 > & Undeclared;
 
 /**
+ * Address range of a network, with the machines and routes in it.
+ *
  * @param cidr Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
@@ -1902,7 +1929,11 @@ export function subnet(...stated: unknown[]): unknown {
     return build({"builder":"subnet","kind":"subnet","arguments":["cidr"],"declarations":{"nat":"nat","staticRoute":["routes"]}}, stated);
 }
 
-/** @param endpoint Collector base URL. HTTP exporters append the path for each signal. */
+/**
+ * OpenTelemetry collector that receives the metrics, logs and traces of every app.
+ *
+ * @param endpoint Collector base URL. HTTP exporters append the path for each signal.
+ */
 export function telemetry(endpoint: string, options?: Pick<Telemetry,
     | "logs"
     | "metrics"

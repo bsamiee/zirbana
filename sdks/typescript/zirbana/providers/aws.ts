@@ -89,6 +89,7 @@ function objectStorage(...stated: unknown[]): unknown {
     return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
 }
 
+/** Amazon VPC in one region. */
 function vpc(region: string, options?: {
     readonly credential?: string;
 }): {

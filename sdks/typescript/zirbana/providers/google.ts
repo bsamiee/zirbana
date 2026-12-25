@@ -72,6 +72,7 @@ function cloudSql(...stated: unknown[]): unknown {
     return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
 }
 
+/** Google Cloud VPC network of a project. Each of its subnets states a region. */
 function vpc(project: string, options?: {
     readonly credential?: string;
 }): {

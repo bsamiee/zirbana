@@ -432,7 +432,7 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     let available = Limits { available: true, disk_bytes: Some(128 << 30), ..Limits::default() };
     let evidence = Evidence {
         machines: BTreeMap::from([
-            (web.clone(), Limits { cpus: Some(2), memory_bytes: Some(512 << 20), gpus: Some(0), ..available.clone() }),
+            (web.clone(), Limits { cpus: Some(2), memory_bytes: Some(576 << 20), gpus: Some(0), ..available.clone() }),
             (box_host.clone(), Limits { cpus: Some(4), memory_bytes: Some(1536 << 20), gpus: Some(1), ..available }),
         ]),
         addresses: BTreeMap::from([
