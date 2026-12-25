@@ -36,9 +36,9 @@ pub enum PostgresError {
     Hazards { database: String, hazards: NEVec<Hazard> },
     #[error("could not change the schema of database {database} with `{statement}`")]
     SchemaApply { database: String, statement: String, source: Box<Self> },
-    #[error("PostgreSQL's session of `{role}` on database `{database}` failed")]
-    Session { role: String, database: String, source: Box<sqlx::Error> },
-    #[error(transparent)]
+    #[error("PostgreSQL's session of `{role}` on database `{database}` failed: {error}")]
+    Session { role: String, database: String, error: Box<sqlx::Error> },
+    #[error("{_0}")]
     Query(Box<sqlx::Error>),
     #[error("could not decode the answer of {tool}")]
     Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
@@ -50,8 +50,8 @@ pub enum PostgresError {
     #[error(transparent)]
     Docker(Box<DockerError>),
     #[cfg(feature = "docker")]
-    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
-    Cleanup { source: Box<Self>, cleanup: Box<Self> },
+    #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
+    Cleanup { failure: Box<Self>, cleanup: Box<Self> },
 }
 
 impl PostgresError {
@@ -67,7 +67,9 @@ impl PostgresError {
     pub(crate) fn within(self, role: &str, database: &str) -> Self {
         match self {
             Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.within(role, database)).collect()),
-            Self::Query(source) => Self::Session { role: role.to_owned(), database: database.to_owned(), source },
+            Self::Query(error) => Self::Session { role: role.to_owned(), database: database.to_owned(), error },
+            #[cfg(feature = "docker")]
+            Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.within(role, database)), cleanup },
             _ => self,
         }
     }
@@ -76,8 +78,10 @@ impl PostgresError {
     pub fn query(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Independent(failures) => failures.first().query(),
-            Self::Session { source, .. } | Self::Query(source) => Some(source),
+            Self::Session { error, .. } | Self::Query(error) => Some(error),
             Self::SchemaApply { source, .. } => source.query(),
+            #[cfg(feature = "docker")]
+            Self::Cleanup { failure, .. } => failure.query(),
             _ => None,
         }
     }
@@ -100,7 +104,7 @@ impl PostgresError {
         match (outcome, cleanup) {
             (outcome, Ok(())) => outcome,
             (Ok(_), Err(cleanup)) => Err(cleanup),
-            (Err(source), Err(cleanup)) => Err(Self::Cleanup { source: Box::new(source), cleanup: Box::new(cleanup) }),
+            (Err(failure), Err(cleanup)) => Err(Self::Cleanup { failure: Box::new(failure), cleanup: Box::new(cleanup) }),
         }
     }
 }

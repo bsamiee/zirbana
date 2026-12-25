@@ -16,8 +16,9 @@ async fn a_container_that_restarts_stays_a_member_of_its_network_and_a_stranger_
     let (home, project) = (TempDir::new_in("/tmp")?, Project::new(Namespace::new("networks"), "shop"));
     let (socket, name, labels) = (home.path().join("docker.sock"), project.container_name("web"), project.labels());
     let endpoints = json!({ "ep-1f": { "Name": name }, "ep-2e": { "Name": "stranger" } });
+    let joined = json!({ "Networks": { project.network().name: { "NetworkID": "bridge" } } });
     let answers = [
-        ("/containers/json", json!([{ "Id": "web", "Names": [format!("/{name}")], "Labels": labels }])),
+        ("/containers/json", json!([{ "Id": "web", "Names": [format!("/{name}")], "Labels": labels, "NetworkSettings": joined }])),
         ("/containers/web/json", json!({ "Id": "web", "Name": format!("/{name}") })),
         ("/networks", json!([{ "Id": "bridge", "Name": project.network().name, "Labels": labels }])),
         ("/networks/bridge", json!({ "Id": "bridge", "Name": project.network().name, "Containers": endpoints })),

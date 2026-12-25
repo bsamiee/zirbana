@@ -4,15 +4,14 @@ use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::sync::nonpoison::Mutex;
 
 use futures::future::Either;
 use futures::{StreamExt, stream};
 use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::time::{Instant, sleep_until};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::time::timeout;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -52,80 +51,85 @@ impl Exclusive {
         E: core::error::Error,
     {
         let Self { concurrency, frame_limit: limit, max_pending } = self;
-        let (slots, requests) = (Semaphore::new(concurrency.get()), Requests::default());
-        let leases = Mutex::new(BTreeMap::<Handle, Option<L>>::new());
-        let (ending, endings) = mpsc::unbounded_channel::<(Handle, Instant)>();
-        let mut next = NonZero::<u64>::MIN;
-        let give = async |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancelled: CancellationToken| {
-            let _slot = cancelled.run_until_cancelled(slots.acquire()).await.ok_or_else(revocation)?;
-            let ttl = request.ttl_ms;
-            let acquired = acquire(request, cancelled.clone()).await;
-            let (resource, values) = acquired.map_err(|error| if cancelled.is_cancelled() { revocation() } else { failure(handle, &error) })?;
-            leases.lock().insert(handle, Some(resource));
-            let answer = if cancelled.is_cancelled() { Err(revocation()) } else { protocol::success(&id, &Lease { handle, values }, limit) };
-            let lifetime = if answer.is_ok() { ttl.map(|ttl| Duration::from_millis(ttl.get())) } else { Some(Duration::ZERO) };
-            lifetime.into_iter().for_each(|lifetime| ending.send((handle, Instant::now() + lifetime)).unwrap_or_default());
-            answer
-        };
-        let take = async |handle: Handle| {
-            let held = leases.lock().get_mut(&handle).ok_or_else(|| protocol::invalid("handle"))?.take();
-            let mut resource = held.ok_or(ErrorCode::ServerIsBusy)?;
-            let _slot = slots.acquire().await;
-            let released = release(&mut resource).await.map_err(|error| failure(handle, &error));
-            match released {
-                Ok(()) => leases.lock().remove(&handle),
-                Err(_) => leases.lock().insert(handle, Some(resource)),
+        let (acquiring, releasing, requests) = (Semaphore::new(concurrency.get()), Semaphore::new(concurrency.get()), Requests::default());
+        let keep = async |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancelled: CancellationToken, answer: oneshot::Sender<_>, returns: mpsc::UnboundedReceiver<oneshot::Sender<_>>| {
+            let ttl = request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get()));
+            let acquired = {
+                let _slot = cancelled.run_until_cancelled(acquiring.acquire()).await?;
+                acquire(request, cancelled.clone()).await
             };
-            released
-        };
-        let expiring = UnboundedReceiverStream::new(endings).take_until(requests.closed.cancelled()).for_each_concurrent(None, async |(handle, at)| {
-            if requests.closed.run_until_cancelled(sleep_until(at)).await.is_some() {
-                drop(take(handle).await);
+            let (granted, resource) = match acquired {
+                Ok((resource, values)) => (protocol::success(&id, &Lease { handle, values }, limit), Some(resource)),
+                Err(error) => (Err(failure(handle, Method::Fixture, &error)), None),
+            };
+            let lifetime = granted.as_ref().map_or(Duration::ZERO, |_| ttl);
+            drop(answer.send(granted));
+            let mut resource = resource?;
+            let ending = stream::once(timeout(lifetime, cancelled.cancelled())).map(|_| None);
+            let mut attempts = pin!(stream::select(UnboundedReceiverStream::new(returns).map(Some), ending).take_until(requests.closed.cancelled()));
+            loop {
+                let attempt = attempts.next().await;
+                let _slot = releasing.acquire().await;
+                match (release(&mut resource).await, attempt) {
+                    (Ok(()), _) => break None,
+                    (Err(error), None) => break Some((handle, resource, error)),
+                    (Err(error), Some(refuse)) => {
+                        let refusal = failure(handle, Method::Release, &error);
+                        drop(refuse.map(|refuse| refuse.send(refusal)));
+                    }
+                }
             }
-        });
+        };
+        let (accepted, accepting) = mpsc::unbounded_channel();
+        let (mut held, mut next) = (BTreeMap::<Handle, mpsc::UnboundedSender<_>>::new(), NonZero::<u64>::MIN);
         let (sink, lines) = framed(stream, limit, None).split();
         let answers = requests.answers(lines, (limit, concurrency.saturating_add(max_pending.get()).get()), |method, params, id, cancelled| match method {
             Method::Fixture => {
-                let (id, handle, request) = (id.clone(), Handle(next), protocol::params(params, &decode)?);
+                let (handle, request) = (Handle(next), protocol::params(params, &decode)?);
+                let ((answer, answered), (returning, returns)) = (oneshot::channel(), mpsc::unbounded_channel());
                 next = next.saturating_add(1);
-                Ok(Either::Left(give(id, handle, request, cancelled)))
+                held.retain(|_, lease| !lease.is_closed());
+                held.insert(handle, returning);
+                accepted.send(keep(id.clone(), handle, request, cancelled.clone(), answer, returns)).unwrap_or_default();
+                Ok(Either::Left(async move {
+                    let granted = tokio::select! {
+                        biased;
+                        () = cancelled.cancelled() => None,
+                        granted = answered => granted.ok(),
+                    };
+                    granted.unwrap_or_else(|| Err(protocol::cancelled()))
+                }))
             }
             Method::Release => {
-                let (id, Return { handle }) = (id.clone(), protocol::fields(params)?);
-                let taken = take(handle);
-                Ok(Either::Right(async move { taken.await.and_then(|()| protocol::success(&id, &(), limit)) }))
+                let Return { handle } = protocol::fields(params)?;
+                let ((refuse, refused), id) = (oneshot::channel(), id.clone());
+                held.get(&handle).and_then(|lease| lease.send(refuse).ok()).ok_or_else(|| protocol::invalid("handle"))?;
+                Ok(Either::Right(async move { refused.await.map_or_else(|_| protocol::success(&id, &(), limit), Err) }))
             }
             _ => Err(ErrorCode::MethodNotFound.into()),
         });
-        let mut answers = pin!(stream::once(ready(protocol::response(&Id::Number(0), protocol::success(&Id::Number(0), key, limit), limit))).chain(answers));
+        let greeting = Id::Number(0);
+        let greeting = stream::once(ready(protocol::response(&greeting, protocol::success(&greeting, key, limit), limit)));
         let serving = async {
             let result = tokio::select! {
                 biased;
-                served = answers.as_mut().forward(sink) => disconnected(served),
+                served = greeting.chain(answers).forward(sink) => disconnected(served),
                 error = lost => Err(LeaseError::LeaseLost(Box::new(error))),
             };
             requests.closed.cancel();
-            answers.for_each(async |_| ()).await;
             result
         };
-        let (result, ()) = tokio::join!(serving, expiring);
-        let remaining = core::mem::take(&mut *leases.lock());
-        let unreleased = stream::iter(remaining.into_iter().filter_map(|(handle, resource)| Some((handle, resource?))))
-            .map(async |(handle, mut resource)| release(&mut resource).await.err().map(|error| (handle, resource, error)))
-            .buffered(concurrency.get())
-            .filter_map(ready)
-            .collect()
-            .await;
+        let keeping = UnboundedReceiverStream::new(accepting).take_until(requests.closed.cancelled()).buffer_unordered(usize::MAX).filter_map(ready).collect::<Vec<_>>();
+        let (result, mut unreleased) = tokio::join!(serving, keeping);
+        unreleased.sort_by_key(|&(handle, ..)| handle);
         ExclusiveOutcome { result, unreleased }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn failure(handle: Handle, error: &impl core::error::Error) -> ErrorObjectOwned {
+fn failure(handle: Handle, method: Method, error: &impl core::error::Error) -> ErrorObjectOwned {
     let report = Report::new(error);
-    tracing::warn!(%handle, error = %report, "lease operation failed");
+    tracing::warn!(%handle, method = <&str>::from(method), error = %report, "lease operation failed");
     protocol::internal(report)
 }
-
-fn revocation() -> ErrorObjectOwned { ErrorObjectOwned::owned(-32800, "Request cancelled", None::<()>) }

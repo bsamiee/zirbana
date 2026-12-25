@@ -1,9 +1,10 @@
 use core::error::Error;
-use core::fmt;
 use core::net::IpAddr;
 use core::ops::RangeInclusive;
 use core::time::Duration;
+use core::{fmt, iter};
 use std::error::Report;
+use std::io;
 use std::sync::Arc;
 
 use futures::stream::{self, Stream};
@@ -11,7 +12,7 @@ use jiff::Timestamp;
 use reqwest::header::HeaderMap;
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
-use reqwest::{Client, Method, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
 use rustls_platform_verifier::Verifier;
 use serde::Serialize;
 use tokio::net::{TcpStream, lookup_host};
@@ -21,7 +22,7 @@ use tokio_rustls::rustls::client::Resumption;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig};
-use url::Position;
+use url::{Host, Position};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 
@@ -61,11 +62,12 @@ pub struct HttpRequest {
     pub headers: HeaderMap,
     pub body: Vec<u8>,
     pub expected: RangeInclusive<StatusCode>,
+    pub answer_limit: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
-    pub host: String,
+    pub host: Host<String>,
     pub port: u16,
 }
 
@@ -115,7 +117,7 @@ impl From<&Check<'_>> for CheckResult {
 }
 
 impl From<Url> for HttpRequest {
-    fn from(endpoint: Url) -> Self { Self { endpoint, method: Method::GET, headers: HeaderMap::new(), body: Vec::new(), expected: StatusCode::OK..=StatusCode::IM_USED } }
+    fn from(endpoint: Url) -> Self { Self { endpoint, method: Method::GET, headers: HeaderMap::new(), body: Vec::new(), expected: StatusCode::OK..=StatusCode::IM_USED, answer_limit: 1024 * 1024 } }
 }
 
 impl TryFrom<Url> for Target {
@@ -123,8 +125,8 @@ impl TryFrom<Url> for Target {
 
     fn try_from(url: Url) -> Result<Self, Self::Error> {
         let address = |standard| {
-            let host = url.host_str().map(|host| host.trim_matches(['[', ']'])).filter(|host| !host.is_empty()).ok_or_else(|| InvalidSetting::new("endpoint", "names no host"))?;
-            Ok(Address { host: host.to_owned(), port: url.port().or(standard).ok_or_else(|| InvalidSetting::new("endpoint", "names no port"))? })
+            let host = Host::parse(url.host_str().unwrap_or_default()).map_err(|source| InvalidSetting::new("endpoint", format!("names no host: {source}")))?;
+            Ok(Address { host, port: url.port().or(standard).ok_or_else(|| InvalidSetting::new("endpoint", "names no port"))? })
         };
         match url.scheme() {
             "http" | "https" => Ok(Self::Http(url.into())),
@@ -143,18 +145,15 @@ impl<'name> Probe<'name> {
     pub fn new(identity: ProbeIdentity<'name>, target: Target, certificates: &[CertificateDer<'static>], interval: Duration) -> Result<Self, InvalidSetting> {
         let (endpoint, connection) = match target {
             Target::Http(request) => {
-                let mut shown = request.endpoint.clone();
-                let is_http = matches!(shown.scheme(), "http" | "https") && shown.set_username("").is_ok() && shown.set_password(None).is_ok();
-                is_http.ok_or_else(|| InvalidSetting::new("endpoint", "is no HTTP or HTTPS address"))?;
                 (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
-                let client = Client::builder().redirect(Policy::none()).pool_max_idle_per_host(0).tls_info(true).tls_backend_preconfigured(tls(certificates)?);
-                let client = client.build().map_err(|source| InvalidSetting::new("endpoint", Report::new(source).to_string()))?;
-                (shown[..Position::AfterPath].to_owned(), Connection::Http(client, request))
+                let (endpoint, tls) = (&request.endpoint, tls(certificates)?);
+                let client = client("endpoint", endpoint, |client| client.pool_max_idle_per_host(0).tls_info(true).tls_backend_preconfigured(tls))?;
+                (format!("{}{}", &endpoint[..Position::BeforeUsername], &endpoint[Position::BeforeHost..Position::AfterPath]), Connection::Http(client, request))
             }
-            Target::Tcp(address) => (format!("tcp://{}:{}", address.host, address.port), Connection::Socket(address, None)),
+            Target::Tcp(address) => (format!("tcp://{address}"), Connection::Socket(address, None)),
             Target::Tls(address) => {
-                let name = ServerName::try_from(address.host.clone()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
-                (format!("tls://{}:{}", address.host, address.port), Connection::Socket(address, Some((Arc::new(tls(certificates)?), name))))
+                let name = ServerName::try_from(address.name()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
+                (format!("tls://{address}"), Connection::Socket(address, Some((Arc::new(tls(certificates)?), name))))
             }
         };
         Ok(Self { identity, endpoint, connection, interval: Interval::new(interval)?, timeout: interval })
@@ -181,6 +180,18 @@ impl<'name> Probe<'name> {
     }
 }
 
+pub(crate) fn client(setting: &'static str, endpoint: &Url, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
+    matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| InvalidSetting::new(setting, "is no HTTP or HTTPS address"))?;
+    let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
+    let client = match endpoint.host() {
+        Some(Host::Domain("localhost")) => client.no_proxy(),
+        Some(Host::Ipv4(address)) if address.is_loopback() => client.no_proxy(),
+        Some(Host::Ipv6(address)) if address.is_loopback() => client.no_proxy(),
+        _ => client,
+    };
+    configure(client).build().map_err(|source| InvalidSetting::new(setting, Report::new(source).to_string()))
+}
+
 fn tls(certificates: &[CertificateDer<'static>]) -> Result<ClientConfig, InvalidSetting> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let config = Verifier::new_with_extra_roots(certificates.iter().cloned(), Arc::clone(&provider)).and_then(|verifier| {
@@ -196,7 +207,7 @@ async fn next_interval(interval: Interval, last: Option<i128>) -> (i128, Timesta
     loop {
         let now = Timestamp::now();
         match interval.index(now) {
-            index if last == Some(index) => sleep(interval.remaining(now)).await,
+            index if last == Some(index) => sleep(interval.start(index + 1).duration_since(now).unsigned_abs()).await,
             index => break (index, now),
         }
     }
@@ -207,7 +218,7 @@ async fn next_interval(interval: Interval, last: Option<i128>) -> (i128, Timesta
 impl Connection {
     async fn attempt(&self, answer: &mut Answer) -> Result<(), Failure> {
         match self {
-            Self::Http(client, HttpRequest { endpoint, method, headers, body, expected }) => {
+            Self::Http(client, HttpRequest { endpoint, method, headers, body, expected, answer_limit }) => {
                 answer.method = Some(method.to_string());
                 let mut response = client.request(method.clone(), endpoint.clone()).headers(headers.clone()).body(body.clone()).send().await?;
                 let status = response.status();
@@ -215,10 +226,15 @@ impl Connection {
                 answer.peer = response.remote_addr().map(|peer| peer.ip());
                 answer.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
                 expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
-                while response.chunk().await?.is_some() {}
+                let mut read = 0;
+                while read < *answer_limit
+                    && let Some(part) = response.chunk().await?
+                {
+                    read += part.len();
+                }
             }
-            Self::Socket(Address { host, port }, tls) => {
-                let addresses = lookup_host((host.as_str(), *port)).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
+            Self::Socket(address, tls) => {
+                let addresses = lookup_host((address.name(), address.port)).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
                 let stream = TcpStream::connect(addresses.as_slice()).await.map_err(|source| Failure::new("connect", source))?;
                 answer.peer = stream.peer_addr().ok().map(|peer| peer.ip());
                 if let Some((config, name)) = tls {
@@ -228,6 +244,15 @@ impl Connection {
             }
         }
         Ok(())
+    }
+}
+
+impl Address {
+    fn name(&self) -> String {
+        match &self.host {
+            Host::Ipv6(address) => address.to_string(),
+            host => host.to_string(),
+        }
     }
 }
 
@@ -241,14 +266,21 @@ impl fmt::Display for ProbeIdentity<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}/{} · {} at {}", self.namespace, self.environment, self.name, self.location) }
 }
 
+impl fmt::Display for Address {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}:{}", self.host, self.port) }
+}
+
 impl Failure {
     fn new(kind: &str, source: impl Error) -> Self { Self { kind: kind.to_owned(), message: Report::new(source).to_string() } }
 }
 
 impl From<reqwest::Error> for Failure {
     fn from(source: reqwest::Error) -> Self {
+        let mut causes = iter::successors(source.source(), |&cause| cause.source());
+        let is_handshake = causes.any(|cause| cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|held| held.is::<io::Error>() || held.is::<rustls::Error>()));
         let kind = match &source {
             _ if source.is_dns() => "dns",
+            _ if source.is_connect() && is_handshake => "tls",
             _ if source.is_connect() => "connect",
             _ if source.is_decode() || source.is_body() => "body",
             _ => "request",

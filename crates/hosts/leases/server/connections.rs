@@ -1,6 +1,6 @@
 use core::future::ready;
 use core::num::NonZero;
-use core::pin::Pin;
+use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -17,7 +17,7 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 use super::Policy;
-use super::shared::{Reply, SharedLeases};
+use super::shared::SharedLeases;
 use crate::LeaseError;
 use crate::protocol::{self, Frame, Incoming, Method};
 
@@ -39,7 +39,7 @@ impl Requests {
         let mut admit = move |line: Result<String, LeaseError>| {
             let mut running = self.running.lock();
             match protocol::incoming(&line) {
-                Err((id, refused)) => Some((id, Err(refused))),
+                Err((id, refused)) => Some((Some(id).filter(|id| !running.contains_key(id)).unwrap_or(Id::Null), Err(refused))),
                 Ok(Incoming { id: None, method, params, .. }) => {
                     if method.parse() == Ok(Method::Cancel)
                         && let Ok(Cancel { id }) = protocol::fields(params)
@@ -50,41 +50,35 @@ impl Requests {
                     None
                 }
                 Ok(Incoming { id: Some(id), .. }) if id == Id::Null || running.contains_key(&id) => Some((Id::Null, Err(ErrorCode::InvalidRequest.into()))),
-                Ok(Incoming { id: Some(id), .. }) if running.len() >= pending => Some((id.into_owned(), Err(ErrorCode::ServerIsBusy.into()))),
                 Ok(Incoming { id: Some(id), method, params, .. }) => {
                     let (id, cancelled) = (id.into_owned(), self.closed.child_token());
                     let accepted = method.parse().map_err(|_| ErrorCode::MethodNotFound.into()).and_then(|method| call(method, params, &id, cancelled.clone()));
-                    if accepted.is_ok() {
-                        running.insert(id.clone(), cancelled);
-                    }
+                    let accepted = accepted.inspect(|_| drop(running.insert(id.clone(), cancelled)));
                     Some((id, accepted))
                 }
             }
         };
         lines
             .take_until(self.closed.cancelled())
-            .map(move |line| {
-                let admitted = line.map(&mut admit);
-                async move {
-                    let Some((id, accepted)) = admitted? else { return Ok(None) };
-                    let answer = match accepted {
-                        Ok(answering) => {
-                            let answer = answering.await;
-                            self.running.lock().remove(&id);
-                            answer
-                        }
-                        Err(refused) => Err(refused),
-                    };
-                    protocol::response(&id, answer, limit).map(Some)
-                }
+            .filter_map(move |line| ready(line.map(&mut admit).transpose()))
+            .map(async move |admitted| {
+                let (id, accepted) = admitted?;
+                let answer = match accepted {
+                    Ok(answering) => {
+                        let answer = answering.await;
+                        self.running.lock().remove(&id);
+                        answer
+                    }
+                    Err(refused) => Err(refused),
+                };
+                Ok((id, answer))
             })
-            .buffer_unordered(pending.saturating_add(1))
-            .filter_map(|answered| ready(answered.transpose()))
+            .buffer_unordered(pending)
+            .map(move |answered: Result<_, LeaseError>| answered.and_then(|(id, answer)| protocol::response(&id, answer, limit)))
     }
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Cancel<'line> {
     #[serde(borrow)]
     id: Id<'line>,
@@ -92,10 +86,10 @@ struct Cancel<'line> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn framed<T: AsyncRead + AsyncWrite>(stream: T, limit: NonZero<usize>, write_timeout: Option<Duration>) -> Framed<Pin<Box<TimeoutStream<T>>>, Frame> {
+pub(super) fn framed<T: AsyncRead + AsyncWrite>(stream: T, limit: NonZero<usize>, write_timeout: Option<Duration>) -> Framed<TimeoutStream<T>, Frame> {
     let mut stream = TimeoutStream::new(stream);
     stream.set_write_timeout(write_timeout);
-    Framed::new(Box::pin(stream), Frame::new(limit))
+    Framed::new(stream, Frame::new(limit))
 }
 
 pub(super) fn disconnected(served: Result<(), LeaseError>) -> Result<(), LeaseError> {
@@ -106,26 +100,32 @@ pub(super) fn disconnected(served: Result<(), LeaseError>) -> Result<(), LeaseEr
 }
 
 pub(super) async fn serve(connection: usize, stream: impl AsyncRead + AsyncWrite, leases: &Mutex<SharedLeases>, changed: &Notify, policy: Policy) -> Result<(), LeaseError> {
-    let (requests, held) = (Requests::default(), CancellationToken::new());
+    let (requests, asked) = (Requests::default(), CancellationToken::new());
     let (sink, lines) = framed(stream, policy.frame_limit, policy.write_timeout).split();
-    let ending = stream::once(async { requests.closed.cancel() }).filter_map(|()| ready(None));
-    let answers = requests.answers(lines.chain(ending), (policy.frame_limit, policy.max_pending.get()), |method, params, id, _| {
-        let ((answer, answered), id, held) = (oneshot::channel(), id.clone(), &held);
+    let ending = stream::poll_fn(|_| {
+        requests.closed.cancel();
+        Poll::Ready(None)
+    });
+    let answers = requests.answers(lines.chain(ending), (policy.frame_limit, policy.max_pending.get()), |method, params, id, cancelled| {
+        let ((answer, answered), id) = (oneshot::channel(), id.clone());
         leases.lock().call(connection, method, params, answer)?;
         changed.notify_one();
+        if method == Method::Hold {
+            asked.cancel();
+        }
         Ok(async move {
-            let reply = answered.await.map_err(protocol::internal)??;
-            if matches!(reply, Reply::Held(_)) {
-                held.cancel();
-            }
-            protocol::success(&id, &reply, policy.frame_limit)
+            let reply = tokio::select! {
+                biased;
+                reply = answered => reply.map_err(protocol::internal).flatten(),
+                () = cancelled.cancelled() => Err(protocol::cancelled()),
+            };
+            protocol::success(&id, &reply?, policy.frame_limit)
         })
     });
     let limit = policy.connection_timeout.unwrap_or(Duration::MAX);
     tokio::select! {
         biased;
-        ended = answers.forward(sink) => disconnected(ended),
-        () = requests.closed.cancelled() => Ok(()),
-        Err(_) = timeout(limit, held.cancelled()) => Err(LeaseError::Timeout { operation: "the first hold of a connection", limit }),
+        served = answers.forward(sink) => disconnected(served),
+        Err(_) = timeout(limit, asked.cancelled()) => Err(LeaseError::Timeout { operation: "asking for a connection's first hold", limit }),
     }
 }
