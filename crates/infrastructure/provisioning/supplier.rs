@@ -172,9 +172,9 @@ impl<T: Native> Order<T> {
     fn next(&self, standing: Standing, replay: Option<Replay>, now: Instant, wall: Timestamp) -> Next {
         let age = || Duration::try_from(wall.duration_since(self.receipt.sent)).unwrap_or(Duration::MAX);
         match (&self.stage, replay, standing) {
+            (Stage::Failed(reason), ..) if replay.is_some() || standing != Standing::Settled => Next::Fail(reason.clone()),
             (_, _, Standing::Settled) => Next::Done,
             (Stage::Passed, ..) if replay.is_none() || self.seen.is_some() => Next::Done,
-            (Stage::Failed(reason), ..) => Next::Fail(reason.clone()),
             (Stage::Following(_), ..) | (_, None, Standing::Underway) | (Stage::Accepted, None, Standing::Refused(_)) => Next::Wait,
             (_, Some(_), _) if let Some(seen) = &self.seen => seen.failure.clone().map_or(Next::Wait, Next::Fail),
             (Stage::Accepted, None, Standing::Differs) if self.is_unmoved() => Next::Wait,
