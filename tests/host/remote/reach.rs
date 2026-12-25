@@ -1,12 +1,16 @@
 use core::error::Error;
 use std::collections::BTreeMap;
+use std::env;
 
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, connected, reply};
-use zirbana_placement::catalog::ServiceEngine;
 
 use crate::support::machine::{Machine, app, routed, with};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const STORING: &str = "public.ecr.aws/docker/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -15,7 +19,7 @@ struct Mesh(String);
 
 #[async_trait::async_trait]
 impl Cloud for Mesh {
-    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "groups": null }]).to_string()) }
+    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(http::StatusCode::OK, json!([{ "id": "p1", "name": "web", "ip": self.0, "connected": true, "approval_required": false, "groups": null }]).to_string()) }
 
     fn is_near(&self) -> bool { false }
 }
@@ -71,22 +75,29 @@ fn a_private_route_is_served_over_a_mesh_alone() -> Result<(), Box<dyn Error>> {
     let served = |runtime: &Runtime| {
         runtime.block_on(async {
             let environment = with(routed("app:web/process:serve", &started.private), &json!({ "networks": [] }));
-            started.define_in(&json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }), &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("over the mesh", 8080) }))]), &environment)?;
+            started.define_in(&json!({ "netbird.network": { "endpoint": "https://netbird.example/api" } }), &Value::from(vec![app("web", &json!({}), &json!({ "serve": answering("a page", 8080) }))]), &environment)?;
+            let plan = started.plan().await?;
+            assert_eq!(plan.pointer("/reach/private"), Some(&json!([started.private])), "{:?} {plan}", texts(&plan, "notes"));
             started.converge().await?;
-            assert_eq!(started.served("example.org").await?, "over the mesh");
+            assert_eq!(started.served("example.org").await?, "a page");
             Ok(())
         })
     };
-    temp_env::with_var("NETBIRD_TOKEN", Some("token"), || connected(Mesh(started.private.clone()), |_, runtime| served(runtime)))
+    let known = fs_err::read(env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()))?;
+    connected(Mesh(started.private.clone()), |_, runtime| {
+        let both = started.path("authorities.pem");
+        fs_err::write(&both, [known, fs_err::read(env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?)?].join(&b'\n'))?;
+        let variables = [("NETBIRD_TOKEN", Some("token".into())), ("SSL_CERT_FILE", Some(both.into_os_string())), ("NO_PROXY", Some("public.ecr.aws,.cloudfront.net".into()))];
+        temp_env::with_vars(variables, || served(runtime))
+    })
 }
 
 #[tokio::test]
 async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("interruptions").await?;
-    let postgres = ServiceEngine::Postgres.image().to_string();
     let apps = |word: &str, memory: &str| {
         let waiting = json!({ "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] });
-        let stored = json!({ "id": "app:stored", "source": { "image": { "reference": postgres } }, "processes": { "serve": waiting } });
+        let stored = json!({ "id": "app:stored", "source": { "image": { "reference": STORING } }, "processes": { "serve": waiting } });
         let limited = json!({ "entry": ["sleep", "infinity"], "memory": memory });
         let processes = [("web", answering(word, 8080)), ("fixed", answering(word, 18_080)), ("limited", limited)];
         Value::from(processes.into_iter().map(|(name, process)| app(name, &json!({}), &json!({ "serve": process }))).chain([stored]).collect::<Vec<_>>())

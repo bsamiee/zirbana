@@ -19,6 +19,8 @@ fn studio(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":
 
 fn production(fields: &str) -> String { studio(&format!(r#""environments":[{{"id":"environment:production",{fields}}}]"#)) }
 
+fn entered(machine: &str) -> String { format!(r#""machines":[{{"id":"machine:{machine}","capacity":{{"ssh":{{"host":"{machine}.internal"}}}}}}],"ingress":{{"machine":"machine:{machine}"}}"#) }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -26,7 +28,7 @@ fn a_route_answers_at_its_subdomain_under_the_label_of_its_environment() -> Resu
     let stated = r#""zone":{"externalZone":{"id":"zone:example.com"}},"containers":[{"id":"container:search","image":"busybox:1.37.0","port":7700}],
         "routes":[{"target":"container:search"},{"target":"container:search","subdomain":"www"},{"target":"identity"},
             {"target":"identity","subdomain":"login","zone":{"externalZone":{"id":"zone:example.net"}}}]"#;
-    let document = decode(&studio(&format!(r#""environments":[{{"id":"environment:production",{stated}}},{{"id":"environment:staging","label":"next",{stated}}}]"#)))?;
+    let document = decode(&studio(&format!(r#""environments":[{{"id":"environment:production",{},{stated}}},{{"id":"environment:staging","label":"next",{},{stated}}}]"#, entered("web"), entered("next"))))?;
     let addresses = document.environments.iter().flat_map(|environment| environment.routes.iter().map(|route| environment.route_address(route))).collect::<Result<Vec<_>, _>>()?;
     let hosts = addresses.iter().flatten().map(|address| address.fqdn.to_string()).collect_vec();
     let unlabelled = ["example.com", "www.example.com", "auth.example.com", "login.example.net"];
@@ -39,7 +41,7 @@ fn a_route_answers_at_its_subdomain_under_the_label_of_its_environment() -> Resu
 #[case::one_of_two_routes_is_public(r#"{"target":"identity"},{"target":"identity","visibility":"private"}"#, "zone:example.com")]
 #[case::the_public_route_is_in_another_zone(r#"{"target":"identity","visibility":"private"},{"target":"identity","zone":{"externalZone":{"id":"zone:example.net"}}}"#, "zone:example.net")]
 fn a_zone_is_served_unless_every_route_in_it_is_private(#[case] routes: &str, #[case] want: &str) -> Result<(), Failure> {
-    let document = decode(&production(&format!(r#""zone":{{"externalZone":{{"id":"zone:example.com"}}}},"routes":[{routes}]"#)))?;
+    let document = decode(&production(&format!(r#"{},"zone":{{"externalZone":{{"id":"zone:example.com"}}}},"routes":[{routes}]"#, entered("web"))))?;
     let served = document.environments.iter().flat_map(|environment| environment.served_zones(&document.apps)).map(|zone| zone.id().to_string()).collect_vec();
     assert_eq!(served, [want]);
     Ok(())

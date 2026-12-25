@@ -8,8 +8,8 @@
     "environments": [
         {
             "id": "environment:production",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web", "ttl": 300 },
+            "machines": [{ "id": "machine:production", "capacity": { "ssh": { "host": "203.0.113.11" } } }],
+            "ingress": { "machine": "machine:production", "ttl": 300 },
             "apps": ["app:shop"],
             "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }, { "id": "container:silent", "image": "busybox:1.37.0" }],
@@ -35,8 +35,8 @@
         },
         {
             "id": "environment:staging",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web" },
+            "machines": [{ "id": "machine:staging", "capacity": { "ssh": { "host": "203.0.113.12" } } }],
+            "ingress": { "machine": "machine:staging" },
             "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
             "label": "staging",
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }],
@@ -54,22 +54,22 @@
         },
         {
             "id": "environment:internal",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web" },
+            "machines": [{ "id": "machine:internal", "capacity": { "ssh": { "host": "203.0.113.13" } } }],
+            "ingress": { "machine": "machine:internal" },
             "zone": { "externalZone": { "id": "zone:example.app" } },
             "routes": [{ "target": "app:shop/process:web", "subdomain": "shop" }]
         },
         {
             "id": "environment:derived",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web" },
+            "machines": [{ "id": "machine:derived", "capacity": { "ssh": { "host": "203.0.113.14" } } }],
+            "ingress": { "machine": "machine:derived" },
             "apps": ["app:shop"],
             "zone": { "related": { "externalZone": { "id": "zone:example.info" } } }
         },
         {
             "id": "environment:doubled",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web" },
+            "machines": [{ "id": "machine:doubled", "capacity": { "ssh": { "host": "203.0.113.15" } } }],
+            "ingress": { "machine": "machine:doubled" },
             "apps": ["app:shop"],
             "zone": { "refused": { "externalZone": { "id": "zone:example.info" } } }
         },
@@ -80,15 +80,15 @@
         },
         {
             "id": "environment:untimed",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "refused": { "machine": "machine:web" } },
+            "machines": [{ "id": "machine:untimed", "capacity": { "ssh": { "host": "203.0.113.16" } } }],
+            "ingress": { "refused": { "machine": "machine:untimed" } },
             "zone": { "digitalocean.zone": { "id": "zone:example.shop" } },
             "routes": [{ "target": "app:shop/process:web" }]
         },
         {
             "id": "environment:untimed-inside",
-            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
-            "ingress": { "machine": "machine:web" },
+            "machines": [{ "id": "machine:untimed-inside", "capacity": { "ssh": { "host": "203.0.113.17" } } }],
+            "ingress": { "machine": "machine:untimed-inside" },
             "zone": { "digitalocean.zone": { "id": "zone:example.shop" } },
             "routes": [{ "target": "app:shop/process:web", "visibility": "private" }]
         },

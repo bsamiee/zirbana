@@ -184,9 +184,9 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
 }
 
-pub(crate) fn holding(address: &str) -> [&str; 11] { ["ip", "address", "add", address, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"] }
+pub(crate) const fn holding(address: &str) -> [&str; 11] { ["ip", "address", "add", address, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"] }
 
-fn network() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "SSL_CERT_FILE", "NETBIRD_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+fn network() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
 
 pub(crate) fn subnet(address: &str) -> Value { json!([{ "id": "network:office", "blocks": [format!("{address}/32")], "subnets": [{ "cidr": format!("{address}/32"), "machines": ["machine:web"] }] }]) }
 
