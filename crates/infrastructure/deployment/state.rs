@@ -19,7 +19,6 @@ use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
-use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
@@ -150,10 +149,7 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> {
-        let is_adopting = self.record(address).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.action == Action::Adopt);
-        Ok(is_adopting || matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_))))
-    }
+    pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
 
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Result<Origin, DeploymentError> { Ok(sustained(self.output(address, ORIGIN)?, stated)) }
 
