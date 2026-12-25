@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, stream};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use reqwest::Method;
@@ -87,7 +87,7 @@ impl Tailnet {
             groups: tags.unwrap_or_default(),
             connected: connected_to_control,
             approved: authorized != Some(false),
-            expires: expires.filter(|_| !key_expiry_disabled),
+            expires: expires.filter(|_| key_expiry_disabled != Some(true)),
             routes: Some(Routes { advertised: advertised_routes.unwrap_or_default(), enabled: enabled_routes.unwrap_or_default() }),
         };
         let ready = peer.connected != Some(false) && peer.approved && tailnet_lock_error.is_none();
@@ -109,8 +109,8 @@ impl Supplier<Peer> for Tailnet {
         struct Listing {
             devices: Vec<Device>,
         }
-        let listed = stream::once(self.api.get::<Listing>(["tailnet", &self.name, "devices"], &ALL_FIELDS));
-        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(|device| Ok(Self::observe(device))))).try_flatten().boxed()
+        let listed = self.api.get::<Listing>(["tailnet", &self.name, "devices"], &ALL_FIELDS);
+        listed.map_ok(|listing| stream::iter(listing.devices.into_iter().map(Self::observe).map(Ok))).try_flatten_stream().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
@@ -135,28 +135,22 @@ impl Peers for Tailnet {
     async fn enrollment_keys(&self) -> Result<Vec<EnrollmentKey>, ProviderError> {
         #[derive(Deserialize)]
         struct Listing {
-            keys: Vec<Key>,
+            keys: Vec<Listed>,
         }
         #[derive(Deserialize)]
-        #[serde(tag = "keyType", rename_all = "lowercase")]
-        enum Key {
-            Auth {
-                id: String,
-                #[serde(default)]
-                description: String,
-                expires: Timestamp,
-                #[serde(default)]
-                invalid: bool,
-            },
-            #[serde(other)]
-            Other,
+        #[serde(rename_all = "camelCase")]
+        struct Listed {
+            id: String,
+            key_type: String,
+            #[serde(default)]
+            description: String,
+            expires: Option<Timestamp>,
+            #[serde(default)]
+            invalid: bool,
         }
         let listing = self.api.get::<Listing>(["tailnet", &self.name, "keys"], &[("all", "true")]).await?;
-        let auth = listing.keys.into_iter().filter_map(|key| match key {
-            Key::Auth { id, description, expires, invalid } => Some(EnrollmentKey { id, name: description, expires: Some(expires), usable: !invalid }),
-            Key::Other => None,
-        });
-        Ok(auth.collect())
+        let auth = listing.keys.into_iter().filter(|key| key.key_type == "auth");
+        Ok(auth.map(|Listed { id, description, expires, invalid, .. }| EnrollmentKey { id, name: description, expires, usable: !invalid }).collect())
     }
 
     async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
@@ -179,8 +173,7 @@ struct Device {
     tags: Option<BTreeSet<String>>,
     connected_to_control: Option<bool>,
     authorized: Option<bool>,
-    #[serde(default)]
-    key_expiry_disabled: bool,
+    key_expiry_disabled: Option<bool>,
     #[serde(default)]
     #[serde_as(as = "NoneAsEmptyString")]
     expires: Option<Timestamp>,

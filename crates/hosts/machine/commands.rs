@@ -12,7 +12,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
+use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, Process, line};
 
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -41,16 +41,16 @@ impl Machine {
         let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
         match self {
             Self::Local => {
-                let (line, host) = (words.iter().map(|word| word.display()).join(" "), self.host().into_owned());
-                let failed = {
-                    let (machine, operation) = (self.clone(), format!("run `{line}`"));
-                    move |source: std::io::Error| machine.failed(&*operation, Some(source.into()))
+                let (machine, operation) = (self.clone(), format!("run `{}`", line(&words)));
+                let failed = move |source: std::io::Error| match source.downcast::<CommandError>() {
+                    Ok(source) => MachineError::Command { host: machine.host().into_owned(), source },
+                    Err(source) => machine.failed(&*operation, Some(source.into())),
                 };
                 if !self.is_own(privilege) && std::io::stdin().is_terminal() {
                     let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
                 }
                 let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
-                Process::spawn(Command::new(program).args(arguments), line, failed, move |source| MachineError::Command { host: host.clone(), source })
+                Ok(Process::spawn(Command::new(program).args(arguments)).map_err(&failed)?.map_err(failed))
             }
             #[cfg(feature = "ssh")]
             Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(MachineError::from)),

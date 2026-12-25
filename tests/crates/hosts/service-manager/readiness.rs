@@ -83,6 +83,7 @@ async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> 
 #[case::ipv4_port(None, Some(&[][..]), None, Result::is_ok)]
 #[case::redirect_after_refusals_and_silence(None, Some(&[REFUSAL, Reply::Held(""), REDIRECT][..]), PAGE, Result::is_ok)]
 #[case::beside_another_program_on_ipv6(Some(&[REFUSAL][..]), Some(&[REDIRECT][..]), PAGE, Result::is_ok)]
+#[case::beside_a_silent_program_on_ipv6(Some(&[Reply::Held("")][..]), Some(&[REFUSAL, REDIRECT][..]), PAGE, Result::is_ok)]
 #[case::page_without_its_slash(None, None, Some("health"), |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Request(_))))]
 #[case::nobody_listens(None, None, PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Connect(refused)) if refused.kind() == ErrorKind::ConnectionRefused))]
 #[case::silence(None, Some(&[][..]), PAGE, |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Stalled)))]
@@ -119,7 +120,7 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
 #[case::stalled_after_a_failure(
     r#"test "$(wc -l < "$1")" -gt 1 && exec sleep 60; echo rebuilding >&2; exit 17"#,
     2,
-    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Machine(MachineError::Command { source, .. })) if source.status == ExitStatus::Exited(17) && source.stderr == "rebuilding")
+    |ended: &Result<(), CheckError>| matches!(ended, Err(CheckError::Machine(MachineError::Command { source, .. })) if source.status == ExitStatus::Exited(17) && source.diagnostic == "rebuilding")
 )]
 #[tokio::test]
 async fn a_command_may_use_the_whole_deadline_and_is_reported_by_its_last_end(

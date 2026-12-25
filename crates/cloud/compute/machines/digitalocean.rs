@@ -4,12 +4,13 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;
@@ -26,6 +27,7 @@ pub struct Launch {
     pub vpc: Option<String>,
     pub subnet: Option<String>,
     pub ipv6: bool,
+    pub user: String,
 }
 
 #[derive(Deserialize)]
@@ -33,13 +35,14 @@ struct Droplet {
     id: NonZero<u64>,
     name: String,
     status: String,
+    locked: Option<bool>,
     region: RegionSlug,
     size_slug: String,
     size: Option<Size>,
     vcpus: Option<u32>,
     memory: Option<u64>,
     networks: BTreeMap<String, Vec<Interface>>,
-    volume_ids: Option<Vec<Uuid>>,
+    volume_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
 }
 
@@ -83,7 +86,9 @@ impl Kind<Team> for Machine {
             _ => PowerState::Unknown,
         };
         let addresses = |scope: &str| droplet.networks.values().flatten().filter(|interface| interface.scope == scope).map(|interface| interface.ip_address).unique().collect();
-        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume.to_string()), interface: None, retention: DiskRetention::Retain, boot: false });
+        let has_address = droplet.networks.values().any(|interfaces| !interfaces.is_empty());
+        let is_ready = droplet.locked != Some(true) && (power == PowerState::Stopped || power == PowerState::Running && has_address);
+        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), interface: None, retention: DiskRetention::Retain, boot: false });
         let observed = Self {
             state: droplet.status,
             power,
@@ -96,7 +101,13 @@ impl Kind<Team> for Machine {
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };
-        Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) })
+        Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, is_ready, observed) })
+    }
+
+    async fn recover(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let listings = <Self as Kind<Team>>::ENDPOINT.listings.iter().map(|(collection, kind)| team.client.rows([*collection], kind.iter().copied().chain([("name", request.name)])));
+        let named = stream::select_all(listings).and_then(|native| Self::observe(team, native));
+        Lookup::Owner(owner).select(PROVIDER, named.boxed()).await
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -112,7 +123,7 @@ impl Kind<Team> for Machine {
             "image": launch.image.parse::<u64>().map_or_else(|_| json!(launch.image), |id| json!(id)),
             "tags": iter::once(owner_tag(owner)).chain(vpc.map(network_tag)).collect::<Vec<_>>(),
             "ipv6": launch.ipv6,
-            "user_data": user_data("root", request.public_key),
+            "user_data": user_data(&launch.user, request.public_key),
             "vpc_uuid": vpc,
             "subnet_uuid": subnet,
         });
@@ -128,7 +139,8 @@ impl Kind<Team> for Machine {
             Change::Resize(size) => json!({ "type": "resize", "size": size.name(PROVIDER)?, "disk": false }),
             Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's boot disk goes with it and its volumes stay"))),
         };
-        team.act::<Self>(id, body).await.map(Some)
+        let started = team.act::<Self>(id, body).await?;
+        Ok((!matches!(change, Change::Power(Power::Off))).then_some(started))
     }
 }
 

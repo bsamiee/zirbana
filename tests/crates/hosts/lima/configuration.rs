@@ -13,8 +13,7 @@ use zirbana_lima::{Change, Configuration, Instance, LimaError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const STARTABLE: [(Status, &str); 5] =
-    [(Status::Running, ""), (Status::Stopped, ""), (Status::Uninitialized, ""), (Status::Broken, "host agent is unreachable"), (Status::Broken, "driver is running but host agent is not")];
+const STARTABLE: [Status; 4] = [Status::Running, Status::Outdated, Status::Stopped, Status::Uninitialized];
 
 pub(super) fn configuration() -> impl Strategy<Value = Configuration> {
     let text = || prop_oneof!["[ -~\n\té€]{0,12}", select(vec!["null", "~", "on", "0x1F", "1e3", "- a: b", "{{.Home}}"]).prop_map(str::to_owned)];
@@ -34,25 +33,26 @@ fn stated(held: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value>
 fn a_machine_lima_can_start_is_brought_to_what_is_stated_and_then_needs_no_change(
     #[strategy = configuration()] earlier: Configuration,
     #[strategy = option::of(configuration())] later: Option<Configuration>,
-    #[strategy = select(STARTABLE.to_vec())] state: (Status, &'static str),
+    #[strategy = select(STARTABLE.to_vec())] status: Status,
 ) {
     let later = later.unwrap_or_else(|| Configuration { images: DEBIAN_13.to_vec(), ..earlier.clone() });
     let template = earlier.template().into_iter().chain([("mountType".to_owned(), json!("virtiofs"))]).collect::<Map<_, _>>();
-    let (is_running, has_disk) = (state.0 == Status::Running, state.0 != Status::Uninitialized);
+    let (is_up, has_disk) = (matches!(status, Status::Running | Status::Outdated), status != Status::Uninitialized);
     let want = stated(template.clone().into_iter().chain(later.template().into_iter().filter(|(key, _)| key != "images" || !has_disk)));
     let is_edited = want != stated(template.clone());
-    let change = later.change("linux", Some(&Instance { status: state.0, errors: vec![state.1.to_owned()], template: template.clone() }))?;
-    prop_assert_eq!((change.restarts(), change.keeps_running()), (is_running && is_edited, is_running), "{:?}", change);
-    let settings = if let Change::Edit { settings, .. } = change { settings } else { Map::new() };
+    let change = later.change("linux", Some(&Instance { status, template: template.clone() }))?;
+    let steps = (matches!(change, Change::Restart(_)), matches!(change, Change::Edit(_) | Change::Start));
+    prop_assert_eq!(steps, (is_up && (is_edited || status == Status::Outdated), !is_up), "{:?} of a machine that is {:?}", change, status);
+    let settings = if let Change::Edit(settings) | Change::Restart(settings) = change { settings } else { Map::new() };
     let edited = template.into_iter().chain(settings).collect::<Map<_, _>>();
     let kept = stated(edited.clone());
     let sizes = [later.cpus.is_some(), later.memory.is_some(), later.disk.or(earlier.disk).is_some()];
     prop_assert_eq!((["cpus", "memory", "disk"].map(|size| kept.contains_key(size)), kept), (sizes, want));
-    prop_assert_eq!(later.change("linux", Some(&Instance { status: Status::Running, errors: Vec::new(), template: edited }))?, Change::Unchanged);
+    prop_assert_eq!(later.change("linux", Some(&Instance { status: Status::Running, template: edited }))?, Change::Unchanged);
 }
 
 #[test]
-fn a_machine_whose_driver_still_starts_is_no_broken_one() {
-    let starting = Instance { status: Status::Broken, errors: vec!["host agent is running but driver is not".to_owned()], template: Map::new() };
-    assert_matches!(Configuration::default().change("linux", Some(&starting)), Err(LimaError::Installing { instance }) if instance == "linux");
+fn a_machine_that_still_starts_is_left_to_it() {
+    let starting = Instance { status: Status::Busy, template: Map::new() };
+    assert_matches!(Configuration::default().change("linux", Some(&starting)), Err(LimaError::Busy { instance }) if instance == "linux");
 }

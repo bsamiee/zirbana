@@ -383,11 +383,9 @@ impl zirbana_accounts::Resource for RouteTable {
 
     fn compare(found: &Observation<Self>, wanted: &Routing<'_>, _: Provider) -> Standing {
         let table = &found.observed;
-        let leads = |routes: &BTreeSet<Route>, destination: &IpNet, hop: &NextHop| routes.iter().any(|route| route.destination == *destination && route.ready && route.next_hop.as_ref() == Some(hop));
         let is_routed = |(destination, hop): (&IpNet, &Option<NextHop>)| match (table.at(*destination), hop) {
-            (Some(_), Some(hop)) => leads(&table.routes, destination, hop),
-            (None, Some(hop)) => leads(&table.inherited, destination, hop),
             (held, None) => held.is_none(),
+            (held, Some(_)) => held.map_or(&table.inherited, |_| &table.routes).iter().any(|route| route.destination == *destination && route.ready && route.next_hop == *hop),
         };
         let is_kept = table.routes.iter().all(|route| !route.owned || wanted.routes.get(&route.destination) == Some(&route.next_hop));
         standing(None, found.ready, table.subnets.contains(wanted.subnet) && is_kept && wanted.routes.iter().all(is_routed))
