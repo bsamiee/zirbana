@@ -9,7 +9,7 @@ use oci_spec::image::Digest;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 use zirbana::container::Container;
 use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
-use zirbana::machine::Machine;
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};

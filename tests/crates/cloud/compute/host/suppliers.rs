@@ -124,7 +124,7 @@ fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome
         };
         let id = open().await?.pop().ok_or("the order launched nothing")?;
         let found = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
-        let machine = Recorded { identity: found.identity, owner: Some(owner) };
+        let machine = Recorded { identity: found.identity, owner: Some(owner), account: None };
         machines.adopt(&machine).await?;
         machines.remove(&machine, Uuid::new_v4()).await?;
         assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");
