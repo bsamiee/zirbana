@@ -1,15 +1,17 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
-use nonempty_collections::{NEVec, nev};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType, PortBinding};
+use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, Project};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_registry::PinnedImage;
 
 use crate::server::{ADMINISTRATOR, password_hash};
+use crate::statistics::ServerSample;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,7 +41,15 @@ impl Engine {
     pub const PASSWORD_VARIABLE: &str = "REDISCLI_AUTH";
 
     #[must_use]
-    pub fn ready(self) -> NEVec<String> { nev![format!("{self}-cli"), "-e".to_owned(), "ping".to_owned()] }
+    pub fn client(self, arguments: &[&str]) -> NEVec<String> { NEVec::from((format!("{self}-cli"), arguments.iter().map(|&argument| argument.to_owned()).collect())) }
+
+    #[must_use]
+    pub fn ready(self) -> NEVec<String> { self.client(&["-e", "ping"]) }
+
+    pub async fn sample(self, docker: &Docker, container: &str) -> Result<ServerSample, DockerError> {
+        let config = ExecConfig { cmd: Some(self.client(&["-e", "--raw", "INFO", "ALL"]).into()), ..ExecConfig::default() };
+        Ok(ServerSample::from_info(&String::from_utf8_lossy(&docker.output(container, config).await?), Timestamp::now()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

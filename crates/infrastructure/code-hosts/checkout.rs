@@ -1,7 +1,6 @@
-use core::future::pending;
-use core::time::Duration;
+use core::iter;
+use std::env;
 use std::path::Path;
-use std::{env, io};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -9,10 +8,10 @@ use gix::ObjectId;
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretString};
 use tempfile::{TempDir, tempdir_in};
-use tokio::io::sink;
+use tokio::io::empty;
 use tokio::process::Command;
 use url::Url;
-use zirbana_terminal::process::{ExitStatus, Group};
+use zirbana_terminal::process::{Process, line};
 
 use crate::github::GitHubError;
 
@@ -24,7 +23,7 @@ const NOWHERE: &str = "/dev/null";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&SecretString>, scratch: &Path, stop_within: Duration) -> Result<TempDir, GitHubError> {
+pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
     let checkout = tempdir_in(scratch)?;
     let origin = url.origin().ascii_serialization();
     let host = url.host_str().unwrap_or_default();
@@ -46,14 +45,8 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
                 git.env(format!("GIT_CONFIG_KEY_{index}"), key).env(format!("GIT_CONFIG_VALUE_{index}"), value.as_str());
             }
         }
-        let mut stderr = Vec::new();
-        let captured = Group::capture(&mut git, None, (sink(), &mut stderr), stop_within, pending::<()>()).await?;
-        let status = captured.wait_error.map_or_else(|| captured.status.ok_or_else(|| io::Error::other("git exited without status")), Err)?;
-        match (status, captured.stdout_error.or(captured.stderr_error)) {
-            (ExitStatus::Exited(0), None) => Ok(()),
-            (ExitStatus::Exited(0), Some(error)) => Err(error.into()),
-            (status, _) => Err(GitHubError::Clone { commit, status, stderr: String::from_utf8_lossy(&stderr).trim().to_owned() }),
-        }
+        let refused = move |source| GitHubError::Clone { commit, source };
+        Process::spawn(&mut git, line(iter::once(&"git").chain(arguments)), GitHubError::from, refused)?.success(empty()).await.map(drop)
     };
     let (id, format) = (commit.to_string(), format!("--object-format={}", commit.kind()));
     run(&["init", "--quiet", &format], false).await?;
