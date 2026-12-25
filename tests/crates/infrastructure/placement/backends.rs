@@ -74,7 +74,7 @@ enum Part {
 struct Surroundings {
     machines: usize,
     receiver: Option<usize>,
-    servers: [Option<Vec<&'static str>>; 2],
+    servers: [Option<Vec<&'static str>>; 3],
     parts: Vec<Part>,
 }
 
@@ -90,7 +90,7 @@ pub fn backends() -> impl Strategy<Value = Backend> {
         let members = members.collect::<Vec<_>>();
         let names = members.iter().map(|member| member.name).collect::<Vec<_>>();
         let server = option::of(subsequence(names, 0..=members.len()));
-        let surroundings = (1..=MACHINES.len(), option::of(0..members.len()), [server.clone(), server], subsequence(&PARTS[..], 0..=PARTS.len()));
+        let surroundings = (1..=MACHINES.len(), option::of(0..members.len()), uniform3(server), subsequence(&PARTS[..], 0..=PARTS.len()));
         surroundings.prop_map(move |(machines, receiver, servers, parts)| {
             #[expect(clippy::expect_used, reason = "Each draw names what the same draw declares")]
             backend(&members, &Surroundings { machines, receiver, servers, parts }).expect("a drawn backend compiles")
@@ -146,7 +146,7 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
         let ssh = Ssh { host: Host::try_new(format!("{}.example.net", id.name()))?, user: UserName::default(), port: Ssh::default_port() };
         Ok(Machine::new(id.clone(), Capacity::Ssh(ssh)))
     });
-    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
+    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
         let serves = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
         Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(serves), .. })
