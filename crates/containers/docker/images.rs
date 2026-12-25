@@ -195,16 +195,17 @@ impl Docker {
     }
 
     pub async fn prune_images(&self, named: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
-        let summaries = self.api().list_images(Some(ListImagesOptions { filters: named.map(|name| filters("reference", vec![name.to_owned()])), ..ListImagesOptions::default() })).await.map_err(DockerError::from)?;
+        let listing = ListImagesOptions { filters: named.map(|name| filters("reference", vec![name.to_owned()])), ..ListImagesOptions::default() };
+        let summaries = self.api().list_images(Some(listing)).await.map_err(DockerError::from)?;
         let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
             let Some(held) = self.image(&listed, None).await? else { return Ok(Vec::new()) };
             let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
             let unneeded = stream::iter(names.into_iter().filter(|name| !keep(&held, name))).map(Ok::<_, DockerError>);
-            let removed = unneeded.try_filter_map(async |name| match found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
+            let taking = unneeded.try_filter_map(async |name| match found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
                 Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 409, .. })) => Ok(None),
-                removed => removed.map(|_| Some(name)),
+                taken => taken.map(|_| Some(name)),
             });
-            removed.try_collect::<Vec<_>>().await
+            taking.try_collect::<Vec<_>>().await
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         all(failed).map(|()| removed.into_iter().flatten().collect())
