@@ -99,6 +99,16 @@ pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machi
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
 }
 
+pub(crate) async fn answers(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> bool {
+    let once = match readiness {
+        Readiness::Notify { within } => Readiness::Notify { within: *within },
+        Readiness::Check { check, within, .. } => Readiness::Check { check: check.clone(), within: look(*within), runner: Vec::new() },
+    };
+    wait_unless(pending(), machine, scope, name, &once).await.is_ok()
+}
+
+fn look(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
+
 async fn repeated(machine: &Machine, within: Duration, attempt: impl AsyncFn(Duration) -> Result<(), CheckError>) -> Result<(), CheckError> {
     const SHORTEST: Duration = Duration::from_millis(10);
     let started = Instant::now();
@@ -147,9 +157,9 @@ async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Durat
 // --- [PORTS]
 
 async fn listening(machine: &Machine, port: NonZero<u16>, path: Option<PathAndQuery>, within: Duration) -> Result<(), CheckError> {
-    let look = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let longest = look(within);
     let ask = async |address: SocketAddr| {
-        let until = Instant::now() + look;
+        let until = Instant::now() + longest;
         let stream = time::timeout_at(until, connect(machine, address)).await??;
         OptionFuture::from(path.clone().map(|path| request(stream, address, path, until))).await.unwrap_or(Ok(()))
     };

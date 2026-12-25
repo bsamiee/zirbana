@@ -52,7 +52,7 @@ pub struct Service {
     pub stop: Stop = Stop { signal: None, within: <Stop>::GRACE },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum Readiness {
     Notify { within: Duration },
     Check { check: Check, within: Duration, runner: Vec<String> },

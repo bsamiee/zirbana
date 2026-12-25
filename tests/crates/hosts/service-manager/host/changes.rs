@@ -12,11 +12,14 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
+use nonempty_collections::NEVec;
 use rstest::rstest;
+use serde_json::Value;
 use tokio::time::timeout;
 use zirbana_faults::abandoned;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::files::{Content, Placement};
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
 use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
@@ -99,6 +102,47 @@ async fn a_change_that_fails_in_both_scopes_is_reverted_over_a_client_of_three_s
     assert_matches!(timeout(DEADLINE, services.reconcile(PREFIX, &absent, PARALLEL)).await?.map_err(first), Err(ServiceError::Job { .. }));
     let left = services.observe(PREFIX, &[]).await.map_err(first)?;
     assert_eq!(left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>(), Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[rstest]
+#[case::live(false, "/usr/bin/sleep 700\n")]
+#[case::placed_beside_the_former_process(true, "/usr/bin/sleep 600\n")]
+#[tokio::test]
+async fn a_change_cut_before_its_journal_went_stays_once_it_is_live_and_is_undone_otherwise(#[case] is_former: bool, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    const KEEP: &str = r#"cp -an "$1" "$1.kept" && cp -an "$2" "$2.kept""#;
+    const RETURN: &str = r#"mv "$1.kept" "$1" && mv "$2.kept" "$2""#;
+    let (_container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let state = services.folders(Scope::System).state.clone();
+    let paths = ["journal", "backup"].map(|kind| state.join(format!("{PREFIX}web.{kind}")));
+    let script = async |script: &str| services.machine.exec(shell(script, &paths), &[], Privilege::Root).await;
+    let words = async || {
+        let ProcessState::Running { pid } = services.status(Scope::System, &format!("{PREFIX}web")).await?.unwrap_or_default().process else { return Err("the service runs".into()) };
+        Ok::<_, Box<dyn Error>>(services.machine.exec(["ps", "-o", "args=", "-p", &pid.to_string()], &[], Privilege::User).await.map(String::from_utf8_lossy_owned)?)
+    };
+    services.reconcile(PREFIX, &[sleeper("web", Scope::System, "600")], PARALLEL).await.map_err(first)?;
+    let keeping = shell(KEEP, &paths).into_iter().map(|word| word.into_string().map_err(|word| format!("{word:?}"))).collect::<Result<Vec<_>, _>>()?;
+    let check = Check::Command(NEVec::try_from_vec(keeping).ok_or("a check has words")?);
+    let web = Service { readiness: Some(Readiness::Check { check, within: Duration::from_secs(20), runner: Vec::new() }), ..sleeper("web", Scope::System, "700") };
+    services.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
+    script(RETURN).await?;
+    if is_former {
+        let [journal, _] = &paths;
+        let mut unit = serde_json::from_slice::<Value>(&services.machine.read(journal, Privilege::Root).await?.ok_or("the journal is back")?)?;
+        unit["since"] = serde_json::to_value(services.status(Scope::System, &web.id.name).await?.unwrap_or_default().since)?;
+        let content = Content::File { bytes: serde_json::to_vec(&unit)?, mode: 0o600 };
+        services.machine.place(vec![Placement { path: journal.clone(), content }], Privilege::Root).await?;
+    }
+    let observed = services.observe(PREFIX, slice::from_ref(&web)).await.map_err(first)?;
+    let plan = services.plan(PREFIX, slice::from_ref(&web), &observed).map_err(first)?;
+    let differences = services.compare(&web, &observed)?.differences;
+    assert_eq!((actions(&plan), differences.iter().map(ToString::to_string).collect::<Vec<_>>()), (vec![Action::Unchanged], vec!["interrupted change".to_owned()]));
+    let applied = services.apply(&plan, PARALLEL).await.map_err(first);
+    assert!(if is_former { matches!(applied, Err(ServiceError::Interrupted { .. })) } else { applied.is_ok() }, "{applied:?}");
+    services.recover(PREFIX, PARALLEL).await.map_err(first)?;
+    assert_eq!(words().await?, want);
+    assert_eq!(services.observe(PREFIX, &[]).await.map_err(first)?.files.keys().filter(|path| path.extension().is_some_and(|kind| kind == "journal")).count(), 0);
     Ok(())
 }
 

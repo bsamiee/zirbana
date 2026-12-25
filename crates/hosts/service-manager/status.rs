@@ -33,6 +33,11 @@ pub enum ProcessState {
     Ended(ExitStatus),
 }
 
+impl ProcessState {
+    #[must_use]
+    pub const fn pid(self) -> Option<NonZero<u32>> { if let Self::Running { pid } = self { Some(pid) } else { None } }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display, strum::EnumString)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -52,6 +57,8 @@ pub enum ActiveState {
 pub struct ServiceStatus {
     pub process: ProcessState,
     pub active: Option<ActiveState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
     pub enabled: Option<bool>,
     pub restarts: Option<u32>,
     pub finished: bool,
