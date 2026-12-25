@@ -1,10 +1,10 @@
 use core::net::Ipv4Addr;
 use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortBinding, PortSummaryTypeEnum};
 use itertools::Itertools;
 use zirbana_docker::containers::is_running;
-use zirbana_docker::containers::ports::{ContainerPort, served};
+use zirbana_docker::containers::ports::served;
 use zirbana_docker::{ContainerSpec, DockerError, Gateway};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, requirements};
@@ -40,8 +40,8 @@ impl ServiceTarget<'_> {
 
     async fn published<T>(self, running: &ContainerInspectResponse, work: impl AsyncFnOnce(ServiceTarget<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let InstanceRecord { name, instance } = self.stored;
-        let live = served(running).filter(|published| published.container == ContainerPort::tcp(published.container.port));
-        let live = live.filter_map(|published| Some((published.container.port, published.port?)));
+        let live = served(running).filter(|published| published.container.protocol == PortSummaryTypeEnum::TCP);
+        let live = live.filter_map(|published| Some((published.container.number, published.port?)));
         let ports = instance.ports.iter().map(|(&inside, &outside)| (inside, outside)).chain(live).collect();
         work(ServiceTarget { stored: InstanceRecord { name, instance: &Instance { ports, ..instance.clone() } }, ..self }).await
     }
