@@ -32,6 +32,20 @@ pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
 
 const FILE_LIMIT: usize = 16 << 20;
 
+const KEPT: [&str; 11] = [
+    SETTINGS_FILE.revision_setting,
+    "config_file",
+    "data_directory",
+    "hba_file",
+    "ident_file",
+    "include",
+    "include_dir",
+    "include_if_exists",
+    "listen_addresses",
+    "port",
+    "unix_socket_directories",
+];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +124,8 @@ impl<'server> Server<'server> {
 
     pub fn containers(&self, configuration: &Configuration<'_>) -> Result<NEVec<ContainerSpec>, PostgresError> {
         let Container { project, name, .. } = self.container()?;
+        let kept = configuration.settings.keys().find(|setting| KEPT.iter().any(|kept| setting.eq_ignore_ascii_case(kept)));
+        kept.map_or(Ok(()), |setting| Err(PostgresError::refused(format_args!("setting `{setting}`"), "belongs to the service")))?;
         Ok(containers::specs((project, name, self.endpoints.password), configuration, Some((self.endpoints.server, self.endpoints.pooler))))
     }
 

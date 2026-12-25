@@ -17,9 +17,9 @@ use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
-use zirbana_placement::postgres::POOLER;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_state::Scope;
 
@@ -87,6 +87,7 @@ impl<'plan> Planning<'plan> {
             state: self.state,
             standing: self.standing(),
             works: &self.works,
+            live: &self.inventory.live,
             protected: protected(self.operator.document, Some(self.named)),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
@@ -118,7 +119,7 @@ impl<'plan> Planning<'plan> {
         let is_shared = |address: &Address| matches!(address.segments().first(), Some(Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_)));
         let gains = |change: &Change<Address, Value>| match &change.reason {
             Reason::Missing | Reason::Unfinished | Reason::Adopted(_) => true,
-            Reason::Declared(fields) => ["extensions", "queues", "streams"].into_iter().any(|field| fields.contains(field)),
+            Reason::Declared(fields) | Reason::Drifted(fields) => ["extensions", "queues", "streams"].into_iter().any(|field| fields.contains(field)),
             _ => false,
         };
         let changed = graph.changes().map(|change| claimed(&change.address));
@@ -163,7 +164,7 @@ impl<'plan> Planning<'plan> {
         match address.segments() {
             [Segment::Container(name)] => BTreeSet::from([project.container_name(name)]),
             [Segment::Instance(_), Segment::Runtime] =>
-                self.placement.instance(address).into_iter().flat_map(|held| [None, Some(POOLER)].map(|role| unit(project, held.name(), role).ok())).flatten().collect(),
+                self.placement.instance(address).into_iter().flat_map(|held| [None, Some(pgbouncer::NAME)].map(|role| unit(project, held.name(), role).ok())).flatten().collect(),
             [Segment::App(app), Segment::Process(process)] => {
                 let run = self.placement.processes.iter().find(|run| run.process.app.name() == app && run.process.process == *process && !run.trigger.is_task());
                 let copies = run.into_iter().flat_map(|run| run.on.values()).copied().max();
@@ -190,6 +191,11 @@ impl<'plan> Planning<'plan> {
         observed.is_some_and(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(name_of).any(|name| !declared.contains(name)))
     }
 
+    fn leaves(&self, address: &Address) -> bool {
+        let is_moved = self.works.contains_key(address) || self.placement.dependencies.declares(address);
+        !is_moved && !self.keeps(address) && (self.includes(address) || address.segments().len() > 1 && self.is_whole())
+    }
+
     pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
 
     pub(crate) fn kept_units(&self) -> BTreeSet<String> { self.state.kept_units(&self.operator.project, |address| self.placement.dependencies.declares(address)) }
@@ -203,11 +209,11 @@ impl<'plan> Planning<'plan> {
     pub(crate) fn current(&self, app: Name) -> Name { self.operator.document.apps.iter().find(|declared| declared.names().any(|name| *name == app)).map_or(app, |declared| declared.id.name().clone()) }
 
     pub(crate) fn leaving(&self) -> Result<BTreeSet<Name>, DeploymentError> {
-        let Some(gateway) = &self.gateway else { return Ok(BTreeSet::new()) };
         let published = publications(self.state)?.into_iter().map(|(_, held)| held.gateway).collect::<BTreeSet<_>>();
         let is_entrance = |held: &ContainerSummary| self.operator.project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some();
         let serves = |name: &Name| self.machines.get(name).and_then(|reached| reached.engine.as_ref()).is_some_and(|(_, _, observed)| observed.listed.iter().any(is_entrance));
-        Ok(self.hosts().filter(|name| *name != gateway.name() && (published.contains(*name) || serves(name))).cloned().collect())
+        let is_entered = |name: &Name| !self.placement.routes.is_empty() && self.gateway.as_ref().is_some_and(|gateway| gateway.name() == name);
+        Ok(self.hosts().filter(|name| !is_entered(name) && (published.contains(*name) || serves(name))).cloned().collect())
     }
 
     pub(crate) fn undeclared(&self) -> BTreeSet<Name> {
@@ -300,7 +306,9 @@ impl<'plan> Planning<'plan> {
             let whole = machine(name, Some(Segment::Daemons));
             let serves = here.iter().flat_map(|instance| &instance.shares).any(|share| self.includes(&share.owner));
             let kept = self.works.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
-            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).collect();
+            let left = self.inventory.leaving.iter().filter(|(address, on)| *on == name && self.leaves(address));
+            let left = left.map(|(address, _)| Wanted { part_of: Some(whole.clone()), ..Wanted::new(address.clone(), Goal::Withdrawn, Value::Null) });
+            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).chain(left).collect();
             let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), recorded, &includes)?;
             Ok([services, daemons(name, resources.daemons.iter().filter(|daemon| daemon.on.name() == name && includes(&(&daemon.id).into())))?, kept].concat())
         });
@@ -417,7 +425,7 @@ impl<'plan> Relations<'plan> {
         });
         let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
         let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
-        let entrances = self.leaving.iter().map(|left| Wanted::step(machine(left, Some(Segment::Ingress)), Action::Remove));
+        let entrances = self.leaving.iter().map(|left| Wanted::step(machine(left, Some(Segment::Ingress)).child(Segment::Release), Action::Remove));
         Ok(kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(networks).chain(entrances).collect())
     }
 
@@ -448,7 +456,7 @@ impl<'plan> Relations<'plan> {
             | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Forwarding], [Segment::Machine(_)])
-            | ([Segment::Machine(_), Segment::Artifacts], [Segment::Machine(_), Segment::Runtime])
+            | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
             | ([Segment::App(_) | Segment::Container(_), Segment::Ingress], [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]) => needs(is_same),
@@ -459,9 +467,9 @@ impl<'plan> Relations<'plan> {
             ([Segment::Network(network), Segment::Subnet(_), Segment::RouteTable], [Segment::Network(_), Segment::Peering(peer)]) => needs(!on.is_leaving() && (is_same || network == peer)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(hop), Segment::Forwarding]) => needs(topology.routes_through(network, cidr, hop)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(host)]) => after(topology.is_member(network, cidr, host)),
-            ([Segment::Network(_), Segment::Peering(_)] | [Segment::Machine(_), Segment::Forwarding], [.., Segment::RouteTable])
-            | ([Segment::Machine(_), Segment::Ingress], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) => needs(is_leaving),
-            ([Segment::Machine(host), Segment::Forwarding | Segment::Ingress], [Segment::Network(network), Segment::Ingress]) => needs(!is_leaving && topology.joins(network, host)),
+            ([Segment::Network(_), Segment::Peering(_)] | [Segment::Machine(_), Segment::Forwarding], [.., Segment::RouteTable]) => needs(is_leaving),
+            ([Segment::Machine(host), Segment::Forwarding], [Segment::Network(network), Segment::Ingress]) => needs(!is_leaving && topology.joins(network, host)),
+            ([Segment::Machine(host), Segment::Ingress], [Segment::Network(network), Segment::Ingress]) => needs(topology.joins(network, host)),
 
             ([Segment::Machine(host)], [Segment::Network(network), Segment::Subnet(cidr)]) => needs(topology.is_member(network, cidr, host)),
             ([Segment::Machine(host)], [image @ Segment::Image(_)]) => after(captures(image, host)),
@@ -480,19 +488,19 @@ impl<'plan> Relations<'plan> {
             ([asset, Segment::Attachment], [Segment::Machine(host), Segment::Services]) => needs(self.moves_to(asset, host)),
             ([asset, Segment::Attachment], [Segment::App(_) | Segment::Container(_), Segment::Ingress]) | ([Segment::Route(_)], [asset, Segment::Attachment]) => needs(enters_at(asset)),
 
-            ([Segment::Machine(_), Segment::Ingress], [Segment::Machine(host), Segment::Runtime]) => needs(is_same).or_else(|| after(!is_leaving && leaving.contains(host))),
-            ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress], [Segment::Machine(_), Segment::Ingress]) => needs(!on.is_leaving()),
+            ([Segment::Machine(_), Segment::Ingress], [Segment::Machine(host), Segment::Runtime]) => needs(is_same).or_else(|| after(leaving.contains(host))),
             ([Segment::App(_), Segment::Release], [Segment::App(_), _]) => needs(is_same && is_leaving).or_else(|| after(is_same)),
             ([Segment::App(app), Segment::Release], [Segment::Machine(host), Segment::Runtime]) => {
                 let is_running = running.get(app).is_some_and(|hosts| hosts.contains(host));
                 needs(is_running && is_leaving).or_else(|| after(is_running))
             }
             ([app @ Segment::App(_), Segment::Release], [Segment::Route(host)]) => after(routes.get(&app.clone().into()).into_iter().flatten().any(|route| route.address.fqdn == *host)),
-            ([Segment::App(_) | Segment::Machine(_), Segment::Release], [Segment::Machine(_), Segment::Ingress]) => after(on.is_leaving()),
-            ([Segment::Machine(_), Segment::Artifacts], [Segment::App(_), Segment::Release]) => Some(Order::After),
+            ([Segment::App(_) | Segment::Machine(_), Segment::Release], [Segment::Machine(_), Segment::Ingress, Segment::Release])
+            | ([Segment::Machine(_), Segment::Artifacts], [Segment::App(_), Segment::Release]) => Some(Order::After),
             ([Segment::Instance(_) | Segment::Machine(_), Segment::Release], [Segment::App(_), Segment::Release])
             | ([Segment::Machine(_), Segment::Release], [Segment::Container(_), Segment::Ingress])
-            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) => Some(Order::Needs),
+            | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Ingress])
+            | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) => Some(Order::Needs),
             _ => None,
         }
     }

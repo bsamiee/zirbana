@@ -2,7 +2,7 @@
 
 PostgreSQL requests provide an isolated database and roles, with selectable server, publication, pooling and recovery policies. Archive, restore and transfer operations follow [backup and movement](backup-and-movement.md).
 
-[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. On machine-hosted servers, reconciliation compares the folder with the live catalog. DigitalOcean deployments exclude `structure`, queues, streams and moves. Only existing clusters can supply evidence of available extensions. Explicit renames, backfills, hosted schema changes, replication and failover below specify the target. The PostgreSQL package owns the server, its pooler, reconciliation, archives and disposable databases on Docker. The [engine](../../crates/infrastructure/deployment/services/postgres.rs) maps a definition to that API and adds queue access. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
+[Definition model](../../crates/definition/project/resource/postgres.rs) accepts `structure` as a folder or an object with `folder`, `allow` and `lockTimeout`. The lock timeout defaults to 3 seconds. On machine-hosted servers, reconciliation compares the folder with the live catalog. DigitalOcean deployments exclude `structure`, queues, streams and moves. Only existing clusters can supply evidence of available extensions. Explicit renames, backfills, disk estimates, hosted schema changes, replication and failover below specify the target. The PostgreSQL package owns the server, its pooler, reconciliation, archives and disposable databases on Docker. The [engine](../../crates/infrastructure/deployment/services/postgres.rs) maps a definition to that API and adds queue access. [PostgreSQL package](../../crates/databases/postgres/README.md) · [Managed database package](../../crates/databases/managed-databases/README.md)
 
 ## [01]-[SERVER_AND_CONNECTIONS]
 
@@ -35,7 +35,9 @@ Observe cluster identity alongside volume identity and server configuration befo
 
 Set `queries` relative to the app folder. Zirbana accepts this field only for Node and Python apps. Put one statement per `<name>.sql` file using `$1`, `$2` for parameters. Under `db`, `recordSale.sql` gives Node `queries.db.recordSale` and Python `queries.db.record_sale`, and Python names must remain distinct after conversion. During [generation](../SHAPE.md#02-app_access), PostgreSQL parses and describes each statement as the app role in an isolated database. A parse error identifies the query and, when PostgreSQL supplies a position, the line and column. A successful description leaves execution privileges, runtime values and result conversion to the real connection.
 
-Pass a Postgres.js client or transaction to the generated Node operation. It disables transforms and preserves SQL column labels. Give each result column a distinct alias. TypeScript omits `null` for a column declared `NOT NULL` when the statement cannot add nulls. It uses `unknown` for unsupported types or clients with custom codecs. Psycopg's `RawCursor` and `AsyncRawCursor` accept the statement and arguments without rewriting placeholders. Python uses the cursor's row factory.
+Pass a Postgres.js client or transaction to the generated Node operation. It disables transforms and preserves SQL column labels. Give each result column a distinct alias. Rows omit `null` for a column declared `NOT NULL` when the statement cannot add nulls. `citext`, enums, ranges and other types a driver returns as text are `string`. JSON and arrays of your own types are `unknown`. So is every column of a client with custom codecs. Postgres.js returns the number `Infinity` for a date of `infinity`, which the type `Date` leaves out. Statements are prepared once for each connection. Pass `prepare: false` to the client where a hosted pooler keeps no prepared statements.
+
+Psycopg's `RawCursor` and `AsyncRawCursor` accept the statement and arguments without rewriting placeholders. Each query that returns columns also has a row type. State it as `row_factory=class_row(queries.db.SearchRow)`, with `class_row` from `psycopg.rows`, and a type checker knows each column.
 
 New DigitalOcean orders with extension requests stop before purchase because the offer supplies no matching extension catalog. Existing clusters expose their own catalog. Dispatched orders still follow their recorded requests through recovery. The [roadmap](../ROADMAP.md) covers supplier evidence and additional query targets.
 
@@ -45,13 +47,24 @@ SQL files under `structure.folder` describe the desired objects. `structure.allo
 
 Reconciliation compares every object kind it applies, with options, comments and security labels, and refuses the rest by name. Apply ends by comparing the catalogs again. [Declared schemas](../../crates/databases/postgres/README.md#05-declared_schemas)
 
+Plans list the statements PostgreSQL would run against each database, the hazards among them and the tables they lock. Planning starts a temporary server in memory beside each database with a declared schema and removes it afterwards. That server gets the live schema, replays the change and shows the locks PostgreSQL took. Each lock blocks writes, or reads and writes, and holds briefly, while rows are read or while the table is rewritten. The interruption follows from the locks.
+
+| [INDEX] | [INTERRUPTION] | [CONDITION]                                                            |
+| :-----: | :------------- | :--------------------------------------------------------------------- |
+|  [01]   | `none`         | No table is locked                                                     |
+|  [02]   | `queries`      | Reads wait for a brief lock at most, or writes alone wait              |
+|  [03]   | `service`      | Table is rewritten or read through under a lock that stops reads       |
+|  [04]   | `unknown`      | Database cannot be read, or the script of an updated extension decides |
+
+Plans leave databases on managed servers unread, so a change to one keeps its interruption `unknown`. New databases list the files of their first schema. A difference that nobody declared, such as an index added by hand, is a change too. Its reason says that it changed outside the recorded requests.
+
 | [INDEX] | [CHANGE]             | [PLAN]                                                 |
 | :-----: | :------------------- | :----------------------------------------------------- |
 |  [01]   | Compatible addition  | Apply before deploying consumers                       |
 |  [02]   | Long index build     | Use concurrent build on eligible indexes               |
 |  [03]   | Constraint on rows   | Add and validate separately where SQL allows           |
 |  [04]   | Rename or data fill  | Explicit mapping or expression with a resumable order  |
-|  [05]   | Lock or rewrite      | Name lock, anticipated wait, disk and maintenance need |
+|  [05]   | Lock or rewrite      | Name lock, work under it, disk and maintenance need    |
 |  [06]   | Drop or lossy change | Refuse loss without a retained copy and explicit scope |
 
 Planned rename mappings preserve object identity when native SQL permits. Consumers of an old name need a transition period or a declared interruption. Backfills resume from committed key ranges. Scope destructive changes to individual objects and wait until active and retained releases no longer use them. Rollback must account for the resulting schema and data.

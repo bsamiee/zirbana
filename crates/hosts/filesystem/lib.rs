@@ -1,6 +1,11 @@
 #![cfg_attr(feature = "downloads", feature(once_cell_try))]
 
+#[cfg(feature = "digests")]
+use std::io::BufRead;
 use std::io::{self, ErrorKind};
+
+#[cfg(feature = "digests")]
+use sha2::{Digest, Sha256};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -26,6 +31,17 @@ pub fn existing<T>(held: io::Result<T>) -> io::Result<Option<T>> {
         Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         held => held.map(Some),
     }
+}
+
+#[cfg(feature = "digests")]
+pub fn digest(source: impl io::Read) -> io::Result<[u8; 32]> {
+    let (mut source, mut hash) = (io::BufReader::with_capacity(1 << 18, source), Sha256::new());
+    while let read @ [_, ..] = source.fill_buf()? {
+        hash.update(read);
+        let count = read.len();
+        source.consume(count);
+    }
+    Ok(hash.finalize().into())
 }
 
 #[cfg(feature = "async-locks")]

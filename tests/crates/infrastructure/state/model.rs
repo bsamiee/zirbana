@@ -98,6 +98,13 @@ pub async fn keeps(environment: &Environment) -> Result<(), Parted> {
     assert_eq!(store.list(&folder).await?, [], "{store} lists no removed key");
     store.remove(&beside).await?;
 
+    let (ann, bob) = (holder("ann"), holder("bob"));
+    let held = match tokio::join!(environment.claim::<String, u8>(Scope::everything(), &ann), environment.claim(Scope::everything(), &bob)) {
+        (Ok(held), Err(StateFailure::Held { .. })) | (Err(StateFailure::Held { .. }), Ok(held)) => held,
+        both => return Err(format!("{store} answered two claims at once with {both:?}").into()),
+    };
+    held.release().await?;
+
     let written = |by, address, value| Step::Write { by, changes: vec![(address, value)] };
     let steps = [
         Step::Claim { by: 0, write: "app/web", read: Some("db") },

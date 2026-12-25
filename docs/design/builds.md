@@ -25,7 +25,7 @@ Capture the working tree once and keep its identity through plan and build. Trac
 
 Captures hold one Git tree rooted at the project and an image definition. The definition states the tree, build steps, base images, embedded values, secret names, labels and target platforms. Its digest names the build in a registry. Equal inputs give one digest in every checkout, whichever commit or parent folder holds them. A registry stores the capture as an OCI artifact that refers to the image built from it. A runner that holds either one can fetch the capture and build it without the checkout.
 
-Planning captures each app and names it by that digest. Python, .NET and Rust projects are evaluated in a temporary container on the first machine that runs the app. An app whose machines do not exist yet is captured once they run.
+Planning captures each app for the platforms of its machines and names it by that digest. A machine that does not exist yet has the platform its offer states. A change elsewhere in the checkout leaves a saved plan valid. Python, .NET and Rust projects are evaluated in a temporary container on a machine the engine reaches, or on the Docker of this computer. Without either, the app is bound to the whole checkout.
 
 - Scope the capture to the application's inputs, including workspace manifests, inherited configuration and local dependencies
 - Resolve npm, pnpm, Yarn, Bun and Python lockfiles, MSBuild imports and Cargo workspace paths under their ecosystem's own rules
