@@ -60,7 +60,7 @@ zirbana-ssh-tests = { path = "tests/crates/hosts/ssh" }
 # --- [ERRORS]
 
 sysexits = { version = "0.13.0", default-features = false, features = ["std"] }
-thiserror = { version = "2.0.21", default-features = false }
+thiserror = { version = "2.0.24", default-features = false }
 
 # --- [COMMAND_LINE]
 
@@ -526,6 +526,9 @@ trim-paths = "all"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.hmac-sha256]
+opt-level = 3
 
 [profile.dev.package.zirbana-cli]
 incremental = true
