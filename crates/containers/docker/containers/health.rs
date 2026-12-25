@@ -16,6 +16,7 @@ use futures::future::{self, OptionFuture};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -36,6 +37,7 @@ use crate::projects::{Label, Project};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Probe {
     pub check: Option<Check> = None,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<NonZero<u16>> = None,
     pub within: Duration = Duration::from_mins(1),
 }
@@ -53,6 +55,12 @@ impl Probe {
         let start_period = stated.start_period.or_else(|| Some(nanoseconds(self.within)));
         let start_interval = stated.start_interval.or_else(|| Some(nanoseconds(RETRY)));
         HealthConfig { test, start_period, start_interval, ..stated }
+    }
+
+    pub(super) fn asked<'stated>(&self, health: impl IntoIterator<Item = &'stated HealthConfig>, shell: Option<&[String]>) -> Option<Check> {
+        let test = health.into_iter().find_map(|health| health.test.as_deref().filter(|test| !test.is_empty()));
+        let repeated = || repeated_check(test?, shell).map(Check::Command);
+        self.check.clone().or_else(repeated).or_else(|| self.port.map(Check::Tcp))
     }
 
     fn longest_pause(&self) -> Duration { (self.within / 16).clamp(Duration::from_millis(50), Duration::from_secs(4)) }
@@ -94,6 +102,7 @@ struct Waiting<'spec> {
     project: &'spec Project,
     name: &'spec str,
     probe: &'spec Probe,
+    check: Option<&'spec Check>,
     checked_before: Option<String>,
     helper: Option<Helper>,
     last: Option<NotReady>,
@@ -112,19 +121,21 @@ impl Docker {
         self.wait_probe(project, name, id_of(held)?, &decode(name, recorded.as_bytes())?).await
     }
 
-    pub(crate) async fn acquire_probe(&self, probe: &Probe) -> Result<(), DockerError> {
-        match (&probe.check, probe.port) {
-            (Some(Check::Http { .. } | Check::Tcp(_)), _) | (None, Some(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
-            (Some(Check::Command(_)), _) | (None, None) => Ok(()),
+    pub(super) async fn acquire_probe(&self, check: Option<&Check>) -> Result<(), DockerError> {
+        match check {
+            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
+            Some(Check::Command(_)) | None => Ok(()),
         }
     }
 
     async fn wait_probe(&self, project: &Project, name: &str, container: &str, probe: &Probe) -> Result<(), DockerError> {
-        self.acquire_probe(probe).await?;
         let first = self.container(container).await?.ok_or_else(|| DockerError::NotReady { name: name.to_owned(), reason: NotReady::Exited })?;
+        let config = first.config.as_ref();
+        let check = probe.asked(config.and_then(|config| config.healthcheck.as_ref()), config.and_then(|config| config.shell.as_deref()));
+        self.acquire_probe(check.as_ref()).await?;
         let id = id_of(&first)?.to_owned();
-        let checked_before = last_check(&first).and_then(|check| check.start.clone());
-        let mut waiting = Waiting { docker: self, project, name, probe, checked_before, helper: None, last: None };
+        let checked_before = last_check(&first).and_then(|last| last.start.clone());
+        let mut waiting = Waiting { docker: self, project, name, probe, check: check.as_ref(), checked_before, helper: None, last: None };
         let settled = timeout(probe.within, Box::pin(waiting.settled(&id, first))).await;
         let outcome = match settled {
             Ok(settled) => settled,
@@ -184,11 +195,13 @@ impl Waiting<'_> {
     }
 
     async fn expired(&mut self, id: &str) -> DockerError {
-        let checked = match self.probe.check {
-            Some(Check::Http { .. } | Check::Tcp(_)) => None,
-            Some(Check::Command(_)) | None => within(self.probe.longest_pause(), id, self.docker.container(id)).await.ok().flatten(),
+        let refused = match self.check {
+            Some(Check::Command(words)) => {
+                let held = within(self.probe.longest_pause(), id, self.docker.container(id)).await.ok().flatten();
+                held.filter(is_running).and_then(|held| refused_check(words, &held))
+            }
+            Some(Check::Http { .. } | Check::Tcp(_)) | None => None,
         };
-        let refused = checked.filter(is_running).and_then(|held| refused_check(&held));
         let reason = refused.or_else(|| self.last.take()).unwrap_or(NotReady::Unprobed);
         self.failed(reason)
     }
@@ -222,23 +235,21 @@ impl Waiting<'_> {
     }
 
     async fn probed(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<Readiness, DockerError> {
-        let probe = self.probe;
-        match (probe.check.as_ref(), repeated_check(held), probe.port) {
-            (Some(Check::Command(words)), ..) => self.checked(id, held, words.iter().cloned().collect()).await,
-            (Some(Check::Http { port, path }), ..) => self.dialed(id, held, |address, limit| fetch(SocketAddr::new(address, port.get()), path, limit)).await,
-            (Some(&Check::Tcp(port)), ..) | (None, None, Some(port)) => self.dialed(id, held, |address, limit| dial(address, port.get(), limit)).await,
-            (None, Some(words), _) => self.checked(id, held, words).await,
-            (None, None, None) => Ok(Readiness::Ready),
+        match self.check {
+            None => Ok(Readiness::Ready),
+            Some(Check::Command(words)) => self.checked(id, held, words).await,
+            Some(Check::Http { port, path }) => self.dialed(id, held, |address, limit| fetch(SocketAddr::new(address, port.get()), path, limit)).await,
+            Some(Check::Tcp(port)) => self.dialed(id, held, |address, limit| dial(address, port.get(), limit)).await,
         }
     }
 
-    async fn checked(&self, id: &str, held: &ContainerInspectResponse, words: Vec<String>) -> Result<Readiness, DockerError> {
+    async fn checked(&self, id: &str, held: &ContainerInspectResponse, words: &NEVec<String>) -> Result<Readiness, DockerError> {
         let status = held.state.as_ref().and_then(|state| state.health.as_ref()?.status);
         let has_passed = last_check(held).is_some_and(|last| last.exit_code == Some(0) && last.start != self.checked_before);
         match status {
             Some(HealthStatusEnum::STARTING) => Ok(Readiness::Checking),
             _ if has_passed => Ok(Readiness::Ready),
-            _ => self.docker.answer(id, words).await,
+            _ => self.docker.answer(id, words.iter().cloned().collect()).await,
         }
     }
 
@@ -346,13 +357,12 @@ async fn accepts(address: Option<IpAddr>, port: NonZero<u16>, limit: Duration) -
 
 // --- [RECORDS]
 
-fn repeated_check(held: &ContainerInspectResponse) -> Option<Vec<String>> {
-    let config = held.config.as_ref()?;
-    match config.healthcheck.as_ref()?.test.as_deref()? {
-        [kind, command @ ..] if kind == "CMD" => Some(command.to_vec()),
+fn repeated_check(test: &[String], shell: Option<&[String]>) -> Option<NEVec<String>> {
+    match test {
+        [kind, command @ ..] if kind == "CMD" => NEVec::try_from_slice(command),
         [kind, script @ ..] if kind == "CMD-SHELL" => {
-            let shell = config.shell.clone().filter(|shell| !shell.is_empty()).unwrap_or_else(|| ["/bin/sh", "-c"].map(str::to_owned).into());
-            Some(shell.into_iter().chain(script.iter().cloned()).collect())
+            let shell = shell.filter(|shell| !shell.is_empty()).map_or_else(|| ["/bin/sh", "-c"].map(str::to_owned).into(), <[String]>::to_vec);
+            NEVec::try_from_vec(shell.into_iter().chain(script.iter().cloned()).collect())
         }
         _ => None,
     }
@@ -365,11 +375,11 @@ fn last_check(held: &ContainerInspectResponse) -> Option<&HealthcheckResult> {
     (at(last.start.as_ref()) >= at(state.started_at.as_ref())).then_some(last)
 }
 
-fn refused_check(held: &ContainerInspectResponse) -> Option<NotReady> {
+fn refused_check(words: &NEVec<String>, held: &ContainerInspectResponse) -> Option<NotReady> {
     let check = last_check(held)?;
     let status = check.exit_code.filter(|&status| status != 0)?;
     let output = check.output.as_deref().map(|output| output.trim_end().to_owned());
-    Some(NotReady::Failed { command: repeated_check(held)?.join(" "), status, output })
+    Some(NotReady::Failed { command: words.iter().join(" "), status, output })
 }
 
 fn ended(held: &ContainerInspectResponse) -> NotReady {

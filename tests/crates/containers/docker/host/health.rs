@@ -10,21 +10,23 @@ use tokio::time::timeout;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::Change;
 use zirbana_docker::{ContainerSpec, DockerError, NotReady};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, project, refusal, shell, shown, stated};
+use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, planned, project, refusal, shell, shown, stated};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::dialed(Check::Tcp(PORT))]
-#[case::asked(Check::Command(nev!["true".to_owned()]))]
+#[case::dialed(Probe { check: Some(Check::Tcp(PORT)), .. })]
+#[case::asked(Probe { check: Some(Check::Command(nev!["true".to_owned()])), .. })]
+#[case::stating_a_port_alone(Probe { port: Some(PORT), .. })]
 #[tokio::test]
-async fn a_container_that_ends_at_each_start_is_reported_with_the_status_it_ended_with(#[case] check: Check) -> Outcome<()> {
+async fn a_container_that_ends_at_each_start_is_reported_with_the_status_it_ended_with(#[case] probe: Probe) -> Outcome<()> {
     let (engine, project) = (engine()?, project("health")?);
     let ending = stated(echoing(&project, "web"), &json!({ "Entrypoint": ["sh", "-c", "exit 37"], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
-    let refused = refusal(engine.converge(&ContainerSpec { probe: Probe { check: Some(check), within: Duration::from_secs(4), .. }, ..ending }).await)?;
+    let refused = refusal(engine.converge(&ContainerSpec { probe: Probe { within: Duration::from_secs(4), ..probe }, ..ending }).await)?;
     assert_matches!(refused, DockerError::NotReady { reason: NotReady::Failed { status: 37, .. }, .. });
     Ok(())
 }
@@ -40,6 +42,16 @@ async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_
     engine.output(&id, shell("touch /tmp/broken")).await?;
     let refused = engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await;
     assert_matches!(refused, Err(DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_check_the_engine_repeats_decides_in_place_of_a_port_that_nothing_serves() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("health")?);
+    let silent = ContainerSpec { probe: Probe { port: Some(PORT.saturating_add(1)), within: ENDING, .. }, ..echoing(&project, "web") };
+    let spec = stated(silent, &json!({ "Healthcheck": { "Test": ["CMD-SHELL", "true"] } }))?;
+    engine.converge(&spec).await.map_err(shown)?;
+    assert_matches!(planned(&engine, &spec).await?, Change::Keep { run: None, .. });
     Ok(())
 }
 

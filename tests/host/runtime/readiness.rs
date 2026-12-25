@@ -47,18 +47,13 @@ async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refu
     Ok(())
 }
 
-#[rstest]
-#[case::it_ends_at_each_start("exit 37", Some(37))]
-#[case::it_listens_late("sleep 2; exec httpd -f -p 9000", None)]
 #[tokio::test]
-async fn a_container_that_states_a_port_counts_as_started_once_the_port_accepts(#[case] script: &str, #[case] refusal: Option<i64>) -> Result<(), Box<dyn Error>> {
+async fn a_container_that_states_a_port_counts_as_started_once_the_port_accepts() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("listening").await?;
+    let script = "mkdir /tmp/ran && exit 37; sleep 2; touch /tmp/listening; exec httpd -f -p 9000";
     let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "port": 9000 });
-    let failure = deployment_failure(case.apply(json!({}), json!({ "containers": [container] })).await);
-    let refused = failure.as_ref().map(|failure| match cause(failure) {
-        Some(DockerError::NotReady { reason: NotReady::Failed { status, .. }, .. }) => Ok(*status),
-        _ => Err(format!("{failure:?}")),
-    });
-    assert_eq!(refused.transpose()?, refusal);
+    case.apply(json!({}), json!({ "containers": [container] })).await?;
+    let listening = case.docker.file_status(&case.project.container_name("web"), "/tmp/listening").await?;
+    assert!(listening.is_some(), "its first run ended, and its second one had yet to listen");
     Ok(())
 }

@@ -29,7 +29,7 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 `Plan::select` keeps the steps of chosen resources, and refuses a selection that needs a change outside it. `Plan::separate` splits a plan into parts that share nothing.
 
-`ContainerSpec` holds a native Engine request with an image pinned by digest. The plan compares it with the container's recorded fields and live settings, and updates resource limits and the restart policy in place. `Provenance` records labels and variables that never replace a container. `ContainerSpec::service` fills the network, alias, loopback ports, restart policy and rotated logs of a container that keeps running.
+`ContainerSpec` holds a native Engine request with an image pinned by digest. The plan compares it with the container's recorded fields and live settings, and updates resource limits and the restart policy in place. `Provenance` records labels and variables that never replace a container. `ContainerSpec::service` fills the network, alias, loopback ports, restart policy and rotated logs of a container that keeps running. Without another probe, it is ready once its first port accepts.
 
 ## [02]-[REPLACEMENT]
 
@@ -43,15 +43,17 @@ Files in the volume of an image move to the new version when it declares the sam
 
 ## [03]-[HEALTH]
 
-| [INDEX] | [PROBE]         | [READY_WHEN]                                 | [AFTERWARDS]                     |
-| :-----: | :-------------- | :------------------------------------------- | :------------------------------- |
-|  [01]   | None            | Running, and healthy if the image has checks | Engine repeats the image's check |
-|  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
-|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | Next plan asks, unless recorded  |
+| [INDEX] | [PROBE]         | [READY_WHEN]                               | [AFTERWARDS]                    |
+| :-----: | :-------------- | :----------------------------------------- | :------------------------------ |
+|  [01]   | `Command`       | Command exits with status 0                | Engine repeats the command      |
+|  [02]   | `Http` or `Tcp` | Helper container in its network reaches it | Next plan asks, unless recorded |
+|  [03]   | None            | Check of the image or request passes       | Engine repeats the check        |
+|  [04]   | `port` alone    | Without such a check, the port accepts     | Next plan asks, unless recorded |
+|  [05]   | Neither         | Running, also when it ends right after     | Nothing asks again              |
 
 Results the engine recorded before the wait do not count. A failure names the command, its status and the first and last lines it printed.
 
-Each plan of a running container with an HTTP or TCP probe asks it again, `converge` included. A caller that saw it ready can record its ID and state it in `Observation::ready`. The plan then asks only if the container restarted and could still be starting. State a command as probe, or watch the server from outside, to learn that it stopped answering.
+Each plan of a running container with an HTTP or TCP probe, or a `port` alone, asks it again, `converge` included. A caller that saw it ready can record its ID and state it in `Observation::ready`. The plan then asks only if the container restarted and could still be starting. State a command as probe, or watch the server from outside, to learn that it stopped answering.
 
 Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.
 
