@@ -176,12 +176,11 @@ pub(crate) async fn converge(
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
     let account = accounts.compute(&request.capacity, None).await?;
     let machines = account.machines();
-    if let Some(found) = standing(machines, held).await? {
-        if !found.observed.is_removed_running {
-            step.change(machines, held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
-        }
-        step.change(machines, held, Change::Retain(retention(request.storage)), None).await?;
+    let Some(found) = standing(machines, held).await? else { return Ok(Outputs::default()) };
+    if !found.observed.is_removed_running {
+        step.change(machines, held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
     }
+    step.change(machines, held, Change::Retain(retention(request.storage)), None).await?;
     step.remove(machines, held).await?;
     Ok(Outputs::default())
 }

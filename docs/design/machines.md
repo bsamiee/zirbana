@@ -101,8 +101,11 @@ export const production = environment('production', web, retireMachine(former, d
 
 Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
 
-- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Incus and servers with an ephemeral boot disk cannot keep one, so they need it. `destroy` names each disk that goes
-- Servers that their supplier cannot stop are deleted as they run: Spot and instance store at EC2, and an ephemeral boot disk at Azure
+- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Incus and servers with an ephemeral boot disk cannot keep one, so they need it
+- Other disks stay, except those local to the host. `destroy` names the disks it erases and the ones it leaves
+- EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
+- Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
+- End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
 - Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service has data there
 - Hostinger servers cannot be retired. Turn off their renewal at Hostinger. They run until their term ends
 

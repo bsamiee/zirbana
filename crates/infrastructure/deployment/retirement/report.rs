@@ -8,7 +8,7 @@ use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
-use zirbana_compute::machines::{MachineDisk, PowerState};
+use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState};
 use zirbana_dns::records::RecordSet;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -41,14 +41,18 @@ pub struct ProviderImpact {
     pub immutable_id: String,
     pub storage: StorageDisposition,
     pub volumes: BTreeSet<Name>,
-    pub standing: Option<Standing>,
+    pub allocation: Option<Allocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Standing {
+pub struct Allocation {
     pub power: PowerState,
     pub is_removed_running: bool,
-    pub deletes: Vec<MachineDisk>,
+    pub disks: Vec<MachineDisk>,
+}
+
+impl Allocation {
+    fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +70,10 @@ impl Effect {
     pub(super) fn is_confirmed(&self, found: &Self) -> bool {
         match (self, found) {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
-            (Self::Machine(reviewed), Self::Machine(found)) => *found == ProviderImpact { standing: found.standing.as_ref().and(reviewed.standing.clone()), ..reviewed.clone() },
+            (Self::Machine(reviewed), Self::Machine(found)) => {
+                let is_named = |held: &Allocation| reviewed.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
+                found.allocation.as_ref().is_none_or(is_named) && *found == ProviderImpact { allocation: found.allocation.clone(), ..reviewed.clone() }
+            }
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
             (Self::Container { owner, stage, status, before }, Self::Container { owner: held, stage: level, status: now, before: left }) =>
@@ -178,13 +185,17 @@ impl fmt::Display for Effect {
             }
             Self::Network { .. } => out.write_str("remove it"),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
-            Self::Machine(ProviderImpact { provider, id, standing: None, .. }) => write!(out, "forget {provider} instance {id}, which its provider no longer holds"),
-            Self::Machine(ProviderImpact { provider, id, standing: Some(Standing { power, is_removed_running, deletes }), .. }) => {
-                let stop = if *is_removed_running { "delete it as it runs" } else { "stop it, delete it" };
-                write!(out, "retire {provider} instance {id} ({power}): {stop}, and ")?;
-                match deletes.as_slice() {
-                    [] => out.write_str("keep its disks"),
-                    disks => write!(out, "delete {}", disks.iter().map(|disk| disk.id.as_deref().unwrap_or("the disk it boots from")).format(", ")),
+            Self::Machine(ProviderImpact { provider, id, allocation: None, .. }) => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
+            Self::Machine(ProviderImpact { provider, id, allocation: Some(held), .. }) => {
+                let removal = if held.is_removed_running || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
+                write!(out, "{removal} {provider} server {id} ({})", held.power)?;
+                held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
+                    Some(disk) => write!(out, ", and erase its boot disk {disk}"),
+                    None => out.write_str(", and erase its boot disk"),
+                })?;
+                match held.disks_to(DiskRetention::Retain).filter_map(|disk| disk.id.as_deref()).collect::<Vec<_>>().as_slice() {
+                    [] => Ok(()),
+                    kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),

@@ -158,7 +158,7 @@ async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identi
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
-pub(crate) async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
+pub async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
     let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
     let is_exclusive = |disk: &Observation<Disk>, boot: bool| {
         (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(disks.provider(), &held.machine, &machine.identity.id))

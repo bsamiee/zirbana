@@ -19,14 +19,16 @@ use zirbana::decoding::read;
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::literal;
-use zirbana::machine::Retirement;
+use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::project::{Document, DocumentError, Project};
 use zirbana::reference::{Address, Id};
+use zirbana_accounts::Provider;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
+use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Proposal;
-use zirbana_deployment::retirement::report::Settlement;
+use zirbana_deployment::retirement::report::{Allocation, Effect, ProviderImpact, Settlement};
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
 use zirbana_provisioning::execution::Outputs;
@@ -223,6 +225,28 @@ fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::kept(PowerState::Running, false, &[(Some("vol-1"), DiskRetention::Retain)], "stop and delete AWS server i-1 (running). It leaves vol-1, which can cost money")]
+#[case::beside_a_declared_disk(
+    PowerState::Running,
+    false,
+    &[(Some("vol-1"), DiskRetention::Delete), (Some("vol-2"), DiskRetention::Retain)],
+    "stop and delete AWS server i-1 (running), and erase its boot disk vol-1. It leaves vol-2, which can cost money"
+)]
+#[case::never_stopped(PowerState::Running, true, &[(None, DiskRetention::Delete)], "delete AWS server i-1 (running), and erase its boot disk")]
+fn a_plan_names_the_disks_a_removal_erases_and_leaves(#[case] power: PowerState, #[case] is_removed_running: bool, #[case] disks: &[(Option<&str>, DiskRetention)], #[case] want: &str) {
+    let disks = disks.iter().enumerate().map(|(index, &(id, retention))| MachineDisk { id: id.map(str::to_owned), interface: None, retention, boot: index == 0 }).collect();
+    let effect = Effect::Machine(ProviderImpact {
+        provider: Provider::Aws,
+        id: "i-1".to_owned(),
+        immutable_id: "i-1".to_owned(),
+        storage: StorageDisposition::Retain,
+        volumes: BTreeSet::new(),
+        allocation: Some(Allocation { power, is_removed_running, disks }),
+    });
+    assert_eq!(effect.to_string(), want);
+}
 
 #[rstest]
 #[case::protected(Ledger { owner: None, origin: "adopt" }, "disk:restored", &[("disk:restored", ""), ("disk:ledger", "disk:ledger")])]

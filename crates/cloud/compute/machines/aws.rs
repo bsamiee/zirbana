@@ -5,8 +5,9 @@ use core::time::Duration;
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
-    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification,
-    InstanceLifecycleType, InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
+    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification, InstanceLifecycleType,
+    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, SpotInstanceRequest, SpotInstanceState, SpotInstanceType, TagSpecification,
+    VolumeType,
 };
 use aws_smithy_types::base64;
 use futures::future::OptionFuture;
@@ -183,10 +184,14 @@ impl Kind<Account> for Machine {
 
 async fn cancel_spot_request(account: &Account, found: &Observation<Machine>) -> Result<(), ProviderError> {
     let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send();
-    let orders = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
-    let orders = orders.into_iter().filter_map(|order| order.spot_instance_request_id).collect::<Vec<_>>();
-    let cancelled = (!orders.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(orders)).send());
-    OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which orders another instance for a terminated one"))
+    let requests = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
+    let is_renewing = |held: &SpotInstanceRequest| {
+        let is_open = matches!(held.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
+        is_open && held.r#type() == Some(&SpotInstanceType::Persistent)
+    };
+    let renewing = requests.into_iter().filter(is_renewing).filter_map(|held| held.spot_instance_request_id).collect::<Vec<_>>();
+    let cancelled = (!renewing.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(renewing)).send());
+    OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which launches another instance for a terminated one"))
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {

@@ -243,8 +243,8 @@ impl Kind<Subscription> for Machine {
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
-        let (disks, interfaces) = (machine.disks().collect::<Vec<_>>(), machine.interfaces());
-        let is_removed_running = disks.iter().any(|disk| disk.id.is_none());
+        let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
+        let is_removed_running = machine.storage_profile.os_disk.diff_disk_settings.is_some();
         let VirtualMachine { vm_id, provisioning_state, hardware_profile, instance_view, addresses: listed, .. } = machine;
         let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
         let reached = async {
@@ -315,8 +315,8 @@ impl Kind<Subscription> for Machine {
         let id = &found.identity.id;
         match change {
             Change::Power(power) => {
-                let keeps_boot = *power == Power::On || found.observed.disks.iter().all(|disk| disk.id.is_some());
-                keeps_boot.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
+                let is_possible = *power == Power::On || !found.observed.is_removed_running;
+                is_possible.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
                 let (step, is_cut) = match (power, found.observed.power) {
                     (Power::On, _) => ("start", false),
                     (_, PowerState::Halted | PowerState::Suspended) => ("deallocate", false),

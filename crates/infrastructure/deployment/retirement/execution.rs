@@ -187,13 +187,13 @@ impl Removing<'_> {
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
-        let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.standing.is_some());
-        (!(self.is_blocked && is_powered)).ok_or_else(in_use)?;
+        let is_standing = matches!(self.reviewed(address)?, Effect::Machine(found) if found.allocation.is_some());
+        (!(self.is_blocked && is_standing)).ok_or_else(in_use)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
             let unnamed = self.inputs.unnamed(self.suppliers.state, address, data, self.bound).await?;
             unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
-        if is_powered && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
+        if is_standing && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
             step.idle(sleep(left)).await?;
         }
         Box::pin(self.suppliers.perform(step, None)).await

@@ -276,9 +276,6 @@ pub struct DiskDisposition {
 
 impl DiskDisposition {
     #[must_use]
-    pub const fn uniform(retention: DiskRetention) -> Self { Self { boot: retention, data: retention } }
-
-    #[must_use]
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
 }
 
