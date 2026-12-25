@@ -1,6 +1,6 @@
 use core::error::Error;
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::process::Command;
 
@@ -14,7 +14,7 @@ use toml_edit::{DocumentMut, Item, TableLike};
 use zirbana::app::App;
 use zirbana::project::Document;
 use zirbana_bindings::{Bindings, Language};
-use zirbana_configuration::Target;
+use zirbana_configuration::{Target, csharp, rust};
 
 use crate::files;
 
@@ -50,13 +50,19 @@ pub(crate) fn generate(workspace: &Metadata, version: Option<&Version>) -> Resul
     packages.into_iter().try_for_each(|(language, folder, target, reader)| {
         let rendered = bindings.render(language, "zirbana", &shared).into_iter().map(|file| (file.path, file.source));
         let artifacts = rendered.chain([(reader.into(), target.render(&database))]).map(|(path, source)| (root.join(folder).join(path), source)).collect::<Vec<_>>();
-        artifacts.iter().try_for_each(|(path, source)| match fs_err::read(path) {
-            Ok(existing) if existing.as_slice() == source.as_bytes() => Ok(()),
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => files::write(path, source),
-        })?;
+        artifacts.iter().try_for_each(|(path, source)| refresh(path, source))?;
         remove_obsolete(language, &artifacts.iter().map(|(path, _)| path.as_path()).collect())
-    })
+    })?;
+    let libraries = [("crates/definition/resources/connections.rs", rust::library()), ("sdks/dotnet/Zirbana/Connections.g.cs", csharp::library())];
+    Ok(libraries.into_iter().try_for_each(|(path, source)| refresh(&root.join(path), &source))?)
+}
+
+fn refresh(path: &Path, source: &str) -> io::Result<()> {
+    match fs_err::read(path) {
+        Ok(existing) if existing == source.as_bytes() => Ok(()),
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => files::write(path, source),
+    }
 }
 
 fn workspace_version(manifest: &DocumentMut) -> Result<&str, &'static str> {
