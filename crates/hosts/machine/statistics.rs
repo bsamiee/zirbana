@@ -62,10 +62,10 @@ impl Host {
                 attribute(SYSTEM_DEVICE, &held.device),
                 attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, held.mount.display()),
                 attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind),
-                attribute(SYSTEM_FILESYSTEM_MODE, if held.read_only { "ro" } else { "rw" }),
+                attribute(SYSTEM_FILESYSTEM_MODE, if held.is_read_only() { "ro" } else { "rw" }),
             ];
-            let reserved = held.capacity_bytes.saturating_sub(held.used_bytes).saturating_sub(held.available_bytes);
-            let usage = [("used", held.used_bytes), ("free", held.available_bytes), ("reserved", reserved)]
+            let (used, reserved) = (held.capacity_bytes.saturating_sub(held.free_bytes), held.free_bytes.saturating_sub(held.available_bytes));
+            let usage = [("used", used), ("free", held.available_bytes), ("reserved", reserved)]
                 .map(|(state, bytes)| (SYSTEM_FILESYSTEM_USAGE, "By", UpDownCounter, number(bytes), [shared.clone(), vec![attribute(SYSTEM_FILESYSTEM_STATE, state)]].concat()));
             iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(held.capacity_bytes), shared)).chain(usage)
         });

@@ -1,7 +1,9 @@
+use core::iter;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use ipnet::IpNet;
+use itertools::Itertools;
 
 use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
@@ -19,11 +21,7 @@ pub const fn forwarding_key(prefix: IpNet) -> &'static str {
 }
 
 pub async fn matches(machine: &Machine, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
-    const READ: &str = r#"for path do cat -- "$path" && printf '\0' || exit; done"#;
-    let paths = settings.keys().map(|key| live(machine, key)).collect::<Result<Vec<_>, _>>()?;
-    let reply = machine.exec(shell(READ, paths), &[], Privilege::User).await?;
-    let read = machine.records("kernel settings", &reply)?;
-    Ok(read.iter().eq_by(settings.values(), |[actual], expected| actual.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty()).eq(expected.split_ascii_whitespace().map(str::as_bytes))))
+    Ok(values(machine, settings).await?.iter().eq_by(settings.values(), |held, stated| agrees(stated, held)))
 }
 
 pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
@@ -38,18 +36,46 @@ pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str,
     let lines = settings.iter().map(|(key, value)| (!value.contains('\n')).then(|| format!("{key} = {value}\n")).ok_or_else(|| machine.failed(format!("keep `{key}` on one line"), None)));
     let lines = lines.collect::<Result<String, _>>()?;
     let profile = (!settings.is_empty()).then(|| lines.into_bytes());
-    let is_active = matches(machine, settings).await?;
+    let before = values(machine, settings).await?;
     let is_kept = machine.read(&path, Privilege::Root).await? == profile;
     if !is_kept {
         let content = profile.map_or(Content::Absent, |bytes| Content::File { bytes, mode: 0o644 });
         machine.place(vec![Placement { path: path.clone(), content }], Privilege::Root).await?;
     }
-    if !is_active {
+    let after = if before.iter().eq_by(settings.values(), |held, stated| agrees(stated, held)) {
+        before.clone()
+    } else {
         let assignments = settings.iter().map(|(key, value)| Ok([live(machine, key)?.into_os_string(), value.into()])).collect::<Result<Vec<_>, MachineError>>()?;
         machine.exec(shell(WRITE, assignments.into_iter().flatten()), &[], Privilege::Root).await?;
-        matches(machine, settings).await?.ok_or_else(|| machine.failed(format!("hold every kernel setting of `{}` at once", path.display()), None))?;
+        values(machine, settings).await?
+    };
+    let refused = iter::zip(settings, &after).find(|((_, stated), held)| !agrees(stated, held) && numbers(stated).and(numbers(held)).is_some());
+    refused.map_or(Ok(!is_kept || before != after), |((key, stated), held)| Err(machine.failed(format!("hold `{key} = {stated}`, the kernel keeps `{held}`"), None)))
+}
+
+async fn values(machine: &Machine, settings: &BTreeMap<&str, String>) -> Result<Vec<String>, MachineError> {
+    const READ: &str = r#"for path do cat -- "$path" && printf '\0' || exit; done"#;
+    let paths = settings.keys().map(|key| live(machine, key)).collect::<Result<Vec<_>, _>>()?;
+    let reply = machine.exec(shell(READ, paths), &[], Privilege::User).await?;
+    Ok(machine.records("kernel settings", &reply)?.into_iter().map(|[held]| String::from_utf8_lossy(held).split_ascii_whitespace().join(" ")).collect())
+}
+
+fn agrees(stated: &str, held: &str) -> bool {
+    match (numbers(stated), numbers(held)) {
+        (Some(stated), Some(held)) => held.starts_with(&stated),
+        _ => stated.split_ascii_whitespace().eq(held.split_ascii_whitespace()),
     }
-    Ok(!is_active || !is_kept)
+}
+
+fn numbers(text: &str) -> Option<Vec<i128>> {
+    let number = |word: &str| {
+        let digits = word.strip_prefix('-').unwrap_or(word);
+        let hexadecimal = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).map(|digits| (digits, 16));
+        let octal = digits.strip_prefix('0').filter(|digits| !digits.is_empty()).map(|digits| (digits, 8));
+        let (digits, radix) = hexadecimal.or(octal).unwrap_or((digits, 10));
+        i128::from_str_radix(digits, radix).ok().map(|value| if word.starts_with('-') { -value } else { value })
+    };
+    text.split_ascii_whitespace().map(number).collect::<Option<Vec<_>>>().filter(|numbers| !numbers.is_empty())
 }
 
 fn live(machine: &Machine, key: &str) -> Result<PathBuf, MachineError> {

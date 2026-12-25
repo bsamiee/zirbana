@@ -5,7 +5,7 @@ use bollard::models::{ContainerInspectResponse, MountType, Network, NetworkSetti
 use itertools::Itertools;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana_docker::containers::{labels, ports};
+use zirbana_docker::containers::{labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::pgbouncer;
@@ -63,7 +63,7 @@ impl<'run> Observing<'run> {
         let (removed, kept): (Vec<_>, Vec<_>) = ours
             .iter()
             .map(|(held, id)| {
-                let name = held.name.as_deref().unwrap_or(id).trim_start_matches('/').to_owned();
+                let name = name_of(held).unwrap_or(id).to_owned();
                 let judged = self.identified(held, &name).and_then(|identified| self.judged(held, id, replacing.contains(&name), identified));
                 judged.map(|identified| (name.clone(), id.clone(), held, identified)).map_err(|reason| (name, id.clone(), reason))
             })

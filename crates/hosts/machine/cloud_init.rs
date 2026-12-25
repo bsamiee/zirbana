@@ -39,6 +39,7 @@ pub async fn wait(machine: &mut Machine, within: Duration) -> Result<CloudInit, 
 fn is_passing(failure: &MachineError) -> bool {
     match failure {
         MachineError::Command { source, .. } => matches!(source.status, ExitStatus::Signalled(_)),
+        MachineError::Timeout { .. } => true,
         #[cfg(feature = "ssh")]
         MachineError::Ssh(zirbana_ssh::SshError::Login { partial: false, .. }) => true,
         failure => failure.is_retryable(),
