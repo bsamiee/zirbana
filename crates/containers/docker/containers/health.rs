@@ -204,7 +204,7 @@ impl Waiting<'_> {
             Some(ContainerStateStatusEnum::RESTARTING) => Ok(Readiness::Unready(Some(ended(held)))),
             Some(ContainerStateStatusEnum::RUNNING) => match self.probed(id, held).await {
                 Ok(Readiness::Ready) => self.published(held).await,
-                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) => {
+                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(id, held).await? => {
                     tracing::debug!(container = self.name, error = %Report::new(&error), "a probe got no answer");
                     self.helper = None;
                     Ok(Readiness::Unready(None))
@@ -213,6 +213,11 @@ impl Waiting<'_> {
             },
             _ => Err(self.failed(ended(held))),
         }
+    }
+
+    async fn has_ended(&self, id: &str, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
+        let run = |container: &ContainerInspectResponse| container.state.as_ref().and_then(|state| state.started_at.clone());
+        Ok(self.docker.container(id).await?.filter(is_running).is_none_or(|now| run(&now) != run(held)))
     }
 
     async fn probed(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<Readiness, DockerError> {
