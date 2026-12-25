@@ -9452,6 +9452,7 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.24",
  "url",
+ "zirbana-service-manager",
 ]
 
 [[package]]
@@ -10430,7 +10431,9 @@ name = "zirbana-postgres"
 version = "0.0.0"
 dependencies = [
  "backon",
+ "base64 0.23.1",
  "bollard",
+ "bytesize",
  "derive_more",
  "fs-err",
  "futures",
@@ -10442,6 +10445,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "pbkdf2",
  "petgraph",
  "proptest",
  "rand 0.10.5",
@@ -10450,9 +10454,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
+ "stringprep",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
