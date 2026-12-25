@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use futures::TryStreamExt;
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
@@ -81,7 +81,7 @@ pub(super) async fn read(
         };
         Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? })))
     });
-    let (engine, scheduled) = (hex::encode(host.engine.digest().await?), named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?))));
+    let scheduled = named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?)));
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
@@ -89,14 +89,13 @@ pub(super) async fn read(
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
         let archiving = archiving.map(|(store, schedule)| ("backup", json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store })));
-        [relayed, archiving]
-            .into_iter()
-            .flatten()
-            .filter_map(|(duty, stated)| {
-                let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
-                Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
-            })
-            .collect::<Vec<_>>()
+        [relayed, archiving].into_iter().flatten().map(|(duty, stated)| (machine, duty, stated)).collect::<Vec<_>>()
+    });
+    let duties = duties.collect::<Vec<_>>();
+    let engine = OptionFuture::from((!duties.is_empty()).then(|| host.engine.digest())).await.transpose()?.map(hex::encode);
+    let duties = duties.into_iter().filter_map(|(machine, duty, stated)| {
+        let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
+        Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
     });
     let schemas = schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest })));
     let apps = apps.collect::<Result<Vec<_>, serde_json::Error>>()?.into_iter().flatten();
