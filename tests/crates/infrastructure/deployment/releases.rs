@@ -26,7 +26,7 @@ use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
 
 use crate::Failure;
-use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, runtime};
+use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ impl Edit {
             Self::Added | Self::Replaced => replace(state, &address),
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => state.volumes.extend([(instance, machine)]),
-            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), json!({ "images": {}, "containers": {} })),
+            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running()),
             Self::Forgotten => state.records.retain(|held, _| *held != address),
             Self::Protected => state.records.entry(address.clone()).or_default().protect(true),
         }
@@ -84,8 +84,9 @@ async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
 }
 
 async fn planned(Checkout { document, environment, host, .. }: &Checkout) -> Result<(Box<Executable>, Graph<Address, Value>), Failure> {
-    let plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
-    Ok((plan.executable.ok_or(Failure::Missing("a complete plan"))?, plan.changes.ok_or(Failure::Missing("its changes"))?))
+    let mut plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
+    let saved = plan.executable.take().ok_or(Failure::Missing("a complete plan"))?;
+    Ok((saved.0, plan.graph.take().ok_or(Failure::Missing("its changes"))?.0))
 }
 
 async fn applied(saved: &Executable, Checkout { document, host, .. }: &Checkout) -> Result<Outcome, DeploymentError> {

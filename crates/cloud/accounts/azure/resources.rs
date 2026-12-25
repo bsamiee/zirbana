@@ -3,11 +3,16 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::ResourceType;
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const COMPUTE_API: &str = "2026-04-01";
 pub const DISK_API: &str = "2026-03-02";
 pub const NETWORK_API: &str = "2026-03-01";
+
+pub const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
+pub const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,6 +87,26 @@ pub enum Revision<'revision> {
 }
 
 // --- [NETWORK_INTERFACES]
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NetworkProfile {
+    pub network_interfaces: Vec<Resource<InterfaceSettings>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterfaceSettings {
+    pub primary: Option<bool>,
+    pub delete_option: Option<DeleteOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DeleteOption {
+    Delete,
+    #[serde(other)]
+    Detach,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
