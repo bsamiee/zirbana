@@ -61,7 +61,7 @@ function r2(bucket: string, options?: Pick<import("#definition").AccountBucket, 
     readonly "cloudflare.r2": import("#definition").AccountBucket;
 };
 function r2(...stated: unknown[]): unknown {
-    return build({"builder":"cloudflare.r2","kind":"Store","tag":"cloudflare.r2","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"cloudflare.r2","kind":"Store","tag":"cloudflare.r2"}, stated);
 }
 
 /**
@@ -80,7 +80,7 @@ function zone(domain: string, options?: Pick<Zone,
     readonly "cloudflare.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
-    return build({"builder":"cloudflare.zone","kind":"Zone","tag":"cloudflare.zone","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"cloudflare.zone","identity":["id","zone"],"kind":"Zone","tag":"cloudflare.zone"}, stated);
 }
 
 export const cloudflare = { tunnel, objectStorage, r2, zone };

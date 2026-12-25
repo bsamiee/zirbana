@@ -5,11 +5,15 @@ use core::pin::pin;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::env;
 use std::io::{Error, ErrorKind};
+use std::path::PathBuf;
 
 use futures::SinkExt;
 use futures::future::{FusedFuture, FutureExt};
 use futures::stream::{self, StreamExt};
+use md5::{Digest, Md5};
+use schemars::schema_for;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -33,6 +37,7 @@ use crate::workflow::Delivery;
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOptions {
+    pub protocol: String,
     pub source: Source,
     #[serde(default)]
     pub worker: WorkerConfig,
@@ -93,6 +98,11 @@ pub enum Request {
 }
 
 #[derive(Deserialize)]
+struct Spoken {
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Addressed {
     delivery: Uuid,
 }
@@ -117,6 +127,8 @@ pub enum Response {
 pub enum ServeError {
     #[error("the connection to the worker's client failed")]
     Connection { source: Error },
+    #[error("the client speaks worker protocol {}, and the engine at {} speaks {}. Install the same version of both", client.as_deref().unwrap_or("none"), engine.display(), protocol())]
+    Protocol { client: Option<String>, engine: PathBuf },
     #[error(transparent)]
     Worker(#[from] JobsError),
 }
@@ -133,11 +145,23 @@ impl From<LinesCodecError> for ServeError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn protocol() -> String {
+    let mut messages = schema_for!((WorkerOptions, Request, Response)).to_value();
+    messages.sort_all_objects();
+    let [first, second, third, fourth, ..] = <[u8; 16]>::from(Md5::digest(messages.to_string()));
+    format!("{:08x}", u32::from_be_bytes([first, second, third, fourth]))
+}
+
 pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin, stopped: impl Future<Output = ()>) -> Result<(), ServeError> {
     let (mut requests, mut lines, mut stopped) = (FramedRead::new(input, LinesCodec::new()), FramedWrite::new(output, LinesCodec::new()), pin!(stopped));
     let opening = async {
         let line = requests.next().await.ok_or_else(|| ServeError::Connection { source: ErrorKind::UnexpectedEof.into() })??;
-        let WorkerOptions { source, worker, slots } = decoded(&line)?;
+        let Spoken { protocol: client } = decoded(&line)?;
+        if client.as_ref() != Some(&protocol()) {
+            return Err(ServeError::Protocol { client, engine: env::current_exe().unwrap_or_default() });
+        }
+        let WorkerOptions { source, worker, slots, .. } = decoded(&line)?;
         let grace_period = worker.grace_period.get();
         let draining = async {
             while let Some(request) = requests.next().await {

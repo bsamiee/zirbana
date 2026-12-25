@@ -9381,6 +9381,7 @@ dependencies = [
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-filesystem",
+ "zirbana-jobs",
  "zirbana-registry",
 ]
 
@@ -9673,7 +9674,6 @@ dependencies = [
  "zirbana-backup",
  "zirbana-docker-tests",
  "zirbana-faults",
- "zirbana-object-storage",
 ]
 
 [[package]]
@@ -9691,7 +9691,6 @@ dependencies = [
  "serde-untagged",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "tempfile",
  "thiserror 2.0.24",
  "zirbana",
@@ -9706,7 +9705,6 @@ dependencies = [
  "bollard-buildkit-proto",
  "bytes",
  "cargo-lock",
- "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",
@@ -9894,7 +9892,6 @@ dependencies = [
  "futures",
  "google-cloud-billing-v1",
  "google-cloud-compute-v1",
- "google-cloud-gax",
  "google-cloud-monitoring-v3",
  "google-cloud-wkt",
  "ipnet",
@@ -9932,7 +9929,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "strum 0.28.0",
  "syn 3.0.10",
  "tempfile",
@@ -9979,7 +9975,6 @@ dependencies = [
  "aws-types",
  "axum",
  "backon",
- "base64 0.23.1",
  "bollard",
  "bytesize",
  "clap",
@@ -10249,6 +10244,7 @@ dependencies = [
  "opentelemetry_sdk",
  "proptest",
  "rstest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -10309,7 +10305,6 @@ dependencies = [
  "tokio",
  "zirbana-filesystem",
  "zirbana-machine",
- "zirbana-terminal",
 ]
 
 [[package]]
@@ -10364,7 +10359,6 @@ dependencies = [
  "aws-sdk-rds",
  "aws-sdk-secretsmanager",
  "aws-smithy-types-convert",
- "axum",
  "azure_core",
  "base64 0.23.1",
  "bytesize",
@@ -10382,10 +10376,11 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "tokio",
  "uuid",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
  "zirbana-costs",
+ "zirbana-docker-tests",
 ]
 
 [[package]]
@@ -10481,7 +10476,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "tokio",
  "url",
  "uuid",
@@ -10506,6 +10500,7 @@ dependencies = [
  "serde",
  "strum 0.28.0",
  "thiserror 2.0.24",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
  "validated",
@@ -10528,7 +10523,6 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.24",
  "url",
- "uuid",
  "zirbana",
  "zirbana-placement",
  "zirbana-project-tests",
@@ -10617,7 +10611,6 @@ dependencies = [
  "async-trait",
  "derive_more",
  "futures",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "proptest",
  "rstest",
@@ -10753,7 +10746,6 @@ dependencies = [
  "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
- "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-terminal",
 ]
@@ -10930,7 +10922,6 @@ dependencies = [
  "derive_more",
  "futures",
  "hex",
- "hmac-sha256",
  "jiff 1.1.1",
  "nonempty-collections",
  "opentelemetry",
@@ -10939,6 +10930,7 @@ dependencies = [
  "redis",
  "secrecy",
  "serde",
+ "sha2",
  "thiserror 2.0.24",
  "tokio",
  "zirbana-docker",

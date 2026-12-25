@@ -1,5 +1,3 @@
-#![feature(deref_patterns)]
-
 mod builders;
 mod python;
 mod schema;
