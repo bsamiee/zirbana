@@ -16,7 +16,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, current, last, marks, zone_of};
 use zirbana_accounts::google::{Project, optional};
-use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
 use crate::disks::google::{performance, placed_id};

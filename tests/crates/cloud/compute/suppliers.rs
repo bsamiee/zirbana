@@ -467,7 +467,7 @@ fn a_google_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one_and_gives_
         let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let range = bought(addresses, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(machine) }, owner).await?;
         let recorded = Recorded { identity: range.identity, owner: Some(owner), account: None };
-        let place = disks::Placement { machine, interface: None };
+        let place = Placement { machine, interface: None };
         for (change, want) in [(addresses::Change::Assign(place), vec![Some("nic0".to_owned())]), (addresses::Change::Unassign(place), Vec::new())] {
             addresses.change(&recorded, &change, Uuid::new_v4()).await?;
             let held = addresses.require(&recorded).await?.observed.assigned.into_iter().map(|held| held.interface).collect::<Vec<_>>();

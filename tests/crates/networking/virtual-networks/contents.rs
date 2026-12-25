@@ -12,7 +12,7 @@ use itertools::Itertools;
 use reqwest::Method;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path};
+use zirbana_accounts::compute_engine::{self, Native, Path};
 use zirbana_accounts::{Location, Lookup, ProviderError, Refusal, Supplier, azure, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, google_key, online, swept};
 use zirbana_virtual_networks::resources::{IngressRule, Network, Protocol};
@@ -240,7 +240,7 @@ fn google_closes_a_withdrawn_ingress_behind_a_denial_of_all_traffic() -> Outcome
     online(Shelf::google(|_| ()), async |_| {
         let deny = async |network: &str| {
             let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges(["0.0.0.0/0"]).set_denied([Denied::new().set_ip_protocol("all")]);
-            Ok(native.insert(Path { place: "", name: "by-hand" }).submit(&project()?).await.map(drop)?)
+            Ok(native.insert(&project()?, Path { place: compute_engine::Location::Global, name: "by-hand" }).await.map(drop)?)
         };
         closes_behind_a_denial(Arc::new(project()?), deny).await
     })
