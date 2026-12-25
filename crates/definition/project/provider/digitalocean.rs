@@ -1,6 +1,6 @@
 #![expect(clippy::empty_enums, reason = "Serde derives an enum of its fields for a record that takes no option")]
 
-use crate::machine::{AssetOption, Offering, ProviderLocation, ProviderScope};
+use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
 use crate::schema::record;
 
@@ -30,6 +30,7 @@ impl Droplet {
             scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Digitalocean { region: self.region.as_deref() } },
             launches: self.image.is_some(),
             lacks: self.region.is_none().then_some("a DigitalOcean region"),
+            login: Login::Unprivileged,
             options: &[AssetOption::Ipv6],
             ..
         }

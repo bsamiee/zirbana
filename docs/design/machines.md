@@ -16,7 +16,7 @@ Current provider operations and scheduler inputs are documented by their package
 |  [04]   | Compute Engine | Guest metadata and OS Login   | Region and zone              |
 |  [05]   | Azure VM       | Custom data or image settings | Region and zone              |
 |  [06]   | DigitalOcean   | Cloud-init user data          | Region                       |
-|  [07]   | Hostinger      | Provider post-install script  | Data center and prepaid term |
+|  [07]   | Hostinger      | SSH key, post-install script  | Data center and prepaid term |
 
 OVHcloud, Scaleway, Vultr and Linode belong to the same lifecycle through their own modules. Detect documented location and SKU constraints per purchase. A native access prerequisite belongs in the plan. Optional provider services, public addresses and paid network resources require a declared selection.
 

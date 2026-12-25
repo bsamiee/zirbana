@@ -38,7 +38,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Obser
     let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
     let machines: &dyn Supplier<Machine> = &team;
     let size = Size::Named("s-1vcpu-1gb".to_owned());
-    let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false }.into();
+    let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() }.into();
     let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, launch: &launch };
     let submission = machines.create(request, owner).await?;
     let lookup = submission.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
@@ -117,11 +117,13 @@ Google Cloud:
 - Stopping a machine discards its local SSDs. Assigning an address replaces the ephemeral one of the interface
 
 DigitalOcean:
+- Name a login other than `root` in `Launch::user`. `root` starts with an expired password, which refuses every SSH command
 - A reserved address records no owner. Keep the returned IP, as a lost reply leaves nothing to search for
 - A quote is the size's own rate, with a cap on the sizes that have one
 
 Hostinger:
 - An order is a purchase that renews by default. `Account::quote` returns its amount, currency and term before you order
+- A VPS takes the SSH key for `root`. Another login needs a post-install script that creates it
 - Purchases stay `Progress::Awaiting` until paid. Removal ends the renewal, and the machine runs until its term does
 - After a lost reply, `awaiting_setup` lists the machines bought since a time. `set_up` completes the one you choose
 
