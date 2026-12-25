@@ -181,7 +181,7 @@ pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Nu
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct Retention {
+struct Limits {
     #[serde(alias = "expire")]
     retention: Option<quantities::Duration>,
     size: Option<Size>,
@@ -189,7 +189,7 @@ struct Retention {
     lock: bool,
 }
 
-impl Retention {
+impl Limits {
     fn of(address: &Address, work: &Value) -> Option<Self> {
         let stated = match address.segments() {
             _ if matches!(origin(work), Some(Origin::Existing(_))) => None,
@@ -210,8 +210,8 @@ fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { 
 fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
-    let retained = held.and_then(|held| Retention::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Retention::default));
-    let is_shortened = Retention::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, held)| stated.deletes_beyond(&held));
+    let retained = held.and_then(|held| Limits::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Limits::default));
+    let is_shortened = Limits::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
