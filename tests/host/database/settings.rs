@@ -23,6 +23,7 @@ use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::docker::{Configuration, Container, sample};
 use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
+use zirbana_postgres::statistics::ServerSample;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 use zirbana_registry::PinnedImage;
 
@@ -222,7 +223,7 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
                 break waiting;
             }
         };
-        let sampled = sample(&own.docker, &own.project.container_name("postgres")).await?;
+        let sampled = sample::<ServerSample>(&own.docker, &own.project.container_name("postgres")).await?;
         sqlx::raw_sql("ROLLBACK").execute(holder).await?;
         sqlx::raw_sql("ROLLBACK").execute(freed).await?;
         Ok::<_, Box<dyn Error>>((sampled, queued))
@@ -283,7 +284,7 @@ async fn a_reload_killed_at_any_step_reaches_pooled_sessions_with_the_next_run()
     let swept = sweep(Fault::KilledAfter, 1, async |line| {
         let folder = home()?;
         let socket = folder.path().join("docker.sock");
-        let _api = wire::http(&socket, api, line, |method| !method.is_safe())?;
+        let _api = wire::http(&socket, api, line, |method, _| !method.is_safe())?;
         let (server_port, _server) = wire::postgres(format!("127.0.0.1:{direct}"), line).await?;
         let (pooler_port, _pooler) = wire::postgres(format!("127.0.0.1:{pooled}"), line).await?;
         let docker = Docker::connect(Host::socket(&socket))?;

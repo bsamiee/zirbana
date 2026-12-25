@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
+use futures::future::join_all;
+use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgPool};
-use tokio::time::sleep;
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::roles::RoleNames;
@@ -251,121 +252,6 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
 
 // --- [CHANGES]
 
-const INDEX: &str = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('line_sku')";
-
-#[tokio::test]
-async fn a_change_that_blocks_the_app_gives_up_its_lock_in_time_and_the_next_one_completes_it() -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
-    let spec = |folder, timeout| DatabaseSpec { schema: Some(Folder::declaration(folder, timeout).into()), ..declared.spec() };
-    declared.reconcile(spec(&first, PATIENT)).await?;
-    let pool = shared.connected(&declared.name);
-    let mut reader = pool.begin().await?;
-    sqlx::raw_sql("SELECT FROM invoice").execute(&mut *reader).await?;
-    let failure = declared.reconcile(spec(&second, Duration::from_micros(1))).await;
-    assert!(matches!(&failure, Err(failed @ PostgresError::SchemaApply { statement, .. }) if failed.code() == Some("55P03") && statement.contains("ADD COLUMN")), "{failure:?} behind a reader");
-    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, None, "the index of the interrupted change");
-    reader.rollback().await?;
-    declared.reconcile(spec(&second, PATIENT)).await?;
-    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, Some(true), "the index afterwards");
-    assert_eq!(declared.plan(spec(&second, PATIENT)).await?.changes, [], "a second plan");
-    Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn an_index_build_blocks_nobody_and_waits_for_an_open_writer_past_the_lock_timeout() -> Result<(), Box<dyn Error>> {
-    const WAITING: &str = "SELECT EXISTS (SELECT FROM pg_stat_progress_create_index WHERE datname = current_database() AND phase LIKE 'waiting%')";
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, Duration::from_micros(1)).into()), ..declared.spec() };
-    declared.reconcile(spec(&first)).await?;
-    let pool = shared.connected(&declared.name);
-    let mut writer = pool.begin().await?;
-    sqlx::raw_sql("INSERT INTO line VALUES ('washer')").execute(&mut *writer).await?;
-    let writing = async {
-        while !sqlx::query_scalar::<_, bool>(WAITING).fetch_one(&pool).await? {
-            sleep(Duration::from_millis(50)).await;
-        }
-        sqlx::raw_sql("INSERT INTO line VALUES ('bolt')").execute(&pool).await?;
-        writer.commit().await
-    };
-    let (built, written) = tokio::join!(declared.reconcile(spec(&second)), writing);
-    written?;
-    built?;
-    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, Some(true), "the index behind the writer");
-    assert_eq!(numbers(&pool, "SELECT count(*) FROM line").await?, [2], "rows written during the build");
-    Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn a_folder_that_opens_rows_to_more_readers_is_refused_and_one_that_hides_them_is_not() -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let guarded = [
-        "CREATE TABLE note (body text);",
-        "ALTER TABLE note ENABLE ROW LEVEL SECURITY;",
-        "ALTER TABLE note FORCE ROW LEVEL SECURITY;",
-        "CREATE POLICY shown ON note USING (true);",
-        "CREATE POLICY hidden ON note AS RESTRICTIVE USING (body <> 'secret');",
-    ];
-    let first = Folder::new(&guarded.concat(), &[]);
-    declared.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT).into()), ..declared.spec() }).await?;
-    let hazards = async |sql: String| {
-        let folder = Folder::new(&sql, &[]);
-        match declared.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT).into()), ..declared.spec() }).await {
-            Ok(_) => Ok(Vec::new()),
-            Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.iter().map(|hazard| hazard.kind).collect()),
-            Err(other) => Err(other),
-        }
-    };
-    let without = |line: usize| guarded.iter().enumerate().filter(|(at, _)| *at != line).map(|(_, sql)| *sql).collect::<String>();
-    let expected = [
-        (without(1), vec![HazardKind::ExposeRows]),
-        (without(2), vec![HazardKind::ExposeRows]),
-        (without(3), Vec::new()),
-        (without(4), vec![HazardKind::ExposeRows]),
-        (String::new(), vec![HazardKind::DropTable]),
-    ];
-    let answers = stream::iter(&expected).map(async |(sql, _)| Ok::<_, PostgresError>((sql.clone(), hazards(sql.clone()).await?))).buffered(5).try_collect::<Vec<_>>().await?;
-    assert_eq!(answers, expected, "hazards of each folder");
-    Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn a_database_with_formats_of_its_own_matches_the_folder_it_took() -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let settings = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY"), ("IntervalStyle", "iso_8601"), ("bytea_output", "escape")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
-    let sql = r"CREATE TABLE event (at timestamptz NOT NULL DEFAULT '2026-02-03 00:00:00+00', day date DEFAULT '2026-02-03', span interval DEFAULT '1 day 2 hours', raw bytea DEFAULT '\xdead') PARTITION BY RANGE (at);
-        CREATE TABLE event_2026 PARTITION OF event FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');";
-    let [first, reworded] = [sql.to_owned(), format!("{sql} -- the same tables")].map(|sql| Folder::new(&sql, &[]));
-    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT).into()), settings: &settings, ..declared.spec() };
-    declared.reconcile(spec(&first)).await?;
-    let plan = declared.plan(spec(&reworded)).await?;
-    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
-    let differences = compared.ok_or("the reworded folder was not compared")??.changes;
-    assert!(differences.is_empty(), "{differences}");
-    Ok(declared.dropped().await?)
-}
-
-#[tokio::test]
-async fn an_unchanged_plan_is_empty_until_somebody_changes_the_database_by_hand() -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    let folder = Folder::new(TABLES, &[]);
-    let spec = || DatabaseSpec { schema: Some(folder.declaration(PATIENT).into()), ..declared.spec() };
-    declared.reconcile(spec()).await?;
-    assert_eq!(declared.plan(spec()).await?.changes, [], "a second plan");
-    let pool = shared.connected(&declared.name);
-    sqlx::raw_sql("CREATE SEQUENCE counted; DROP SEQUENCE counted; INSERT INTO invoice VALUES (1)").execute(&pool).await?;
-    assert_eq!(declared.plan(spec()).await?.changes, [], "a plan after new rows");
-    sqlx::raw_sql("ALTER TABLE invoice ADD COLUMN note text").execute(&pool).await?;
-    assert!(matches!(declared.plan(spec()).await, Err(PostgresError::Hazards { .. })), "a column added by hand");
-    Ok(declared.dropped().await?)
-}
-
 #[rstest]
 #[case::every_kind_of_object(Change {
     first: EVERY_KIND,
@@ -463,6 +349,26 @@ async fn tables_an_extension_manages_outlive_every_change_and_their_namesakes_le
     Ok(declared.dropped().await?)
 }
 
+#[tokio::test]
+async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_database_by_hand() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let formats = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY"), ("IntervalStyle", "iso_8601"), ("bytea_output", "escape")];
+    let declared = Declared { settings: formats.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..Declared::new(&shared, "tests", &password) };
+    let sql = r"CREATE TABLE event (at timestamptz DEFAULT '2026-02-03 00:00+00', day date DEFAULT '2026-02-03', span interval DEFAULT '1 day 2 hours', raw bytea DEFAULT '\xdead');";
+    let [first, reworded] = [sql.to_owned(), format!("{sql} -- the same table")].map(|sql| Folder::new(&sql, BTreeSet::new()));
+    declared.reconcile(first.spec(&declared)).await?;
+    let pool = shared.connected(&declared.name);
+    sqlx::raw_sql("CREATE SEQUENCE counted; DROP SEQUENCE counted; INSERT INTO event DEFAULT VALUES").execute(&pool).await?;
+    assert_eq!(declared.plan(first.spec(&declared)).await?.changes, [], "a plan after new rows");
+    let plan = declared.plan(reworded.spec(&declared)).await?;
+    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+    let differences = compared.ok_or("the reworded folder was not compared")??.changes;
+    assert!(differences.is_empty(), "{differences}");
+    sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
+    assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [("drop-column".to_owned(), "public.event.note".to_owned())].into(), "a column added by hand");
+    Ok(declared.dropped().await?)
+}
+
 // --- [STATEMENTS]
 
 #[tokio::test]
@@ -474,4 +380,45 @@ async fn a_column_that_its_grouping_empties_is_described_as_nullable() -> Result
         assert_eq!(columns.iter().map(|column| column.is_nullable).collect::<Vec<_>>(), [is_emptied], "the column grouped by {grouping}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_statement_that_blocks_nobody_outlasts_a_writer_whatever_the_lock_timeout() -> Result<(), Box<dyn Error>> {
+    outlasts(["CREATE TABLE line (n bigint);", "CREATE TABLE line (n bigint); CREATE INDEX line_n ON line (n);"], "INSERT INTO line VALUES (17)", None).await
+}
+
+#[tokio::test]
+async fn a_time_without_a_zone_means_what_the_time_zone_of_the_database_makes_of_it() -> Result<(), Box<dyn Error>> {
+    let change = Change {
+        first: "CREATE TABLE visit (at timestamptz DEFAULT '2026-01-02') PARTITION BY RANGE (at); CREATE TABLE visit_second PARTITION OF visit FOR VALUES FROM ('2026-01-02') TO ('2026-01-03');",
+        edits: &[("DEFAULT '2026-01-02'", "DEFAULT '2026-01-02 12:00'")],
+        losses: &[],
+        impossible: &[],
+        rows: "INSERT INTO visit DEFAULT VALUES",
+        kept: ("SELECT string_agg((at AT TIME ZONE 'UTC')::text, ' ') FROM visit_second", "2026-01-01 20:30:00"),
+    };
+    Box::pin(settled(change, BTreeMap::from([("TimeZone".to_owned(), "Asia/Tehran".to_owned())]))).await
+}
+
+#[tokio::test]
+async fn a_change_that_shows_hidden_rows_names_what_it_opens_and_one_that_hides_more_names_nothing() -> Result<(), Box<dyn Error>> {
+    const TABLE: &str = "CREATE TABLE note (body text, hour int);";
+    const GUARDS: [(&str, Option<&str>); 4] = [
+        ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", Some("public.note")),
+        ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", Some("public.note")),
+        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > 8);", Some("public.note.hours")),
+        ("CREATE POLICY own ON note USING (body = current_user);", None),
+    ];
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let guarded = |table: &str, omitted: Option<&str>| core::iter::once(table).chain(GUARDS.iter().map(|(guard, _)| *guard).filter(|guard| Some(*guard) != omitted)).collect::<String>();
+    let omissions = GUARDS.iter().map(|(guard, opened)| (guarded(TABLE, Some(*guard)), opened.map(|path| ("expose-rows", path))));
+    let kept = [(String::new(), Some(("drop-table", "public.note"))), (guarded(&TABLE.replace("int", "bigint"), None), Some(("alter-column-type", "public.note.hour")))];
+    let whole = Folder::new(&guarded(TABLE, None), BTreeSet::new());
+    let changes = omissions.chain(kept).map(|(sql, hazard)| (Folder::new(&sql, BTreeSet::new()), hazard)).collect::<Vec<_>>();
+    declared.reconcile(whole.spec(&declared)).await?;
+    let answers = join_all(changes.iter().map(async |(folder, _)| named(declared.plan(folder.spec(&declared)).await))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let expected = changes.iter().map(|(_, hazard)| hazard.iter().map(|(kind, path)| ((*kind).to_owned(), (*path).to_owned())).collect::<BTreeSet<_>>()).collect::<Vec<_>>();
+    assert_eq!(answers, expected, "hazards of leaving out each of {GUARDS:?}, then the table, then of changing the column a policy reads");
+    Ok(declared.dropped().await?)
 }
