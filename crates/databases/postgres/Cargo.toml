@@ -26,7 +26,7 @@ opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:openteleme
 backon.workspace = true
 bollard = { workspace = true, optional = true }
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true

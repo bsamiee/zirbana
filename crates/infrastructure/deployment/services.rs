@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use bollard::models::Volume;
 use futures::future::OptionFuture;
@@ -88,7 +87,7 @@ impl<'target> ServiceTarget<'target> {
 struct ShareRequest<'definition> {
     share: &'definition Share,
     is_selected: bool,
-    schema: Option<Arc<SchemaInput>>,
+    schema: Option<SchemaInput>,
     queues: QueueRequest,
 }
 
@@ -108,7 +107,7 @@ impl<'definition> ShareRequest<'definition> {
 
     fn database(&self) -> Option<DatabaseRequest<'_>> {
         let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
-        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_deref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
+        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {

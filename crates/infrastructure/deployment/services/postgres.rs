@@ -94,7 +94,7 @@ impl<'request> DatabaseRequest<'request> {
             roles,
             extensions,
             settings,
-            schema: schema.map(SchemaInput::declared),
+            schema: schema.map(SchemaInput::desired),
             replicas: *replicas,
             reserved_connections: *reserved_connections,
             temp_file_percent: *temp_file_percent,
@@ -164,6 +164,7 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
         PostgresError::Database(DatabaseRefusal::Connections { available, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
         PostgresError::Database(DatabaseRefusal::SchemaManagement { .. }) => at("structure").refuse("the database already took another folder").into(),
+        PostgresError::Database(refusal @ DatabaseRefusal::SchemaChanged { .. }) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
         failure => failure.into(),
@@ -199,7 +200,7 @@ impl Review {
         let (databases, schemas): (Vec<_>, Vec<_>) = databases.unzip();
         let requests = iter::zip(databases, &schemas).map(|(request, schema)| {
             let extensions = if is_compatible { request.extensions } else { BTreeMap::new() };
-            DatabaseRequest { extensions, schema: schema.as_deref(), ..request }
+            DatabaseRequest { extensions, schema: schema.as_ref(), ..request }
         });
         let requests = requests.collect::<Vec<_>>();
         let each = |live: &dyn Fn(&DatabaseRequest<'_>) -> Live| Self { live: requests.iter().map(|request| (request.owner.clone(), live(request))).collect(), ..Self::default() };
@@ -252,7 +253,7 @@ impl DatabaseRequest<'_> {
         let (interruption, data, schema) = match compared {
             None => (Interruption::None, DataEffect::Retained, Value::Null),
             Some(Err(reason)) => {
-                let may_lose = self.schema.is_some_and(|schema| !schema.declared().allowed_hazards.is_empty());
+                let may_lose = self.schema.is_some_and(SchemaInput::may_lose);
                 (Interruption::Unknown, if may_lose { DataEffect::Unknown } else { DataEffect::Retained }, json!({ "unresolved": reason }))
             }
             Some(Ok(compared)) => {

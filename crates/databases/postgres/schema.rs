@@ -56,6 +56,13 @@ pub struct Comparison {
     pub(crate) desired: Catalog,
 }
 
+#[derive(Debug, Clone, Copy, derive_more::From)]
+pub enum Desired<'files> {
+    Declared(Declaration<'files>),
+    #[from(skip)]
+    Applied(&'files str),
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {

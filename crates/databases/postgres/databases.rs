@@ -22,7 +22,7 @@ use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::changes::HazardKind;
-use crate::schema::{Comparison, Declaration};
+use crate::schema::{Comparison, Declaration, Desired};
 use crate::server::{LiveState, MAX_IDENTIFIER_LENGTH, Server};
 use crate::{database_settings, extensions};
 
@@ -45,7 +45,7 @@ pub struct DatabaseSpec<'spec> {
     pub roles: &'spec RoleNames,
     pub extensions: &'spec BTreeMap<String, Option<String>>,
     pub settings: &'spec BTreeMap<String, String>,
-    pub schema: Option<Declaration<'spec>>,
+    pub schema: Option<Desired<'spec>>,
     pub replicas: usize,
     pub reserved_connections: u32 = 1,
     pub temp_file_percent: Option<NonZero<u8>> = None,
@@ -201,6 +201,8 @@ pub enum DatabaseRefusal {
     SchemaManagement { database: String },
     #[error("database {database} declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
     SchemaFile { database: String, path: PathBuf },
+    #[error("database {database} holds {}, where schema {expected} was applied before", found.as_ref().map_or_else(|| "no declared schema".to_owned(), |found| format!("schema {found}")))]
+    SchemaChanged { database: String, expected: String, found: Option<String> },
 }
 
 impl DatabaseRefusal {
@@ -211,7 +213,8 @@ impl DatabaseRefusal {
         | Self::LongName { database, .. }
         | Self::Connections { database, .. }
         | Self::SchemaManagement { database }
-        | Self::SchemaFile { database, .. }) = self;
+        | Self::SchemaFile { database, .. }
+        | Self::SchemaChanged { database, .. }) = self;
         database
     }
 }
@@ -269,6 +272,11 @@ impl<'spec> ServerSpec<'spec> {
                 let granting = found.is_none_or(|held| !held.privileges_current).then(|| DatabaseChange::GrantAccess { database: spec.name.to_owned(), roles: spec.roles.clone() });
                 (granting.into_iter().collect(), Vec::new())
             }
+            (Acquisition::Create, None) if let Some(Desired::Applied(_)) = spec.schema => (Vec::new(), vec![DatabaseRefusal::Absent { database: spec.name.to_owned() }]),
+            (_, Some(held)) if let Some(Desired::Applied(expected)) = spec.schema && held.schema.digest() != Some(expected) => {
+                let found = held.schema.digest().map(str::to_owned);
+                (Vec::new(), vec![DatabaseRefusal::SchemaChanged { database: spec.name.to_owned(), expected: expected.to_owned(), found }])
+            }
             (Acquisition::Create | Acquisition::Adopt, found) => spec.changes(observed, found, limits.temp_files.get(spec.roles.writer.as_str()).copied()),
         });
         let (changes, refusals): (Vec<_>, Vec<_>) = planned.unzip();
@@ -290,8 +298,12 @@ impl DatabaseSpec<'_> {
     fn changes(&self, observed: &LiveState, found: Option<&Database>, temp_file_limit: Option<i32>) -> (Vec<DatabaseChange>, Vec<DatabaseRefusal>) {
         let Self { name, acquisition, roles, extensions, settings, schema, .. } = *self;
         let database = || name.to_owned();
+        let declared = match schema {
+            Some(Desired::Declared(declared)) => Some(declared),
+            Some(Desired::Applied(_)) | None => None,
+        };
         let adopts = acquisition == Acquisition::Adopt && found.is_some_and(|held| held.claim != Claim::Own);
-        let (files, misplaced): (Vec<_>, Vec<_>) = schema.into_iter().flat_map(Declaration::ordered).partition_map(|file| match file {
+        let (files, misplaced): (Vec<_>, Vec<_>) = declared.into_iter().flat_map(Declaration::ordered).partition_map(|file| match file {
             Ok((path, bytes)) => Either::Left((path.clone(), bytes.clone())),
             Err(path) => Either::Right(DatabaseRefusal::SchemaFile { database: database(), path: path.clone() }),
         });
@@ -319,7 +331,7 @@ impl DatabaseSpec<'_> {
             granted.then(|| DatabaseChange::GrantPrivileges { database: database(), roles: roles.clone(), declared_schema: schema.is_some(), adopts }),
             configured.then(|| DatabaseChange::Configure { database: database(), settings: settings.clone() }),
             limited.map(|kibibytes| DatabaseChange::SetTempFileLimit { database: database(), roles: roles.runtime().map(str::to_owned).to_vec(), kibibytes }),
-            schema.map(|declared| DatabaseChange::ApplySchema {
+            declared.map(|declared| DatabaseChange::ApplySchema {
                 database: database(),
                 roles: roles.clone(),
                 files,
