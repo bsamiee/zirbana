@@ -8,7 +8,8 @@ use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, Report, app, routed, with};
+use crate::support::Report;
+use crate::support::machine::{Machine, app, routed, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
