@@ -104,16 +104,21 @@ impl Project {
 // --- [CALLS] ---------------------------------------------------------------------------
 
 macro_rules! mutation {
-    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident) => {
+    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident $($anonymous:ident)?) => {
         #[async_trait]
         impl Mutation for model::$module::$request {
             async fn submit(self, project: &Project) -> Result<Operation, ProviderError> {
                 let location = Location::$place$((self.$field.clone()))?;
-                let call = project.client.open(client::$client::builder()).await?.$call().with_request(self.set_project(&project.id));
+                let call = project.client.open(client::$client::builder()).await?.$call().with_request(identified!(self $($anonymous)?).set_project(&project.id));
                 submitted(&project.id, &location, call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?)
             }
         }
     };
+}
+
+macro_rules! identified {
+    ($request:ident) => { $request.set_request_id(Uuid::new_v4()) };
+    ($request:ident anonymous) => { $request };
 }
 
 macro_rules! listing {
@@ -160,8 +165,8 @@ macro_rules! location {
 }
 
 macro_rules! resources {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident),* })+) => {$(
-        $(mutation!($client $module $place $call $request);)*
+    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident $($anonymous:ident)?),* })+) => {$(
+        $(mutation!($client $module $place $call $request $($anonymous)?);)*
         mutation!($client $module $place insert InsertRequest);
         mutation!($client $module $place delete DeleteRequest);
 
@@ -197,7 +202,7 @@ resources! {
     Addresses addresses Address address (Region region) [region] (RegionSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Disks disks Disk disk (Zone zone) [zone] (ZoneSetLabelsRequest on resource) { resize ResizeRequest, set_labels SetLabelsRequest }
     Firewalls firewalls Firewall firewall (Global) [] () { update UpdateRequest }
-    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
+    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest anonymous }
     Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance) {
         add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest,
         set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
@@ -205,7 +210,7 @@ resources! {
     }
     Networks networks Network network (Global) [] () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
     Routes routes Route route (Global) [] () {}
-    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
+    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest anonymous }
     Subnetworks subnetworks Subnetwork subnetwork (Region region) [region] () {}
 }
 
