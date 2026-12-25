@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
+use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -204,15 +205,20 @@ async fn saved(
 ) -> Result<Backups, DeploymentError> {
     let mut report = Backups { excluded, ..Backups::default() };
     for database in databases {
-        let failure = match DeploymentError::contained(save(&database).await)? {
+        let failures = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
-                let expired = OptionFuture::from(schedule.map(|schedule| storage.retain(&saved.subject, schedule.keep, bound))).await.transpose();
+                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep }| {
+                    let retained = storage.retain(&saved.subject, keep, bound).await;
+                    let abandoned = Timestamp::now().saturating_sub(*every.as_ref()).unwrap_or(Timestamp::MIN);
+                    [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
+                }));
+                let left = swept.await.into_iter().flatten().flatten().map(DeploymentError::from).collect::<Vec<_>>();
                 report.archives.push(saved);
-                expired.err().map(DeploymentError::from)
+                left
             }
-            Err(source) => Some(source),
+            Err(source) => vec![source],
         };
-        report.failures.extend(failure.map(|source| Failure { database, reason: std::error::Report::new(source).to_string() }));
+        report.failures.extend(failures.into_iter().map(|source| Failure { database: database.clone(), reason: std::error::Report::new(source).to_string() }));
     }
     Ok(report)
 }
@@ -229,7 +235,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, data
             let id = match pending {
                 Some(id) => {
                     claim.require_current().await?;
-                    storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
+                    storage.discard_unfinished(&subject, |upload, _| upload == id, run.parallel).await?;
                     id
                 }
                 None => claim.record(address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
@@ -267,7 +273,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let (storage, subject) = (storage(&operator, named).await?, database.subject());
         let archive = match archive {
             ArchiveId::Exact(id) => storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?,
-            ArchiveId::Latest => storage.list(Some(&subject), run.parallel).await?.into_iter().next().ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
+            ArchiveId::Latest => storage.latest(&subject).await?.ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
         };
         let source = archive.read_description::<Snapshot>()?;
         let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();

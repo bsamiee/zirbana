@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
-use zirbana_docker::expiry::{Deadline, Lifetime, Sweep};
+use zirbana_docker::expiry::{Deadline, Lifetime, Sweep, ended_lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
 use crate::{BOUND, Outcome, echoing, engine, project, shown};
@@ -21,13 +21,13 @@ use crate::{BOUND, Outcome, echoing, engine, project, shown};
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
 
 async fn swept(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), Vec<DockerError>> {
-    let sweep = Sweep { namespace: &project.namespace, home: "ours", deadlines, now, helpers_before: Timestamp::UNIX_EPOCH, bound: BOUND };
+    let sweep = Sweep { namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND };
     engine.remove_expired(sweep).await.map_err(Vec::from)
 }
 
 fn expiring(project: &Project, name: &str, renews: bool, deadline: Timestamp) -> Outcome<ContainerSpec> {
     let mut spec = echoing(project, name);
-    spec.body.labels = Some(Lifetime::new(HOUR, renews)?.labels(project, name, deadline));
+    spec.body.labels = Some(Lifetime::new(HOUR, renews)?.labels(&project.namespace, deadline));
     Ok(spec)
 }
 
@@ -60,8 +60,9 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
     let refused = swept(&engine, &project, home.path(), now).await;
     assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Decode { .. }]));
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
-    let left = Deadline::read(&Lifetime::new(HOUR, false)?.record(&project, "ended", home.path())).await?;
-    assert_eq!(left.map(|held| held.at), Some(before), "the next container of this lifetime reads when it ended");
+    let ended = fs_err::read(ended_lifetime(&project, "ended", home.path()))?;
+    let [same, renewing] = [false, true].map(|renews| Ok::<_, DockerError>(Lifetime::new(HOUR, renews)?.has_ended(&ended)));
+    assert_eq!((same?, renewing?), (true, false), "the next container of this lifetime stays ended, and one of another lifetime starts");
     Ok(())
 }
 
@@ -94,8 +95,16 @@ async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goe
     let port = published(engine.container(&id).await?.as_slice()).into_iter().next().ok_or("Docker published no port")?;
     let deadline = async || Outcome::Ok(Deadline::read(&ours.path().join(&id)).await?.map(|held| held.at));
     swept(&engine, &project, ours.path(), at(10)).await.map_err(shown)?;
+    let dial = |address: &str| ExecConfig { cmd: Some(["sh", "-c", &format!("echo | nc -w 1 {address} 80")].map(str::to_owned).into()), ..ExecConfig::default() };
+    let beside = engine.converge(&echoing(&project, "beside")).await.map_err(shown)?;
+    let networks = engine.container(&id).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
+    let joined = networks.into_values().find_map(|endpoint| endpoint.ip_address).ok_or("Docker names no address")?;
+    for (container, address) in [(&id, "127.0.0.1"), (&beside, joined.as_str())] {
+        assert_eq!(engine.output(container, dial(address)).await?, b"\n", "{address} answers");
+    }
     swept(&engine, &project, ours.path(), at(20)).await.map_err(shown)?;
-    assert_eq!(deadline().await?, Some(at(60)), "no client connected");
+    assert_eq!(deadline().await?, Some(at(60)), "only the container itself and its neighbour connected");
+    engine.stop_and_remove(&beside).await?;
     let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?;
     client.write_all(b"!").await?;
     client.read_exact(&mut [0]).await?;

@@ -29,8 +29,8 @@ use zirbana_registry::{Client, PinnedImage, platforms};
 use crate::DeploymentError;
 use crate::containers::resolve_images;
 use crate::development::guest;
-use crate::host::{Host, processors};
 use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::{Host, processors};
 use crate::ownership::NAMESPACE;
 use crate::release::Contents;
 
@@ -105,12 +105,7 @@ impl Sources {
             Source::Base(base) => Content::Application(application(project, base)),
             Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(project, base)) },
         };
-        let request = zirbana_build::Image {
-            content,
-            platforms,
-            generated: self.generated(app).await?.cloned().into_iter().collect(),
-            ..
-        };
+        let request = zirbana_build::Image { content, platforms, generated: self.generated(app).await?.cloned().into_iter().collect(), .. };
         let evaluate = async |evaluation: Evaluation<'_>| {
             let (docker, platform) = match engine {
                 Some(engine) => engine,

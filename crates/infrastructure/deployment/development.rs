@@ -34,6 +34,7 @@ use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
+use crate::changes::protected;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::disclosure::Kept;
 use crate::errors::both;
@@ -194,6 +195,7 @@ impl<'run> LocalEnvironment<'run> {
             let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
+                state.guard(&protected(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });
@@ -315,7 +317,7 @@ impl<'run> LocalEnvironment<'run> {
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
-        let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
-        Ok((record, replaced, operations))
+        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }

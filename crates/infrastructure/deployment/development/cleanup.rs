@@ -28,7 +28,7 @@ use zirbana_service_manager::{InstalledService, ServiceError, ServiceManager};
 use crate::development::{checkouts, guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME};
 use crate::host::processors;
-use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
+use crate::machines::bootstrap::{cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, home_identity};
 use crate::{DeploymentError, FailureClass};
@@ -116,7 +116,7 @@ pub(super) async fn vacant(lock: PathBuf) -> io::Result<Option<Lock>> { task::sp
 
 async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, helpers_before: now - CLEANUP_INTERVAL, bound }).await?)
+    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }).await?)
 }
 
 pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {

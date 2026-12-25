@@ -61,14 +61,16 @@ pub enum PlacementConflict {
     Unsuitable { workload: Address, machine: Name, reason: String },
     #[display("no open path joins {workload} on {machine} and {destination}")]
     Unreachable { workload: Address, machine: Name, destination: String },
-    #[display(
-        "{machine} is short of {resource}: {} needed{}, {} held by its other workloads{}, {} observed",
-        resource.amount(Some(needed.values().sum())),
-        resource.shares(needed),
-        resource.amount(Some(held.values().sum())),
-        resource.shares(held),
-        resource.amount(observed.map(u128::from))
-    )]
+    #[display("{}", fmt::from_fn(|out| {
+        let (wanted, shares) = (resource.amount(needed.values().sum()), resource.shares(needed));
+        match observed {
+            None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted}{shares}"),
+            Some(amount) => {
+                let (taken, holders) = (resource.amount(held.values().sum()), resource.shares(held));
+                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount((*amount).into()))
+            }
+        }
+    }))]
     Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
     #[display("{machine} can publish TCP port {port} for one workload, and each of these states it: {}", workloads.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, workloads: NEVec<Address> },
@@ -114,11 +116,10 @@ impl Resource {
         fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
     }
 
-    fn amount(self, amount: Option<u128>) -> impl fmt::Display {
-        fmt::from_fn(move |out| match (self, amount) {
-            (_, None) => out.write_str("none"),
-            (Self::Memory | Self::Disk, Some(bytes)) => write!(out, "{} ({bytes} bytes)", ByteSize(u64::try_from(bytes).unwrap_or(u64::MAX))),
-            (Self::Cpu | Self::Gpu, Some(count)) => write!(out, "{count}"),
+    fn amount(self, amount: u128) -> impl fmt::Display {
+        fmt::from_fn(move |out| match self {
+            Self::Memory | Self::Disk => write!(out, "{} ({amount} bytes)", ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
+            Self::Cpu | Self::Gpu => write!(out, "{amount}"),
         })
     }
 }

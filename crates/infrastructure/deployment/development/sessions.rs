@@ -102,12 +102,13 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
         clean_on_shutdown: true,
         ..
     };
+    let mut running = None;
     let mut reaping = pin!(async {
         let started = OptionFuture::from(reaper.then(|| docker.reaper(removable(&identity, engine, None)))).await?;
-        let running = started
+        let started = started
             .inspect_err(|refused| tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`"))
             .ok()?;
-        Some(running.lost().await)
+        Some(running.insert(started).lost().await)
     });
     let stopped = async {
         tokio::select! {

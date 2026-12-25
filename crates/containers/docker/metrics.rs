@@ -28,7 +28,7 @@ impl ContainerState {
         let series = |name, unit, instrument| Series { time: self.time, start: None, name, unit, instrument };
         let lifecycle = series("container.state.status", "{status}", UpDownCounter).states(
             "container.state.status",
-            &["created", "running", "paused", "restarting", "removing", "exited", "dead", "stopping", "stopped"],
+            &["created", "running", "paused", "restarting", "removing", "exited", "dead"],
             [self.status.as_ref()],
         );
         let health = self

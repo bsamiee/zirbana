@@ -20,6 +20,7 @@ use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::services::ShareKind;
+use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use zirbana_state::records::Fingerprint;
 
@@ -29,7 +30,6 @@ use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, built, built_app, image};
 use crate::application::process::Launch;
-use crate::application::seeds::{Contents, database_identity};
 use crate::application::task::{Task, settle_interrupted};
 use crate::application::{AppHost, application, launching};
 use crate::disclosure::Kept;
@@ -232,8 +232,7 @@ impl<'run> Starting<'run> {
         let (services, refused) = self.environment.resolved(&self.inputs);
         let is_whole = instance.shares.iter().all(|share| refused.iter().all(|(owner, _)| *owner != share.owner));
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
-        let contents = Contents { docker: &self.engine()?.docker, document, instances: &resources.instances, assigned: None, proxies: &self.proxies, claim: self.claim };
-        contents.reconcile(&services.contents(instance.name(), |_| true), is_whole, settled).await
+        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
@@ -284,8 +283,7 @@ impl<'run> Starting<'run> {
     }
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
-        let (state, device) = (self.claim.state(), process.gpus.map(gpu_request));
-        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device, instances: &self.environment.resources.instances, record: &state.services };
+        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request) };
         let prepare = async { self.configured(held).await.map(|(image, configuration)| (image, configuration.clone())) };
         Box::pin(task.run(self.identity(held, process), prepare, step)).await
     }
@@ -306,10 +304,10 @@ impl<'run> Starting<'run> {
         let identities = shares.filter(|(_, share)| needed.contains(&share.owner)).map(async |(instance, share)| {
             let stored = record.stored(instance)?.instance;
             let database = match share.kind {
-                ShareKind::Database { .. } => Some(database_identity(docker, project, instance, share.object()).await?),
+                ShareKind::Database { .. } => Some(identity(docker, &project.container_name(instance), share.object()).await?),
                 _ => None,
             };
-            Ok::<_, DeploymentError>(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database))?)
+            Ok::<_, DeploymentError>(serde_json::to_value((stored.shares.get(&share.native_name), stored.volume_created_at, database.map(|Identity { system, oid }| (system, oid))))?)
         });
         join_all(identities).await.into_iter().collect()
     }

@@ -22,12 +22,15 @@ async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Resu
 
     let worker = Postgres::new(pool, schema).queue("receipts".to_owned(), WorkerConfig::default());
     worker
-        .run(NonZeroU16::MIN, shutdown, async |delivery| {
-            let Ok(order) = delivery.envelope().decode::<i32>() else { return Outcome::Failed };
+        .run(NonZeroU16::MIN, shutdown, async |delivery| -> Outcome {
+            let order = match delivery.envelope().decode::<i32>() {
+                Ok(order) => order,
+                Err(error) => return Outcome::Failed { reason: Some(error.to_string()) },
+            };
             let printed = delivery.complete_in_transaction(async |connection| {
                 sqlx::query("UPDATE orders SET receipt_sent = true WHERE id = $1").bind(order).execute(connection).await.map(drop)
             });
-            printed.await.map_or(Outcome::Retry { delay: None }, |()| Outcome::Completed)
+            printed.await.into()
         })
         .await
 }
@@ -40,23 +43,26 @@ Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends stream
 - `NewJob` holds the payload with an optional deduplication key, delay and headers
 - Sends whose key a waiting or running job holds add nothing and return that job's ID. The key is free again once the job ends
 - `NewJob::new` adds the current OpenTelemetry context as `traceparent`, and the handler's span continues that trace
-- `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version, schedule and the grace period of a shutdown
+- `WorkerConfig` sets lease, poll interval, handler timeout, retry policy, version, schedules and the grace period of a shutdown
 - `Worker::run` renews leases, retries with backoff and releases interrupted jobs during shutdown. A handler that panics is retried
+- Handlers answer an `Outcome` or a `Result<(), E>`, whose error asks for a retry. `RetryPolicy` never waits longer than its `cap`
 - Its future stays on the task that polls it. Join workers of different queues with `tokio::join!`
+- Leases whose reply was lost are asked for again by name, so no attempt is spent on a job that no handler saw
 - Workers ride out a lost connection, a restart or a restore of their database, and end with an error the database will keep giving
 - `IncompleteShutdown` reports settlements the database did not confirm before the deadline
 - `Worker::poll` and `Worker::complete` give a caller the slots directly, one poll at a time
-- Failed jobs are kept as dead letters with their cause. `replay` keeps the job's identity and recorded steps
+- Failed jobs are kept as dead letters with their cause and the reason of the last attempt. `replay` keeps the job's identity and recorded steps
+- Dropping a `Worker` gives back the jobs it holds. `close` also waits until the store has confirmed it
 - `Cron` takes a time zone and a daylight saving rule. Its text reads back as the same schedule, for example `0 4 * * * [Europe/Vienna] all`
 
-Queues accept any number of schedules, one of them unnamed. Each has its own cursor. Changing an expression under the same name keeps its cursor. Replicas with the same schedule name enqueue each due time once and must agree on names, expressions and missed-time policies. `missed` sends the newest time no worker ran for, all of them or none. Each job carries its due timestamp.
+Workers take any number of schedules for their queue, one of them unnamed. Each has its own cursor. Changing an expression under the same name keeps its cursor. Replicas with the same schedule name enqueue each due time once and must agree on names, expressions and missed-time policies. `missed` sends the newest time no worker ran for, all of them or none. Due times follow the clock of the database. Each job carries its due timestamp, and the name of its schedule in the header `schedule`.
 
 ```rust
 use zirbana_jobs::{Cron, MissedTimes, Schedule, WorkerConfig};
 
 let cron = "0 4 * * *".parse::<Cron>()?;
 let schedule = Schedule { name: "inventory".to_owned(), missed: MissedTimes::All, ..cron.into() };
-let config = WorkerConfig { schedule: Some(schedule), ..WorkerConfig::default() };
+let config = WorkerConfig { schedules: vec![schedule], ..WorkerConfig::default() };
 ```
 
 `MemoryQueue` runs the same handlers in a test or a single process, with retries, schedules, steps and signals. Its jobs end with the process.
@@ -69,7 +75,8 @@ let config = WorkerConfig { schedule: Some(schedule), ..WorkerConfig::default() 
 - PostgreSQL ends the transaction of a machine that disappears within 30 seconds, and its job goes to another worker
 - Handler transactions use the pool passed to `Postgres::new`. Give it a connection for each slot that opens one
 - `Schema::complete` completes a lease in a transaction the caller opened. The delivery stays with its worker while that transaction is open
-- `JobsError::CommitUnknown` reports a lost commit reply. Look the job up before repeating an effect
+- After a lost commit reply, the delivery asks the database what was stored. `JobsError::CommitUnknown` remains when that fails too
+- `Postgres::CONNECTIONS` counts the connections one `Postgres` opens for sending and leasing. A listener adds one
 
 ### [01.2]-[DECLARED_QUEUES]
 
@@ -102,7 +109,10 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `Schema::signal` resumes the jobs waiting for a name and keeps the signal for a later wait. The first signal of a name stands
 - Signals outlive the queue's retention while an earlier job is unfinished. A wait stays suspended while its signal's transaction is open
 - `idempotency_key` names an outside effect the same way on every attempt
+- Runs stay with the `version` that recorded their first step while a worker of it is present, then go to the newest one present
 - `route_to_version` hands running workflows to a worker version
+- Runs that meet another step than they recorded, or complete with recorded steps unread, end as `Diverged`
+- Deploy changed steps under a new version
 
 ## [03]-[STREAMS]
 
@@ -110,6 +120,7 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - Workers opening one group share its records. Records with one key are handled in order, others side by side
 - Failing records hold back their key alone, until they succeed or become dead letters
 - `seek` moves a group with no record in hand, including to a position future appends have yet to reach
+- Records that a group reads again after `seek` start without their earlier steps
 - `delete_group` removes a group with its waiting records and dead letters
 - `StreamStorage` sets entries per partition, 200,000 unless stated, and a byte limit that removes full partitions
 
@@ -120,7 +131,7 @@ async fn open(uploads: &QueueReceiver) -> Result<Worker, JobsError> { uploads.wo
 - `reconcile` updates owned objects and reports `Created`, `Unchanged` or `Repaired`. A matching name alone cannot establish ownership
 - `Schema::retire` stops new sends at that database. The relay can still deliver a send already committed at its source. `define` reopens the name
 - Retire and drain before changing a queue's purpose. Reopening for the same purpose preserves cursors. Changing it resets them
-- `definition` and `Privileges` give the same objects and grants as data for a tool that compares and applies schemas
+- `definition`, `Schema::WORKER` and `Schema::PRODUCER` give the same objects and grants as data for a tool that applies schemas
 - Operations on an installed schema take a pool, a connection or an open transaction
 - `with_notifications` listens on a direct connection and sleeps until the next job is due. Transaction pooling polls
 - `Schema::maintain` runs one pass of retention and stream upkeep and returns the wait before the next. Workers and relays call it
@@ -181,14 +192,24 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 |  [02]   | `{"work":{"id":…,"delivery":…,"attempt":…,"headers":…,"payload":…}}` | Worker | Starts a handler                                        |
 |  [03]   | `{"cancel":{"id":…,"delivery":…,"attempt":…,"reason":"timeout"}}`    | Worker | Cancels that handler, for `timeout`, `shutdown`, `lost` |
 |  [04]   | `{"complete":{"id":…,"delivery":…,"outcome":"completed"}}`           | Client | Settles the delivery, cancelled ones included           |
-|  [05]   | `"shutdown"`                                                         | Client | Stops leasing and starts the grace period               |
-|  [06]   | `"shutdown"`                                                         | Worker | Ends the exchange                                       |
+|  [05]   | `{"step":{"delivery":…,"name":…}}`                                   | Client | Asks for the recorded result of a step                  |
+|  [06]   | `{"step":{"delivery":…,"name":…,"result":…}}`                        | Client | Records one. `null` is a result                         |
+|  [07]   | `{"sleep":{"delivery":…,"duration":"PT1H"}}`                         | Client | Suspends the job                                        |
+|  [08]   | `{"wait":{"delivery":…,"name":…,"timeout":"PT1H"}}`                  | Client | Waits for a signal                                      |
+|  [09]   | `{"recorded":{"delivery":…,"result":…}}`                             | Worker | Answers lines 05 to 08                                  |
+|  [10]   | `{"refused":{"delivery":…,"code":"non-deterministic"}}`              | Worker | Ends the handler, with a code of the table in 04        |
+|  [11]   | `"shutdown"`                                                         | Client | Stops leasing and starts the grace period               |
+|  [12]   | `"shutdown"`                                                         | Worker | Ends the exchange                                       |
 
-- Match `cancel` and `complete` to a handler by `delivery`. Lines of different deliveries mix in any order
+- Match every line to a handler by `delivery`. Lines of different deliveries mix in any order. A line for a delivery that has ended is ignored
+- Send as `outcome` `"completed"`, `{"retry":{"delay":…,"reason":…}}` or `{"failed":{"reason":…}}`. Dead letters keep the reason
+- `recorded` without `result` lets a step run its effect
+- After `sleep` or `wait` it means the job is suspended. End the handler and send no `complete`
+- `result` is `true` after a sleep, and `{"signal":…}` or `"timeout"` after a wait
 - `slots` is 1 unless stated. A `group` with a `name` and a `from` position under `source` reads a stream
 - Answer a cancelled delivery too. Its slot is taken until then, for the length of the grace period
-- Closing the input counts each open delivery as a failed attempt. Lines over 1 MiB end the exchange
-- `WorkerOptions`, `Request` and `WorkerEvent` derive the JSON Schema of each line
+- Closing the input counts each open delivery as a failed attempt
+- `WorkerOptions`, `Request` and `Response` derive the JSON Schema of each line
 
 ## [06]-[FEATURES]
 
