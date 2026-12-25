@@ -1,11 +1,12 @@
 use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
+use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use bollard::models::EventMessageTypeEnum::CONTAINER;
 use bollard::models::{EventMessage, VolumeCreateRequest};
 use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions, WaitContainerOptions};
@@ -15,11 +16,13 @@ use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
+use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, DockerError, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_leases::server::wait_ready;
@@ -38,6 +41,29 @@ pub(crate) mod shared;
 pub(crate) const BUSYBOX: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
 
 pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Report {
+    pub(crate) release: Option<DeploymentIdentity>,
+    #[serde(default)]
+    pub(crate) released: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) withheld: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) failures: Vec<String>,
+}
+
+impl Report {
+    pub(crate) fn read(Output { stdout, stderr, .. }: &Output) -> Result<Self, Box<dyn Error>> {
+        Ok(zirbana::decoding::read(stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout)))?)
+    }
+
+    pub(crate) fn whole(self) -> Result<(), Box<dyn Error>> {
+        let Self { withheld, failures, .. } = self;
+        (failures.is_empty() && withheld.is_empty()).ok_or_else(|| format!("{failures:?} hold back {withheld:?}").into())
+    }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -76,6 +102,18 @@ pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()>
         Err(error) => Err(io::Error::other(error)),
     });
     time::timeout(Duration::from_secs(30), join_all(leaving)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("some of {ids:?} stay")))?.into_iter().collect()
+}
+
+pub(crate) fn succeeded(Output { status, stdout, stderr }: Output) -> Result<String, Box<dyn Error>> {
+    let printed = String::from_utf8(stdout)?;
+    if status.success() { Ok(printed) } else { Err(format!("{status}\n{printed}\n{}", String::from_utf8_lossy(&stderr)).into()) }
+}
+
+pub(crate) async fn running(docker: &Docker, project: &Project) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let listed = docker.project_containers(project).await?.into_iter().filter(|held| held.state == Some(RUNNING));
+    let prefix = project.container_name("");
+    let named = listed.map(|held| Some((held.names?.into_iter().next()?.trim_start_matches('/').trim_start_matches(&prefix).to_owned(), held.id?)));
+    Ok(named.collect::<Option<_>>().ok_or("Docker omitted a container's name or ID")?)
 }
 
 pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
