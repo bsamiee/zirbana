@@ -9757,7 +9757,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bollard",
- "bollard-stubs",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
@@ -9770,7 +9769,6 @@ dependencies = [
  "idna_adapter",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "microlp",
  "nonempty-collections",
  "object_store",
  "oci-spec",
@@ -10929,7 +10927,6 @@ name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
  "bollard",
- "bytesize",
  "derive_more",
  "futures",
  "hex",
