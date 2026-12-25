@@ -39,11 +39,30 @@ async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: Pinne
     }
     assert_eq!(lengths.first(), lengths.last(), "a replaced file leaves another one in {folder}");
     let mode = engine.file_status(&id, &path).await?.map(|held| held.file_mode & 0o777);
-    assert_eq!((mode, engine.read_file(&id, &path, Limits { .. }).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
-    assert_matches!(engine.read_file(&id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
-    assert_matches!(engine.read_file(&id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
-    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), Limits { .. }).await?, None);
+    assert_eq!((mode, engine.read_file(&project.namespace, &id, &path, Limits { .. }).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
+    assert_matches!(engine.read_file(&project.namespace, &id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
+    assert_matches!(engine.read_file(&project.namespace, &id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
+    assert_eq!(engine.read_file(&project.namespace, &id, &format!("{folder}/absent"), Limits { .. }).await?, None);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_is_replaced_meanwhile_is_read_as_it_was_or_as_it_is() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("files")?);
+    let id = engine.converge(&echoing(&project, "web")).await.map_err(shown)?;
+    engine.output(&id, shell("printf aa >/tmp/held")).await?;
+    let replacing = engine.output(&id, shell("cd /tmp; while :; do printf bbbbb >next; mv -f next held; printf aa >next; mv -f next held; done"));
+    let reading = async {
+        for _ in 0..60 {
+            let held = engine.read_file(&project.namespace, &id, "/tmp/held", Limits { .. }).await?;
+            assert_matches!(held.as_deref(), Some(b"aa" | b"bbbbb"));
+        }
+        Outcome::Ok(())
+    };
+    tokio::select! {
+        ended = replacing => Err(format!("{ended:?} while the file was read").into()),
+        read = reading => read,
+    }
 }
 
 #[tokio::test]
