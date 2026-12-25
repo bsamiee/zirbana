@@ -10,12 +10,12 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{DISK_API, Resource, ResourceType, Subscription};
+use zirbana_accounts::azure::{DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Submission, is_same};
 
 use super::{Attachment, Change, Disk, DiskKind, Placement, Request, Snapshot, bytes, check_source};
-use crate::machines::azure::{PROVIDER, VIRTUAL_MACHINES, VirtualMachine, command, joined, read};
+use crate::machines::azure::{PROVIDER, VirtualMachine, command, joined, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
