@@ -9,6 +9,7 @@
   </ItemGroup>
   <ItemGroup>
     <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />
+    <None Include="Zirbana.Engine.targets" Pack="true" PackagePath="buildTransitive" />
     <None Include="$(EngineRuntimes)/**/zirbana" Condition="'$(EngineRuntimes)' != ''" Pack="true" PackagePath="runtimes" />
   </ItemGroup>
 </Project>

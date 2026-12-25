@@ -5,6 +5,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageProjectUrl>https://github.com/bsamiee/zirbana</PackageProjectUrl>
     <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
+    <DeterministicTimestamp>$(SOURCE_DATE_EPOCH)</DeterministicTimestamp>
     <RootNamespace>Zirbana</RootNamespace>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsAotCompatible>true</IsAotCompatible>
