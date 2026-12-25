@@ -205,7 +205,11 @@ impl ZoneClient {
         now.retain(|row| !others.contains(row));
         let Some(moved) = moved(&claimed, &now) else { return Err(failure) };
         let (operations, source) = if let DnsError::Partial { operations, source, .. } = failure { (operations, source) } else { (Vec::new(), Box::new(failure)) };
-        match publication.remaining(provider.capabilities(), &now, &claimed, true) {
+        let left = publication.remaining(provider.capabilities(), &now, &claimed, true).map(|mut left| {
+            left.retain(|change| changes.iter().any(|sent| sent.key() == change.key()));
+            left
+        });
+        match left {
             Ok(left) if left.is_empty() => Ok(operations),
             Ok(left) if left != *changes => Err(DnsError::Partial { completed: changes.len() - left.len(), operations, source }),
             _ => Err(DnsError::Stale(moved.to_string())),
