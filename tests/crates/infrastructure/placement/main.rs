@@ -1,5 +1,6 @@
 #![feature(closure_lifetime_binder, default_field_values)]
 
+mod assignments;
 mod connections;
 mod databases;
 mod local_services;
