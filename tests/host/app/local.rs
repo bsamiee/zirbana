@@ -157,7 +157,7 @@ async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_de
 #[tokio::test]
 async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "regroup")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     let user = (getuid().as_raw(), getgid().as_raw());
     Report::read(&without_groups(&trial, user, &["apply", "--json"])?)?.whole()?;
     let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, user, &["plan", "--json"])?)?.as_bytes())?;
@@ -170,7 +170,7 @@ async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Bo
 async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
     const NOBODY: (u32, u32) = (65534, 65534);
     let trial = Checkout::new(&local_docker().await?, "outsider")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     [&trial.root, &trial.home].into_iter().try_for_each(|folder| fs_err::set_permissions(folder.path(), Permissions::from_mode(0o755)))?;
     let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, NOBODY, &["plan", "--json"])?)?.as_bytes())?;
     let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
