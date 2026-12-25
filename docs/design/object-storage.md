@@ -18,7 +18,7 @@ No option limits the size of a bucket, which shares the disk of its machine with
 
 Apps cannot change the settings of a bucket with their key.
 
-`public` lets anyone who reaches the endpoint read an object by its key, and nobody list them.
+`public` lets anyone who reaches the endpoint read an object by its key, and nobody list them. That is nobody on the internet, and `plan` says so with a note for each public bucket.
 
 `expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`. The plan then says `data: deleted`, and also when `lock` leaves the bucket. Uploads in parts that stay unfinished for seven days go as well.
 

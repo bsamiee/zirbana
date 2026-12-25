@@ -36,10 +36,10 @@
                 { "id": "machine:socket", "capacity": { "incus.machine": { "project": "p", "endpoint": { "unix": { "admitted": "/run/incus.socket", "excluded": ["run/incus.socket"] } } } } },
                 { "id": "machine:remote", "capacity": { "incus.machine": { "project": "p", "endpoint": { "https": { "admitted": "https://incus.example", "excluded": ["http://incus.example"] } } } } }
             ],
-            "volumes": [
+            "containers": [
                 {
-                    "admitted": { "id": "volume:data", "existing": "data" },
-                    "excluded": [{ "id": "volume:data", "existing": "data", "adopt": "data" }, { "id": "volume:data", "existing": "" }, { "id": "volume:data", "adopt": "" }]
+                    "admitted": { "id": "container:data", "image": "busybox:1.37.0", "existing": "data" },
+                    "excluded": [{ "id": "container:data", "image": "busybox:1.37.0", "existing": "data", "adopt": "data" }, { "id": "container:data", "image": "busybox:1.37.0", "existing": "" }, { "id": "container:data", "image": "busybox:1.37.0", "adopt": "" }]
                 }
             ],
             "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:socket"], "excluded": [[]] } }],

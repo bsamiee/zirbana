@@ -10,7 +10,7 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 use zirbana::app::process::{Probe, Ready};
-use zirbana::errors::{Site, Subject};
+use zirbana::errors::{Refusal, Site};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
@@ -98,8 +98,7 @@ impl<'definition> ShareRequest<'definition> {
                 let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings)?;
                 Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
-            ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {}, which this engine cannot provision", source.category)).into()),
-            ShareKind::Bucket(_) | ShareKind::Prefix => Ok(Self { share, is_selected: true, schema: None, queues: QueueRequest::default() }),
+            ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => Ok(Self { share, is_selected: true, schema: None, queues: QueueRequest::default() }),
         }
     }
 
@@ -163,7 +162,14 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
     }
 }
 
-fn unsupported(source: &Instance) -> DeploymentError { Site::from(Subject::Backend).refuse(format!("cannot run {} on a machine for {}", source.placed, source.category)).into() }
+pub(crate) fn unserved<P>(instance: &Instance<P>, engine: ServiceEngine) -> Refusal {
+    let usual = interface(instance.category).engine.filter(|usual| usual.is_runnable());
+    let remedy = usual.map_or_else(
+        || "Use a provider of your own, and give the app its values as `settings`".to_owned(),
+        |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"),
+    );
+    Site::from(instance.address()).refuse(format!("needs {engine} to supply {}, which no deployment can run. {remedy}", instance.category))
+}
 
 // --- [RESOLUTION]
 
@@ -186,7 +192,7 @@ impl<'definition> Services<'definition> {
         let bindings = Bindings::new(instances);
         let resolved = instances.iter().map(|source| {
             let (requests, refused) = attributed(source.shares.iter().map(|share| (share.owner.clone(), ShareRequest::new(source, share, inputs, &bindings))));
-            let plan = requirements(source.category, source.placed).ok_or_else(|| unsupported(source)).and_then(|requirements| {
+            let plan = requirements(source.category, source.placed).ok_or_else(|| DeploymentError::from(unserved(source, source.placed))).and_then(|requirements| {
                 let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
                 Ok(ServicePlan { source, requirements, installation, memory: memory(source), requests })
             });
@@ -259,7 +265,7 @@ impl<'definition> Services<'definition> {
         let stored = record.stored(name)?;
         let (image, containers, postgres) = match &plan.installation {
             None => {
-                let container = container(source.placed, source.category, plan.memory, &stored.instance.secrets).ok_or_else(|| unsupported(source))?;
+                let container = container(source.placed, source.category, plan.memory, &stored.instance.secrets).ok_or_else(|| unserved(source, source.placed))?;
                 (pinned(source.placed.image()), Definition::Described(Box::new(container)), None)
             }
             Some(requested) => {

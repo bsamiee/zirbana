@@ -8,7 +8,6 @@ use nonempty_collections::NEVec;
 
 use crate::app::App;
 use crate::app::process::Cpus;
-use crate::container::Volume;
 use crate::decoding::{Either, OneOrMore};
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
@@ -163,8 +162,6 @@ pub struct Instance {
     pub serves: Option<NEVec<Address>> = None,
     #[schemars(description = "Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.")]
     pub hosted: Option<HostedService> = None,
-    #[schemars(description = "Volume holding the data of a self-hosted instance. Selecting a volume is unavailable.")]
-    pub volume: Option<Id<{ Kind::Volume }>> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
@@ -234,7 +231,6 @@ pub(crate) fn check_hosted(root: &Site, hosted: &[HostedService]) -> Vec<Refusal
 pub(crate) fn check_instances<'app>(
     root: &Site,
     instances: &[Instance],
-    volumes: &[Volume],
     apps: impl IntoIterator<Item = &'app App>,
     absent: impl Fn(&Id<{ Kind::App }>) -> Option<String>,
 ) -> Vec<Refusal> {
@@ -266,22 +262,14 @@ pub(crate) fn check_instances<'app>(
         Some(at.refuse(reason?))
     });
     let twice = repeated(serving.map(|(at, instance, serve)| ((instance.service, serve), at)), |(service, serve)| format!("`{serve}` already has a `{service}` instance"));
-    let general = rows.clone().filter(|(_, instance)| instance.serves.is_none()).map(|(at, instance)| (instance.service, at));
+    let general = rows.filter(|(_, instance)| instance.serves.is_none()).map(|(at, instance)| (instance.service, at));
     let general = repeated(general, |service| format!("another `{service}` instance already takes what no `serves` names"));
-    let unheld = rows.filter_map(|(at, Instance { id, volume, hosted, .. })| {
-        let volume = volume.as_ref()?;
-        let reason = match hosted {
-            Some(offering) => Some(format!("{offering} keeps the data of `{id}`. Leave out `volume` or `hosted`")),
-            None => volumes.iter().all(|held| held.id != *volume).then(|| format!("{} holds no `{volume}`", root.subject)),
-        };
-        Some(at.key("volume").refuse(reason?))
-    });
-    unserved.chain(twice).chain(general).chain(unheld).collect()
+    unserved.chain(twice).chain(general).collect()
 }
 
 pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     let Scope { site: root, environment, running, .. } = scope;
-    let instances = check_instances(root, &environment.instances, &environment.volumes, running.iter().copied(), |app| scope.app(app).err());
+    let instances = check_instances(root, &environment.instances, running.iter().copied(), |app| scope.app(app).err());
     let mismatched = root.rows("instances", &environment.instances).filter_map(|(at, Instance { id, service, hosted, .. })| {
         let offering = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server())?;
         Some(at.key("hosted").refuse(format!("{offering} supplies `{}`, and `{id}` serves `{service}`", offering.serves())))

@@ -1,4 +1,4 @@
-#![feature(adt_const_params, array_try_map, auto_traits, default_field_values, deref_patterns, error_reporter, exit_status_error, negative_impls, nonpoison_mutex, once_cell_try, sync_nonpoison, type_changing_struct_update)]
+#![feature(adt_const_params, array_try_map, auto_traits, default_field_values, deref_patterns, error_reporter, exit_status_error, ip, negative_impls, nonpoison_mutex, once_cell_try, sync_nonpoison, type_changing_struct_update)]
 
 mod access;
 pub mod accounts;
@@ -43,4 +43,4 @@ pub use application::process::Launch;
 pub use definition::{Definition, DefinitionError, Language};
 pub use delivery::ReconcileError;
 pub use errors::class::FailureClass;
-pub use errors::{Cancel, DeploymentError, Exchange, Foreign, RecordError, Recovery};
+pub use errors::{Cancel, DeploymentError, Exchange, Foreign, RecordError};

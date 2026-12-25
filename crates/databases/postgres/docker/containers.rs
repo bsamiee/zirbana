@@ -93,7 +93,7 @@ pub(super) fn specs(
     let spec = |alias: &str, ports: (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
         let host = HostConfig { auto_remove: disposable.then_some(true), init: Some(true), ..body.host_config.unwrap_or_default() };
         let service = ContainerSpec::service(project, alias, configuration.image.clone(), &[ports], ContainerCreateBody { host_config: Some(host), ..body });
-        ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY }, uploads, ..service }
+        ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY, .. }, uploads, ..service }
     };
     let storage = if disposable { Storage::Memory { settings: &[] } } else { Storage::Volume(project.container_name(name)) };
     let (body, uploads) = server(password, &configuration.parameters()?, configuration.planned().unwrap_or(1 << 30), storage);

@@ -7,8 +7,8 @@ use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
-use zirbana::container::{Container, Lifetime};
+use zirbana::app::process::{Lifecycle, Ready};
+use zirbana::container::Container;
 use zirbana::errors::{Site, repeated};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
@@ -89,7 +89,7 @@ impl ServiceInstance<'_> {
 pub(super) fn specs(
     project: &Project,
     instances: Vec<ServiceInstance<'_>>,
-    declared: &[Container<Supervision<Start, Restart, NonZero<u16>>>],
+    declared: &[Container<Lifecycle<NonZero<u16>>>],
     gateway: Gateway,
     lifetime: ServiceLifetime<'_>,
 ) -> Result<Vec<NEVec<ContainerSpec>>, DeploymentError> {
@@ -107,14 +107,15 @@ pub(super) fn specs(
         let is_proxied = instance.is_proxied();
         let ServiceInstance { name, image, category, engine, containers, ports } = instance;
         let unit = project.container_name(&name);
-        let (kept, restart, owned) = match lifetime {
-            ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Lifetime::Ephemeral, Restart::Never, project.clone().owned_by(owner.clone())),
-            ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (Lifetime::Stable, Restart::Always, project.clone()),
+        let (auto_remove, owned) = match lifetime {
+            ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Some(true), project.clone().owned_by(owner.clone())),
+            ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (None, project.clone()),
         };
         let label = (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
-        let made = |alias: Name, ready, command, body, networks: &NEVec<String>| {
-            let row = Container { id: Id::try_from(alias)?, image: (), command, lifetime: kept, keep: Supervision { start: Start::Manual, restart, ready, .. }, on: (), .. };
-            Ok::<_, DeploymentError>(ContainerSpec { started: true, ..spec(&owned, &row, body, gateway, &image, networks)? })
+        let made = |alias: Name, ready, command, body: ContainerCreateBody, networks: &NEVec<String>| {
+            let row = Container { id: Id::try_from(alias)?, image: (), command, keep: Lifecycle { ready, .. }, on: (), .. };
+            let host_config = Some(HostConfig { auto_remove, restart_policy: None, ..body.host_config.unwrap_or_default() });
+            spec(&owned, &row, ContainerCreateBody { host_config, ..body }, gateway, &image, networks)
         };
         let container = match containers {
             Definition::Described(container) => *container,

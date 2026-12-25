@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::{ContainerSummary, DeviceRequest};
 use futures::future::join_all;
 use futures::{StreamExt, stream};
+use zirbana::environment::Environment;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
@@ -34,12 +36,14 @@ pub(crate) struct AppHost<'run> {
     pub daemon: &'run Daemon,
     pub project: &'run Project,
     pub observed: &'run Observation,
+    pub document: &'run Document,
+    pub environment: Option<&'run Environment>,
     pub bound: NonZero<usize>,
 }
 
 pub(crate) struct Runtime<'deployment> {
     pub machine: &'deployment Name,
-    pub is_routed: bool,
+    pub published: Option<NonZero<u16>>,
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,
     pub release: Revision,

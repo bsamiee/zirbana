@@ -14,13 +14,14 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::json;
 use serde_with::{DisplayFromStr, serde_as};
+use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas};
 use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_accounts::{Observation, Recorded, Resource, Scope, Standing};
+use zirbana_accounts::{Lookup, Observation, Recorded, Resource, Standing};
 use zirbana_compute::machines;
 use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
@@ -34,7 +35,7 @@ use zirbana_provisioning::graph::Action;
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::changes::Live;
-use crate::ingress::{dns, edge};
+use crate::ingress::{Exposure, dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers::{self, Access};
 use crate::plan::Planner;
@@ -65,6 +66,8 @@ pub struct Inventory {
     pub networks: Vec<Vpc>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub connectivity: BTreeMap<Name, crate::network::Network>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<Exposure>,
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<Zone>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -263,6 +266,7 @@ impl fmt::Display for Inventory {
             observed.into_iter().flat_map(|observed| &observed.changes).try_for_each(|(key, action)| writeln!(f, "  {action} {key}"))?;
             observed.and_then(|observed| observed.internet_access.as_ref()).iter().try_for_each(|access| write!(f, "network {}: {access}", network.id.name()))
         })?;
+        self.exposure.iter().try_for_each(|exposure| writeln!(f, "{exposure}"))?;
         self.zones.iter().try_for_each(|zone| writeln!(f, "zone {}", zone.observed))?;
         self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
@@ -342,7 +346,7 @@ async fn buckets<'placed>(
     let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
         let expiration_days = expire.map(|days| days.0.into());
         let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
-        match (Box::pin(storage.bucket(share.object())).await?, share.origin.id()) {
+        match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
             (Some(found), _) => {
                 let standing = Bucket::compare(&found, &spec, storage.provider());
                 Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
@@ -455,6 +459,8 @@ impl Inventory {
         }
         let networks = inventory.settle(&named.id, networks).unwrap_or_default();
         inventory.connectivity = networks.into_iter().filter_map(|(name, result)| Some((name.clone(), inventory.settle(Segment::Network(name), result)?))).collect();
+        let shut_out = inventory.shut_out(named).filter(|_| planner.is_whole()).collect::<Vec<_>>();
+        inventory.fail(shut_out);
         inventory.standing.extend(inventory.machines.iter().filter(|(_, machine)| machine.stands()).map(|(name, _)| Address::from(Segment::Machine(name.clone()))));
         let Some((held, (majors, assets, tunnels, (holdings, conflicts)))) = state.as_ref().zip(recorded) else { return Ok((inventory, Observed { machines, state, majors: Vec::new() })) };
         let majors = iter::zip(instances, majors).map(|(instance, major)| {
@@ -536,6 +542,17 @@ impl Inventory {
         }
     }
 
+    fn shut_out(&self, named: &Environment) -> impl Iterator<Item = DeploymentError> {
+        let exposed = named.networks.iter().flat_map(|network| named.public_ssh(network).map(move |(machine, port)| (network, &machine.id, port)));
+        exposed.filter_map(|(network, machine, port)| {
+            let access = self.connectivity.get(network.id.name())?.internet_access.as_ref()?;
+            let caller = self.machines.get(machine.name())?.host.as_ref()?.caller?;
+            let closing = Address::from(&network.id).child(Segment::Ingress).child(Segment::Release);
+            let reason = format!("closing its former rules would shut out {caller}, from where this run logs in to {machine}. Add it to `operators`, or run `apply` from an address in them");
+            (!access.guarded.contains_key(machine.name()) && access.shuts_out(caller, port)).then(|| unread(closing, reason))
+        })
+    }
+
     pub(crate) fn excludes_operators(&self) -> bool {
         self.networks.iter().any(|network| {
             let access = self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref());
@@ -595,7 +612,7 @@ async fn observe_machine(
         let Some(connection) = connection? else { return Ok(None) };
         let here = requested.processes.iter().filter(|run| run.on.machines.contains(&machine.id));
         let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
-        let (host, engine) = ssh::observe(&connection, project, &workloads, bound).await?;
+        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, bound)).await?;
         Ok(Some((host, Reached { connection, engine })))
     };
     Ok(Seen { server: instance, provision, reached: reached.await })

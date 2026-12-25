@@ -145,7 +145,7 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
         let project = checkout(&gone.backend, &fs_err::canonicalize(trial.root.path())?);
         own_project(&docker, &project.name)?;
         trial.define(&json!({ "backend": gone.backend, "apps": [site(trial, page)?] }))?;
-        trial.up().await?.interrupted().await?;
+        trial.up().await?.killed().await?;
         Ok::<_, Box<dyn Error>>(format!("zirbana/{}/*", project.name))
     };
     let (first, second) = tokio::join!(built(&gone, "first"), built(&other, "second"));
@@ -156,7 +156,7 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
         let (left, kept) = tokio::join!(listed(of_gone), listed(of_other));
         Ok::<_, Box<dyn Error>>([left?.len(), kept?.len()])
     };
-    assert_eq!(held().await?, [1; 2], "both images outlast their sessions");
+    assert_eq!(held().await?, [1; 2], "both images outlast a session process that was killed");
 
     fs_err::remove_dir_all(gone.root.path())?;
     succeeded(pruning(&gone)?.output().await?)?;

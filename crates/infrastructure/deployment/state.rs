@@ -73,6 +73,15 @@ pub struct Committed {
     pub covers: BTreeSet<Name>,
     #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::App }>>, _>")]
     pub apps: BTreeMap<Name, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) basis: BTreeMap<Address, Fingerprint>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Progress<'state> {
+    Unstarted,
+    Pending,
+    Applied(&'state Committed),
 }
 
 // --- [SNAPSHOTS]
@@ -105,11 +114,16 @@ pub struct Snapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Committed {
+    fn without_basis(&self) -> Self { Self { basis: BTreeMap::new(), ..self.clone() } }
+}
+
 impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
         let (services, records) = (record::Record { instances: instances.collect() }, self.records.disclosed());
-        Self { records, services, declared: self.declared.disclosed(), release_key: None, ..self }
+        let releases = self.releases.into_iter().map(|(holder, held)| (holder, held.iter().map(Committed::without_basis).collect())).collect();
+        Self { records, services, declared: self.declared.disclosed(), releases, release_key: None, ..self }
     }
 }
 
@@ -274,6 +288,11 @@ impl Snapshot {
         Ok(parts.collect::<Result<_, serde_json::Error>>()?)
     }
 
+    pub(crate) fn parts_of(&self, covered: &BTreeSet<Address>) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
+        let parts = self.parts(&if covered.contains(&environment()) { Scope::everything() } else { Scope::write(covered) })?;
+        Ok(parts.into_iter().filter(|(address, _)| address.kind() != Kind::Backup).collect())
+    }
+
     pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.clone() }
 
     pub(crate) fn fresh_key() -> SecretString { format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into() }
@@ -298,7 +317,11 @@ impl Snapshot {
         self.pending.values().chain(self.releases.values().flat_map(|held| held.iter()).map(|committed| &committed.release)).find(|held| held.revision == revision)
     }
 
-    pub(crate) fn is_releasing(&self, revision: Revision) -> bool { self.pending.values().any(|held| held.revision == revision) }
+    pub(crate) fn progress(&self, revision: Revision) -> Progress<'_> {
+        let last = self.releases.values().filter_map(|held| held.last()).find(|last| last.release.revision == revision);
+        let is_pending = || self.pending.values().any(|held| held.revision == revision);
+        last.map_or_else(|| if is_pending() { Progress::Pending } else { Progress::Unstarted }, Progress::Applied)
+    }
 
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
         covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
@@ -338,6 +361,7 @@ impl Snapshot {
             at: *at,
             covers: covers.clone(),
             apps: apps.into_iter().map(|(app, request)| (app.clone(), *request)).collect(),
+            basis: BTreeMap::new(),
         })
     }
 
@@ -369,11 +393,11 @@ impl Snapshot {
         let last = self.history().next();
         if !last.as_ref().is_some_and(is_known) {
             let (now, following) = (Timestamp::now(), last.and_then(|last| last.at.checked_add(SignedDuration::from_nanos(1)).ok()));
-            let committed = Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps };
+            let committed = Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 let earlier = held.split_last().filter(|(latest, _)| latest.release == committed.release).map_or(&**held, |(_, earlier)| earlier);
-                *held = earlier.iter().chain([&committed]).cloned().collect();
+                *held = earlier.iter().map(Committed::without_basis).chain([committed.clone()]).collect();
             });
         }
         Ok(identity)
@@ -437,7 +461,7 @@ fn placed(mut parts: BTreeMap<Address, Snapshot>, (address, part): (Address, Sna
     parts
 }
 
-fn differing<'held, K: Ord, V>(base: &'held BTreeMap<K, V>, next: &'held BTreeMap<K, V>, is_same: impl Fn(&V, &V) -> bool) -> impl Iterator<Item = &'held K> {
+pub(crate) fn differing<'held, K: Ord, V>(base: &'held BTreeMap<K, V>, next: &'held BTreeMap<K, V>, is_same: impl Fn(&V, &V) -> bool) -> impl Iterator<Item = &'held K> {
     base.iter().merge_join_by(next, |(one, _), (other, _)| one.cmp(other)).filter_map(move |pair| match pair {
         EitherOrBoth::Both((_, held), (_, stated)) if is_same(held, stated) => None,
         EitherOrBoth::Both((key, _), _) | EitherOrBoth::Left((key, _)) | EitherOrBoth::Right((key, _)) => Some(key),
@@ -449,6 +473,8 @@ fn with_kept<T: Clone>(current: &[T], prior: &[T], is_kept: impl Fn(&T) -> bool)
 pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
+
+pub(crate) fn covered(apps: &BTreeSet<Id<{ Kind::App }>>) -> BTreeSet<Address> { if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() } }
 
 pub(crate) fn covers(covered: &BTreeSet<Address>, address: &Address) -> bool { covered.contains(&environment()) || covered.iter().any(|holder| holder.contains(address)) }
 
