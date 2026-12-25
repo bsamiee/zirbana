@@ -52,6 +52,7 @@ zirbana-telemetry = { workspace = true, optional = true }
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 fs-err.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 proptest.workspace = true
 rcgen.workspace = true
 rstest.workspace = true

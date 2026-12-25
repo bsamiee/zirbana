@@ -128,7 +128,7 @@ impl Bucket {
                 None => None,
                 Some(_) if stated.append_only => stated.expiration_days,
                 Some(_) if is_released => Some(RELEASED_DAYS),
-                Some(held) => stated.expiration_days.filter(|_| versioning.is_some() || held.is_some()),
+                Some(current) => stated.expiration_days.filter(|_| versioning.is_some() || current.is_some()),
             };
             let expiry = held.map(|held| expiration_change(held, stated.expiration_days, noncurrent_days, provider)).transpose()?.flatten();
             let retained = changes_default.then_some(BucketChange::PutObjectLock { retention_days: retention });

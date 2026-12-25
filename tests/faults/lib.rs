@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt::Debug;
 use core::future::{pending, poll_fn};
 use core::pin::{Pin, pin};
@@ -8,6 +9,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, maybe_done};
 use proptest::sample::Index;
+use proptest::test_runner::TestCaseError;
+use tokio::runtime::Builder;
 use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +94,11 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             return Ok(met);
         }
     }
+}
+
+pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>) -> Result<T, TestCaseError> {
+    let ran = Builder::new_current_thread().enable_all().build().map_err(Into::into).and_then(|runtime| runtime.block_on(work));
+    ran.map_err(|failure| TestCaseError::fail(failure.to_string()))
 }
 
 pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {

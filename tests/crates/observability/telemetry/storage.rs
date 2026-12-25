@@ -13,12 +13,12 @@ use proptest::{option, property_test};
 use sqlx::{AssertSqlSafe, Connection};
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
-use zirbana_faults::abandoned;
+use zirbana_faults::{abandoned, ran};
 use zirbana_telemetry::export::Destination;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, RUNTIME, at, attributes, history, line, logs, served};
+use crate::fixtures::{Failure, at, attributes, history, line, logs, served};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -66,10 +66,10 @@ fn expire(held: &mut Vec<Held>, now: u64) {
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps()] steps: Vec<Step>) {
-    let followed = RUNTIME.block_on(async {
+    ran(async {
         let arrived = Arc::<Mutex<Vec<Batch>>>::default();
-        let answer = async |State(arrived): State<Arc<Mutex<Vec<Batch>>>>, body: Bytes| {
-            Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| arrived.lock().unwrap_or_else(PoisonError::into_inner).push(batch)).map_err(|failure| failure.to_string())
+        let answer = async |State(taken): State<Arc<Mutex<Vec<Batch>>>>, body: Bytes| {
+            Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| taken.lock().unwrap_or_else(PoisonError::into_inner).push(batch)).map_err(|failure| failure.to_string())
         };
         let (endpoint, _serving) = served(Router::new().route("/v1/logs", post(answer)).with_state(Arc::clone(&arrived))).await?;
         let exporter = OtlpExporter::new(&Destination { endpoint: endpoint.parse()?, protocol: None }.into(), [])?;
@@ -101,14 +101,13 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
                     let export = store.deliver(&exporter, receiver).await?;
                     let owed = held.iter_mut().filter_map(|batch| Some((batch.owed.remove(receiver)?, texts(&note(batch.text))))).collect::<BTreeMap<_, _>>().into_values().collect::<Vec<_>>();
                     let sent = arrived.lock().unwrap_or_else(PoisonError::into_inner).drain(..).map(|batch| texts(&batch)).collect::<Vec<_>>();
-                    assert_eq!((export.accepted as usize, sent), (owed.len(), owed), "{receiver} is sent what it is owed, oldest first");
+                    assert_eq!((export.accepted, sent), (owed.len() as u64, owed), "{receiver} is sent what it is owed, oldest first");
                 }
             }
             assert_eq!(stored(&store).await?, held.iter().map(|batch| texts(&note(batch.text))).collect::<Vec<_>>(), "after {step:?}");
         }
-        Ok::<_, Failure>(())
-    });
-    followed.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+        Ok(())
+    })?;
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -136,7 +135,7 @@ async fn a_history_an_earlier_release_wrote_is_read_whole() -> Result<(), Failur
     let (folder, store) = history()?;
     let path = folder.path().join("history.sqlite");
     assert_eq!(stored(&store).await?, Vec::<Vec<String>>::new());
-    assert!(!path.exists(), "reading a history that is absent creates none");
+    assert!(!fs_err::exists(&path)?, "reading a history that is absent creates none");
     store.record(&note("written"), at(NOW), None, &[]).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
     let added = sqlx::query_as::<_, (String, String)>("SELECT type, name FROM sqlite_schema WHERE type IN ('index', 'view', 'trigger') AND sql IS NOT NULL").fetch_all(&mut file).await?;
@@ -155,7 +154,7 @@ async fn a_recurring_exception_keeps_its_first_occurrence_and_the_file_shrinks_w
     store.retain(Signal::Logs, Duration::from_secs(AGE), at(0)).await?;
     store.record(&thrown(NOW), at(NOW), None, &[]).await?;
     for index in 0..64_u64 {
-        let noise = (0..64_u64).map(|line| Uuid::new_v4().to_string() + &format!("{index}.{line}")).map(|text| line(NOW, &text)).collect();
+        let noise = (0..64_u64).map(|entry| line(NOW, &format!("{index}.{entry} {}", Uuid::new_v4()))).collect();
         store.record(&logs(&[], noise), at(NOW), None, &[]).await?;
     }
     let size = || Ok::<_, std::io::Error>(fs_err::metadata(folder.path().join("history.sqlite"))?.len());
