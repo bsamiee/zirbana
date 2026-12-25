@@ -144,8 +144,8 @@ pub(crate) async fn converge(
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
     let create = async |ordering: &mut Step<'_, _, _>| {
-        let ordered = machine.server_connection().and_then(|login| Some((launch(&machine.capacity, &login)?, login.port)));
-        let (launch, port) = ordered.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
+        let launched = machine.server_connection().and_then(|login| Some((launch(&machine.capacity, &login)?, login.port)));
+        let (launch, port) = launched.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
         let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, port: Some(port).filter(|port| *port != Ssh::default_port()), launch: &launch };
