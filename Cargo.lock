@@ -9737,7 +9737,6 @@ dependencies = [
  "bollard-buildkit-proto",
  "bytes",
  "cargo-lock",
- "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",

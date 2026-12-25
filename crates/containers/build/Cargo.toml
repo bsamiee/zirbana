@@ -59,7 +59,6 @@ zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-registry = { workspace = true, features = ["layout"] }
 
 [dev-dependencies]
-cargo_metadata.workspace = true
 rstest.workspace = true
 
 [lints]
