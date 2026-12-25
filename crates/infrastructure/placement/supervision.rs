@@ -1,104 +1,87 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
 
-use itertools::Itertools;
-use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::daemon::{Daemon, Limits, Scope};
-use zirbana::errors::{Refusal, Site, grouped};
-use zirbana::hosting::Workload;
+use zirbana::errors::{Refusal, Site};
 
 use crate::resources::Os;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub(crate) enum Supervisor {
-    Docker,
-    #[display("launchd")]
-    Launchd,
-    #[display("systemd")]
-    Systemd,
-}
-
-impl Supervisor {
-    pub(crate) fn refuse(self, at: &Site, field: &[&str]) -> Refusal { at.keys(field).refuse(format!("{self} cannot honor this value")) }
-
-    pub(crate) fn keeps(self, at: &Site, keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>) -> Validated<Supervision<Start, Restart, NonZero<u16>>, Refusal> {
-        let ready = match keep.ready {
-            None => Ok(None),
-            Some(Ready::Notify) => (self == Self::Systemd).then_some(Some(Ready::Notify)).ok_or(()),
-            Some(Ready::Probe { probe, within }) => match probe {
-                Probe::Http(Http { port: stated, path }) => stated.or(port).map(|port| Probe::Http(Http { port, path })).ok_or(()),
-                Probe::Tcp(accepting) => Ok(Probe::Tcp(accepting)),
-                Probe::Exec(command) => Ok(Probe::Exec(command)),
-            }
-            .map(|probe| Some(Ready::Probe { probe, within })),
-        };
-        let counted = matches!(keep.attempts, Attempts::Count(_));
-        let started = matches!((keep.start, keep.restart), (Start::Login, _) | (Start::Boot, Restart::Never | Restart::OnFailure));
-        let refused = [
-            (self == Self::Docker && started).then_some(&["keep", "start"][..]),
-            (self == Self::Launchd && counted || self == Self::Docker && counted && keep.restart != Restart::OnFailure).then_some(&["keep", "attempts"]),
-            (self == Self::Launchd && keep.stop.signal.is_some_and(|signal| signal != Signal::Term)).then_some(&["keep", "stop", "signal"]),
-        ];
-        let refused = refused.into_iter().flatten().map(|field| Err(self.refuse(at, field))).collect::<Validated<(), _>>();
-        refused.map2(Validated::from(ready.map_err(|()| self.refuse(at, &["keep", "ready"]))), |(), ready| Supervision { ready, ..keep })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn supervised<On>(
-    containers: &[Container],
-    daemons: &[Daemon],
-    os: Os,
-    scope: Scope,
-    place: impl Fn(Workload) -> Result<On, Refusal>,
-) -> (Vec<Container<Supervision<Start, Restart, NonZero<u16>>, On>>, Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, On>>, Vec<Refusal>) {
-    let filled = |stated: Supervision, start: Start, restart: Restart| Supervision { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
-    let containers = containers.iter().cloned().map(|stated| {
-        let (start, restart) = match stated.lifetime {
-            Lifetime::Ephemeral => (Start::Manual, Restart::Never),
-            Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable => (Start::Boot, Restart::Always),
-        };
-        let keep = Supervisor::Docker.keeps(&Site::from(&stated.id), filled(stated.keep, start, restart), stated.port);
-        settled(keep, place(Workload::from(&stated.id)), None).map(|(keep, on)| Container { keep, on, ..stated })
-    });
-    let scopes = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, [daemon.scope.unwrap_or(scope)])));
-    let daemons = daemons.iter().cloned().map(|stated| {
-        let scope = stated.scope.unwrap_or(scope);
-        let user = scope == Scope::User;
-        let kept = filled(stated.keep, if user { Start::Login } else { Start::Boot }, Restart::OnFailure);
-        let Limits { memory, cpus, files } = stated.limits;
-        let (supervisor, hosted) = match os {
-            Os::Macos => (
-                Supervisor::Launchd,
-                [
-                    memory.is_some().then_some(&["limits", "memory"][..]),
-                    cpus.is_some().then_some(&["limits", "cpus"]),
-                    (!user && files.is_some()).then_some(&["limits", "files"]),
-                    (!stated.after.is_empty()).then_some(&["after"]),
-                ],
-            ),
-            Os::Linux => {
-                let elsewhere = stated.after.iter().any(|prior| scopes.get(prior).is_some_and(|predecessors| !predecessors.contains(&scope)));
-                (Supervisor::Systemd, [stated.logs.is_some().then_some(&["logs"][..]), elsewhere.then_some(&["after"]), None, None])
-            }
-        };
-        let misstarted = matches!((scope, kept.start), (Scope::User, Start::Boot) | (Scope::System, Start::Login));
-        let owned = [misstarted.then_some(&["keep", "start"][..]), (user && stated.user.is_some()).then_some(&["user"])];
-        let at = Site::from(&stated.id);
-        let refused = owned.into_iter().chain(hosted).flatten().map(|field| supervisor.refuse(&at, field));
-        settled(supervisor.keeps(&at, kept, None), place(Workload::from(&stated.id)), refused).map(|(keep, on)| Daemon { keep, scope, on, ..stated })
-    });
-    let (containers, held): (Vec<_>, Vec<_>) = containers.partition_result();
-    let (daemons, refused): (Vec<_>, Vec<_>) = daemons.partition_result();
-    (containers, daemons, held.into_iter().chain(refused).flatten().collect())
+pub(crate) fn container(stated: &Container) -> Validated<Container<Supervision<Start, Restart, NonZero<u16>>>, Refusal> {
+    let (start, restart) = match stated.lifetime {
+        Lifetime::Ephemeral => (Start::Manual, Restart::Never),
+        Lifetime::Expiring { time: _, renew: _ } | Lifetime::Stable => (Start::Boot, Restart::Always),
+    };
+    kept_by_docker(&Site::from(&stated.id), filled(&stated.keep, start, restart), stated.port).map(|keep| Container { keep, ..stated.clone() })
 }
 
-pub(crate) fn settled<Keep, On>(keep: Validated<Keep, Refusal>, on: Result<On, Refusal>, refused: impl IntoIterator<Item = Refusal>) -> Result<(Keep, On), NEVec<Refusal>> {
-    refused.into_iter().map(Err).collect::<Validated<(), _>>().map3(keep, Validated::from(on), |(), keep, on| (keep, on)).ok()
+pub(crate) fn kept_by_docker(at: &Site, keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>) -> Validated<Supervision<Start, Restart, NonZero<u16>>, Refusal> {
+    let refused = unsupported(
+        "Docker",
+        at,
+        &[
+            (matches!((keep.start, keep.restart), (Start::Login, _) | (Start::Boot, Restart::Never | Restart::OnFailure)), &["keep", "start"]),
+            (matches!(keep.attempts, Attempts::Count(_)) && keep.restart != Restart::OnFailure, &["keep", "attempts"]),
+            (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
+        ],
+    );
+    kept(at, keep, port, refused)
+}
+
+pub(crate) fn daemon(stated: &Daemon, beside: &[Daemon], os: Os, default: Scope) -> Validated<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
+    let Daemon { after, logs, user, limits: Limits { memory, cpus, files }, .. } = stated;
+    let (at, scope_of) = (Site::from(&stated.id), |daemon: &Daemon| daemon.scope.unwrap_or(default));
+    let scope = scope_of(stated);
+    let automatic = match scope {
+        Scope::User => Start::Login,
+        Scope::System => Start::Boot,
+    };
+    let keep = filled(&stated.keep, automatic, Restart::OnFailure);
+    let refused = match os {
+        Os::Macos => unsupported(
+            "launchd",
+            &at,
+            &[
+                (matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
+                (keep.ready == Some(Ready::Notify), &["keep", "ready"]),
+                (keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
+                (memory.is_some(), &["limits", "memory"]),
+                (cpus.is_some(), &["limits", "cpus"]),
+                (files.is_some() && scope == Scope::System, &["limits", "files"]),
+                (!after.is_empty(), &["after"]),
+            ],
+        ),
+        Os::Linux => unsupported("systemd", &at, &[(logs.is_some(), &["logs"]), (beside.iter().any(|prior| after.contains(&prior.id) && scope_of(prior) != scope), &["after"])]),
+    };
+    let misstarted = (![automatic, Start::Manual].contains(&keep.start)).then(|| at.keys(&["keep", "start"]).refuse(format!("a daemon of {scope} scope starts at {automatic}, or on request")));
+    let misowned = (scope == Scope::User && user.is_some()).then(|| at.key("user").refuse("a daemon of user scope runs as the user whose service manager holds it"));
+    kept(&at, keep, None, refused.into_iter().chain(misstarted).chain(misowned)).map(|keep| Daemon { keep, scope, ..stated.clone() })
+}
+
+fn filled(stated: &Supervision, start: Start, restart: Restart) -> Supervision<Start, Restart> {
+    Supervision { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated.clone() }
+}
+
+fn unsupported(supervisor: &str, at: &Site, settings: &[(bool, &[&str])]) -> Vec<Refusal> {
+    settings.iter().filter(|(stated, _)| *stated).map(|(_, field)| at.keys(field).refuse(format!("{supervisor} cannot honor this value"))).collect()
+}
+
+fn kept(at: &Site, keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>, refused: impl IntoIterator<Item = Refusal>) -> Validated<Supervision<Start, Restart, NonZero<u16>>, Refusal> {
+    let ready = keep.ready.map(|ready| addressed(at, ready, port)).transpose();
+    refused.into_iter().map(Err).collect::<Validated<(), _>>().map2(Validated::from(ready), |(), ready| Supervision { ready, ..keep })
+}
+
+fn addressed(at: &Site, ready: Ready, port: Option<NonZero<u16>>) -> Result<Ready<NonZero<u16>>, Refusal> {
+    Ok(match ready {
+        Ready::Notify => Ready::Notify,
+        Ready::Probe { probe: Probe::Tcp(accepting), within } => Ready::Probe { probe: Probe::Tcp(accepting), within },
+        Ready::Probe { probe: Probe::Exec(command), within } => Ready::Probe { probe: Probe::Exec(command), within },
+        Ready::Probe { probe: Probe::Http(Http { port: stated, path }), within } => {
+            let port = stated.or(port).ok_or_else(|| at.keys(&["keep", "ready"]).refuse(format!("no port answers this request. State one before its path, such as `:8080{path}`")))?;
+            Ready::Probe { probe: Probe::Http(Http { port, path }), within }
+        }
+    })
 }

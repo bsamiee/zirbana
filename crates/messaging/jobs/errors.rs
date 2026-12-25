@@ -3,6 +3,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio::task::JoinError;
 use uuid::Uuid;
+#[cfg(feature = "postgres")]
+use zirbana_postgres::errors::Cause;
 
 use crate::job::Lease;
 use crate::workflow::Operation;
@@ -35,10 +37,18 @@ impl From<&sqlx::Error> for ErrorCode {
                 Some(b"JB004") => Self::NonDeterministic,
                 Some(b"JB005") => Self::WrongQueueKind,
                 Some(b"JB006") => Self::QueueRetired,
-                Some(b"25P03" | b"25P04" | b"3D000" | [b'0', b'8', ..] | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7' | b'8', ..]) => Self::Unavailable,
-                Some(_) | None => Self::Refused,
+                _ => Cause::from(source).into(),
             },
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed => Self::Unavailable,
+            _ => Cause::from(source).into(),
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+impl From<Cause> for ErrorCode {
+    fn from(cause: Cause) -> Self {
+        match cause {
+            Cause::Unreachable | Cause::Busy => Self::Unavailable,
             _ => Self::Refused,
         }
     }

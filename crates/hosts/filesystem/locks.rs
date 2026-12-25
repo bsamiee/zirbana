@@ -1,6 +1,6 @@
 #[cfg(feature = "async-locks")]
 use core::time::Duration;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
 
@@ -21,56 +21,58 @@ pub enum Access {
 
 #[derive(Debug)]
 pub struct Lock {
-    _file: File,
+    file: fs_err::File,
 }
 
 impl Lock {
     pub fn acquire(path: &Path, access: Access) -> io::Result<Self> {
-        let file = open(path)?;
+        let lock = Self::open(path)?;
         match access {
-            Access::Shared => file.lock_shared(),
-            Access::Exclusive => file.lock(),
+            Access::Shared => lock.file.lock_shared(),
+            Access::Exclusive => lock.file.lock(),
         }?;
-        Ok(Self { _file: file })
+        Ok(lock)
     }
 
     #[cfg(feature = "async-locks")]
     pub async fn acquire_async(path: impl Into<std::path::PathBuf>, access: Access) -> io::Result<Self> {
         let path = path.into();
-        let file = blocking(move || open(&path)).await?;
+        let lock = blocking(move || Self::open(&path)).await?;
         let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
-        while !granted(&file, access)? {
+        while !lock.is_granted(access)? {
             tokio::time::sleep(delays.next().unwrap_or_default()).await;
         }
-        Ok(Self { _file: file })
+        Ok(lock)
     }
 
     pub fn try_acquire(path: &Path, access: Access) -> io::Result<Option<Self>> {
-        let file = open(path)?;
-        Ok(granted(&file, access)?.then_some(Self { _file: file }))
+        let lock = Self::open(path)?;
+        Ok(lock.is_granted(access)?.then_some(lock))
     }
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
         let held = existing(fs_err::OpenOptions::new().read(true).write(true).open(path))?;
-        held.map_or(Ok(false), |file| granted(file.file(), Access::Exclusive).map(|granted| !granted))
+        held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Exclusive).map(|granted| !granted))
+    }
+
+    fn open(path: &Path) -> io::Result<Self> {
+        path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(directories::create).transpose()?;
+        fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map(|file| Self { file })
+    }
+
+    fn is_granted(&self, access: Access) -> io::Result<bool> {
+        let attempt = match access {
+            Access::Shared => self.file.try_lock_shared(),
+            Access::Exclusive => self.file.try_lock(),
+        };
+        match attempt {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(source)) => Err(io::Error::new(source.kind(), format!("could not lock `{}`: {source}", self.file.path().display()))),
+        }
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn open(path: &Path) -> io::Result<File> {
-    path.parent().filter(|parent| !parent.as_os_str().is_empty()).map(directories::create).transpose()?;
-    fs_err::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map(File::from)
-}
-
-fn granted(file: &File, access: Access) -> io::Result<bool> {
-    let attempt = match access {
-        Access::Shared => file.try_lock_shared(),
-        Access::Exclusive => file.try_lock(),
-    };
-    match attempt {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(source)) => Err(source),
-    }
+impl Drop for Lock {
+    fn drop(&mut self) { drop(self.file.unlock()); }
 }
