@@ -514,10 +514,6 @@ impl<'plan> Relations<'plan> {
 
     fn shares(&self, asset: &Segment, other: &Segment) -> bool { self.place(asset).zip(self.place(other)).is_some_and(|(place, other)| place.meets(other)) }
 
-    pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
-        iter::successors(Some(host), move |host| self.named.machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
-    }
-
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_on(asset, host) }
 
     fn follows(&self, asset: &Segment, earlier: &Segment) -> bool {
