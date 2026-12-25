@@ -17,7 +17,6 @@ use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
-use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{Exposed, Outputs};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
@@ -26,7 +25,7 @@ use zirbana_state::{Scope, StateFailure};
 use crate::application::task::Attempt;
 use crate::development::checkouts::Checkout;
 use crate::disclosure::Disclose;
-use crate::ownership::unit;
+use crate::ownership::units;
 use crate::storage::refused;
 use crate::{DeploymentError, record};
 
@@ -195,7 +194,7 @@ impl Snapshot {
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
         let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
         let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
-        let units = instances.flat_map(|name| [None, Some(pgbouncer::NAME)].into_iter().filter_map(|part| unit(project, name, part).ok()));
+        let units = instances.flat_map(|name| units(project, name));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }
 

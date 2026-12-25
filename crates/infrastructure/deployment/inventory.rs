@@ -90,6 +90,8 @@ pub struct Inventory {
     #[serde(skip)]
     pub(crate) leaving: BTreeMap<Address, Name>,
     #[serde(skip)]
+    pub(crate) awaited: BTreeSet<Name>,
+    #[serde(skip)]
     outside: BTreeSet<Name>,
 }
 
@@ -100,6 +102,8 @@ pub enum Stays {
     Undeclared,
     #[display(" with its data until `destroy --delete` names it")]
     Data,
+    #[display(" and runs until it has the messages sent to it. The next complete `apply` after that stops it")]
+    Awaited,
     #[display(", as {_0} is protected")]
     Protected(Address),
     #[display(" at its provider, and the next complete `apply` forgets it")]

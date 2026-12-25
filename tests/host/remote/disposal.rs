@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::iter;
 use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Output;
@@ -11,16 +12,21 @@ use hyper::Method;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use tokio::process::Command;
+use tokio::time::{sleep, timeout};
+use zirbana::daemon::OUTBOX_RELAY;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
+use zirbana_jobs::NewJob;
+use zirbana_jobs::postgres::schema::Schema;
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::server::PORT;
 
 use crate::database::server::{login, sqlstate};
-use crate::support::machine::{Machine, app, with};
-use crate::support::services::recorded_port;
+use crate::support::machine::{Machine, WITHIN, app, with};
+use crate::support::services::{recorded_port, secret};
 use crate::support::succeeded;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -407,6 +413,56 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     let volumes = native(&["volume", "ls", "--quiet", "--filter", &format!("name={}", first.1)], "")?;
     let left = (machine.docker.container(&unit).await?.is_some(), volumes, machine.volumes().await?, after.volumes, after.services.instances.into_keys().collect::<Vec<_>>());
     assert_eq!(left, (false, String::new(), BTreeSet::new(), BTreeMap::new(), Vec::new()), "container, its volume, volumes of the project, machines that hold a volume, and records after the app left");
+    Ok(())
+}
+
+// --- [MESSAGES]
+
+#[tokio::test]
+async fn a_server_that_leaves_runs_on_until_it_has_the_messages_sent_to_it() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("awaited").await?;
+    let queue = json!({ "queue": { "name": "mail" } });
+    let (shop, sending) = (holding("shop", &json!({ "db": { "postgres": {} } })), holding("shop", &json!({ "db": { "postgres": {} }, "mail": queue })));
+    let post = holding("post", &json!({ "db": { "postgres": {} }, "mail": { "receive": queue } }));
+    machine.define(&json!([sending, post]), &json!({}))?;
+    machine.converge().await?;
+    let state = machine.state().await?;
+    let server = |database: &'static str| state.services.instances.iter().find(|(_, held)| held.shares.contains_key(database)).ok_or(database);
+    let session = async |database: &'static str| -> Result<PgConnection, Box<dyn Error>> {
+        let (_, held) = server(database)?;
+        Ok(login(recorded_port(held, PORT)?, "postgres", secret(held, Generated::Password)?, database).await?)
+    };
+    let unit = machine.project.container_name(server("post_db")?.0);
+    let observed = async || -> Result<(bool, bool), Box<dyn Error>> {
+        let listed = succeeded(machine.engine(&["plan", "production"]).output().await?)?.contains("runs until it has the messages sent to it");
+        Ok((listed, machine.docker.container(&unit).await?.is_some()))
+    };
+    let whole = machine.volumes().await?;
+    let mut receiver = session("post_db").await?;
+
+    machine.exec(&["systemctl", "stop", &format!("*{OUTBOX_RELAY}*")])?;
+    Schema::default().send(&mut session("shop_db").await?, "mail", &NewJob::new(&"kept")?).await?;
+    machine.define(&json!([shop]), &json!({}))?;
+    assert_eq!(observed().await?, (true, true), "the plan names the server a message waits for");
+    machine.converge().await?;
+    assert!(machine.docker.container(&unit).await?.is_some(), "the server runs until it has the message");
+    let received = async {
+        while sqlx::query_scalar::<_, String>("SELECT message #>> '{}' FROM jobs.job").fetch_optional(&mut receiver).await?.as_deref() != Some("kept") {
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    };
+    timeout(WITHIN, received).await??;
+
+    let acknowledged = async {
+        while observed().await?.0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(WITHIN, acknowledged).await??;
+    machine.converge().await?;
+    assert_eq!((observed().await?, machine.volumes().await?), ((false, false), whole), "the next `apply` stops the server and keeps its volume");
     Ok(())
 }
 

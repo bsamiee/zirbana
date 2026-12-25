@@ -147,6 +147,13 @@ async fn observed<'record>(
     read.partition_map(identity)
 }
 
+async fn running<'record>((docker, project): (&Docker, &Project), left: Vec<(InstanceRecord<'record>, String)>) -> Result<Vec<(InstanceRecord<'record>, String)>, DeploymentError> {
+    let listed = OptionFuture::from((!left.is_empty()).then(|| docker.project_containers(project))).await.transpose()?.unwrap_or_default();
+    let running = listed.iter().filter(|held| held.state == Some(ContainerSummaryStateEnum::RUNNING)).flat_map(|held| held.names.iter().flatten());
+    let running = running.map(|name| name.trim_start_matches('/')).collect::<BTreeSet<_>>();
+    Ok(left.into_iter().filter(|(stored, _)| running.contains(project.container_name(stored.name).as_str())).collect())
+}
+
 async fn held_work(connection: &mut PgConnection, owner: &str) -> Result<Option<RelayWork>, JobsError> {
     let schema = Schema::default();
     match schema.installed(&mut *connection).await? {
@@ -170,7 +177,7 @@ fn receiver<'held>(observed: &'held BTreeMap<Database, RelayWork>, queue: &str, 
 }
 
 pub(crate) async fn draining_receivers<'run>(
-    runtime @ (docker, project): (&Docker, &Project),
+    runtime: (&Docker, &Project),
     own: impl Iterator<Item = &'run Name>,
     instances: &'run [Instance],
     record: &'run Record,
@@ -198,10 +205,7 @@ pub(crate) async fn draining_receivers<'run>(
 
     let named = instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
     let (beside, left): (Vec<_>, Vec<_>) = historical(record.instances.keys().filter(|name| !own.contains(name)), record).partition(|(stored, _)| named.contains(stored.name));
-    let listed = OptionFuture::from((!left.is_empty()).then(|| docker.project_containers(project))).await.transpose()?.unwrap_or_default();
-    let running = listed.iter().filter(|held| held.state == Some(ContainerSummaryStateEnum::RUNNING)).flat_map(|held| held.names.iter().flatten());
-    let running = running.map(|name| name.trim_start_matches('/')).collect::<BTreeSet<_>>();
-    let left = left.into_iter().filter(|(stored, _)| running.contains(project.container_name(stored.name).as_str()));
+    let left = running(runtime, left).await?;
     let (others, unread) = observed(runtime, beside.into_iter().chain(left), bound).await;
     let observed = &known.into_iter().chain(others).collect::<BTreeMap<_, _>>();
     let unread = silent.into_iter().chain(unread).collect::<BTreeMap<_, _>>();
@@ -215,7 +219,7 @@ pub(crate) async fn draining_receivers<'run>(
         return DeploymentError::all(unread.into_values()).map(|()| BTreeMap::new());
     }
     let is_gone = |home: Database| record.instances.get(&home.instance).is_none_or(|held| !held.shares.contains_key(&home.name));
-    let remains = |held: &QueueWork| held.retained && (held.publishing || !held.destination.as_ref().and_then(home).is_some_and(is_gone));
+    let remains = |held: &QueueWork| held.retained && (held.is_publishing() || !held.destination.as_ref().and_then(home).is_some_and(is_gone));
     let holders = moved.iter().flat_map(|&(queue, declared, is_active)| {
         let holds = move |holder: &Database, held: &QueueWork| match &held.destination {
             None => holder != declared && (!is_active || is_declared(holder, queue)),
@@ -226,7 +230,7 @@ pub(crate) async fn draining_receivers<'run>(
     let holders = holders.collect::<BTreeSet<_>>();
     match holders.first() {
         None => {
-            let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.publishing);
+            let publishing = observed.values().flat_map(|work| &work.queues).filter(|(_, held)| held.is_publishing());
             let draining = publishing.filter_map(|(queue, held)| receiver(observed, queue, held.destination.as_ref()?));
             let uncertain = observed.iter().filter(|(_, work)| !unread.is_empty() && work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home);
             Ok(grouped(draining.chain(uncertain).map(|home| (home.instance.clone(), [home.name.clone()]))))
@@ -259,11 +263,16 @@ pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, De
 }
 
 impl Routes {
-    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let (observed, unread) = observed(runtime, historical(&self.instances, record), bound).await;
-        DeploymentError::all(unread.into_values())?;
-        for (source, work) in &observed {
-            let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.publishing, held.destination.as_ref()?))).collect::<Vec<_>>();
+    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<BTreeSet<Name>, DeploymentError> {
+        let left = running(runtime, historical(record.instances.keys().filter(|name| !self.instances.contains(*name)), record).collect()).await?;
+        let leaving = left.iter().map(|(stored, _)| stored.name).collect::<BTreeSet<_>>();
+        let (observed, unread) = observed(runtime, historical(&self.instances, record).chain(left), bound).await;
+        DeploymentError::all(unread.into_iter().filter(|(database, _)| !leaving.contains(&database.instance)).map(|(_, error)| error))?;
+        let staying = observed.iter().filter(|(source, _)| !leaving.contains(&source.instance));
+        let sent = staying.clone().flat_map(|(_, work)| work.queues.values()).filter(|held| held.undelivered);
+        let awaited = sent.filter_map(|held| Some(home(held.destination.as_ref()?)?.instance)).filter(|name| leaving.contains(name)).collect();
+        for (source, work) in staying {
+            let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.is_publishing(), held.destination.as_ref()?))).collect::<Vec<_>>();
             if work.local || !outbound.is_empty() {
                 let homes = self.bindings.entry(source.clone()).or_default();
                 for (queue, is_publishing, destination) in outbound {
@@ -284,7 +293,7 @@ impl Routes {
         }
         let destinations = self.bindings.values().flat_map(|routes| routes.values().cloned()).collect::<BTreeSet<_>>();
         destinations.into_iter().for_each(|home| _ = self.bindings.entry(home).or_default());
-        Ok(())
+        Ok(awaited)
     }
 
     fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {
