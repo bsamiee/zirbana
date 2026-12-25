@@ -55,6 +55,13 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
     assert_eq!(others.each_ref(), [&first; 3], "platforms in another order and spelling, a checkout, and a folder of a larger one");
     shell(&folder, "chmod +x server.js", &[]).await?;
     assert_ne!(digest(&folder, image).await?, first, "the mode of a file is an input");
+    let site: Change = |_| Image { content: Content::Files { folder: "site".into(), from: None }, platforms: nev![platform("linux/amd64")], .. };
+    shell(&folder, "mkdir site; echo first > site/index.html", &[]).await?;
+    let served = digest(&folder, site).await?;
+    shell(&folder, "echo elsewhere > notes.txt", &[]).await?;
+    assert_eq!(digest(&folder, site).await?, served, "a file outside the folder that is built");
+    shell(&folder, "echo other > site/index.html", &[]).await?;
+    assert_ne!(digest(&folder, site).await?, served, "the content of a file is an input");
     Ok(())
 }
 
