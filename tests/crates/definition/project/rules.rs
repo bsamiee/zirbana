@@ -1,10 +1,8 @@
 use itertools::{EitherOrBoth, Itertools};
 use rstest::rstest;
-use serde_json::Value;
 use zirbana::errors::Pointer;
-use zirbana::project::{DocumentError, Version};
+use zirbana::project::{Document, DocumentError};
 use zirbana_project_tests::places::Places;
-use zirbana_project_tests::project;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -32,13 +30,11 @@ fn difference<'place>(found: impl Iterator<Item = &'place Pointer>, marked: &[Po
 #[case::declarations(include_str!("rules/declarations.json"))]
 #[case::renames(include_str!("rules/renames.json"))]
 fn every_broken_rule_is_reported_at_once_at_the_line_that_broke_it(#[case] marked: &str) -> Result<(), Failure> {
-    let (stated, places) = Places::of(&zirbana::decoding::read::<Value>(marked.replace("<version>", Version::VERSION).as_bytes())?);
-    let Err(DocumentError::Rules { document, refusals }) = project(&stated.to_string()) else { return Err(format!("{:?}", project(&stated.to_string()).err()).into()) };
+    let (stated, places) = Places::read(marked)?;
+    let Err(DocumentError::Rules { document, refusals }) = Document::decode(stated.to_string().as_bytes())?.compile() else { return Err("the definition breaks no rule".into()) };
     let located = places.map()?.locate(&document, None, refusals);
-    let reported = located.iter().map(|found| format!("{}", found.refusal)).join("\n");
-    let refused = located.iter().map(|found| found.position.as_ref());
-    let related = located.iter().flat_map(|found| found.related.iter().map(Some)).sorted_unstable().dedup();
-    assert_eq!(difference(refused.filter_map(|found| places.found(found)), &places.refused), Vec::<String>::new(), "refused: {reported}");
-    assert_eq!(difference(related.filter_map(|found| places.found(found)), &places.related), Vec::<String>::new(), "related: {reported}");
+    let refused = difference(located.iter().filter_map(|found| places.found(found.position.as_ref())), &places.refused);
+    let related = difference(located.iter().flat_map(|found| &found.related).sorted_unstable().dedup().filter_map(|position| places.found(Some(position))), &places.related);
+    assert_eq!((refused, related), (Vec::new(), Vec::new()), "what is refused, then what is named beside it, of\n{}", located.iter().map(|found| &found.refusal).format("\n"));
     Ok(())
 }

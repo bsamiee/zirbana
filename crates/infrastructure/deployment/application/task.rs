@@ -1,31 +1,33 @@
 use core::borrow::Borrow;
 use core::time::Duration;
+use std::collections::BTreeSet;
 
 use bollard::errors::Error;
 use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::project::Document;
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::exec::{Exit, Limits};
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label};
-use zirbana_placement::services::Instance;
 use zirbana_provisioning::execution::{Outputs, Step};
+use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::Fingerprint;
 
+use super::AppHost;
 use super::configuration::Configuration;
 use super::container::{Mode, ProcessContainer, Workload};
 use super::image::Runnable;
-use super::{AppHost, seeds};
 use crate::DeploymentError;
 use crate::ownership::labelled;
-use crate::record::Record;
 use crate::state::Claim;
 use crate::storage::refused;
 
@@ -35,19 +37,11 @@ const ATTEMPT: &str = "attempt";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(deny_unknown_fields)]
-#[display("{cluster}/{oid}")]
-pub(crate) struct DatabaseIdentity {
-    pub(crate) cluster: u64,
-    pub(crate) oid: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Purpose {
     Release(Fingerprint),
-    Database { instance: Name, name: String, identity: Option<DatabaseIdentity> },
+    Seed(Address),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +74,6 @@ pub(crate) struct Task<'run> {
     pub process: &'run Process,
     pub machine: Option<Id<{ Kind::Machine }>>,
     pub device: Option<DeviceRequest>,
-    pub instances: &'run [Instance],
-    pub record: &'run Record,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -96,7 +88,10 @@ impl Task<'_> {
         let due = match &self.process.run {
             Trigger::Continuous => return Ok(Outputs::default()),
             Trigger::Release => released(self.host.docker, Purpose::Release(identity.await?), self.machine.clone(), step).await?,
-            Trigger::Seed(key) => seeds::attempt(&self, key, step).await?,
+            Trigger::Seed(_) => match step.receipt::<Attempt>()? {
+                Some(due) => Either::Right(Attempt { machine: self.machine.clone(), ..due }),
+                None => Either::Left(step.standing().cloned().unwrap_or_default()),
+            },
         };
         match due {
             Either::Left(outputs) => Ok(outputs),
@@ -157,13 +152,31 @@ async fn released(docker: &Docker, purpose: Purpose, machine: Option<Id<{ Kind::
     }
 }
 
+pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Address>, claim: &Claim) -> Result<(), DeploymentError> {
+    let seeds = document.apps.iter().flat_map(|app| {
+        app.processes().filter_map(move |(name, process)| {
+            let Trigger::Seed(key) = &process.run else { return None };
+            Some((app.address(key)?, ProcessReference { app: app.id.clone(), process: name.clone() }))
+        })
+    });
+    let due = seeds.filter(|(database, _)| created.contains(database)).map(|(database, seed)| Ok((Address::from(&seed), serde_json::to_value(Attempt::new(Purpose::Seed(database), None))?)));
+    let due = due.collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let intending = (!due.is_empty()).then(|| {
+        claim.update(|state| {
+            due.into_iter().for_each(|(seed, attempt)| _ = state.records.entry(seed).or_default().intend(Action::Run, Value::Null, attempt));
+            Ok(())
+        })
+    });
+    OptionFuture::from(intending).await.unwrap_or(Ok(()))
+}
+
 pub(crate) async fn observe(docker: &Docker, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address.clone();
     let attempt = step.receipt::<Attempt>()?.ok_or_else(|| refused(address, "has no recorded attempt"))?;
     if let Some(status) = attempt.exit {
         return ended(docker, address, &attempt, Exit { status, cause: None }).await;
     }
-    let Some(id) = &attempt.container else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
+    let id = attempt.container.as_deref().ok_or_else(|| lost(address))?;
     let state = docker.container(id).await?.ok_or_else(|| lost(address))?.state.unwrap_or_default();
     match state.status {
         Some(ContainerStateStatusEnum::EXITED) => settle(docker, attempt, Exit::from(&state), step).await,

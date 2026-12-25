@@ -1,3 +1,5 @@
+#![feature(error_reporter)]
+
 mod archives;
 mod errors;
 mod repository;
