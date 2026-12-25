@@ -927,7 +927,7 @@ export type S3Compatible = {
 /** Scheduling mode for environment workloads. */
 export type Scheduling = "machine" | "cluster";
 
-export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence";
+export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
 
 /** User or system service manager scope. */
 export type Scope = "user" | "system";

@@ -510,7 +510,7 @@ type Scheduling = Literal["machine", "cluster"]
 """Scheduling mode for environment workloads."""
 
 
-type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
+type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
 type Scope = Literal["user", "system"]
