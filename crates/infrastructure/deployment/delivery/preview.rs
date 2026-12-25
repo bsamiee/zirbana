@@ -13,13 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zirbana::environment::Environment;
-use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Segment};
 use zirbana_code_hosts::Commit;
-use zirbana_placement::services::{Hosting, NativeNames, hosted_service};
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_provisioning::execution::Execution;
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_state::StateFailure;
@@ -236,17 +235,12 @@ fn active(state: &Snapshot) -> Result<BTreeMap<NonZero<u64>, Active>, Deployment
 }
 
 fn staged(document: &Document, production: &Name, template: &Name, preview: Preview) -> Result<(Environment, bool), DeploymentError> {
-    let (original, serving) = (crate::plan::environment(document, template)?, crate::plan::environment(document, production)?);
+    let original = crate::plan::environment(document, template)?;
     let placement = crate::plan::placement(document, original, &NativeNames::default())?;
-    let mut running = document.apps.iter().filter(|app| original.apps.as_ref().is_none_or(|apps| apps.contains(&app.id)));
-    let reads_secrets = running.any(|app| app.secrets().next().is_some());
-    let is_managed = matches!(hosted_service(document, original, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
-    let has_own_secrets = is_managed && original.secret_configuration() != serving.secret_configuration();
     let is_self_contained = original.assets().next().is_none() && original.retire_machines.is_empty() && original.networks.is_empty() && original.backup.is_none();
     let is_zoned = || original.ingress.is_some() && original.routes.iter().all(|route| route.zone.as_ref().is_none_or(|zone| Some(zone) == original.zone.as_ref()));
     let requirements = [
         (template != production, "to differ from the environment that delivery promotes"),
-        (!reads_secrets || has_own_secrets, "a hosted secret store with another `secretConfig` than the environment that delivery promotes, as its apps read secrets"),
         (original.machines.iter().all(|machine| matches!(machine.reach(), Reach::Direct(..) | Reach::Found(_))), "machines that exist and answer over SSH"),
         (is_self_contained, "no disks, snapshots, addresses, images, networks, backups or machines to retire"),
         (placement.routes.is_empty() || is_zoned(), "an ingress, and one zone for all its routes"),

@@ -128,7 +128,6 @@ Previews are environments named `pr-<number>-<hash>` on the machines of their te
 Definitions come from the production branch, and the app files and schemas from the pull request. Edits of `backend.ts` therefore show only after the merge. As a definition is a program that runs with the credentials of the runner, no pull request supplies one, and one from a fork gets no preview.
 
 - Templates hold existing `ssh` machines and self-hosted services. Networks, disks, backups and daemons are refused
-- Templates whose apps read secrets need a hosted secret store, with another `secretConfig` than production
 - Template with a public route and no tunnel serves one pull request at a time, as it takes ports of its machine. Another is refused with its number
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
 - Its volumes, databases and passwords go with it, also under `protect`, and a reopened one starts empty. The output names each volume
