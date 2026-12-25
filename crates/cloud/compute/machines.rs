@@ -157,7 +157,7 @@ impl<'input> Request<'input> {
     }
 }
 
-#[derive(Debug, Clone, derive_more::From, derive_more::TryInto)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::From, derive_more::TryInto)]
 #[try_into(ref)]
 #[non_exhaustive]
 pub enum Launch {

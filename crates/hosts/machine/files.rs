@@ -14,9 +14,9 @@ use base64::engine::general_purpose::STANDARD;
 use itertools::Itertools;
 use tokio::io::AsyncRead;
 use tokio::task::spawn_blocking;
-use zirbana_filesystem::downloads::{Artifact, digest};
+use zirbana_filesystem::downloads::Artifact;
 pub use zirbana_filesystem::replacement::{Content, Placement};
-use zirbana_filesystem::{Download, DownloadError, existing, replacement};
+use zirbana_filesystem::{Download, DownloadError, digest, existing, replacement};
 #[cfg(feature = "ssh")]
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
@@ -108,7 +108,7 @@ impl Machine {
         let read = move |path: PathBuf| {
             let held = existing(fs_err::symlink_metadata(&path))?;
             let wanted = held.filter(|held| !executable || (held.is_file() && held.permissions().mode() & 0o7777 == 0o755));
-            Ok(wanted.map(|_| digest(&path)).transpose()?.flatten().map(|digest| (path, digest)))
+            Ok(wanted.map(|_| digest(fs_err::File::open(&path)?)).transpose()?.map(|digest| (path, digest)))
         };
         let decode = |[_, printed]: [&[u8]; 2]| {
             let mut digest = [0; 32];

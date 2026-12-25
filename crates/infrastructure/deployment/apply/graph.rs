@@ -17,9 +17,9 @@ use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
-use zirbana_placement::postgres::POOLER;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_state::Scope;
 
@@ -163,7 +163,7 @@ impl<'plan> Planning<'plan> {
         match address.segments() {
             [Segment::Container(name)] => BTreeSet::from([project.container_name(name)]),
             [Segment::Instance(_), Segment::Runtime] =>
-                self.placement.instance(address).into_iter().flat_map(|held| [None, Some(POOLER)].map(|role| unit(project, held.name(), role).ok())).flatten().collect(),
+                self.placement.instance(address).into_iter().flat_map(|held| [None, Some(pgbouncer::NAME)].map(|role| unit(project, held.name(), role).ok())).flatten().collect(),
             [Segment::App(app), Segment::Process(process)] => {
                 let run = self.placement.processes.iter().find(|run| run.process.app.name() == app && run.process.process == *process && !run.trigger.is_task());
                 let copies = run.into_iter().flat_map(|run| run.on.values()).copied().max();

@@ -6,12 +6,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::{Capacity, ServerConnection, StorageDisposition};
 use zirbana::provider::azure::Image;
-use zirbana_accounts::Provider;
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Attachment, Disk, Snapshot};
 use zirbana_compute::images;
 use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Size, hostinger};
-use zirbana_compute::offers::{Catalog, Offer};
+use zirbana_compute::offers::Offer;
 use zirbana_compute::quotas::{Quota, Reservation};
 
 use super::providers::Place;
@@ -63,9 +63,9 @@ impl Accounts {
     pub(crate) async fn offering(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offering>, AccountError> {
         let Some(size) = size(capacity) else { return Ok(None) };
         let account = self.compute(capacity, None).await?;
-        let catalog: &dyn Catalog = account.stock();
+        let catalog = account.stock();
         let (offer, quotas, reservations) = tokio::join!(catalog.offer(&size, at), catalog.quotas(&size, at), catalog.reservations(&size, at));
-        let unread = |subject: &str, error: &zirbana_accounts::ProviderError| format!("{subject} could not be read: {}", Report::new(error));
+        let unread = |subject: &str, error: &ProviderError| format!("{subject} could not be read: {}", Report::new(error));
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
@@ -135,7 +135,7 @@ pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { Place::of_capa
 
 pub(crate) const fn is_ordered(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Hostinger(_)) }
 
-pub(crate) const fn deletes_boot_disk(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Digitalocean(_) | Capacity::Incus(_)) }
+pub(crate) const fn deletes_boot_disk(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_)) }
 
 pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
     DiskDisposition::uniform(match storage {
