@@ -49,16 +49,6 @@ impl fmt::Display for PrivatePath {
     }
 }
 
-impl PrivatePath {
-    #[must_use]
-    pub fn accepts_source(&self, address: IpAddr) -> bool { accepts(self.source, address) }
-
-    #[must_use]
-    pub fn address(&self, addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
-        addresses.into_iter().filter(|&address| accepts(self.destination, address)).min_by_key(|&address| (Some(address) != self.observed, address))
-    }
-}
-
 struct End<'run> {
     machine: &'run Id<{ Kind::Machine }>,
     subnet: Option<(&'run Vpc, &'run Subnet)>,

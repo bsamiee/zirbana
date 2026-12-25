@@ -280,7 +280,6 @@ impl<'plan> Planning<'plan> {
     fn machines(&self) -> Result<Vec<Wanted>, DeploymentError> {
         let machines = self.named.machines.iter().flat_map(|host| {
             let (name, observed) = (host.id.name(), self.inventory.machines.get(host.id.name()));
-            let jump = host.connection.jump.as_ref().map(Address::from);
             let held = match host.capacity {
                 Capacity::Ssh(_) => {
                     let host_key = self.machines.get(name).and_then(|reached| reached.connection.host_key().to_openssh().ok());
@@ -293,7 +292,7 @@ impl<'plan> Planning<'plan> {
                 Some(facts) => (Action::Check, json!({ "engine": facts.engine() })),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),
             };
-            [held, Ok(Wanted::new(machine(name, Some(Segment::Runtime)), Goal::Step(action), work).needing(jump.into_iter().chain([machine(name, None)])))]
+            [held, Ok(Wanted::new(machine(name, Some(Segment::Runtime)), Goal::Step(action), work))]
         });
         Ok(machines.collect::<Result<_, serde_json::Error>>()?)
     }
@@ -436,6 +435,11 @@ impl<'plan> Relations<'plan> {
         self.planning.named.assets().any(|held| held.address() == address && held.attachment().is_some_and(|target| target.name() == host))
     }
 
+    fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
+        let machines = &self.planning.named.machines;
+        iter::successors(Some(host), move |host| machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
+    }
+
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_attached(asset, host) }
 
     fn runs_on(&self, app: &Name, process: Option<&Name>, host: &Name) -> bool {
@@ -448,14 +452,12 @@ impl<'plan> Relations<'plan> {
         let (topology, gateway, named) = (&planning.topology, &planning.gateway, planning.named);
         let (needs, after) = (|holds: bool| holds.then_some(Order::Needs), |holds: bool| holds.then_some(Order::After));
         let (is_same, is_leaving) = (of.address.segments().first() == on.address.segments().first(), of.is_leaving());
-        let jump = |host: &Name| named.machines.iter().find(|machine| machine.id.name() == host).and_then(|machine| machine.connection.jump.as_ref()).map(Id::name);
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let captures = |image: &Segment, host: &Name| named.assets().any(|asset| asset.address() == image.clone().into() && asset.machine().is_some_and(|machine| machine.name() == host));
         match (of.address.segments(), on.address.segments()) {
             ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
             | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
-            | ([Segment::Machine(_), Segment::Forwarding], [Segment::Machine(_)])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
             | ([Segment::Instance(_), Segment::Release], [Segment::Instance(_)])
@@ -466,15 +468,17 @@ impl<'plan> Relations<'plan> {
             ([Segment::Network(_), Segment::Peering(peer)], [Segment::Network(network)]) => needs(!is_leaving && (is_same || peer == network)),
             ([Segment::Network(network), Segment::Subnet(_), Segment::RouteTable], [Segment::Network(_), Segment::Peering(peer)]) => needs(!on.is_leaving() && (is_same || network == peer)),
             ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(hop), Segment::Forwarding]) => needs(topology.routes_through(network, cidr, hop)),
-            ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(host)]) => after(topology.is_member(network, cidr, host)),
+            ([Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable], [Segment::Machine(host)]) =>
+                needs(topology.routes_through(network, cidr, host)).or_else(|| after(topology.is_member(network, cidr, host))),
             ([Segment::Network(_), Segment::Peering(_)] | [Segment::Machine(_), Segment::Forwarding], [.., Segment::RouteTable]) => needs(is_leaving),
             ([Segment::Machine(host), Segment::Forwarding], [Segment::Network(network), Segment::Ingress]) => needs(!is_leaving && topology.joins(network, host)),
-            ([Segment::Machine(host), Segment::Ingress], [Segment::Network(network), Segment::Ingress]) => needs(topology.joins(network, host)),
+            ([Segment::Machine(host)], [Segment::Network(network)]) | ([Segment::Machine(host), Segment::Ingress], [Segment::Network(network), Segment::Ingress]) =>
+                needs(topology.joins(network, host)),
 
             ([Segment::Machine(host)], [Segment::Network(network), Segment::Subnet(cidr)]) => needs(topology.is_member(network, cidr, host)),
+            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && self.way(host).any(|step| step == other)),
             ([Segment::Machine(host)], [image @ Segment::Image(_)]) => after(captures(image, host)),
-            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) =>
-                needs([Some(host), jump(host)].into_iter().flatten().any(|host| topology.joins(network, host))),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(self.way(host).any(|step| topology.joins(network, step))),
             ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable]) =>
                 needs(topology.is_member(network, cidr, host) && !topology.routes_through(network, cidr, host)),
             ([Segment::Machine(host), Segment::Runtime], [asset, Segment::Attachment]) => needs(self.is_attached(asset, host) && !self.moves_to(asset, host)),
@@ -499,8 +503,12 @@ impl<'plan> Relations<'plan> {
             | ([Segment::Machine(_), Segment::Artifacts], [Segment::App(_), Segment::Release]) => Some(Order::After),
             ([Segment::Instance(_) | Segment::Machine(_), Segment::Release], [Segment::App(_), Segment::Release])
             | ([Segment::Machine(_), Segment::Release], [Segment::Container(_), Segment::Ingress])
-            | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Ingress])
-            | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) => Some(Order::Needs),
+            | (
+                [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release],
+                [Segment::Machine(_), Segment::Ingress],
+            )
+            | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) =>
+                Some(Order::Needs),
             _ => None,
         }
     }

@@ -306,7 +306,7 @@ impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
             Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
         }?;
         observed.iter().try_for_each(|observed| nested(out, observed, 2))?;
-        inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
+        inputs.values().try_for_each(|input| writeln!(out, "  takes: {input}"))?;
         writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", priced(cost.as_deref()))
     }
 }

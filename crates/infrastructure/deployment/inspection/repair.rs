@@ -211,12 +211,11 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
         open.iter().filter(|(address, _)| !is_released(address)).map(|(address, request)| Change { within: None, after: units.keys().cloned().collect(), ..request.resumed((*address).clone()) });
     let recovered = units.keys().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Value::Null) });
     let graph = Graph::new(resumed.chain(recovered), []).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
+    let connections = operator.connections(recorded);
     let suppliers = Suppliers {
-        backend: &operator.document.backend,
-        connections: &operator.connections(recorded),
-        claim,
         ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
         dockers: engines,
+        ..operator.suppliers(&connections, claim, &state)
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match (units.get(&step.change.address), step.change.address.segments()) {
         (Some(units), [Segment::Machine(name), ..]) => {
@@ -273,16 +272,15 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let (connections, state) = (&operator.connections(named), claim.state());
         let is_held = is_direct || state.held(&address)?.is_some();
         if !is_direct {
-            let suppliers = Suppliers { backend: &document.backend, connections, claim, .. };
-            suppliers.settle(run, change(&state, address.clone(), if is_held { Action::Update } else { Action::Adopt }, servers::work(machine)?)).await?;
+            operator.suppliers(connections, claim, &state).settle(run, change(&state, address.clone(), if is_held { Action::Update } else { Action::Adopt }, servers::work(machine)?)).await?;
         }
         let current = claim.state();
-        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, &current).await }).await?;
+        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, (&*current).into()).await }).await?;
         let ssh_host_key = enrolled(machine, &current, &connection)?;
         if state.hosts.get(name) != Some(&ssh_host_key) {
             servers::record_host(claim, name, ssh_host_key.clone()).await?;
         }
-        let allocation = claim.state().held(&address)?.map(|held| held.identity.id);
+        let allocation = current.held(&address)?.map(|held| held.identity.id);
         Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_held && state.hosts.contains_key(name)) })
     });
     adopting.await

@@ -96,7 +96,8 @@ Graphs hold one change per address. Give a part its own address when something e
 
 Every change starts once the changes it needs are done. A failure withholds its dependents alone. `Execution` always returns completed changes with their outputs, failed ones with their errors, and withheld ones with what they waited for.
 
-- `Step::input` and `Step::secret` read outputs of earlier changes
+- `Step::input` and `Step::secret` read the outputs that `Change::inputs` names
+- `Step::earlier` reads an output of a change in `after`, or nothing if that change did not complete. The record does not keep it
 - Plans, events and debug output leave out the value of a secret
 - `Change::scope` names the supplier account or host a change works in. No scope means this computer
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions

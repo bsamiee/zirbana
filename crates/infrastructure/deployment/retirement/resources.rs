@@ -141,7 +141,7 @@ impl Inputs<'_> {
         let (object, attached) = match target.segments() {
             _ if let Some(server) = &server => (server.describe(target, data, &self.operator.project, machines).await?, None),
             [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => {
-                let found = AssetWork::open(target, &self.recorded, &self.accounts, state).await?.look().await?;
+                let found = AssetWork::open(target, &self.recorded, &self.accounts, state.into()).await?.look().await?;
                 if found.as_ref().is_some_and(|asset| matches!(asset.observed, AssetDetails::Address(_)) && asset.owner.is_none() && asset.identity.id == asset.identity.immutable) {
                     return Ok(Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned())));
                 }

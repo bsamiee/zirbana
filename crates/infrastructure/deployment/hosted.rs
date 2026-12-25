@@ -180,6 +180,7 @@ pub(crate) struct Shared {
 
 pub(crate) async fn share(
     change: &Change,
+    taken: Option<Recorded>,
     instance: &Instance<InstancePlacement>,
     Operator { document, accounts, .. }: &Operator<'_>,
     claim: &Claim,
@@ -188,7 +189,7 @@ pub(crate) async fn share(
 ) -> Result<Shared, DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
-    let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
+    let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts).await?;
     let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, change.configuration.holder(&held), &team as &dyn Supplier<Pool>);
     let access = team.connection(&cluster, false).await?;
@@ -237,9 +238,9 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
     recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
-pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
-    let Some(held) = state.held(&address.child(Segment::Runtime))? else { return Ok(()) };
-    let (identity, owner) = (&held.identity, change.configuration.holder(&held));
+pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>, accounts: &Accounts) -> Result<(), DeploymentError> {
+    let Some(held) = &change.held else { return Ok(()) };
+    let (identity, owner) = (&held.identity, change.configuration.holder(held));
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
     for pool in team.pools(&identity.id).await? {

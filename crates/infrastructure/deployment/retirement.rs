@@ -162,7 +162,7 @@ impl Retirement {
         let removing = Removing {
             plan: self,
             inputs,
-            suppliers: Suppliers { backend: &self.backend, connections: &connections, claim, dockers: &ids, .. },
+            suppliers: Suppliers { dockers: &ids, ..inputs.operator.suppliers(&connections, claim, &state) },
             machines: &machines,
             found,
             is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring())),
@@ -237,7 +237,7 @@ impl Retirement {
 
 impl Removing<'_> {
     async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (address, state) = (&step.change.address.clone(), self.suppliers.claim.state());
+        let (address, state) = (&step.change.address.clone(), self.suppliers.state);
         if let [Segment::Machine(name), Segment::Release | Segment::Services | Segment::Runtime] = address.segments() {
             return Box::pin(self.discard(name, address)).await.map(|()| Outputs::default());
         }
@@ -246,12 +246,12 @@ impl Removing<'_> {
         }
         if let [Segment::Machine(name), Segment::Ingress] = address.segments() {
             let machine = self.inputs.named.machines.iter().find(|machine| machine.id.name() == name).ok_or(RemovalError::Drift)?;
-            return crate::ingress::detach(self.suppliers.connections.project, &self.runtime(name)?.docker, &machine.id, &state).await.map(|()| Outputs::default());
+            return crate::ingress::detach(self.suppliers.connections.project, &self.runtime(name)?.docker, &machine.id, state).await.map(|()| Outputs::default());
         }
         let (target, effect) = self.plan.actions.iter().find(|(target, _)| *target == Target::Resource(address.clone())).ok_or(RemovalError::Drift)?;
         self.require(target, effect)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
-            let reason = self.inputs.unnamed(&state, address, data, processors()).await?;
+            let reason = self.inputs.unnamed(state, address, data, processors()).await?;
             reason.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
         match (address.segments(), effect) {
@@ -274,14 +274,13 @@ impl Removing<'_> {
     }
 
     async fn clear(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let (state, address) = (self.suppliers.claim.state(), &step.change.address);
+        let (state, address) = (self.suppliers.state, &step.change.address);
         let named = self.plan.actions.iter().filter_map(|(target, effect)| if let Target::Resource(owner) = target { Some((owner, target, effect)) } else { None });
-        let held = named.filter_map(|(owner, target, effect)| Some((self.inputs.server(&state, owner).filter(|server| server.address == *address)?, owner, target, effect))).collect::<Vec<_>>();
+        let held = named.filter_map(|(owner, target, effect)| Some((self.inputs.server(state, owner).filter(|server| server.address == *address)?, owner, target, effect))).collect::<Vec<_>>();
         held.iter().try_for_each(|(_, _, target, effect)| self.require(target, effect))?;
         let Some((server, ..)) = held.first() else { return Ok(()) };
         let owners = held.iter().map(|(_, owner, ..)| *owner).collect();
-        let Cleared { settled, unnamed } =
-            server.clear(&owners, &state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
+        let Cleared { settled, unnamed } = server.clear(&owners, state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
             let whole = server.whole();
