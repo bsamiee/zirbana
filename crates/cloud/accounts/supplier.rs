@@ -51,6 +51,8 @@ pub trait Scope: Debug + Send + Sync {
 
     fn location(&self) -> &Location { const { &Location { region: None, zone: None } } }
 
+    fn region(&self) -> Result<&str, ProviderError> { self.location().region(self.provider()).ok_or_else(|| self.provider().refuse("the request", "it needs a region")) }
+
     async fn account(&self) -> Result<Option<String>, ProviderError>;
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }

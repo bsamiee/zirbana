@@ -142,8 +142,6 @@ impl Team {
     #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
-    pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("a DigitalOcean resource", "creating it needs a region")) }
-
     pub async fn post<T: Kind<Self, Native = Value>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
         let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
         let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;

@@ -2,6 +2,7 @@ use core::future::ready;
 
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -36,7 +37,18 @@ impl Owner {
     pub const KEY: &str = "owning-request";
 
     #[must_use]
-    pub fn among<'mark>(marks: impl IntoIterator<Item = (&'mark str, &'mark str)>) -> Option<Self> { marks.into_iter().find(|(key, _)| *key == Self::KEY).map(|(_, value)| value.to_owned().into()) }
+    pub fn among<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>) -> Option<Self> {
+        marks.into_iter().find(|(key, _)| key.as_ref() == Self::KEY).map(|(_, mark)| mark.as_ref().to_owned().into())
+    }
+
+    #[must_use]
+    pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))).or_else(|| text.trim().parse().ok().map(Self::Request)) }
+
+    #[must_use]
+    pub fn inscribe(text: Option<&str>, request: Uuid) -> String {
+        let words = text.unwrap_or_default().split_whitespace().filter(|word| Self::inscribed(word).is_none());
+        words.chain([format!("{}={request}", Self::KEY).as_str()]).join(" ")
+    }
 
     #[must_use]
     pub fn name(kind: &str, request: Uuid) -> String { format!("{kind}-{}", request.simple()) }
@@ -139,7 +151,10 @@ impl<T> Observation<T> {
 #[must_use]
 pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     match provider {
-        Provider::Azure => left.eq_ignore_ascii_case(right),
+        Provider::Azure => {
+            let folded = |text: &str| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()).collect::<Vec<_>>();
+            folded(left) == folded(right)
+        }
         _ => left == right,
     }
 }

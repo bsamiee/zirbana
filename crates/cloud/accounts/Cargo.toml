@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk"]
+required-features = ["aws-sdk", "google"]
 
 [features]
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types", "dep:tokio"]
@@ -62,7 +62,7 @@ bytes.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["async-await", "std"] }
 http = { workspace = true, optional = true }
-httpdate.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 rust_decimal = { workspace = true, optional = true }
@@ -78,7 +78,7 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 aws-smithy-runtime-api.workspace = true
 aws-smithy-types.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
