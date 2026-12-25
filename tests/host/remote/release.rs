@@ -57,7 +57,7 @@ use crate::support::{home, own, unique};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd /var/lib/docker
 ";
 const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
 const WITHIN: Duration = Duration::from_mins(2);
