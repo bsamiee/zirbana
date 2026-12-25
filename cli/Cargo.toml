@@ -27,13 +27,16 @@ test = false
 [dependencies]
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "suggestions", "usage"] }
 clap-verbosity-flag.workspace = true
+derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 idna_adapter.workspace = true
 jiff = { workspace = true, features = ["std"] }
 secrecy.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sysexits.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "signal"] }
 tracing.workspace = true
@@ -57,7 +60,6 @@ aws-types.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
-derive_more = { workspace = true, features = ["display"] }
 flate2.workspace = true
 hex.workspace = true
 http.workspace = true
@@ -75,12 +77,10 @@ rmcp.workspace = true
 rstest.workspace = true
 russh.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
-serde.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
 temp-env.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true

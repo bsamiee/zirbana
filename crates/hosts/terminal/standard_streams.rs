@@ -3,7 +3,7 @@ use core::task::{Context, Poll, ready};
 use core::{mem, slice};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::io::{self, IoSlice};
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::panic::update_hook;
 use std::sync::Once;
@@ -11,7 +11,8 @@ use std::sync::nonpoison::Mutex;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Dev, FileType, Mode, OFlags, fcntl_getfl, fstat, open};
-use rustix::io::{Errno, fcntl_dupfd_cloexec, ioctl_fionbio, retry_on_intr, writev};
+use rustix::io::{Errno, fcntl_dupfd_cloexec, ioctl_fionbio, retry_on_intr, write};
+use rustix::net::{RecvFlags, SendFlags, recv, send};
 use rustix::pty::ptsname;
 use rustix::termios::{isatty, tcgetsid};
 use tokio::fs::File;
@@ -48,14 +49,25 @@ impl Writer {
 
     pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
 
-    pub(crate) fn from_nonblocking(fd: OwnedFd) -> io::Result<Self> { Sender::from_owned_fd_unchecked(fd).map(|stream| Self(Transport::Evented { stream, _nonblocking: None })) }
+    pub(crate) fn from_nonblocking(fd: OwnedFd) -> io::Result<Self> { Sender::from_owned_fd_unchecked(fd).map(|stream| Self(Transport::Evented { stream, changed: None })) }
 }
 
 impl AsyncRead for Reader {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
             Transport::File(file) => Pin::new(file).poll_read(cx, output),
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_read(cx, output),
+            Transport::Evented { stream, changed } => {
+                changed.as_ref().map(|_| ioctl_fionbio(&*stream, true)).transpose()?;
+                Pin::new(stream).poll_read(cx, output)
+            }
+            Transport::Socket(stream) => poll_attempt(
+                || stream.poll_read_ready(cx),
+                || {
+                    let length = stream.try_io(|| Ok(recv(&*stream, output.initialize_unfilled(), RecvFlags::DONTWAIT)?.0))?;
+                    output.advance(length);
+                    Ok(())
+                },
+            ),
         }
     }
 }
@@ -63,19 +75,17 @@ impl AsyncRead for Reader {
 impl AsyncWrite for Writer {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         match &mut self.0 {
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_write(cx, bytes),
-            Transport::File(file) => poll_now(cx, || rustix::io::write(&*file, bytes)),
+            Transport::File(file) => {
+                ready!(poll_proceed(cx)).made_progress();
+                Poll::Ready(retry_on_intr(|| write(&*file, bytes)).map_err(Into::into))
+            }
+            Transport::Evented { stream, changed } => {
+                changed.as_ref().map(|_| ioctl_fionbio(&*stream, true)).transpose()?;
+                Pin::new(stream).poll_write(cx, bytes)
+            }
+            Transport::Socket(stream) => poll_attempt(|| stream.poll_write_ready(cx), || stream.try_io(|| Ok(send(&*stream, bytes, SendFlags::DONTWAIT)?))),
         }
     }
-
-    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffers: &[IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        match &mut self.0 {
-            Transport::Evented { stream, .. } => Pin::new(stream).poll_write_vectored(cx, buffers),
-            Transport::File(file) => poll_now(cx, || writev(&*file, buffers)),
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool { true }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
 
@@ -86,7 +96,8 @@ impl AsyncWrite for Writer {
 
 #[derive(Debug)]
 enum Transport<Stream> {
-    Evented { stream: Stream, _nonblocking: Option<Nonblocking> },
+    Evented { stream: Stream, changed: Option<Nonblocking> },
+    Socket(Stream),
     File(File),
 }
 
@@ -108,12 +119,13 @@ impl<Stream> Transport<Stream> {
             FileType::Directory => Err(Errno::ISDIR.into()),
             FileType::RegularFile | FileType::BlockDevice => file(),
             FileType::Fifo if end_unreported => file(),
+            FileType::Socket if cfg!(target_os = "linux") || access == OFlags::RDONLY => fd.try_clone_to_owned().and_then(register).map(Self::Socket),
             _ => reopen(fd, kind, access).map_or_else(
                 || match fd.try_clone_to_owned().and_then(register) {
                     Err(refused) if matches!(Errno::from_io_error(&refused), Some(Errno::PERM | Errno::INVAL)) => file(),
-                    registered => registered.and_then(|stream| Ok(Self::Evented { stream, _nonblocking: Some(Nonblocking::acquire(fd)?) })),
+                    registered => registered.and_then(|stream| Ok(Self::Evented { stream, changed: Some(Nonblocking::acquire(fd)?) })),
                 },
-                |owned| register(owned).map(|stream| Self::Evented { stream, _nonblocking: None }),
+                |owned| register(owned).map(|stream| Self::Evented { stream, changed: None }),
             ),
         }
     }
@@ -125,13 +137,7 @@ struct Nonblocking((Dev, u64));
 impl Nonblocking {
     fn acquire(fd: BorrowedFd<'_>) -> io::Result<Self> {
         static INSTALLED: Once = Once::new();
-        let install = || {
-            update_hook(|print, panic| {
-                drop(CHANGED.try_lock().map(|mut changed| mem::take(&mut *changed)));
-                print(panic);
-            });
-        };
-        cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
+        restore_before_abort(&INSTALLED, || drop(CHANGED.try_lock().map(|mut changed| mem::take(&mut *changed))));
         let status = fstat(fd)?;
         let file = (status.st_dev, status.st_ino);
         let mut changed = CHANGED.lock();
@@ -167,9 +173,14 @@ impl Drop for Changed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn poll_now(cx: &mut Context<'_>, write: impl FnMut() -> rustix::io::Result<usize>) -> Poll<io::Result<usize>> {
-    ready!(poll_proceed(cx)).made_progress();
-    Poll::Ready(retry_on_intr(write).map_err(Into::into))
+fn poll_attempt<Done>(mut ready: impl FnMut() -> Poll<io::Result<()>>, mut attempt: impl FnMut() -> io::Result<Done>) -> Poll<io::Result<Done>> {
+    loop {
+        ready!(ready())?;
+        match attempt() {
+            Err(blocked) if blocked.kind() == ErrorKind::WouldBlock => (),
+            ended => return Poll::Ready(ended),
+        }
+    }
 }
 
 fn reopen(fd: BorrowedFd<'_>, kind: FileType, access: OFlags) -> Option<OwnedFd> {
@@ -190,6 +201,16 @@ fn reopen(fd: BorrowedFd<'_>, kind: FileType, access: OFlags) -> Option<OwnedFd>
     let mut original = PollFd::from_borrowed_fd(fd, PollFlags::empty());
     let ended = poll(slice::from_mut(&mut original), Some(&Timespec::default())).is_ok() && original.revents().contains(PollFlags::HUP);
     (!ended).then_some(opened)
+}
+
+pub(crate) fn restore_before_abort(installed: &'static Once, restore: fn()) {
+    let install = || {
+        update_hook(move |print, panic| {
+            restore();
+            print(panic);
+        });
+    };
+    cfg!(panic = "abort").then(|| installed.call_once(install));
 }
 
 pub(crate) fn duplicate(fd: BorrowedFd<'_>) -> rustix::io::Result<OwnedFd> { retry_on_intr(|| fcntl_dupfd_cloexec(fd, io::stderr().as_raw_fd() + 1)) }
