@@ -150,10 +150,9 @@ impl Suppliers<'_> {
             ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
-                let attempt = state.record(address).and_then(Attempt::latest).filter(|attempt| attempt.container.is_some());
-                let machine = attempt.ok_or_else(|| refused(address, "has not started. Run `apply` to continue it"))?.machine;
-                let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
-                Box::pin(task::observe(docker, step)).await
+                let Some(Attempt::Started(run)) = step.receipt()? else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
+                let docker = run.machine.as_ref().and_then(|machine| self.dockers.get(machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
+                Box::pin(task::resume(docker, run, step)).await
             }
             ([.., Segment::Backup], _) => {
                 let settled = Box::pin(continuity::settle((self.backend, environment.id.name()), accounts, self.claim, address, &step.request)).await?;
