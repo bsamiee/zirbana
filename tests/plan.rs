@@ -1,10 +1,12 @@
 use core::error::Error;
 use std::collections::BTreeSet;
+use std::process::{Command, Stdio};
 
 use bollard::models::VolumeCreateRequest;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
+use tempfile::TempDir;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::development::guest::Needed;
@@ -157,4 +159,22 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<Effect>, #[case] reason: Reason, #[case] interruption: Interruption) {
     let planned = stated(Change { address: "machine:local/runtime", action: Action::Check, reason: Reason::Standing, work: Value::Null, .. }, &effects);
     assert_eq!((planned.action, planned.reason, planned.interruption), (Action::Update, reason, interruption), "{effects:?}");
+}
+
+#[test]
+fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent() -> Result<(), Box<dyn Error>> {
+    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in("/tmp")?);
+    let shop = json!({ "id": "app:shop", "source": { "node": { "path": "apps/shop" } }, "resources": { "db": { "postgres": {} } } });
+    let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": [shop] });
+    fs_err::write(root.path().join("backend.ts"), format!("export default {definition};\n"))?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    command.args(["plan", "--json"]).current_dir(&root).env("HOME", home.path()).env("DOCKER_HOST", format!("unix://{}", home.path().join("docker.sock").display()));
+    let output = command.env_remove("DOCKER_CONTEXT").stdin(Stdio::null()).output()?;
+    let failure = String::from_utf8_lossy(&output.stderr);
+    let report = zirbana::decoding::read::<Value>(&output.stdout).map_err(|error| format!("{error}: {failure}"))?;
+    let changes = report.get("changes").and_then(Value::as_array).into_iter().flatten().filter(|change| change.get("action") == Some(&json!("create")));
+    let created = changes.filter_map(|change| change.get("address")?.as_str()).collect::<BTreeSet<_>>();
+    let wanted = BTreeSet::from(["app:shop/database:db", "instance:main-app-shop-db/runtime"]);
+    assert_eq!((output.status.code(), report.get("observed"), created), (Some(0), Some(&Value::Null), wanted), "{failure}");
+    Ok(())
 }
