@@ -15,7 +15,7 @@ use zirbana::names::{ContainerVariable, Domain, Folder, Host, Key, Name, Platfor
 use zirbana::network::{Endpoint, HttpsEndpoint};
 use zirbana::provider::DatabaseUrl;
 use zirbana::provider::github::{Branch, Repository};
-use zirbana::quantities::{Days, Duration, Size};
+use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
 use zirbana::resource::identity::RedirectUri;
 
@@ -73,6 +73,7 @@ fn kept<T: FromStr + Display>(text: &str) -> Option<String> { text.parse::<T>().
 #[case::address(kept::<Address>, &["app:shop/runtime"], &["app", "shop", "release:x", "/app:shop", "app:shop/web", "app:shop/web:x", "bucket:a-b_c"])]
 #[case::duration(kept::<Duration>, &["1h 30m"], &["0s", "-5s", "1mo", "1s 1ns"])]
 #[case::days(kept::<Days>, &["7d"], &["0d", "36h", "1d 1ms"])]
+#[case::interval(kept::<Interval>, &["1m", "45m", "7h", "84h", "168h"], &["36h", "48h", "7m", "61m", "90s", "14d", "1h 1ms"])]
 #[case::size(kept::<Size>, &["18446744073709551614"], &["0", "16 EiB"])]
 fn a_text_its_grammar_admits_is_kept_as_written_and_any_other_is_refused(#[case] read: fn(&str) -> Option<String>, #[case] admitted: &[&str], #[case] refused: &[&str]) {
     assert_eq!(admitted.iter().map(|text| read(text)).collect::<Vec<_>>(), admitted.iter().map(|text| Some((*text).to_owned())).collect::<Vec<_>>());
