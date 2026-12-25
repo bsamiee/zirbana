@@ -10,8 +10,6 @@ Pass native identities and host keys as typed outputs of their producers, in pla
 
 Compare what a plan can only assume today. A review states a schema by its digest and calls its interruption unknown. Show the statements `databases/postgres` would run. Read the live unit of each daemon before the review, and the digest of a program that is already on its host. Bind an app whose machine does not exist yet to its own capture in place of the whole checkout.
 
-State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
-
 ## [02]-[OPERABLE_RELEASES]
 
 These changes use the operation and recovery contracts above. Work on isolated client libraries and native operations can proceed in parallel.
@@ -38,7 +36,7 @@ Change a busy database safely. In `databases/postgres/schema`, add explicit rena
 
 Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
-Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo. Deploy separate previews at the same time.
+Deploy a merge from a clean runner. Add GitLab and Forgejo beside GitHub in `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on each of them.
 
 Diagnose an outage without an attached client. In `observability/telemetry` and `observability/monitoring`, connect persistent collection, external probes, objectives, dashboards, alert delivery, silencing and status pages. Show missing series and delayed samples.
 

@@ -124,7 +124,7 @@ impl<A: Address, V: Value> Claim<A, V> {
         changed.map_or(Ok(()), |address| Err(StateFailure::Changed { environment: self.environment.name(), address: address.to_string() }))
     }
 
-    pub async fn release(&self) -> Result<(), StateFailure> { self.fold(None).await.map(drop) }
+    pub async fn release(&self) -> Result<(), StateFailure> { self.fold(None).await?.ok_or_else(|| self.environment.ended()) }
 
     pub(crate) async fn fold(&self, readers: Option<&Readers>) -> Result<bool, StateFailure> {
         let mut log = self.log.lock().await;

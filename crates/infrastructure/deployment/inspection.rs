@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use jiff::Timestamp;
 use secrecy::SecretSlice;
 use serde::Serialize;
 use zirbana::environment::Environment;
@@ -16,13 +15,12 @@ use zirbana::reference::{Address, Kind, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
-use zirbana_state::{Holder, Readers, Scope, StateFailure};
+use zirbana_state::{Holder, Readers, Scope};
 
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::{Host, Run};
-use crate::record::{Deployed, Ownership};
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -39,75 +37,31 @@ pub struct Inspection {
     pub environment: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub readers: Option<Readers>,
-    pub state: State,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-pub enum State {
-    Recorded(Box<StateRecord>),
-    Absent { holders: Vec<Holder> },
+    pub holders: Vec<Holder>,
+    pub state: Option<Box<StateRecord>>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct StateRecord {
     pub basis: Fingerprint,
-    pub holders: Vec<Holder>,
     pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
-    pub resources: BTreeMap<Address, Record<Address>>,
-    pub hosts: BTreeMap<Name, String>,
-    pub volumes: BTreeMap<Name, Name>,
-    pub instances: BTreeMap<Name, Instance>,
+    pub contents: Snapshot,
 }
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Instance {
-    pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    pub system_identifier: Option<u64>,
-    pub volume_created_at: Option<Timestamp>,
-    pub ownership: Option<Box<Ownership>>,
-}
-
-impl StateRecord {
-    fn from_state(state: Snapshot, holders: Vec<Holder>) -> Result<Self, StateFailure> {
-        let basis = state.basis()?;
-        let revisions = state.history().collect();
-        let (pending, applied) = (state.pending().cloned(), state.applied().cloned());
-        let resources = state.records;
-        let Deployed { hosts, volumes, record, .. } = state.contents;
-        let instances = record
-            .instances
-            .into_iter()
-            .map(|(name, instance)| {
-                let (ports, system_identifier, volume_created_at, ownership) = (instance.ports, instance.system_identifier, instance.volume_created_at, instance.ownership);
-                (name, Instance { ports, system_identifier, volume_created_at, ownership })
-            })
-            .collect();
-        Ok(Self { basis, holders, revisions, pending, applied, resources, hosts, volumes, instances })
-    }
-}
-
-fn object(record: &Record<Address>) -> Option<&str> { record.outputs()?.values.get(OBJECT)?.pointer("/identity/id")?.as_str() }
 
 impl fmt::Display for Inspection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "State of {}.{}", self.backend, self.environment)?;
         self.readers.iter().try_for_each(|readers| write!(out, "{}", recipients(readers)))?;
-        let (recorded, holders) = match &self.state {
-            State::Absent { holders } => (None, holders),
-            State::Recorded(recorded) => (Some(recorded.as_ref()), &recorded.holders),
-        };
-        holders.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
-        let Some(recorded) = recorded else { return writeln!(out, "No recorded state") };
-        writeln!(out, "State basis {}", recorded.basis)?;
-        for (label, identity) in [("Pending", &recorded.pending), ("Applied", &recorded.applied)] {
-            identity.iter().try_for_each(|value| writeln!(out, "{label} release {} ({})", value.revision, value.fingerprint))?;
-        }
-        recorded.revisions.iter().try_for_each(|committed| writeln!(out, "Committed revision {committed}"))?;
-        for (address, record) in &recorded.resources {
+        self.holders.iter().try_for_each(|held| writeln!(out, "Held by {} on {} since {} for `{}`", held.user, held.host, held.started, held.command))?;
+        let Some(StateRecord { basis, revisions, pending, applied, contents }) = self.state.as_deref() else { return writeln!(out, "No recorded state") };
+        writeln!(out, "State basis {basis}")?;
+        [("Pending", pending), ("Applied", applied)]
+            .into_iter()
+            .try_for_each(|(label, identity)| identity.iter().try_for_each(|identity| writeln!(out, "{label} release {} ({})", identity.revision, identity.fingerprint)))?;
+        revisions.iter().try_for_each(|committed| writeln!(out, "Committed revision {committed}"))?;
+        for (address, record) in &contents.records {
             record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             object(record).iter().try_for_each(|id| writeln!(out, "{address} is {id}"))?;
             record.open().iter().try_for_each(|request| {
@@ -115,9 +69,8 @@ impl fmt::Display for Inspection {
                 writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)
             })?;
         }
-        recorded.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
-        recorded.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))?;
-        Ok(())
+        contents.hosts.keys().try_for_each(|name| writeln!(out, "Machine {name} has a recorded SSH identity"))?;
+        contents.volumes.iter().try_for_each(|(instance, machine)| writeln!(out, "Instance {instance} on {machine}"))
     }
 }
 
@@ -196,66 +149,50 @@ impl fmt::Display for Shared {
 
 fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
+fn object(record: &Record<Address>) -> Option<&str> { record.outputs()?.values.get(OBJECT)?.pointer("/identity/id")?.as_str() }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ONE_ENVIRONMENT]
 
 pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment).await?;
-        let readers = OptionFuture::from(document.state.as_ref().map(|_| storage.readers(environment))).await.transpose()?.flatten();
-        let state = match storage.inspect(environment).await? {
-            (Some(state), holders) => State::Recorded(Box::new(StateRecord::from_state(state, holders)?)),
-            (None, holders) => State::Absent { holders },
-        };
-        Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, state })
+        let readers = OptionFuture::from(document.state.as_ref().map(async |_| storage.environment(environment).readers().await)).await.transpose()?.flatten();
+        let (state, holders) = storage.inspect(environment).await?;
+        let recorded = state.map(|state| {
+            let (basis, revisions, pending, applied) = (state.basis()?, state.history().collect(), state.pending().cloned(), state.applied().cloned());
+            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.redacted() }))
+        });
+        Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, holders, state: recorded.transpose()? })
     })
     .await
 }
 
 pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
-    run.bounded(async || {
-        let retained = stored(document, host, environment).await?.read(environment).await?;
-        let revisions = retained.history().take(limit.map_or(usize::MAX, NonZero::get)).collect();
-        Ok(History { environment: environment.clone(), revisions })
-    })
-    .await
-}
-
-async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
-    ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await
-}
-
-async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
-    let empty = || Secrets { docker_auth_config: None, names: BTreeMap::new() };
-    match document.state.as_ref() {
-        None => Ok(empty()),
-        Some(_) => {
-            let named = document.environment(environment);
-            let managed = match named {
-                Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {})),
-                None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject {})),
-            };
-            let config = named.map_or(environment, Environment::secret_configuration);
-            let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
-            match (managed, named.is_some(), host.doppler_token.as_ref(), root) {
-                (true, _, Some(token), _) | (false, false, Some(token), None) => Secrets::read(token, &document.backend, config).await.map_err(Into::into),
-                (true, _, None, _) =>
-                    Err(AccountError::MissingCredential { target: format!("Doppler project {}, config {config}", document.backend), credential: Secret::Named(literal!(VariableName, DOPPLER_TOKEN)) }
-                        .into()),
-                (false, _, _, Some(root)) => Ok(Secrets { docker_auth_config: None, names: BTreeMap::from([(ROOT_KEY.to_owned(), root.into())]) }),
-                (false, _, _, None) => Ok(empty()),
-            }
-        }
-    }
+    let state = run.bounded(async || Ok::<_, DeploymentError>(stored(document, host, environment).await?.read(environment).await?)).await?;
+    Ok(History { environment: environment.clone(), revisions: state.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
 }
 
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
+    let scope = if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) };
     run.bounded(async || {
         let storage = ClaimStore::unread(document, host, &state_inputs(document, host, &environment).await?).await?;
-        let removed = storage.unlock(&environment, &if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) }).await?;
+        let removed = storage.environment(&environment).take_over(&scope).await?;
         Ok(ClaimRemoval { environment, removed })
     })
     .await
 }
+
+pub(crate) async fn readers(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Option<Readers>, DeploymentError> {
+    run.bounded(async || Ok(stored(document, host, environment).await?.environment(environment).readers().await?)).await
+}
+
+pub(crate) async fn unsealed(run: &Run, document: &Document, host: &Host, environment: &Name, sealed: &[u8]) -> Result<SecretSlice<u8>, DeploymentError> {
+    run.bounded(async || Ok(state_key(&state_inputs(document, host, environment).await?, "this saved plan")?.open(sealed)?)).await
+}
+
+// --- [EVERY_ENVIRONMENT]
 
 pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<Store>) -> Result<(Transfer, Option<DeploymentError>), DeploymentError> {
     if document.state == to {
@@ -264,18 +201,19 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
     }
     let target = Document { state: to, ..document.clone() }.compile()?.into_document();
     run.bounded(async || ClaimStore::declared(&target, host, &state_inputs(document, host, leading(document)).await?).await).await?;
-    let (environments, failure) = each(run, document, host, async |origin, environment, held| {
+    let moving = each(run, document, host, async |origin, environment, held| {
         let destination = ClaimStore::declared(&target, host, held).await?;
-        Ok(origin.transfer(environment, &destination, &host.claimant("state move")).await?)
-    })
-    .await?;
+        Ok(origin.environment(environment).transfer::<Address, Snapshot>(&destination.environment(environment), &host.claimant("state move")).await?)
+    });
+    let (environments, failure) = moving.await?;
     Ok((Transfer { backend: document.backend.clone(), from: placed(document.state.as_ref()), to: placed(target.state.as_ref()), state: target.state, environments }, failure))
 }
 
 pub async fn share(run: &Run, document: &Document, host: &Host, readers: Readers) -> Result<(Shared, Option<DeploymentError>), DeploymentError> {
     let local = || DeploymentError::Destination { name: placed(None), reason: "its files are open to this user alone. Move the state to a shared store first".to_owned() };
     document.state.as_ref().ok_or_else(local)?;
-    let (environments, failure) = each(run, document, host, async |store, environment, _| Ok(store.share(environment, &readers, &host.claimant("state share")).await?)).await?;
+    let sealing = each(run, document, host, async |store, environment, _| Ok(store.environment(environment).share::<Address, Snapshot>(&readers, &host.claimant("state share")).await?));
+    let (environments, failure) = sealing.await?;
     Ok((Shared { backend: document.backend.clone(), readers, environments }, failure))
 }
 
@@ -286,16 +224,11 @@ async fn each(
     change: impl AsyncFn(&ClaimStore, &Name, &Secrets) -> Result<(), DeploymentError>,
 ) -> Result<(BTreeSet<Name>, Option<DeploymentError>), DeploymentError> {
     let shared = run.bounded(async || state_inputs(document, host, leading(document)).await).await?;
-    let listing = run.bounded(async || ClaimStore::declared(document, host, &shared).await).await?;
+    let listed = run.bounded(async || Ok::<_, DeploymentError>(ClaimStore::declared(document, host, &shared).await?.environments().await?)).await?;
     let mut changed = BTreeSet::new();
-    loop {
-        let next = run.bounded(async || Ok(listing.stored().await?.difference(&changed).next().cloned())).await;
-        let environment = match next {
-            Ok(None) => return Ok((changed, None)),
-            Ok(Some(environment)) => environment,
-            Err(ended) => return Ok((changed, Some(ended))),
-        };
+    for environment in listed {
         let attempted = async {
+            run.bounded(async || Ok::<_, DeploymentError>(())).await?;
             let own = OptionFuture::from(document.environment(&environment).map(|_| state_inputs(document, host, &environment))).await.transpose()?;
             let held = own.as_ref().unwrap_or(&shared);
             change(&ClaimStore::declared(document, host, held).await?, &environment, held).await
@@ -305,14 +238,35 @@ async fn each(
             Err(error) => return Ok((changed, Some(error.at(Segment::Environment(environment))))),
         };
     }
+    Ok((changed, None))
 }
 
-pub(crate) async fn readers(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Option<Readers>, DeploymentError> {
-    run.bounded(async || Ok(stored(document, host, environment).await?.readers(environment).await?)).await
+// --- [ACCESS]
+
+async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
+    ClaimStore::declared(document, host, &state_inputs(document, host, environment).await?).await
 }
 
-pub(crate) async fn unsealed(run: &Run, document: &Document, host: &Host, environment: &Name, sealed: &[u8]) -> Result<SecretSlice<u8>, DeploymentError> {
-    run.bounded(async || Ok(state_key(&state_inputs(document, host, environment).await?, "this saved plan")?.open(sealed)?)).await
+async fn state_inputs(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
+    if document.state.is_none() {
+        return Ok(Secrets::default());
+    }
+    let named = document.environment(environment);
+    let is_managed = match named {
+        Some(named) => matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {})),
+        None => document.hosted.iter().any(|candidate| matches!(candidate, HostedService::DopplerProject {})),
+    };
+    let config = named.map_or(environment, Environment::secret_configuration);
+    let root = std::env::var(ROOT_KEY).ok().filter(|value| !value.trim().is_empty());
+    match (is_managed, host.doppler_token.as_ref(), root) {
+        (true, None, _) => {
+            let credential = Secret::Named(literal!(VariableName, DOPPLER_TOKEN));
+            Err(AccountError::MissingCredential { target: format!("Doppler project {}, config {config}", document.backend), credential }.into())
+        }
+        (true, Some(token), _) => Ok(Secrets::read(token, &document.backend, config).await?),
+        (false, Some(token), None) if named.is_none() => Ok(Secrets::read(token, &document.backend, config).await?),
+        (false, _, root) => Ok(Secrets { names: root.map(|root| (ROOT_KEY.to_owned(), root.into())).into_iter().collect::<BTreeMap<_, _>>(), ..Secrets::default() }),
+    }
 }
 
 fn leading(document: &Document) -> &Name { document.environments.first().map_or(&document.backend, |environment| environment.id.name()) }

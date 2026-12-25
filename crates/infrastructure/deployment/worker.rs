@@ -6,8 +6,9 @@ use std::io;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize, Serializer};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 use sqlx::postgres::PgConnectOptions;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
@@ -32,6 +33,7 @@ use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::services::ServiceTarget;
 use crate::services::postgres::recorded_roles;
+use crate::state::Exposed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -56,11 +58,12 @@ pub(crate) struct Routes {
     postgres: BTreeSet<Name>,
 }
 
+#[serde_as]
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Binding {
     port: NonZero<u16>,
     database: String,
-    #[serde(serialize_with = "expose")]
+    #[serde_as(serialize_as = "Exposed")]
     password: SecretString,
     homes: Vec<Home>,
 }
@@ -78,8 +81,6 @@ struct Home {
     database: String,
     queues: BTreeSet<String>,
 }
-
-fn expose<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(value.expose_secret()) }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
