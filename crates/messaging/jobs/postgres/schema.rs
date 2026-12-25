@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
+use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
 
 use crate::duration::PositiveDuration;
@@ -15,7 +16,8 @@ use crate::errors::JobsError;
 
 const DEFAULT_NAME: &str = "jobs";
 const ROWS: &str = "insert into jobs.installation default values on conflict (one) do nothing";
-const ROUTINES: &str = concat!(
+const DECLARATION: &str = concat!(
+    include_str!("schema/objects.sql"),
     include_str!("schema/lookup.sql"),
     include_str!("schema/streams.sql"),
     include_str!("schema/jobs.sql"),
@@ -32,30 +34,16 @@ pub struct Schema(Arc<str>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     pub name: Arc<str>,
-    pub objects: String,
-    pub indexes: String,
-    pub routines: String,
+    pub declaration: String,
     pub rows: String,
 }
 
 impl Definition {
     #[must_use]
     pub fn schema_objects(&self) -> SchemaObjects<'_> {
-        let Self { name, objects, indexes, routines, rows } = self;
-        SchemaObjects { name, objects, indexes, routines, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), .. }
+        let Self { name, declaration, rows } = self;
+        SchemaObjects { name, declaration, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), .. }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Privileges {
-    pub tables: &'static [&'static str],
-    pub sequences: &'static [&'static str],
-    pub routines: Option<&'static [&'static str]>,
-}
-
-impl Privileges {
-    pub const WORKER: Self = Self { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: None };
-    pub const PRODUCER: Self = Self { tables: &[], sequences: &[], routines: Some(&["send", "signal"]) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -66,6 +54,7 @@ pub struct QueueDefinition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
 pub struct StreamStorage {
     pub partition_size: NonZero<u32> = const { NonZero::new(200_000).unwrap() },
     pub max_bytes: Option<NonZero<u64>>,
@@ -115,6 +104,9 @@ impl fmt::Display for Schema {
 }
 
 impl Schema {
+    pub const WORKER: SchemaGrant<'static> = SchemaGrant { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: None };
+    pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Some(&["send", "signal"]) };
+
     #[must_use]
     pub fn new(name: &str) -> Option<Self> {
         let is_identifier = (1..=63).contains(&name.len()) && !name.starts_with("pg_") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
@@ -123,8 +115,8 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [objects, indexes, routines, rows] = [include_str!("schema/objects.sql"), include_str!("schema/indexes.sql"), ROUTINES, ROWS].map(|text| self.qualify(text));
-        Definition { name: Arc::clone(&self.0), objects, indexes, routines, rows }
+        let [declaration, rows] = [DECLARATION, ROWS].map(|text| self.qualify(text));
+        Definition { name: Arc::clone(&self.0), declaration, rows }
     }
 
     pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> {
@@ -151,7 +143,7 @@ impl Schema {
     pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<Vec<QueueDefinition>, JobsError> {
         let Json(queues) = sqlx::query_scalar(self.sql(
             "SELECT coalesce(json_agg(json_build_object(
-                 'name', q.name, 'stream', CASE WHEN q.stream THEN json_build_object('partition_size', coalesce(s.partition_size, 200000), 'max_bytes', s.max_bytes) END,
+                 'name', q.name, 'stream', CASE WHEN q.stream THEN json_object('partition_size': s.partition_size, 'max_bytes': s.max_bytes ABSENT ON NULL) END,
                  'location', CASE WHEN q.remote_app IS NULL
                       THEN json_build_object('local', json_build_object('retention', (extract(epoch FROM q.retention) * 1000000)::bigint || 'us', 'senders', q.senders))
                                   ELSE json_build_object('remote', json_build_object('destination', json_build_object('app', q.remote_app, 'database', q.remote_database), 'senders', q.senders)) END
@@ -165,14 +157,14 @@ impl Schema {
 
     pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition) -> Result<(), JobsError> {
         let QueueDefinition { name, stream, location } = queue;
-        let (retention, senders, app, database) = match location {
-            QueueLocation::Local { retention, senders } => (Some(retention.get()), senders.as_slice(), None, None),
-            QueueLocation::Remote { destination, senders } => (None, senders.as_slice(), Some(&destination.app), destination.database.as_ref().map(Json)),
+        let StreamStorage { partition_size, max_bytes } = stream.unwrap_or_default();
+        let (retention, senders, destination) = match location {
+            QueueLocation::Local { retention, senders } => (Some(retention.get()), senders, None),
+            QueueLocation::Remote { destination, senders } => (None, senders, Some(destination)),
         };
-        let storage = stream.unwrap_or_default();
-        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7, $8)")).bind(name).bind(stream.is_some()).bind(retention).bind(senders).bind(app);
-        let max_bytes = storage.max_bytes.map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX));
-        define.bind(NonZero::<i64>::from(storage.partition_size)).bind(max_bytes).bind(database).execute(executor).await?;
+        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7, $8)")).bind(name).bind(stream.is_some()).bind(retention).bind(senders);
+        let define = define.bind(destination.map(|remote| &remote.app)).bind(NonZero::<i64>::from(partition_size)).bind(max_bytes.map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX)));
+        define.bind(destination.and_then(|remote| remote.database.as_ref()).map(Json)).execute(executor).await?;
         Ok(())
     }
 
