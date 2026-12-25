@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::errors::ProviderError;
 use crate::http::{self, stated};
 use crate::provider::{Operation, Progress, Provider, Submission};
-use crate::resource::{Location, Owner};
-use crate::rest::{Kind, Rest};
+use crate::resource::{Location, Lookup, Observation, Owner};
+use crate::kind::{Kind, Natives};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -43,9 +43,9 @@ impl Client {
         let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
         let first = self.request(Method::GET, path).and_then(|request| request.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request")));
         stream::iter([first])
-            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Vec<Item>>| page.links.pages.take()?.next))
+            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
             .try_flatten()
-            .map_ok(|page| stream::iter(page.item.into_iter().map(Ok)))
+            .map_ok(|page| stream::iter(page.item.into_iter().flatten().map(Ok)))
             .try_flatten()
             .boxed()
     }
@@ -142,13 +142,13 @@ impl Team {
     #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
-    pub async fn post<T: Kind<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+    pub async fn post<T: Kind<Self, Native = Value>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
         let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
         let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;
         Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
     }
 
-    pub async fn act<T: Kind<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
+    pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
         self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &stated(body)).await.map(|started| started.item.into())
     }
 }
@@ -160,6 +160,8 @@ impl Scope for Team {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,25 +177,25 @@ impl Endpoint {
 }
 
 #[async_trait]
-impl Rest for Team {
+impl Natives<Value> for Team {
     type Endpoint = Endpoint;
-    type Native = Value;
 
-    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<Value, ProviderError>> {
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Value, ProviderError>> {
         let listed = endpoint.listings.iter().map(|(collection, query)| self.client.rows([*collection], query.iter().copied()));
         stream::iter(listed).flatten().boxed()
     }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.at(id)).await?.map(|answer| answer.item)) }
 
-    async fn tag(&self, endpoint: Endpoint, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = found.identity.id.as_str();
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
         self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
     }
 
-    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.at(id)).await.map(|()| None) }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.delete(endpoint.at(&found.identity.id)).await.map(|()| None)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

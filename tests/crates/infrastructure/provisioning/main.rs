@@ -12,7 +12,9 @@ use proptest::collection::vec;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
 use serde::Serialize;
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Replay, Resource, Standing};
+use async_trait::async_trait;
+use uuid::Uuid;
+use zirbana_accounts::{Discovery, Observation, Operation, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
 use zirbana_provisioning::execution::{ChangeError, Failure};
 use zirbana_provisioning::graph::{Action, Change, Invalid, Reason};
 use zirbana_state::StateFailure;
@@ -60,6 +62,8 @@ impl Resource for Server {
 
 type Cloud = zirbana_provisioning_tests::Cloud<Server>;
 
+zirbana_provisioning_tests::supplies!(Servers of Server);
+
 #[derive(Debug, thiserror::Error)]
 enum Failed {
     #[error(transparent)]
@@ -103,13 +107,13 @@ fn nodes() -> impl Strategy<Value = Vec<Node>> {
 
 fn earlier(links: &[Index], position: usize) -> BTreeSet<usize> { links.iter().filter(|_| position > 0).map(|link| link.index(position)).collect() }
 
-fn scope(position: usize) -> String { (position % 2).to_string() }
+fn account(position: usize) -> String { (position % 2).to_string() }
 
 fn changes(nodes: &[Node]) -> Vec<Change<usize, Work>> {
     let described = |(position, node): (usize, &Node)| Change {
         dependencies: earlier(&node.needs, position),
         after: earlier(&node.after, position),
-        scope: Some(scope(position)),
+        scope: Some(account(position)),
         ..change(position, if node.is_kept { Action::Keep } else { Action::Run }, node.work)
     };
     nodes.iter().enumerate().map(described).rev().collect()

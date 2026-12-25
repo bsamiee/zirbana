@@ -1,11 +1,16 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
+use std::net::TcpListener;
 
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, PgPool};
 use tokio::time::{sleep, timeout};
+use zirbana_postgres::errors::Cause;
+
+use super::worker::{Failed, on, stored};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -52,4 +57,28 @@ pub(crate) async fn until(pool: &PgPool, condition: impl AsRef<str>) -> Result<(
 
 pub(super) async fn trapped(pool: &PgPool, at: i64) -> Result<(), sqlx::Error> {
     sqlx::query("WITH cleared AS (DELETE FROM observed.trap) INSERT INTO observed.trap SELECT $1 FROM setval('observed.statements', 1, false)").bind(at).execute(pool).await.map(drop)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_failure_says_whether_to_wait_to_sign_in_or_to_correct_the_statement() -> Result<(), Failed> {
+    on("causes", async |server| {
+        stored(server, "cause", async |pool| {
+            let options = pool.connect_options();
+            let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr()).map_err(sqlx::Error::from)?.port();
+            let stopped = options.as_ref().clone().port(closed).connect().await;
+            let stale = options.as_ref().clone().password("stale").connect().await;
+            let mut holder = pool.begin().await?;
+            sqlx::raw_sql("LOCK TABLE jobs.installation").execute(&mut *holder).await?;
+            let mut waiting = pool.acquire().await?;
+            let blocked = sqlx::raw_sql("SET lock_timeout = '1ms'; TABLE jobs.installation").execute(&mut *waiting).await;
+            let misspelled = sqlx::raw_sql("SELEC 1").execute(&mut *waiting).await;
+            let causes = [stopped.err(), stale.err(), blocked.err(), misspelled.err()].map(|failure| failure.as_ref().map(Cause::from));
+            assert_eq!(causes, [Cause::Unreachable, Cause::Forbidden, Cause::Busy, Cause::Refused].map(Some));
+            Ok(holder.rollback().await?)
+        })
+        .await
+    })
+    .await
 }

@@ -17,7 +17,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_state::{Claim, Scope};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, change, cloud};
+use crate::{Alteration, Cloud, Failed, Server, Servers, change, cloud};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,7 +65,7 @@ fn record(claim: &Held) -> Record<String> { claim.state().get(&"server".to_owned
 async fn claimed() -> Result<Held, Failed> { Ok(over(Memory::default()).claim(Scope::everything(), &holder("ann")).await?) }
 
 async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held: Option<&Recorded>, settles: bool) -> Result<Answer, Failed> {
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), settles, .. };
+    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), settles, .. }, &Servers(cloud.clone()));
     let execution = Graph::new([wanted], claim.state().iter())?.execute(&run, async |step, act| {
         match (act, held) {
             (Act::Create(size), _) => drop(step.create(cloud, size).await?),

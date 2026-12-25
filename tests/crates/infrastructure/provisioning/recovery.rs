@@ -19,7 +19,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_state::{Claim, Environment, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, change, cloud};
+use crate::{Alteration, Cloud, Failed, Server, Servers, change, cloud};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,7 +62,7 @@ async fn planned(environment: &Environment, stage: Stage) -> Result<Graph<String
 
 async fn run(environment: &Environment, cloud: &Cloud, graph: &Graph<String, Stage>, stop: &CancellationToken) -> Result<Ended, StateFailure> {
     let claim: Held = environment.claim(Scope::everything(), &holder("ann")).await?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), records: (&claim).into(), .. };
+    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), records: (&claim).into(), .. }, &Servers(cloud.clone()));
     let execution = graph.clone().execute(&run, async |step, stage| {
         let held = step.standing().and_then(|outputs| Recorded::deserialize(outputs.values.get("made")?).ok());
         let made = match (stage, held) {

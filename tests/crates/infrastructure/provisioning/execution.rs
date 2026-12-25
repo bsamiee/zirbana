@@ -17,7 +17,7 @@ use zirbana_faults::paused;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
 
-use crate::{Failed, Node, Work, change, changes, earlier, nodes, scope};
+use crate::{Failed, Node, Work, account, change, changes, earlier, nodes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ fn a_graph_runs_as_reviewed_within_its_limits_and_starts_nothing_once_stopped(
     }
     let done = |wanted: bool| ended.iter().filter(|(position, (is_done, _))| *is_done == wanted && !withheld.contains_key(position)).map(|(position, _)| *position).collect::<Vec<_>>();
     prop_assert_eq!((completed.into_keys().collect::<Vec<_>>(), failed.into_keys().collect::<Vec<_>>()), (done(true), done(false)));
-    let beside = |position: usize, at: Duration| ran.iter().filter(|(other, run)| scope(**other) == scope(position) && !run.work.is_idle && run.from <= at && at < run.to).count();
+    let beside = |position: usize, at: Duration| ran.iter().filter(|(other, run)| account(**other) == account(position) && !run.work.is_idle && run.from <= at && at < run.to).count();
     let most = ran.iter().map(|(position, run)| beside(*position, run.from)).max();
     prop_assert!(most <= Some(limit), "{:?} at work in one scope", most);
 }

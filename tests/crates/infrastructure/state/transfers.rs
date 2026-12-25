@@ -150,10 +150,11 @@ async fn a_move_waits_for_every_claim_and_keeps_an_earlier_holder_fenced() -> Re
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn two_computers_that_move_to_one_store_never_lose_a_state(#[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Broken<StateFailure>> {
+async fn a_half_done_move_is_finished_by_its_own_state_alone(#[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault, #[values(false, true)] is_older_copy: bool) -> Result<(), Broken<StateFailure>> {
     sweep(fault, 1, async |line| {
-        let [first, second, bucket] = [Memory::default(), Memory::default(), Memory::default()];
+        let [first, bucket] = [Memory::default(), Memory::default()];
         written(&over(first.clone()), "first").await?;
+        let second = if is_older_copy { first.copied().await? } else { Memory::default() };
         written(&over(second.clone()), "second").await?;
         drop(line.until_killed(moved(&over(first.behind(line)), &over(bucket.behind(line)))).await);
         sleep(LEASE * 2).await;
