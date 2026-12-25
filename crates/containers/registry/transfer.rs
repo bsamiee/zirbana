@@ -1,15 +1,13 @@
 use core::iter;
-use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
+use std::sync::{Arc, Weak};
 
-use backon::{ExponentialBuilder, Retryable};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, Digest};
+use oci_spec::image::Descriptor;
 use tokio::sync::{OnceCell, Semaphore};
 
 use crate::client::PinnedImage;
@@ -19,18 +17,36 @@ use crate::repository::Repository;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+pub(crate) struct Uploads {
+    permits: Semaphore,
+    running: Mutex<HashMap<Reference, Weak<OnceCell<()>>>>,
+}
+
+impl Uploads {
+    pub(crate) fn new(limit: usize) -> Self { Self { permits: Semaphore::new(limit), running: Mutex::default() } }
+
+    fn shared(&self, blob: Reference) -> Arc<OnceCell<()>> {
+        let mut running = self.running.lock();
+        running.retain(|_, held| held.strong_count() > 0);
+        let held = running.entry(blob).or_default();
+        held.upgrade().unwrap_or_else(|| {
+            let started = Arc::default();
+            *held = Arc::downgrade(&started);
+            started
+        })
+    }
+}
+
 pub(crate) struct Transfer<'copy, S> {
     source: &'copy S,
     origin: Option<&'copy Reference>,
     target: &'copy Repository<'copy>,
-    uploads: &'copy Semaphore,
-    held: Mutex<HashMap<Digest, Arc<OnceCell<()>>>>,
+    uploads: &'copy Uploads,
 }
 
 impl<'copy, S: Content> Transfer<'copy, S> {
-    pub(crate) fn new(source: &'copy S, origin: Option<&'copy Reference>, target: &'copy Repository<'copy>, uploads: &'copy Semaphore) -> Self {
-        Self { source, origin, target, uploads, held: Mutex::default() }
-    }
+    pub(crate) const fn new(source: &'copy S, origin: Option<&'copy Reference>, target: &'copy Repository<'copy>, uploads: &'copy Uploads) -> Self { Self { source, origin, target, uploads } }
 
     pub(crate) async fn publish(&self, document: &Document) -> Result<PinnedImage, RegistryError> {
         let reference = &self.target.reference;
@@ -40,7 +56,7 @@ impl<'copy, S: Content> Transfer<'copy, S> {
         if !self.target.holds(&document.digest).await? {
             self.children(&document.manifest).await?;
         }
-        self.target.write(&reference.tag().map_or_else(|| self.target.at(&document.digest), |tag| self.target.tagged(tag.to_owned())), document).await?;
+        self.target.write(&reference.tag().map_or_else(|| self.target.at(&document.digest), |tag| self.target.tagged(tag)), document).await?;
         Ok(self.target.pinned(document.digest.clone()))
     }
 
@@ -66,29 +82,19 @@ impl<'copy, S: Content> Transfer<'copy, S> {
     }
 
     async fn blob(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let held = Arc::clone(self.held.lock().entry(descriptor.digest().clone()).or_default());
-        let policy = ExponentialBuilder::default().with_jitter().with_min_delay(Duration::from_millis(500));
-        held.get_or_try_init(async || {
-            let _upload = self.uploads.acquire().await.map_err(io::Error::other)?;
-            (|| self.upload(descriptor)).retry(policy).when(RegistryError::is_transient).await
-        })
-        .await
-        .copied()
-    }
-
-    async fn upload(&self, descriptor: &Descriptor) -> Result<(), RegistryError> {
-        let (Repository { client, reference, .. }, id) = (self.target, descriptor.digest().as_ref());
-        if client.blob_exists(reference, id).await.map_err(|source| self.target.failed(reference, source))? {
-            return Ok(());
-        }
-        if let Some(origin) = self.origin
-            && client.mount_blob(reference, origin, id).await.is_ok()
-        {
-            return Ok(());
-        }
-        match self.source.blob(descriptor).await {
-            Err(_) if descriptor.urls().as_ref().is_some_and(|urls| !urls.is_empty()) => Ok(()),
-            chunks => client.push_blob_stream(reference, chunks?, id, Some(descriptor.size())).await.map(drop).map_err(|source| self.target.failed(reference, source)),
-        }
+        let id = descriptor.digest();
+        let shared = self.uploads.shared(self.target.at(id));
+        let placed = shared.get_or_try_init(async || {
+            let is_mounted = match self.origin {
+                Some(origin) => self.target.mount(origin, id).await?,
+                None => false,
+            };
+            if is_mounted || self.target.holds_blob(id).await? {
+                return Ok(());
+            }
+            let _upload = self.uploads.permits.acquire().await.map_err(io::Error::other)?;
+            self.target.upload(descriptor, self.source).await
+        });
+        placed.await.copied()
     }
 }

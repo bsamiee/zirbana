@@ -17,7 +17,7 @@ use zirbana::route::Target;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
-use zirbana_placement_tests::{Backend, backends, observed, solved};
+use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
 use crate::{Failure, app, backend, planned, production, realized, sending_database};
@@ -199,5 +199,31 @@ fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[
     let capacity = Some("32GiB".parse()?);
     let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();
     assert_eq!(got, want, "{resources} beside {process}");
+    Ok(())
+}
+
+#[rstest]
+#[case::new_beside_a_new_app(false, 900, false)]
+#[case::new_beside_a_new_app_that_leaves_enough(false, 512, true)]
+#[case::running_beside_a_running_app(true, 900, true)]
+fn a_database_server_is_refused_only_where_it_is_new(#[case] runs: bool, #[case] mebibytes: u64, #[case] fits: bool) -> Result<(), Failure> {
+    let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{DB}}},"processes":{{"web":{{"memory":"{mebibytes}MiB"}}}}}}"#);
+    let document = decode(&production(&[stated], ""))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let mut evidence = observed(environment);
+    let earlier = solved(&document, environment, evidence.clone())?;
+    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(1 << 30));
+    let evidence = if runs { deployed(&earlier, evidence) } else { evidence };
+    match solved(&document, environment, evidence) {
+        Ok(placement) => {
+            let server = placement.resources.instances.first().ok_or(Failure::Missing("server"))?.address();
+            assert_eq!((fits, placement.service_memory(&server, Some("1GiB".parse()?))), (true, Some("512MiB".parse()?)));
+        }
+        Err(refused) => {
+            let (text, server) = (refused.to_string(), earlier.resources.instances.first().ok_or(Failure::Missing("server"))?.address());
+            let shares = ["app:shop/process:web 900.0 MiB".to_owned(), format!("{server} 512.0 MiB")];
+            assert!(!fits && shares.iter().all(|share| text.contains(share)), "{text}");
+        }
+    }
     Ok(())
 }
