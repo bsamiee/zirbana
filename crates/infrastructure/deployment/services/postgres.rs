@@ -6,7 +6,6 @@ use secrecy::SecretString;
 use strum::VariantArray;
 use zirbana::errors::Site;
 use zirbana::names::Name;
-use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
@@ -100,8 +99,9 @@ pub(crate) struct InstalledServer {
 }
 
 impl InstalledServer {
-    pub(crate) fn new(installation: &Installation, settings: &BTreeMap<String, Setting>, memory: Option<Size>) -> Result<Self, InvalidSettings> {
-        Ok(Self { image: pinned(&image(installation)), settings: parameters(installation, settings)?, memory: memory.map(|Size(bytes)| bytes) })
+    pub(crate) fn new(installation: &Installation, settings: &BTreeMap<String, Setting>, (memory, servers): (Option<u64>, usize)) -> Result<Self, InvalidSettings> {
+        let memory = memory.and_then(|bytes| NonZero::new(bytes / servers.max(1) as u64));
+        Ok(Self { image: pinned(&image(installation)), settings: parameters(installation, settings)?, memory })
     }
 
     pub(crate) const fn configuration(&self) -> Configuration<'_> { Configuration { image: &self.image, settings: &self.settings, memory: self.memory } }

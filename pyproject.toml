@@ -19,7 +19,7 @@ no-lines-before = ["third-party", "first-party"]
 
 [tool.ruff.lint.extend-per-file-ignores]
 "crates/definition/configuration/python/reading.py" = ["subclass-builtin", "undocumented-public-class", "undocumented-public-method", "undocumented-public-module", "unused-import"]
-"sdks/python/zirbana/python/zirbana/_values.py"     = ["subclass-builtin"]
+"sdks/python/zirbana/python/zirbana/_values.py"     = ["private-member-access"]
 "sdks/python/zirbana/python/zirbana/evaluation.py"  = ["catch-exception-or-base-exception", "exec"]
 "sdks/python/zirbana/python/zirbana/jobs.py"        = ["raise-within-try"]
 

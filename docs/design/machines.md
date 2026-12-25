@@ -46,8 +46,6 @@ Plans list machine, disk, image, snapshot, reserved address and billing changes 
 3. Prefer a feasible retained assignment and spread replicas by failure domain where the selected policy requires it
 4. Record the assignment and compare actual capacity before starting it
 
-Placement reserves the memory that processes and daemons state, and a fixed limit for each cache and key-value store. It does not reserve memory for a database yet. After placement, the PostgreSQL servers of a machine share what is left. [PostgreSQL](postgresql.md)
-
 Reports include unbounded requests, partial evidence, shortages and workload dependencies. An available offer contributes no local resources until observed after allocation. Multi-tenant GPU placement distinguishes whole devices, supported partition profiles and time-sharing. Use runtime-reported devices and CDI where supported. A Mac or a hosted target needs an accelerator implementation compatible with the workload, or a refusal names the missing capability.
 
 ## [05]-[CHANGES]

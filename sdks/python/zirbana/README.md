@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Declare a backend in Python, run it on a laptop and deploy it to Linux machines. The wheel holds the engine for your platform.
+Declare a backend in Python, run it on a laptop, deploy it to Linux machines and test against its real services. The wheel holds the engine for your platform.
 
 From a Python project, point uv at the SDK in a Zirbana checkout. The `postgres` extra installs Psycopg for sending jobs.
 
@@ -22,8 +22,9 @@ project = backend(
     app(
         "portfolio",
         node("./apps/portfolio", env={"BUILD_PROFILE": "profile"}),
-        resources={"db": postgres()},
+        resources={"db": postgres(extensions=["pg_trgm"])},
         settings={"profile": "release"},
+        processes={"web": {"entry": ["node", "server.ts"], "port": 8080}},
     ),
 )
 ```
@@ -32,9 +33,12 @@ project = backend(
 uv run zirbana up
 ```
 
-Providers have a module each, such as `from zirbana import aws`.
+Each builder returns a value of its own class, which other builders take: `app()` an `App`, `aws.ec2()` an `aws.Ec2`. Write options without a builder as a dict. Providers have a module each, such as `from zirbana import aws`.
 
-Use text for plain settings and `secret()` for settings supplied by the environment's secret store. Build environment variables refer to plain settings by key. Pass command arguments as a list or tuple.
+- Pass an app where it is referred to, or one of its processes as `portfolio.processes["web"]`
+- Use text, numbers and booleans for plain settings and `secret()` for settings supplied by the environment's secret store
+- Build environment variables refer to plain settings by key
+- A mistake in the definition names the line of the argument or key at fault
 
 ## [02]-[APP_ACCESS]
 
@@ -56,8 +60,10 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
 ```
 
 - Pass a generated fixture from `<package>.app_resources`, or a request such as `postgres(extensions=["pg_trgm"])`, and run from the project root
-- Fixtures share one server, each with its own database. Pass `instance="own"` for a dedicated server
+- Fixtures of a test run share one server, each with its own database. Pass `instance="own"` for a dedicated server
+- `FixtureError` holds the engine's refusal, with its `code` and `data`. A failing test keeps its own error
 - Pass `engine=Engine(directory="/srv/studio")` when tests start outside the project root
+- With a source checkout, pass `Engine(executable="zirbana")` to use the engine on `PATH`
 
 ## [04]-[OPERATE]
 
@@ -71,6 +77,6 @@ plan.check_returncode()
 print(json.loads(plan.stdout))
 ```
 
-- `run` returns a `CompletedProcess` with both output streams as bytes. It takes `timeout` in seconds
+- `run` returns a `CompletedProcess` with both output streams as bytes. Past `timeout` seconds it asks the engine to stop and waits for it
 - `start` returns a `Popen` for logs and interactive commands. `await engine.start_async(...)` returns an `asyncio.subprocess.Process`
 - `environment` adds variables to this process's own, and `executable` selects another engine

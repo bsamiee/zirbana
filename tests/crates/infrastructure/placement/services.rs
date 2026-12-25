@@ -17,7 +17,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::services::{DeliveryMode, Hosting};
 use zirbana_placement_tests::{Backend, backends, observed, solved};
-use zirbana_project_tests::{assert_refused, decode};
+use zirbana_project_tests::assert_refused;
 
 use crate::{Failure, app, backend, planned, production, realized, sending_database};
 
@@ -188,22 +188,5 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
     let routes = realized(&production(&[shop], &format!("{surroundings}{fields}")))?.routes;
     let got = routes.iter().filter_map(|routed| if let Target::Declared(target) = &routed.route.target { Some((routed.address.fqdn.to_string(), target.to_string())) } else { None });
     assert_eq!(got.sorted().collect::<Vec<_>>(), want.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect::<Vec<_>>(), "{processes}{fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::alone(DB, "", &[32])]
-#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, &[4])]
-#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, &[2, 2])]
-fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] want: &[u64]) -> Result<(), Failure> {
-    let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
-    let document = decode(&production(&[stated], ""))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
-    let placement = solved(&document, environment, evidence)?;
-    let capacity = Some("32GiB".parse()?);
-    let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();
-    assert_eq!(got, want, "{resources} beside {process}");
     Ok(())
 }

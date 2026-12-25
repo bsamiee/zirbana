@@ -5,8 +5,7 @@ use itertools::Itertools;
 use secrecy::SecretString;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::hosting::ServiceKind;
-use zirbana::quantities::Size;
-use zirbana_placement::catalog::Generated;
+use zirbana_placement::catalog::{Generated, memory_limit};
 use zirbana_valkey::Server;
 use zirbana_valkey::container::{Engine, PORT, ServerConfig, Storage};
 
@@ -18,10 +17,10 @@ use crate::{DeploymentError, RecordError};
 
 pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Ready<NonZero<u16>>) { (PORT, Ready::Probe { probe: Probe::Exec(engine.ready()), .. }) }
 
-pub(super) fn container(engine: Engine, category: ServiceKind, memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
+pub(super) fn container(engine: Engine, category: ServiceKind, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
     let password = &secrets[&Generated::Password];
     let storage = if category == ServiceKind::KeyValue { Storage::Durable } else { Storage::Cache };
-    let server = ServerConfig { engine, storage, max_memory: memory.map(|Size(bytes)| bytes), administrator: password };
+    let server = ServerConfig { engine, storage, max_memory: memory_limit(category).map(|limit| limit.0), administrator: password };
     let (port, ready) = ready(engine);
     ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], port, ready }
 }
