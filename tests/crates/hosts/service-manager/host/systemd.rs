@@ -130,8 +130,11 @@ async fn an_abandoned_change_is_settled_and_a_user_unit_returns_with_the_next_lo
     let services = manager(Machine::from(client)).await?;
     let web = sleeper(Scope::User, "600");
     converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
-    let abandoned = timeout(Duration::from_secs(3), converge(&services, &[unready(Scope::User, Duration::from_mins(5))])).await;
+    let waiting = [unready(Scope::User, Duration::from_mins(5))];
+    let stale = services.plan(PREFIX, &waiting, &services.observe(PREFIX, &waiting).await.map_err(first)?).map_err(first)?;
+    let abandoned = timeout(Duration::from_secs(3), converge(&services, &waiting)).await;
     assert_matches!(abandoned, Err(_), "the change was dropped while it waited");
+    assert_matches!(services.apply(&stale, ONE).await.map_err(first), Err(ServiceError::Interrupted { .. }), "a plan made before the interruption finds it");
     let observed = services.observe(PREFIX, &[]).await.map_err(first)?;
     assert_eq!(services.plan(PREFIX, &[], &observed).map_err(first)?.interrupted().count(), 1);
     assert_eq!(converge(&services, core::slice::from_ref(&web)).await.map_err(first)?, [Action::Unchanged], "recovery returned the former unit");
