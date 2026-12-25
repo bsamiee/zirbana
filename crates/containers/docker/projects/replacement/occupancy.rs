@@ -19,12 +19,13 @@ pub(crate) struct Occupancy<'held> {
 
 impl<'held> From<&'held ContainerCreateBody> for Occupancy<'held> {
     fn from(body: &'held ContainerCreateBody) -> Self {
-        let mounts = body.host_config.iter().flat_map(|host| host.mounts.iter().flatten());
-        Self {
-            host: body.host_config.as_ref(),
-            networks: body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref()),
-            storage: Some(mounts.map(|mount| (mount.typ, mount.source.as_deref(), mount.read_only == Some(true))).collect()),
-        }
+        let mounts = body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(|mount| (mount.typ, mount.source.as_deref(), mount.read_only == Some(true)));
+        let binds = body.host_config.iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| {
+            let (source, target) = bind.split_once(':')?;
+            let options = target.split_once(':').map_or("", |(_, options)| options);
+            Some((Some(if source.starts_with('/') { MountType::BIND } else { MountType::VOLUME }), Some(source), options.split(',').any(|option| option == "ro")))
+        });
+        Self { host: body.host_config.as_ref(), networks: body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref()), storage: Some(mounts.chain(binds).collect()) }
     }
 }
 
