@@ -100,7 +100,8 @@ pub fn engine(missing: &[docker::Change]) -> impl Iterator<Item = Effect> {
 #[must_use]
 pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String], is_shared: bool) -> Vec<Effect> {
     let subject = || format!("guest {LIMA_INSTANCE}");
-    let declared = |settings: &serde_json::Map<String, Value>| if is_shared { Reason::Required("another checkout of this computer".to_owned()) } else { Reason::Declared(settings.keys().cloned().collect()) };
+    let declared =
+        |settings: &serde_json::Map<String, Value>| if is_shared { Reason::Required("another checkout of this computer".to_owned()) } else { Reason::Declared(settings.keys().cloned().collect()) };
     let tools = needs_tools.then(|| Effect { action: "install", subject: "program Lima".to_owned(), reason: Reason::Missing, .. });
     let guest = match change {
         Some(zirbana_lima::Change::Create) => Some(Effect { action: "create", subject: subject(), reason: Reason::Missing, .. }),
