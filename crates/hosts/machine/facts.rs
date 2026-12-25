@@ -126,9 +126,11 @@ pub struct Activity {
     pub filesystems: Fact<Vec<Filesystem>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskActivity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
     pub reads: Option<u64>,
     pub read_bytes: u64,
     pub writes: Option<u64>,

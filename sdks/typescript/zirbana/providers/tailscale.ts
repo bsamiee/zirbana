@@ -13,7 +13,7 @@ function tailnet(tailnet: string, options?: {
     };
 };
 function tailnet(...stated: unknown[]): unknown {
-    return build({"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet","arguments":["tailnet"]}, stated);
+    return build({"arguments":["tailnet"],"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet"}, stated);
 }
 
 export const tailscale = { tailnet };
