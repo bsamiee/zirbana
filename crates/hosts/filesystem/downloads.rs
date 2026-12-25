@@ -14,8 +14,8 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use walkdir::WalkDir;
 
 use crate::locks::{Access, Lock};
-use crate::replacement::{clear, parent, swap};
-use crate::{blocking, digest, directories, existing, replacement};
+use crate::replacement::{clear, parent, swap, sync};
+use crate::{blocking, digest, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -84,7 +84,7 @@ impl Release {
         }
         WalkDir::new(&self.staged).contents_first(true).into_iter().try_for_each(|entry| match entry? {
             held if held.file_type().is_symlink() => Ok(()),
-            held => directories::sync(held.path()),
+            held => sync(held.path()),
         })?;
         replacement::replace(&self.staged.join(".sha256"), 0o644, self.sha256.as_slice())?;
         DropGuard::dismiss(unfinished);
@@ -93,7 +93,7 @@ impl Release {
 
     fn publish(&self) -> io::Result<()> {
         swap(&self.staged, &self.root, Some(&fs_err::metadata(&self.staged)?), || existing(fs_err::remove_file(self.root.join(".sha256"))))?;
-        directories::sync(parent(&self.root)).map(|()| drop(clear(&self.staged)))
+        sync(parent(&self.root)).map(|()| drop(clear(&self.staged)))
     }
 }
 

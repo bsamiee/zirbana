@@ -128,7 +128,11 @@ impl Endpoints<'_> {
         console.opened(options, run).await.map(Some)
     }
 
-    pub(crate) async fn reload_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {
+    pub(crate) async fn limit_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {
+        #[cfg(feature = "docker")]
+        if let Some(container) = self.container {
+            container.write_limits(expected).await?;
+        }
         let reloaded = self.with_pooler(async |connection| {
             execute(connection, "RELOAD".to_owned()).await?;
             let (active, _) = PoolerLimits::observe(connection).await?;

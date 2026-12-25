@@ -10281,6 +10281,7 @@ version = "0.0.0"
 dependencies = [
  "atomic-write-file",
  "backon",
+ "digest-io",
  "flate2",
  "fs-err",
  "futures",
@@ -10841,6 +10842,7 @@ dependencies = [
  "hyper-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "libc",
  "nonempty-collections",
  "petgraph",
  "plist",
@@ -11069,7 +11071,6 @@ dependencies = [
  "async-trait",
  "aws-sdk-ec2",
  "azure_core",
- "backon",
  "derive_more",
  "futures",
  "google-cloud-compute-v1",

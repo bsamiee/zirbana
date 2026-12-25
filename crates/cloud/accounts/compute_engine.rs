@@ -1,4 +1,5 @@
 use core::error;
+use std::error::Report;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -6,13 +7,14 @@ use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::operation::Status;
 use google_cloud_compute_v1::{client, model};
 use google_cloud_gax::options::RequestOptionsBuilder;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal, present};
 use crate::google::{self, Client, Project, Service, items, optional, write_error};
-use crate::kind::Natives;
-use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::kind::{Kind, Natives};
+use crate::provider::{Operation, Progress, Provider, Submission, uncontended};
 use crate::resource::{self, Lookup, Observation, Owner};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -118,7 +120,9 @@ impl<N: Native> Natives<N> for Project {
 }
 
 impl Project {
-    pub async fn insert<N: Native>(&self, id: String, body: N) -> Result<Submission, ProviderError> {
+    pub async fn insert<T: Kind<Self>, N: Native>(&self, request: &T::Request<'_>, owner: Uuid, body: N) -> Result<Submission, ProviderError>
+    where Self: Natives<T::Native> {
+        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
         let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
         Ok(Submission::new(id, operation))
     }
@@ -132,8 +136,12 @@ macro_rules! mutation {
         impl Mutation for model::$module::$request {
             async fn submit(self, project: &Project) -> Result<Operation, ProviderError> {
                 let location = Location::$place$((self.$field.clone()))?;
-                let call = project.client.open(client::$client::builder()).await?.$call().with_request(self.set_project(&project.id)).with_idempotency(false);
-                let started = call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?;
+                let (client, request) = (project.client.open(client::$client::builder()).await?, self.set_project(&project.id));
+                let send = async || {
+                    let sent = client.$call().with_request(request.clone()).with_idempotency(false).send().await;
+                    sent.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))
+                };
+                let started = uncontended(is_unready, send).await?;
                 google::submitted(&project.id, &Service::Compute(location), started.name)
             }
         }
@@ -281,6 +289,11 @@ resources! {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_unready(error: &ProviderError) -> bool {
+    let is_told = |reason: &str| Report::new(error).to_string().contains(reason);
+    error.status() == Some(StatusCode::BAD_REQUEST) && ["There is a peering operation in progress", "is not ready"].into_iter().any(is_told)
+}
 
 pub(crate) async fn progress(client: &Client, project: &str, location: Location, name: &str) -> Result<Progress, ProviderError> {
     macro_rules! read {

@@ -13,7 +13,7 @@ use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::installation::POOLER;
 
 use super::containers::{Definition, ServiceInstance, ServiceLifetime, specs};
-use super::postgres::{InstalledServer, invalid, role_names};
+use super::postgres::{configuration, invalid, role_names};
 use super::{ServiceTarget, container, seaweedfs, valkey};
 use crate::DeploymentError;
 use crate::changes::within;
@@ -113,9 +113,9 @@ impl ServiceTarget<'_> {
         requirements.secrets.iter().try_for_each(|&secret| self.stored.secret(secret).map(drop))?;
         let (image, containers) = match &instance.postgres {
             Some(installation) => {
-                let installed = InstalledServer::new(installation, &BTreeMap::new(), None).map_err(invalid(name))?;
-                let containers = self.postgres()?.containers(&installed.configuration())?;
-                (installed.image, Definition::Specified(containers))
+                let configuration = configuration(installation, &BTreeMap::new(), None).map_err(invalid(name))?;
+                let containers = self.postgres()?.containers(&configuration)?;
+                (configuration.image, Definition::Specified(containers))
             }
             None => (pinned(engine.image()), Definition::Described(Box::new(container(engine, category, None, &instance.secrets).ok_or_else(unsupported)?))),
         };

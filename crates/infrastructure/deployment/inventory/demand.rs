@@ -245,11 +245,10 @@ impl Inventory {
             let planned = self.settle(entered.clone(), planned);
             self.live.extend(planned.map(|planned| (entered, planned)));
         }
-        let ttl = named.ingress.as_ref().and_then(|ingress| ingress.ttl);
         let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| (&route.address.fqdn, route.route.edge.is_none())).unique();
         for ((host, is_direct), recorded) in public.filter_map(|public| Some((public, state?))) {
             let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&exposure.public));
-            let drifted = self.settle(address.clone(), dns::drifted(recorded, host, origins, ttl));
+            let drifted = self.settle(address.clone(), dns::drifted(named, recorded, host, origins));
             self.live.extend(drifted.flatten().map(|drifted| (address, drifted)));
         }
         self.exposure = Some(exposure);

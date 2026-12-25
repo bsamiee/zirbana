@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{DeleteOption, InterfaceAddress, NETWORK_INTERFACES, NetworkInterface, PUBLIC_ADDRESSES, Reference, Resource, ResourceId, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission, is_same};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Scope, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::{Attachment, Placement};
@@ -81,7 +81,7 @@ impl Kind<Subscription> for Address {
             "sku": { "name": "Standard", "tier": "Regional" },
             "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&request, owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {

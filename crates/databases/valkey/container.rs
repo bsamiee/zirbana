@@ -154,9 +154,9 @@ impl Dataset {
 
 impl Engine {
     pub async fn recover(self, docker: &Docker, namespace: &Namespace, container: &str, copy: File) -> Result<(), DockerError> {
-        let held = docker.container(container).await?.ok_or_else(|| DockerError::Missing { subject: container.to_owned() })?;
+        let image = docker.image_of(container).await?.id.to_string();
         let host = HostConfig { network_mode: Some("none".to_owned()), volumes_from: Some(vec![container.to_owned()]), ..HostConfig::default() };
-        let body = ContainerCreateBody { image: held.image, user: Some("0".to_owned()), working_dir: Some(DATA.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
+        let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), working_dir: Some(DATA.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
         docker.upload_file(container, &format!("{DATA}/received"), copy).await?;
         let replacing = async |beside: &HelperContainer| {
             docker.stop(container).await?;

@@ -90,7 +90,7 @@ impl Removal {
                 let removed = OptionFuture::from(found.map(async |standing| {
                     (standing == self).ok_or_else(|| refused(database, *archive, "it is another one than its plan shows. Plan its removal again"))?;
                     claim.require_current().await?;
-                    Ok::<_, DeploymentError>(archives.repository.remove(&database.subject(), *archive, version.as_deref()).await?)
+                    Ok::<_, DeploymentError>(archives.repository().await?.remove(&database.subject(), *archive, version.as_deref()).await?)
                 }));
                 let was_absent = removed.await.transpose()?.is_none();
                 Ok(Removed { database: database.clone(), archive: *archive, was_absent })
@@ -103,7 +103,7 @@ impl Removal {
 
 impl Archives<'_> {
     async fn removal(&self, state: &Snapshot, database: &Database, archive: Uuid) -> Result<Option<Removal>, DeploymentError> {
-        let (version, bytes, hold, captured) = match self.repository.find(&database.subject(), archive).await {
+        let (version, bytes, hold, captured) = match self.repository().await?.find(&database.subject(), archive).await {
             Ok(None) => return Ok(None),
             Ok(Some(read)) => (read.version, Some(read.bytes), read.hold, Some(read.captured)),
             Err(RepositoryError::Unread(unread)) => match unread.defect {

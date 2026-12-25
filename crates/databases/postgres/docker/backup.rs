@@ -60,8 +60,7 @@ pub(super) struct Role {
 
 impl Replica {
     pub(super) async fn read(connection: &mut PgConnection) -> Result<Self, PostgresError> {
-        let Json(replica) = sqlx::query_scalar(include_str!("../backup/replica.sql")).fetch_one(connection).await?;
-        Ok(replica)
+        Ok(sqlx::query_scalar::<_, Json<Self>>(include_str!("../backup/replica.sql")).fetch_one(connection).await?.0)
     }
 
     pub(super) fn create_roles(&self, held: &BTreeSet<String>) -> String {
@@ -92,9 +91,7 @@ impl Server<'_> {
             bytes: u64,
         }
         let container = self.container()?;
-        let docker = container.docker;
-        let id = container.image().await?;
-        let digests = docker.image(&id, None).await?.ok_or_else(|| DockerError::Missing { subject: format!("image {id}") })?.digests;
+        let (docker, image) = (container.docker, container.docker.image_of(&container.unit()).await?.portable());
         let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
         let capturing = self.with_client(async |administrator| {
             let session = Session { database, ..administrator };
@@ -113,7 +110,7 @@ impl Server<'_> {
                 let arguments = ["--format=directory", &jobs, "--compress=zstd", "--no-sync", "--statistics", "--snapshot", &identity, "--file", DIRECTORY];
                 let (relations, dumped) = tokio::join!(session.count_rows(1, &shared), session.run("pg_dump", &arguments, None));
                 dumped?;
-                let snapshot = Snapshot { database: database.to_owned(), captured, system, image: digests.into_iter().next().unwrap_or(id), settings };
+                let snapshot = Snapshot { database: database.to_owned(), captured, system, image, settings };
                 Ok((snapshot, Manifest { bytes, replica, inventory: Inventory { relations: relations?, ..inventory } }))
             });
             let (snapshot, manifest) = captured.await?;
@@ -151,7 +148,7 @@ impl Server<'_> {
                 is_recovering.then(|| "is being recovered by another session".to_owned()),
                 exists.then(|| "already exists".to_owned()),
             ];
-            accept(target, refusals)?;
+            PostgresError::unless(format_args!("database `{target}`"), refusals.into_iter().flatten())?;
             discard(&mut *connection, &provisional).await?;
             let restoring = async |administrator: Session<'_>| {
                 let manifest = administrator.receive(&container.project.namespace, archive).await?;
@@ -200,7 +197,7 @@ impl Server<'_> {
                 (retained.len() > MAX_IDENTIFIER_LENGTH).then(|| format!("needs a name of at most {MAX_IDENTIFIER_LENGTH} bytes in place of `{retained}`")),
                 (!attached.is_empty()).then(|| format!("still has {}, which would stay with the retired database", attached.iter().format(", "))),
             ];
-            accept(serving, refusals)?;
+            PostgresError::unless(format_args!("database `{serving}`"), refusals.into_iter().flatten())?;
             let exchanged = format!("ALTER DATABASE {0} RENAME TO {1}; ALTER DATABASE {2} RENAME TO {0}", identifier(serving), identifier(retained), identifier(recovered));
             self.rename(connection, &[serving, recovered], exchanged).await
         };
@@ -229,11 +226,6 @@ impl Server<'_> {
         };
         self.endpoints.with_session(self.endpoints.database, renaming).await
     }
-}
-
-fn accept(database: &str, refusals: [Option<String>; 3]) -> Result<(), PostgresError> {
-    let refusals = refusals.into_iter().flatten().join(", ");
-    refusals.is_empty().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), refusals))
 }
 
 async fn discard(connection: &mut PgConnection, provisional: &str) -> Result<(), sqlx::Error> {
@@ -280,7 +272,7 @@ impl Manifest {
             (!foreign.is_empty()).then(|| format!("would give its data to {foreign}, which another owner manages here")),
             free.filter(|&free| free < needed).map(|free| format!("needs {} free, where the server has {}", ByteSize(needed), ByteSize(free))),
         ];
-        accept(target, refusals)?;
+        PostgresError::unless(format_args!("database `{target}`"), refusals.into_iter().flatten())?;
         Ok(roles.into_keys().collect())
     }
 

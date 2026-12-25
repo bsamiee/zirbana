@@ -46,14 +46,22 @@ impl Error for Failed {
 
 impl program::Failure for Failed {
     fn exit_code(&self) -> ExitCode {
-        match self.error.as_ref() {
-            CliError::MissingHome | CliError::Log(_) => ExitCode::Usage,
-            CliError::Transport(TransportError::Serve(source)) if source.is_panic() => status(FailureClass::Defect),
-            CliError::Transport(_) => status(FailureClass::Unavailable),
-            CliError::Worker(ServeError::Connection { source }) => status(source.into()),
-            CliError::Worker(ServeError::Protocol { .. }) => status(FailureClass::Refused),
-            CliError::Worker(ServeError::Worker(failure)) => status(failure.into()),
-            CliError::Deployment(error) => status(error.class()),
+        let class = match self.error.as_ref() {
+            CliError::MissingHome | CliError::Log(_) => None,
+            CliError::Transport(TransportError::Serve(source)) if source.is_panic() => Some(FailureClass::Defect),
+            CliError::Transport(_) => Some(FailureClass::Unavailable),
+            CliError::Worker(ServeError::Connection { source }) => Some(source.into()),
+            CliError::Worker(ServeError::Protocol { .. }) => Some(FailureClass::Refused),
+            CliError::Worker(ServeError::Worker(failure)) => Some(failure.into()),
+            CliError::Deployment(error) => Some(error.class()),
+        };
+        match class {
+            None => ExitCode::Usage,
+            Some(FailureClass::Refused) => ExitCode::DataErr,
+            Some(FailureClass::Unavailable) => ExitCode::Unavailable,
+            Some(FailureClass::Defect) => ExitCode::Software,
+            Some(FailureClass::Retry) => ExitCode::TempFail,
+            Some(FailureClass::Forbidden) => ExitCode::NoPerm,
         }
     }
 
@@ -64,17 +72,5 @@ impl program::Failure for Failed {
             None => String::new(),
         };
         Some(format!("{} {selected}{}", env!("CARGO_BIN_NAME"), error.advice()?))
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn status(class: FailureClass) -> ExitCode {
-    match class {
-        FailureClass::Refused => ExitCode::DataErr,
-        FailureClass::Unavailable => ExitCode::Unavailable,
-        FailureClass::Defect => ExitCode::Software,
-        FailureClass::Retry => ExitCode::TempFail,
-        FailureClass::Forbidden => ExitCode::NoPerm,
     }
 }

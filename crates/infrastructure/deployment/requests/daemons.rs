@@ -22,6 +22,7 @@ use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::accounts::requirements;
 use crate::development::checkouts::locked;
+use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
@@ -108,7 +109,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         self.machine.is_none().ok_or_else(|| self.refused("select a named environment to use --machine"))?;
         let project = checkout(&document.backend, &host.root);
         run.bounded(async || {
-            let _holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| locked(&host.home, &project.name))).await.transpose()?;
+            let _holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| locked(EngineHome::User(&host.home), &project.name))).await.transpose()?;
             self.act(run, self.installed(None, &manager(Machine::Local, &host.home), &project).await).await
         })
         .await

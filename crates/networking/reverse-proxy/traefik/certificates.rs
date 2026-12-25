@@ -10,18 +10,9 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::configuration::{Router, Tls, host_name, host_rule};
-use super::proxy::{Host, LogEntry, Proxy, decode, until};
-use super::runtime::marked;
-use super::{Administration, FILE_PROVIDER, INTERNAL, Routes};
-use crate::routes::RouteError;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SHORTEST_WAIT: Duration = Duration::from_secs(20);
-
-const LONGEST_WAIT: Duration = Duration::from_mins(12);
-
-const FOREMOST: usize = 1 << 32;
+use super::proxy::{Host, Proxy, until};
+use super::runtime::{local, marked};
+use super::{Administration, RouteError, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,10 +36,13 @@ impl Certificate {
     pub fn cover<'name>(certificates: Vec<Self>, names: impl IntoIterator<Item = &'name str>, now: Timestamp) -> Option<BTreeMap<String, String>> {
         let store = certificates.into_iter().map(|certificate| (certificate.store_key(), certificate)).collect_vec();
         let covering = |name: &'name str| {
-            let server = DnsName::try_from(host_name(name)).ok()?;
-            let ranked = store.iter().filter(|(key, _)| is_served(key, server.as_ref())).max_set_by_key(|&(key, _)| key);
+            let host = DnsName::try_from(host_name(name)).ok()?;
+            let server: &str = host.as_ref();
+            let wildcard = iter::once("*").chain(server.split('.').skip(1)).join(".");
+            let is_served = |key: &str| key.split(',').any(|domain| domain == server || domain.trim_end_matches('.') == wildcard);
+            let ranked = store.iter().filter(|(key, _)| is_served(key)).max_set_by_key(|&(key, _)| key);
             let (_, certificate) = ranked.into_iter().exactly_one().ok()?;
-            certificate.is_accepted(server.as_ref(), now).then(|| (name.to_owned(), certificate.name.clone()))
+            certificate.is_accepted(server, now).then(|| (name.to_owned(), certificate.name.clone()))
         };
         names.into_iter().map(covering).collect()
     }
@@ -68,75 +62,60 @@ impl Certificate {
     }
 }
 
-fn is_served(store_key: &str, server: &str) -> bool {
-    let wildcard = iter::once("*").chain(server.split('.').skip(1)).join(".");
-    store_key.split(',').any(|domain| domain == server || domain.trim_end_matches('.') == wildcard)
-}
-
 // --- [ISSUANCE]
 
 impl<H: Host> Proxy<H> {
     pub async fn certificates(&self, names: &BTreeSet<String>) -> Result<Option<BTreeMap<String, String>>, H::Error> {
-        let answer = self.host.get(&self.administration.certificates_url()).await?;
-        Ok(Certificate::cover(decode(&answer)?, names.iter().map(String::as_str), Timestamp::now()))
+        let held = self.ask(&format!("certificates?per_page={}", i32::MAX)).await?;
+        Ok(Certificate::cover(held, names.iter().map(String::as_str), Timestamp::now()))
     }
 
     pub async fn certify(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
-        match self.certificates(names).await? {
-            Some(covered) => self.host.write(&self.path(&file), None).await.map(|()| covered),
-            None => {
-                let ordered = self.order(&file, resolver, names, within).await;
-                let withdrawn = self.host.write(&self.path(&file), None).await;
-                ordered.and_then(|covered| withdrawn.map(|()| covered))
-            }
-        }
+        let covered = match self.certificates(names).await? {
+            Some(covered) => Ok(covered),
+            None => self.order(&file, resolver, names, within).await,
+        };
+        let withdrawn = self.host.write(&self.path(&file), None).await;
+        covered.and_then(|covered| withdrawn.map(|()| covered))
     }
 
     async fn order(&self, file: &str, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let (orders, answers) = (orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names), answers(file, names));
-        let both = Routes { routers: orders.routers.clone().into_iter().chain(answers.routers.clone()).collect(), ..Routes::default() };
-        let answering = marked(file, &answers)?;
+        let (shortest, longest) = (Duration::from_secs(20), Duration::from_mins(12));
+        let orders = routers(&format!("{file}_{}", Timestamp::now().as_nanosecond()), names, |rule| Router {
+            entry_points: BTreeSet::from([Administration::ENTRY_POINT.to_owned()]),
+            rule,
+            priority: 1,
+            service: "noop@internal".to_owned(),
+            tls: Some(Tls { cert_resolver: Some(resolver.to_owned()) }),
+            ..Router::default()
+        });
+        let answers = routers(file, names, |rule| Router {
+            rule: format!(r#"{rule} && PathPrefix("/.well-known/acme-challenge/")"#),
+            priority: 1 << 32,
+            service: "acme-http@internal".to_owned(),
+            ..Router::default()
+        });
+        let both = Routes { routers: iter::chain(orders.clone(), answers.clone()).collect(), ..Routes::default() };
+        let answering = marked(file, &Routes { routers: answers, ..Routes::default() })?;
         loop {
             let placed = self.install(file, &both, left()).await;
             let ordered = self.host.write(&self.path(file), answering.as_deref()).await;
             placed.and(ordered)?;
-            let next = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT);
-            let wait = Some(next).filter(|next| *next + SHORTEST_WAIT <= left()).unwrap_or_else(left);
-            if let Some(covered) = until(wait, async || self.certificates(names).await, Option::is_some).await? {
-                return Ok(covered);
-            }
-            if left().is_zero() {
-                break;
+            let next = (started.elapsed() * 4).clamp(shortest, longest);
+            let wait = Some(next).filter(|next| *next + shortest <= left()).unwrap_or_else(left);
+            match until(wait, async || self.certificates(names).await, Option::is_some).await? {
+                Some(covered) => return Ok(covered),
+                None if left().is_zero() => {
+                    let reasons = self.logged_errors("routerName", |router| orders.contains_key(local(router))).await;
+                    return Err(RouteError::Uncertified { names: names.clone(), reasons }.into());
+                }
+                None => {}
             }
         }
-        let is_ours = |entry: &LogEntry| entry.router_name.strip_suffix(FILE_PROVIDER).is_some_and(|id| orders.routers.contains_key(id));
-        let ours = self.logged_errors().await.into_iter().filter(is_ours);
-        let latest = ours.map(|entry| (entry.router_name.clone(), entry.reason())).collect::<BTreeMap<_, _>>();
-        Err(RouteError::Uncertified { names: names.clone(), reasons: latest.into_values().collect() }.into())
     }
 }
 
-fn orders(id: &str, resolver: &str, names: &BTreeSet<String>) -> Routes {
-    let router = |host: &String| Router {
-        entry_points: BTreeSet::from([Administration::ENTRY_POINT.to_owned()]),
-        rule: host_rule(host),
-        priority: 1,
-        service: format!("noop{INTERNAL}"),
-        tls: Some(Tls { cert_resolver: Some(resolver.to_owned()) }),
-        ..Router::default()
-    };
-    Routes { routers: names.iter().map(|host| (format!("{id}_{host}"), router(host))).collect(), ..Routes::default() }
-}
-
-fn answers(id: &str, names: &BTreeSet<String>) -> Routes {
-    let router = |host: &String| Router {
-        rule: format!(r#"{} && PathPrefix("/.well-known/acme-challenge/")"#, host_rule(host)),
-        priority: FOREMOST,
-        service: format!("acme-http{INTERNAL}"),
-        ..Router::default()
-    };
-    Routes { routers: names.iter().map(|host| (format!("{id}_{host}"), router(host))).collect(), ..Routes::default() }
-}
+fn routers(id: &str, names: &BTreeSet<String>, router: impl Fn(String) -> Router) -> BTreeMap<String, Router> { names.iter().map(|host| (format!("{id}_{host}"), router(host_rule(host)))).collect() }

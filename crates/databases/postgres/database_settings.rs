@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 
-use crate::connection::{execute, identifier};
+use crate::connection::execute;
 use crate::errors::PostgresError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -41,9 +40,4 @@ async fn changes(connection: &mut PgConnection, database: &str, settings: &BTree
     let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(CHANGES).bind(Json(settings));
     let (unusable, changes) = query.fetch_one(connection).await?;
     unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
-}
-
-pub(crate) async fn limit_temp_files(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: Option<i32>) -> Result<(), sqlx::Error> {
-    let limit = kibibytes.map_or_else(|| "RESET temp_file_limit".to_owned(), |limit| format!("SET temp_file_limit = {limit}"));
-    execute(connection, roles.iter().map(|role| format!("ALTER ROLE {} IN DATABASE {} {limit}", identifier(role), identifier(database))).join("; ")).await
 }

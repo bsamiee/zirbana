@@ -15,47 +15,41 @@ use zirbana_terminal::program::Runtime;
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
 use super::{blocked, engine};
-use crate::arguments::{Internal, Project};
+use crate::arguments::{Internal, Output, Project};
 use crate::errors::CliError;
-use crate::output::Output;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn execute(project: &Project, command: Internal) -> Result<ExitCode, CliError> {
-    match command {
-        Internal::Leases { grace, idle, reaper } => {
-            let prepared = || {
-                detach()?;
-                raise_file_limit()?;
-                Ok::<_, CliError>((project.home()?, engine()?))
-            };
-            let (home, engine) = prepared().inspect_err(unready)?;
-            blocked(Runtime::Current, async {
-                let stopped = wait_for_signal([SignalKind::terminate(), SignalKind::hangup()]).map_err(CliError::from).inspect_err(unready)?;
-                let served = Box::pin(sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(|_| ()))).await;
-                Ok(served?)
-            })
-        }
-        Internal::Hold => {
-            let (home, engine) = (project.home()?, engine()?);
-            blocked(Runtime::Current, async {
+    blocked(Runtime::Current, async {
+        match command {
+            Internal::Leases { grace, idle, reaper } => {
+                let prepared = || {
+                    detach()?;
+                    raise_file_limit()?;
+                    Ok::<_, CliError>((project.home()?, engine()?, wait_for_signal([SignalKind::terminate(), SignalKind::hangup()])?))
+                };
+                let (home, engine, stopped) = prepared().inspect_err(unready)?;
+                Box::pin(sessions::serve(&home, &engine, grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(drop))).await?;
+            }
+            Internal::Hold => {
                 let _interrupts = wait_for_signal([SignalKind::interrupt()])?;
                 let holder = LeaseKey::of_caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                 let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                Ok(sessions::attach(&home, &engine, &holder, streams).await?)
-            })
+                Box::pin(sessions::attach(&project.home()?, &engine()?, &holder, streams)).await?;
+            }
+            Internal::Work => {
+                let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
+                Box::pin(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop))).await?;
+            }
+            Internal::Ready { name, ready } => wait_ready(&name, &ready).await?,
+            Internal::Maintain { encoded } => {
+                let run = Run::new("maintain", project.started).with_signals()?.within(project.within);
+                Box::pin(worker::maintain(&run, &encoded, &mut Output::default())).await?;
+            }
         }
-        Internal::Work => blocked(Runtime::Current, async {
-            let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-            Ok(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop)).await?)
-        }),
-        Internal::Ready { name, ready } => blocked(Runtime::Current, async { Ok(wait_ready(&name, &ready).await?) }),
-        Internal::Maintain { encoded } => blocked(Runtime::Current, async {
-            let run = Run::new("maintain", project.started).with_signals()?.within(project.within);
-            Ok(worker::maintain(&run, &encoded, &mut Output::default()).await?)
-        }),
-    }
-    .map(|()| ExitCode::SUCCESS)
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 fn unready(error: &CliError) { report_ready(io::stdout(), Err(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure")); }

@@ -1,27 +1,12 @@
 use core::num::NonZero;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::errors::LimaError;
 use crate::instances::{Change, Instance, Status};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub const DEBIAN_13: [Image; 2] = [
-    Image {
-        arch: Architecture::X86_64,
-        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-amd64-20261217-2695.qcow2"),
-        digest: Cow::Borrowed("sha512:95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"),
-    },
-    Image {
-        arch: Architecture::Aarch64,
-        location: Cow::Borrowed("https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-arm64-20261217-2695.qcow2"),
-        digest: Cow::Borrowed("sha512:d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c"),
-    },
-];
 
 pub const DEFAULT_CPUS: Option<NonZero<u16>> = NonZero::new(4);
 
@@ -39,8 +24,21 @@ pub enum Architecture {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Image {
     pub arch: Architecture,
-    pub location: Cow<'static, str>,
-    pub digest: Cow<'static, str>,
+    pub location: String,
+    pub digest: String,
+}
+
+impl Image {
+    #[must_use]
+    pub fn debian_13() -> Vec<Self> {
+        const RELEASE: &str = "20261217-2695";
+        let builds = [
+            (Architecture::X86_64, "amd64", "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42"),
+            (Architecture::Aarch64, "arm64", "d9edec26f04bb196caa6d49e351be5b2b1e34db01cfb954b4a70da605b4c64e2128b7520c8ca25e226da2c504ca56c35df186c3ee62368aa62b5a615c283135c"),
+        ];
+        let location = |build: &str| format!("https://cloud.debian.org/images/cloud/trixie/{RELEASE}/debian-13-genericcloud-{build}-{RELEASE}.qcow2");
+        builds.map(|(arch, build, digest)| Self { arch, location: location(build), digest: format!("sha512:{digest}") }).into()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -90,16 +88,16 @@ impl Configuration {
         settings.into_iter().chain(self.disk.map(|size| ("disk", json!(whole(size))))).map(|(key, value)| (key.to_owned(), value)).collect()
     }
 
-    pub fn change(&self, name: &str, held: Option<&Instance>) -> Result<Change, LimaError> {
-        let Some(Instance { status, template }) = held else { return Ok(Change::Create) };
+    #[must_use]
+    pub fn change(&self, held: Option<&Instance>) -> Change {
+        let Some(Instance { status, template }) = held else { return Change::Create };
         let applies = |key: &str| key != "images" || *status == Status::Uninitialized;
         let settings = self.template().into_iter().filter(|(key, value)| applies(key) && template.get(key).unwrap_or(&Value::Null) != value).collect::<Map<_, _>>();
         match status {
-            Status::Busy => Err(LimaError::Busy { instance: name.to_owned() }),
-            Status::Running if settings.is_empty() => Ok(Change::Unchanged),
-            Status::Running | Status::Outdated => Ok(Change::Restart(settings)),
-            Status::Uninitialized | Status::Stopped if settings.is_empty() => Ok(Change::Start),
-            Status::Uninitialized | Status::Stopped => Ok(Change::Edit(settings)),
+            Status::Running if settings.is_empty() => Change::Unchanged,
+            Status::Running | Status::Outdated => Change::Restart(settings),
+            Status::Uninitialized | Status::Stopped if settings.is_empty() => Change::Start,
+            Status::Uninitialized | Status::Stopped => Change::Edit(settings),
         }
     }
 }

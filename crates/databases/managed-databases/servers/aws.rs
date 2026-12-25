@@ -18,8 +18,6 @@ use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Logi
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Aws;
-
 const UNABLE: [&str; 8] =
     ["failed", "inaccessible-encryption-credentials", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
 
@@ -35,10 +33,10 @@ impl Supplier<Server> for Account {
     }
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_engine(&request, PROVIDER)?;
+        check_engine(&request, Provider::Aws)?;
         let Request { name, origin, capacity, network, sources, .. } = request;
         let (client, zone) = (writer(self, self.location()), self.location().zone.clone());
-        let ((standby, storage), groups) = (capacity.difference(None, PROVIDER)?, sources.map(security_groups).transpose()?);
+        let ((standby, storage), groups) = (capacity.difference(None, Provider::Aws)?, sources.map(security_groups).transpose()?);
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.engine("postgres").db_instance_class(&capacity.size).set_multi_az(standby).set_availability_zone(zone).copy_tags_to_snapshot(true).tags(tag(owner));
@@ -66,7 +64,7 @@ impl Supplier<Server> for Account {
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let arn = instance(self, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(PROVIDER, &found.identity.id))?;
+        let arn = instance(self, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &found.identity.id))?;
         writer(self, &found.location).add_tags_to_resource().resource_name(arn).tags(tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
@@ -74,7 +72,7 @@ impl Supplier<Server> for Account {
         let call = writer(self, &found.location).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
             Change::Resize(capacity) => {
-                let (standby, grown) = capacity.difference(found.observed.capacity.as_ref(), PROVIDER)?;
+                let (standby, grown) = capacity.difference(found.observed.capacity.as_ref(), Provider::Aws)?;
                 let held = instance(self, found).await?;
                 let iops = held.iops.filter(|iops| matches!((held.storage_type(), iops), (Some("io1" | "io2"), _) | (Some("gp3"), 3001..)));
                 call.db_instance_class(&capacity.size).set_multi_az(standby).set_allocated_storage(grown).set_iops(grown.and(iops))
@@ -105,8 +103,8 @@ impl Access for Account {
             Some((arn, user)) => {
                 let held = aws_sdk_secretsmanager::Client::new(&config).get_secret_value().secret_id(&arn).send().await.map_err(read_error("read the RDS login"))?;
                 let secret = http::parse::<BTreeMap<String, SecretString>>(held.secret_string().unwrap_or_default().as_bytes());
-                let password = secret.map_err(ProviderError::sdk(PROVIDER, "decode the RDS login"))?.remove("password");
-                Some(Login { user, password: password.ok_or_else(|| ProviderError::incomplete(PROVIDER, &arn))? })
+                let password = secret.map_err(ProviderError::sdk(Provider::Aws, "decode the RDS login"))?.remove("password");
+                Some(Login { user, password: password.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &arn))? })
             }
         };
         Ok(Connection { login, authority: Some(authority(config.region().map_or("", AsRef::as_ref)).await?), ..connection })
@@ -116,7 +114,7 @@ impl Access for Account {
         let rows = Client::new(self.config()).describe_db_snapshots().filters(Filter::builder().name("db-instance-id").values(server).build()).into_paginator().items().send();
         let backup = async |native: DbSnapshot| {
             Ok::<_, ProviderError>(Backup {
-                id: native.db_snapshot_identifier.ok_or_else(|| ProviderError::incomplete(PROVIDER, "an RDS snapshot"))?,
+                id: native.db_snapshot_identifier.ok_or_else(|| ProviderError::incomplete(Provider::Aws, "an RDS snapshot"))?,
                 created_at: native.original_snapshot_create_time.and_then(|at| at.to_jiff().ok()),
                 bytes: native.full_snapshot_size_in_bytes.and_then(|size| size.try_into().ok()),
                 ready: native.status.as_deref() == Some("available"),
@@ -131,14 +129,14 @@ fn writer(account: &Account, location: &Location) -> Client { Client::from_conf(
 fn tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner).build() }
 
 fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
-    (!sources.is_empty()).ok_or_else(|| PROVIDER.refuse("an empty set of sources", Refusal::Unsupported("an RDS instance always has a security group")))?;
-    admitted(sources, PROVIDER, "RDS admits the members of its security groups", |source| if let Source::SecurityGroup(id) = source { Some(id.clone()) } else { None })
+    (!sources.is_empty()).ok_or_else(|| Provider::Aws.refuse("an empty set of sources", Refusal::Unsupported("an RDS instance always has a security group")))?;
+    admitted(sources, Provider::Aws, "RDS admits the members of its security groups", |source| if let Source::SecurityGroup(id) = source { Some(id.clone()) } else { None })
 }
 
 async fn instance(account: &Account, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
     let request = Client::new(&account.at(&server.location)).describe_db_instances().db_instance_identifier(&server.identity.id);
     let answer = request.send().await.map_err(read_error("read the RDS instance"))?;
-    answer.db_instances.into_iter().flatten().next().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Absent))
+    answer.db_instances.into_iter().flatten().next().ok_or_else(|| Provider::Aws.refuse(&server.identity.id, Refusal::Absent))
 }
 
 async fn authority(region: &str) -> Result<String, ProviderError> {
@@ -148,13 +146,13 @@ async fn authority(region: &str) -> Result<String, ProviderError> {
         "us-gov-west-1" => "https://truststore.pki.us-gov-west-1.rds.amazonaws.com",
         _ => "https://truststore.pki.rds.amazonaws.com",
     };
-    let store = http::Client::hosted(PROVIDER, store)?;
+    let store = http::Client::hosted(Provider::Aws, store)?;
     let bundle = store.send(store.request(Method::GET, [region, &format!("{region}-bundle.pem")])?).await?.accepted()?.body;
-    String::from_utf8(bundle.into()).map_err(ProviderError::sdk(PROVIDER, "decode the RDS certificate authorities"))
+    String::from_utf8(bundle.into()).map_err(ProviderError::sdk(Provider::Aws, "decode the RDS certificate authorities"))
 }
 
 fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
-    let missing = || ProviderError::incomplete(PROVIDER, native.db_instance_identifier().unwrap_or("an RDS instance"));
+    let missing = || ProviderError::incomplete(Provider::Aws, native.db_instance_identifier().unwrap_or("an RDS instance"));
     let (id, immutable) = native.db_instance_identifier().zip(native.dbi_resource_id()).ok_or_else(missing)?;
     let status = native.db_instance_status().unwrap_or_default();
     let is_ended = matches!(status, "inaccessible-encryption-credentials-recoverable" | "incompatible-option-group" | "incompatible-parameters" | "stopped" | "storage-full");

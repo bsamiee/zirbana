@@ -4,13 +4,17 @@ use core::str::FromStr;
 use core::task::Poll;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::parent_id;
+use std::process;
 use std::sync::Arc;
 
 use futures::{FutureExt, SinkExt, StreamExt, stream};
 use jsonrpsee_types::{Id, Notification};
+use rustix::process::getpgrp;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
@@ -29,6 +33,14 @@ impl LeaseKey {
     pub fn try_new(text: impl AsRef<str>) -> Result<Self, LeaseError> {
         let value = text.as_ref();
         (!value.is_empty() && !value.chars().any(char::is_control)).then(|| Self(Arc::from(value))).ok_or_else(|| LeaseError::InvalidKey { value: value.to_owned() })
+    }
+
+    pub fn of_this_process() -> Result<Self, LeaseError> { Self::try_new(identity(Pid::from_u32(process::id()))?.0) }
+
+    pub fn of_caller() -> Result<Self, LeaseError> {
+        let (shell, above) = identity(Pid::from_u32(parent_id()))?;
+        let caller = above.map_or(Ok(shell), |pid| identity(pid).map(|(caller, _)| caller))?;
+        Self::try_new(format!("{caller}-{}", getpgrp().as_raw_nonzero()))
     }
 }
 
@@ -208,6 +220,21 @@ impl<T: AsyncWrite + Unpin> Drop for Exchange<'_, T> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn identity(pid: Pid) -> Result<(String, Option<Pid>), LeaseError> {
+    let read = || -> Result<_, Option<sysinfo::Error>> {
+        let mut system = System::new()?;
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
+        let process = system.process(pid).filter(|process| process.start_time() > 0).ok_or(None::<sysinfo::Error>)?;
+        let start = cfg_select! {
+            target_os = "linux" =>
+                format!("{}-{}", process.start_time().saturating_sub(System::boot_time()?), std::os::unix::fs::MetadataExt::ino(&fs_err::metadata("/proc/self/ns/pid").map_err(sysinfo::Error::from)?)),
+            _ => process.start_time().to_string(),
+        };
+        Ok((format!("{pid}-{start}"), process.parent()))
+    };
+    read().map_err(|source| LeaseError::Process { pid: pid.as_u32(), source })
+}
 
 fn millis(ttl: Duration) -> Result<NonZero<u64>, LeaseError> {
     u64::try_from(ttl.as_nanos().div_ceil(Duration::from_millis(1).as_nanos())).ok().and_then(NonZero::new).ok_or(LeaseError::InvalidLifetime { ttl })

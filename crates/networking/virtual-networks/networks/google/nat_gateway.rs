@@ -12,10 +12,10 @@ use google_cloud_compute_v1::model::{self, Router, RouterNat, RouterNatSubnetwor
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, current, last};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission, uncontended};
 
-use super::{PROVIDER, is_contended, linked, regional};
-use crate::networks::{NAME, named, uncontended};
+use super::{PROVIDER, is_stale, linked, regional};
+use crate::networks::{NAME, named};
 use crate::resources::{NatGateway, Placement, State, TimeoutSeconds, Translation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -54,7 +54,7 @@ impl Kind<Project> for NatGateway {
         let nat = RouterNat::new().set_name(named(owner)).set_nat_ip_allocate_option(NatIpAllocateOption::AutoOnly);
         let nat = nat.set_source_subnetwork_ip_ranges_to_nat(SourceSubnetworkIpRangesToNat::ListOfSubnetworks).set_subnetworks([served]);
         let nat = translating(nat, &wanted, &reserved(project, &wanted).await?);
-        project.insert(regional::<Router>(project, region(project, &wanted)?, owner), Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
+        project.insert::<Self, _>(&wanted, owner, Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -65,7 +65,7 @@ impl Kind<Project> for NatGateway {
             let nats = native.nats.into_iter().map(|nat| if serves(&nat) { translating(nat, wanted, &addresses) } else { nat });
             PatchRequest::new().set_region(path.place.name()).set_router(path.name).set_body(Router::new().set_nats(nats)).submit(project).await
         };
-        uncontended(is_contended, send).await.map(Some)
+        uncontended(is_stale, send).await.map(Some)
     }
 }
 

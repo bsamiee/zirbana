@@ -99,10 +99,7 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
             Err(failure) if failure.is_stopped() => (None, None),
             Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
-        let (engines, unread) = match home {
-            EngineHome::User(folder) => checkouts::engines(folder, selected).await.map_or_else(|failure| (BTreeMap::new(), Some(failure)), |engines| (engines, None)),
-            EngineHome::System => (selected.into_iter().map(|docker| (String::new(), docker)).collect(), None),
-        };
+        let (engines, unread) = checkouts::engines(home, selected).await.map_or_else(|failure| (BTreeMap::new(), Some(failure)), |engines| (engines, None));
         let dockers = engines.values().cloned().collect::<Vec<_>>();
         let (expired, sessions) = tokio::join!(expire(&dockers, home, now, bound), collect_sessions(&dockers, home, bound));
         let failures = unreachable.into_iter().chain(unread).chain(expired.err()).chain(sessions.err()).collect::<Vec<_>>();
@@ -110,11 +107,7 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
     };
     let objects = async {
         let (engines, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
-        let abandoned = match home {
-            EngineHome::User(folder) => checkouts::collect(&engines, folder, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
-            EngineHome::System => (Vec::new(), Vec::new()),
-        };
-        (abandoned, unfinished)
+        (checkouts::collect(&engines, home, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])), unfinished)
     };
     let (services, caches, ((checkouts, kept), unfinished)) = tokio::join!(stop.run_until_cancelled(services), stop.run_until_cancelled(caches), Box::pin(objects));
     let (engines, failed) = services.map_or_default(|pruned| pruned.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect())));
@@ -152,7 +145,7 @@ pub(super) async fn collect_sessions(engines: &[Docker], home: EngineHome<'_>, b
 
 // --- [ENGINE_FILES]
 
-fn services(home: EngineHome<'_>) -> ServiceManager {
+pub(super) fn services(home: EngineHome<'_>) -> ServiceManager {
     match home {
         EngineHome::User(folder) => manager(Machine::Local, folder),
         EngineHome::System => manager(Machine::Local, Path::new("/")),

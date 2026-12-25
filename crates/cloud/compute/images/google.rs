@@ -3,7 +3,7 @@ use google_cloud_compute_v1::model::{self, image};
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Native, marks};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Observation, ProviderError, Refusal, Submission};
 
 use super::{Image, check_stopped};
 use crate::disks::bytes;
@@ -26,7 +26,7 @@ impl Kind<Project> for Image {
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
         let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), image).await
+        project.insert::<Self, _>(&machine, owner, image).await
     }
 
     async fn observe(_: &Project, native: model::Image) -> Result<Observation<Self>, ProviderError> {

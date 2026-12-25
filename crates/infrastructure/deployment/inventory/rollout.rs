@@ -28,7 +28,7 @@ use crate::plan::Planner;
 use crate::services::ServiceTarget;
 use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::services::postgres::{self, InstalledServer, Review, invalid};
+use crate::services::postgres::{self, Review, invalid};
 use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
@@ -119,7 +119,7 @@ impl Machine<'_> {
                     Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
                     None => requested,
                 };
-                let installed = InstalledServer::new(&installed, self.settings, self.memory).map_err(&unsupported)?;
+                let installed = postgres::configuration(&installed, self.settings, self.memory).map_err(&unsupported)?;
                 (installed.image.clone(), Some(installed))
             }
             None => (pinned(engine.image()), None),
@@ -146,7 +146,7 @@ impl Machine<'_> {
         let is_included = |owner: &Address| self.placement.selection.role(owner) == Some(Role::Included);
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
-            OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
+            OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(installed).await)),
             Review::of(instance, (self.schemas, self.state), is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);

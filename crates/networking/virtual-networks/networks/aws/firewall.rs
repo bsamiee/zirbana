@@ -12,17 +12,11 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native as _, filter, owner_tags};
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Supplier, Writes, present};
 
 use super::routes::{destination, is_associated, is_exit, is_internet, is_main, route_at, write};
 use super::{PROVIDER, held_ranges, missing};
-use crate::networks::each;
 use crate::resources::{Firewall, INTERNET, IngressRule, NativeRule, NextHop, Perimeter, Ports, Protocol};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const EPHEMERAL: Ports = Ports { first: 1024, ..Ports::ALL };
-const ANSWERS: [(Protocol, Protocol); 3] = [(Protocol::Tcp(Ports::ALL), Protocol::Tcp(EPHEMERAL)), (Protocol::Udp(Ports::ALL), Protocol::Udp(EPHEMERAL)), (Protocol::Icmp, Protocol::Icmp)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,7 +52,7 @@ impl Boundary {
         let rules = self.group.ip_permissions().iter().flat_map(|permission| rules(permission, &self.id)).collect_vec();
         let gateways = self.gateways.iter().filter(|gateway| asked.is_some() || !gateway.attachments().is_empty()).filter_map(marked);
         let owner = gateways.chain(rules.iter().filter(|rule| rule.traffic.is_some()).filter_map(|rule| rule.mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
-        let ranges = self.subnets.iter().flat_map(|subnet| held_ranges(subnet).filter_map(|range| range.parse::<IpNet>().ok()).map(move |range| (subnet, range))).collect_vec();
+        let ranges = self.subnets.iter().flat_map(|subnet| held_ranges(subnet).map(move |range| (subnet, range))).collect_vec();
         let subnets = ranges.iter().filter(|(subnet, range)| self.covers(subnet, *range, private)).map(|(_, range)| *range).collect();
         let is_public = |range: &IpNet| wanted.is_none_or(|wanted| wanted.subnets.contains_key(range) && !private.contains(range));
         let guards = ranges.iter().filter(|(_, range)| is_public(range)).filter_map(|(subnet, range)| Some((self.acl(subnet)?, range.addr().is_ipv4())));
@@ -98,17 +92,25 @@ impl Supplier<Firewall> for Account {
         Ok(boundaries(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some((owner, wanted)))))
     }
 
-    fn replay(&self) -> Replay { Replay::Mark }
-
-    async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        admit(self, self.location(), &wanted, owner).await.map(|()| Submission::new(wanted.network, None))
-    }
-
     fn marks(&self) -> bool { false }
 
     async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "its rules need an owner"))?;
-        admit(self, &found.location, wanted, owner).await.map(|()| None)
+        let (owner, client) = (PROVIDER.owner(found)?, &self.writer(&found.location));
+        let boundary = boundaries(&Client::new(&self.at(&found.location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
+        let (held, exits) = (boundary.observe(Some((owner, wanted))).observed, boundary.missing_exits(wanted)?);
+        let opened = permissions(&held.opens(wanted), Some(owner)).map(async |rules| {
+            let request = client.authorize_security_group_ingress().group_id(&boundary.id).set_ip_permissions(Some(rules));
+            request.send().await.map(|_| None).map_err(write_error("authorize the ingress rules"))
+        });
+        let declared = boundary.subnets.iter().filter(|subnet| wanted.subnets.values().any(|id| subnet.subnet_id() == Some(*id)));
+        let changed = declared.filter_map(|subnet| {
+            let assigned = AttributeBooleanValue::builder().value(readdressed(subnet, &wanted.private)?).build();
+            let request = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id.clone()).map_public_ip_on_launch(assigned);
+            Some(async { request.send().await.map(|_| None).map_err(write_error("assign public addresses in the subnet")) }.boxed())
+        });
+        let led = (!exits.is_empty()).then(|| lead(client, &boundary, &exits, owner).boxed());
+        let sent = Writes::default().then(opened).await?.then(changed.chain(led)).await?;
+        sent.then([revoke(client, &boundary.id, &held.closes(wanted))]).await.map(|sent| sent.operation)
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -116,8 +118,8 @@ impl Supplier<Firewall> for Account {
         let boundaries = boundaries(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
         let gateways = boundaries.iter().flat_map(|boundary| boundary.gateways.iter().map(move |gateway| (boundary, gateway)));
         let owned = gateways.filter(|(_, gateway)| marked(gateway).is_some_and(|mark| found.is_owned_by(mark)));
-        let is_begun = each(false, owned.map(|(boundary, gateway)| detach(client, boundary, gateway))).await?;
-        each(is_begun, [revoke(client, &found.identity.immutable, &found.observed.ingress)]).await.map(|_| None)
+        let sent = Writes::default().then(owned.map(|(boundary, gateway)| detach(client, boundary, gateway)).collect_vec()).await?;
+        sent.then([revoke(client, &found.identity.immutable, &found.observed.ingress)]).await.map(|sent| sent.operation)
     }
 }
 
@@ -145,29 +147,9 @@ async fn boundaries(client: &Client, network: Option<&str>) -> Result<Vec<Bounda
     Ok(groups?.into_iter().filter_map(boundary).collect())
 }
 
-async fn admit(account: &Account, location: &Location, wanted: &Perimeter<'_>, owner: Uuid) -> Result<(), ProviderError> {
-    let client = &account.writer(location);
-    let boundary = boundaries(&Client::new(&account.at(location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
-    let (held, exits) = (boundary.observe(Some((owner, wanted))).observed, boundary.missing_exits(wanted)?);
-    let opened = permissions(&held.opens(wanted), Some(owner)).map(async |rules| {
-        let request = client.authorize_security_group_ingress().group_id(&boundary.id).set_ip_permissions(Some(rules));
-        request.send().await.map(drop).map_err(write_error("authorize the ingress rules"))
-    });
-    let is_begun = each(false, opened).await?;
-    let declared = boundary.subnets.iter().filter(|subnet| wanted.subnets.values().any(|id| subnet.subnet_id() == Some(*id)));
-    let changed = declared.filter_map(|subnet| {
-        let assigned = AttributeBooleanValue::builder().value(readdressed(subnet, &wanted.private)?).build();
-        let request = client.modify_subnet_attribute().set_subnet_id(subnet.subnet_id.clone()).map_public_ip_on_launch(assigned);
-        Some(async { request.send().await.map(drop).map_err(write_error("assign public addresses in the subnet")) }.boxed())
-    });
-    let led = (!exits.is_empty()).then(|| lead(client, &boundary, &exits, owner).boxed());
-    let is_begun = each(is_begun, changed.chain(led)).await?;
-    each(is_begun, [revoke(client, &boundary.id, &held.closes(wanted))]).await.map(drop)
-}
-
 // --- [INTERNET_GATEWAYS]
 
-async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Option<&str>), &RouteTable>, owner: Uuid) -> Result<(), ProviderError> {
+async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Option<&str>), &RouteTable>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
     let held = boundary.attached().or_else(|| boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner)));
     let gateway = match held {
         Some(gateway) => Some(gateway.clone()),
@@ -177,21 +159,21 @@ async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeMap<(IpNet, Opt
         }
     };
     let id = gateway.and_then(|gateway| gateway.internet_gateway_id).ok_or_else(|| missing(&boundary.network).unconfirmed())?;
-    let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error("attach the internet gateway")) };
-    let is_begun = each(held.is_none(), boundary.attached().is_none().then_some(attachment)).await?;
+    let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("attach the internet gateway")) };
+    let sent = Writes { is_begun: held.is_none(), operation: None }.then(boundary.attached().is_none().then_some(attachment)).await?;
     let hop = &NextHop::InternetGateway(id);
-    each(is_begun, exits.iter().map(|((internet, _), table)| write(client, table, *internet, Some(hop)))).await.map(drop)
+    sent.then(exits.iter().map(|((internet, _), table)| write(client, table, *internet, Some(hop)))).await.map(|sent| sent.operation)
 }
 
-async fn detach(client: &Client, boundary: &Boundary, gateway: &InternetGateway) -> Result<(), ProviderError> {
+async fn detach(client: &Client, boundary: &Boundary, gateway: &InternetGateway) -> Result<Option<Operation>, ProviderError> {
     let id = gateway.internet_gateway_id().ok_or_else(|| missing(&boundary.network))?;
-    let detachment = async { client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error("detach the internet gateway")) };
-    let is_begun = each(false, (!gateway.attachments().is_empty()).then_some(detachment)).await?;
+    let detachment = async { client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().await.map(|_| None).map_err(write_error("detach the internet gateway")) };
+    let sent = Writes::default().then((!gateway.attachments().is_empty()).then_some(detachment)).await?;
     let routes = boundary.tables.iter().filter(|table| is_managed(table)).flat_map(|table| table.routes().iter().map(move |route| (table, route)));
     let ended = routes.filter(|(_, route)| route.gateway_id() == Some(id)).filter_map(|(table, route)| Some(write(client, table, destination(route)?, None)));
-    let is_begun = each(is_begun, ended).await?;
-    let deletion = async { present(client.delete_internet_gateway().internet_gateway_id(id).send().await.map_err(write_error("delete the internet gateway"))).map(drop) };
-    each(is_begun, [deletion]).await.map(drop)
+    let sent = sent.then(ended).await?;
+    let deletion = async { present(client.delete_internet_gateway().internet_gateway_id(id).send().await.map_err(write_error("delete the internet gateway"))).map(|_| None) };
+    sent.then([deletion]).await.map(|sent| sent.operation)
 }
 
 fn marked(gateway: &InternetGateway) -> Option<Uuid> { ec2::owner(gateway.tags())?.request() }
@@ -207,9 +189,9 @@ fn internet(prefix: IpNet) -> IpNet { if prefix.addr().is_ipv4() { INTERNET[0] }
 
 // --- [RULES]
 
-async fn revoke(client: &Client, group: &str, rules: &BTreeSet<IngressRule>) -> Result<(), ProviderError> {
+async fn revoke(client: &Client, group: &str, rules: &BTreeSet<IngressRule>) -> Result<Option<Operation>, ProviderError> {
     let closed = permissions(rules, None).map(|rules| client.revoke_security_group_ingress().group_id(group).set_ip_permissions(Some(rules)).send());
-    OptionFuture::from(closed).await.transpose().map(drop).map_err(write_error("revoke the ingress rules"))
+    OptionFuture::from(closed).await.transpose().map(|_| None).map_err(write_error("revoke the ingress rules"))
 }
 
 fn rules(native: &IpPermission, group: &str) -> Vec<NativeRule> {
@@ -217,20 +199,17 @@ fn rules(native: &IpPermission, group: &str) -> Vec<NativeRule> {
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
     let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).map(|(first, last)| Ports { first, last }) };
     let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.pop());
-    let read = |mark, source: &str, rule: Option<IngressRule>| NativeRule { mark, traffic: rule.map(|rule| BTreeSet::from([rule])), text: format!("{name} {first}-{last} from {source}"), .. };
-    let rule = |source: &str| {
-        let range = source.parse::<IpNet>().ok()?;
-        protocol.filter(|protocol| *protocol != Protocol::Icmp || name == icmp(range)).map(|protocol| IngressRule { protocol, source: range })
+    let read = |(source, description): (Option<&str>, Option<&str>)| {
+        let source = source.unwrap_or_default();
+        let range = source.parse::<IpNet>().ok().filter(|range| protocol != Some(Protocol::Icmp) || name == icmp(*range));
+        let traffic = protocol.zip(range).map(|(protocol, held)| BTreeSet::from([IngressRule { protocol, source: held }]));
+        NativeRule { mark: description.and_then(|held| held.parse().ok()), traffic, text: format!("{name} {first}-{last} from {source}"), .. }
     };
     let ipv4 = native.ip_ranges().iter().map(|range| (range.cidr_ip(), range.description()));
     let ipv6 = native.ipv6_ranges().iter().map(|range| (range.cidr_ipv6(), range.description()));
-    let ranges = ipv4.chain(ipv6).map(|(source, description)| {
-        let source = source.unwrap_or_default();
-        read(description.and_then(|held| held.parse().ok()), source, rule(source))
-    });
-    let lists = native.prefix_list_ids().iter().filter_map(|list| list.prefix_list_id());
-    let groups = native.user_id_group_pairs().iter().filter_map(|pair| pair.group_id()).filter(|held| *held != group);
-    ranges.chain(lists.chain(groups).map(|source| read(None, source, None))).collect()
+    let lists = native.prefix_list_ids().iter().map(|list| (list.prefix_list_id(), None));
+    let groups = native.user_id_group_pairs().iter().filter(|pair| pair.group_id() != Some(group)).map(|pair| (pair.group_id(), None));
+    ipv4.chain(ipv6).chain(lists).chain(groups).map(read).collect()
 }
 
 fn permissions(rules: &BTreeSet<IngressRule>, owner: Option<Uuid>) -> Option<Vec<IpPermission>> {
@@ -264,8 +243,8 @@ fn denials(acl: &NetworkAcl, is_ipv4: bool) -> impl Iterator<Item = NativeRule> 
         let effective = refusals.into_iter().filter_map(|refusal| {
             let is_whole = refusal.icmp_type_code().is_none_or(|kind| (kind.r#type(), kind.code()) == (Some(-1), Some(-1)));
             let refused = matched(refusal).filter(|_| is_whole);
-            let ahead = admissions.iter().filter(|admission| admission.rule_number() < refusal.rule_number()).filter_map(|admission| matched(admission));
-            let left = ahead.fold(refused.into_iter().collect::<BTreeSet<_>>(), |left, admitted| left.into_iter().flat_map(|part| part.without(&admitted)).collect());
+            let ahead = admissions.iter().filter(|admission| admission.rule_number() < refusal.rule_number()).filter_map(|admission| matched(admission)).collect_vec();
+            let left = refused.into_iter().flat_map(|refused| refused.without(&ahead)).collect::<BTreeSet<_>>();
             let subject = refused.map_or_else(|| format!("protocol {}", refusal.protocol().unwrap_or_default()), |refused| refused.protocol.to_string());
             let range = refusal.cidr_block().or(refusal.ipv6_cidr_block()).unwrap_or_default();
             let text = format!("{id} rule {}: deny {subject} {} {range}", refusal.rule_number().unwrap_or_default(), if is_answer { "to" } else { "from" });
@@ -273,9 +252,11 @@ fn denials(acl: &NetworkAcl, is_ipv4: bool) -> impl Iterator<Item = NativeRule> 
         });
         effective.collect_vec()
     };
+    let ephemeral = Ports { first: 1024, ..Ports::ALL };
+    let answers = [(Protocol::Tcp(Ports::ALL), Protocol::Tcp(ephemeral)), (Protocol::Udp(Ports::ALL), Protocol::Udp(ephemeral)), (Protocol::Icmp, Protocol::Icmp)];
     let withheld = decided(true);
     let unanswered = withheld.iter().filter_map(|refusal| {
-        let parts = refusal.traffic.iter().flatten().cartesian_product(ANSWERS).map(|(part, (asked, protocol))| (part, asked, IngressRule { protocol, ..*part }));
+        let parts = refusal.traffic.iter().flatten().cartesian_product(answers).map(|(part, (asked, protocol))| (part, asked, IngressRule { protocol, ..*part }));
         let met = parts.filter(|(part, _, answer)| answer.meets(part)).collect_vec();
         let closed = met.iter().filter(|(_, _, answer)| answer.denial(withheld.iter()).is_some()).map(|(part, asked, _)| IngressRule { protocol: *asked, ..**part });
         (!met.is_empty()).then(|| denial(closed.collect(), refusal.text.clone()))

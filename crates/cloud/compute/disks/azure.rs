@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Submission, is_same};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Submission, is_same};
 
 use super::{Attachment, Change, Disk, DiskKind, Placement, Request, Snapshot, bytes, check_source};
 use crate::machines::azure::{PROVIDER, VirtualMachine, command, joined, read};
@@ -96,7 +96,7 @@ impl Kind<Subscription> for Disk {
                 "diskMBpsReadWrite": kind.and_then(|kind| kind.throughput),
             }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&request, owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -153,6 +153,6 @@ impl Kind<Subscription> for Snapshot {
                 "publicNetworkAccess": "Disabled",
             }
         });
-        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
+        subscription.put::<Self>(&disk, owner, body).await
     }
 }

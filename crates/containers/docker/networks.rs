@@ -123,27 +123,17 @@ fn pinned(joined: &EndpointSettings) -> EndpointIpamConfig {
     EndpointIpamConfig { ipv4_address, ipv6_address, ..joined.ipam_config.clone().unwrap_or_default() }
 }
 
-fn addresses(held: &ContainerInspectResponse) -> BTreeSet<[Option<String>; 3]> {
-    endpoints(held).map(|(_, endpoint)| [&endpoint.network_id, &endpoint.ip_address, &endpoint.global_ipv6_address].map(Clone::clone)).collect()
-}
-
 impl Docker {
     pub(crate) async fn attach_aliases(&self, held: &ContainerInspectResponse, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
         let container = id_of(held)?;
         let current = endpoints(held).collect::<BTreeMap<_, _>>();
         let names = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
-        let missing = networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| names(joined) != names(stated))).collect::<Vec<_>>();
         let removes_itself = auto_removes(held.host_config.as_ref());
-        for (network, stated) in &missing {
+        for (network, stated) in networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| names(joined) != names(stated))) {
             let joined = current.get(network);
             let in_use = joined.filter(|_| is_running(held)).and_then(|joined| if removes_itself { Some(pinned(joined)) } else { joined.ipam_config.clone() });
-            let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..(*stated).clone() };
+            let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..stated.clone() };
             Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
-        }
-        let moved = !(missing.is_empty() || removes_itself) && is_running(held) && self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held));
-        if moved {
-            self.stop(container).await?;
-            self.launch(container).await?;
         }
         Ok(())
     }

@@ -1,28 +1,16 @@
 use core::future::ready;
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-use core::time::Duration;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 use ipnet::IpNet;
-#[cfg(any(feature = "aws", feature = "digitalocean"))]
 use itertools::Itertools;
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::Standing;
-use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::{Provider, Refusal};
+use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Refusal, Supplier};
 
-use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use crate::topology::NatSpec;
-use crate::topology::NetworkSpec;
+use crate::resources::{Firewall, IngressRule, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
+use crate::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -49,19 +37,33 @@ pub enum Reach {
     Peers,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Capabilities {
+    pub routes_nat_gateways: bool = true,
+    pub routes_peerings: bool = false,
+    pub assigns_ipv6: bool = false,
+    pub admits: Reach = Reach::Peers,
+}
+
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+pub enum Claim<'spec> {
+    #[display("a new network of {}", _0.iter().format(", "))]
+    Network(&'spec BTreeSet<IpNet>),
+    #[display("the new subnet {_0}")]
+    Subnet(IpNet, &'spec SubnetSpec),
+    #[display("the NAT gateway of {_0}")]
+    NatGateway(IpNet, &'spec NatSpec),
+    #[display("the route of {subnet} to {destination}")]
+    Route { subnet: IpNet, destination: IpNet, via: Option<&'spec str> },
+    #[display("{_0}")]
+    Ingress(&'spec IngressRule),
+}
+
 #[async_trait]
-pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError>;
+pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<NatGateway> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
+    fn capabilities(&self) -> Capabilities { Capabilities { .. } }
 
-    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { None }
-
-    fn routes_nat_gateways(&self) -> bool { true }
-
-    fn routes_peerings(&self) -> bool { false }
-
-    fn assigns_ipv6(&self) -> bool { false }
-
-    fn admits(&self) -> Reach { Reach::Peers }
+    fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal>;
 
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
 }
@@ -69,9 +71,34 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Networks + '_ {
+    pub fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
+        let parts = spec.subnets.iter().flat_map(|(range, subnet)| {
+            let made = (subnet.source == Source::Create).then_some(Claim::Subnet(*range, subnet));
+            let routes = subnet.routes.iter().map(move |(destination, via)| Claim::Route { subnet: *range, destination: *destination, via: via.as_deref() });
+            made.into_iter().chain(subnet.nat.as_ref().map(|nat| Claim::NatGateway(*range, nat))).chain(routes)
+        });
+        let made = (spec.source == Source::Create).then_some(Claim::Network(&spec.prefixes));
+        let mut claims = made.into_iter().chain(parts).chain(spec.ingress.iter().flatten().map(Claim::Ingress));
+        let looped = |claim: Claim<'_>| match claim {
+            Claim::Route { subnet, destination, via: Some(machine) } if self.provider() != Provider::Digitalocean && destination.prefix_len() == 0 => {
+                let is_inside = spec.subnets.get(&subnet).is_some_and(|held| held.machines.contains(machine));
+                is_inside.then_some(Refusal::Invalid("it leads to a machine inside the subnet, whose own traffic would come back to it"))
+            }
+            _ => None,
+        };
+        claims.find_map(|claim| Some(self.provider().refuse(claim, self.fault(spec, claim).or_else(|| looped(claim))?))).map_or(Ok(()), Err)
+    }
+
     pub fn discover(&self) -> Discovery<'_, Resource> {
-        let held = [listed::<Network>(self), listed::<Subnet>(self), listed::<Firewall>(self), listed::<Peering>(self), listed::<RouteTable>(self), listed::<IpForwarding>(self)];
-        let held = stream::select_all(held.into_iter().chain(self.nat_gateways().map(listed)));
+        let held = stream::select_all([
+            listed::<Network>(self),
+            listed::<Subnet>(self),
+            listed::<Firewall>(self),
+            listed::<NatGateway>(self),
+            listed::<Peering>(self),
+            listed::<RouteTable>(self),
+            listed::<IpForwarding>(self),
+        ]);
         held.try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed()
     }
 
@@ -82,7 +109,7 @@ impl dyn Networks + '_ {
             Resource::NatGateway(gateway) => gateway.placements.iter().any(|placement| placement.network == network),
             _ => false,
         };
-        let parts = [listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed));
+        let parts = [listed::<Subnet>(self), listed::<NatGateway>(self), listed::<Peering>(self)];
         let inside = stream::select_all(parts).try_filter(|found| ready(is_inside(found))).try_collect::<Vec<_>>().await?;
         let peers = inside.iter().filter_map(|found| found.observed.try_as_peering_ref()).filter(|peering| peering.network == network).map(|peering| peering.remote.clone()).collect::<BTreeSet<_>>();
         let is_returned = |found: &Observation<Resource>| found.observed.try_as_peering_ref().is_some_and(|peering| peers.contains(&peering.network));
@@ -101,47 +128,8 @@ where Resource: From<T> {
     supplier.list().map_ok(|found| found.map(Resource::from)).boxed()
 }
 
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-fn held<T: zirbana_accounts::Resource>(found: Observation<T>, wanted: &T::Change<'_>, provider: Provider) -> Option<Observation<T>> {
-    Some(found).filter(|found| found.owner.is_some() || T::compare(found, wanted, provider) == Standing::Settled)
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn looped(provider: Provider, spec: &NetworkSpec) -> Option<ProviderError> {
-    let mut outward = spec.subnets.iter().flat_map(|(range, subnet)| subnet.routes.iter().map(move |route| (range, subnet, route)));
-    let looped = outward.find(|(_, subnet, (destination, via))| destination.prefix_len() == 0 && via.as_ref().is_some_and(|machine| subnet.machines.contains(machine)));
-    looped.map(|(range, ..)| provider.refuse(range, Refusal::Invalid("its default route leads to a machine inside it, whose own traffic would come back to it")))
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-fn untranslatable(provider: Provider, spec: &NetworkSpec, fault: impl Fn(IpNet, &NatSpec) -> Option<Refusal>) -> Option<ProviderError> {
-    let mut gateways = spec.subnets.iter().filter_map(|(range, subnet)| Some((*range, subnet.nat.as_ref()?)));
-    gateways.find_map(|(range, nat)| Some(provider.refuse(format_args!("the NAT gateway of {range}"), fault(range, nat)?)))
-}
-
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-async fn uncontended<T, Sent>(is_contended: fn(&ProviderError) -> bool, send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
-where Sent: Future<Output = Result<T, ProviderError>> + Send {
-    let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(15)).with_total_delay(Some(Duration::from_mins(4)));
-    send.retry(waits).when(is_contended).await
-}
-
-#[cfg(any(feature = "aws", feature = "digitalocean"))]
-fn each(is_begun: bool, writes: impl IntoIterator<Item = impl Future<Output = Result<(), ProviderError>>>) -> impl Future<Output = Result<bool, ProviderError>> {
-    let written = futures::future::join_all(writes);
-    async move {
-        let (done, refused): (Vec<()>, Vec<_>) = written.await.into_iter().partition_result();
-        let has_begun = is_begun || !done.is_empty();
-        let refused = refused.into_iter().min_by_key(ProviderError::is_rejected);
-        refused.map_or(Ok(has_begun), |error| Err(if has_begun { error.unconfirmed() } else { error }))
-    }
-}
-
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 fn named(owner: uuid::Uuid) -> String { Owner::name(NAME, owner) }
-
-#[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-fn named_owner(name: &str) -> Option<Owner> { Owner::named(NAME, name) }
 
 #[cfg(any(feature = "azure", feature = "google"))]
 fn part_name(owner: uuid::Uuid, part: impl core::fmt::Display) -> String { named(uuid::Uuid::new_v5(&owner, part.to_string().as_bytes())) }

@@ -3,6 +3,7 @@ use std::env;
 use std::process::ExitCode;
 
 use futures::FutureExt;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
@@ -33,16 +34,12 @@ struct Dashboard {
 pub(super) fn mcp(project: Project) -> Result<ExitCode, CliError> {
     let within = project.within;
     let host = project.host()?;
-    serving(async {
-        let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
-        Ok(Box::pin(Server::new(host, within).serve_stdio(stopped.map(|_| ()))).await?)
-    })
+    serving(async |stopped| Ok(Box::pin(Server::new(host, within).serve_stdio(stopped)).await?))
 }
 
 pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, otlp, mut output }: Serve) -> Result<ExitCode, CliError> {
     let host = project.host()?;
-    serving(async {
-        let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
+    serving(async |stopped| {
         let store = TelemetryStore::new(&history.path(&host));
         store.expire(Timestamp::now()).await.map_err(DeploymentError::from)?;
         let listening = CliError::during("listen for telemetry");
@@ -51,8 +48,13 @@ pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
         output.send(&Dashboard { http: address })?;
         let limits = Limits { body_bytes: request_bytes, requests: in_flight, timeout: request_timeout.map_or_else(|| Limits::default().timeout, Into::into), ..Limits::default() };
         let collector = otlp.map(|destination| Ok::<_, DeploymentError>((destination, OtlpExporter::new(&Destinations::default(), env::vars_os())?))).transpose()?;
-        OtlpReceiver::new(store, limits, collector).serve(listener, stopped.map(|_| ())).await.map_err(CliError::during("serve the telemetry receiver"))
+        OtlpReceiver::new(store, limits, collector).serve(listener, stopped).await.map_err(CliError::during("serve the telemetry receiver"))
     })
 }
 
-fn serving(work: impl Future<Output = Result<(), CliError>>) -> Result<ExitCode, CliError> { blocked(Runtime::Pool { shutdown: <Stop>::GRACE }, work).map(|()| ExitCode::SUCCESS) }
+fn serving(work: impl AsyncFnOnce(BoxFuture<'static, ()>) -> Result<(), CliError>) -> Result<ExitCode, CliError> {
+    blocked(Runtime::Pool { shutdown: <Stop>::GRACE }, async {
+        let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
+        work(stopped.map(drop).boxed()).await.map(|()| ExitCode::SUCCESS)
+    })
+}

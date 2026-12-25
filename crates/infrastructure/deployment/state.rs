@@ -11,7 +11,7 @@ use serde_with::{DisplayFromStr, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -283,8 +283,12 @@ impl Snapshot {
     }
 
     pub(crate) fn former<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
+        let server = |machine: &'state Machine| match machine.reach() {
+            Reach::Direct(host, login) => Some((host, login.port)),
+            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
+        };
         let recorded = self.declared.iter().flat_map(|declared| &declared.machines);
-        recorded.filter(|held| matches!(held.capacity, Capacity::Ssh(_)) && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id))
+        recorded.filter(move |held| server(held).is_some() && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id && server(stated) != server(held)))
     }
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {

@@ -10,7 +10,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts_tests::{Moto, Outcome, converges, keeps_the_contract, online};
 use zirbana_docker_tests::cloud;
-use zirbana_virtual_networks::resources::{IngressRule, NextHop, Protocol, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::resources::{IngressRule, NatGateway, NextHop, Protocol, TimeoutSeconds, Translation};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -31,7 +31,7 @@ async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
 fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_it_alone() -> Outcome {
     online(Moto::ec2(cloud()?), async |internet| {
         let account = connected(&internet.address).await;
-        let (client, gateways) = (Client::new(account.config()), account.nat_gateways().ok_or("the provider has no NAT gateways")?);
+        let client = Client::new(account.config());
         let beside_another = async || {
             let network = client.create_vpc().cidr_block("10.20.0.0/16").send().await?.vpc.and_then(|vpc| vpc.vpc_id).ok_or("the network has no ID")?;
             let subnet = client.create_subnet().vpc_id(&network).cidr_block("10.20.0.0/24").send().await?.subnet.and_then(|subnet| subnet.subnet_id).ok_or("the subnet has no ID")?;
@@ -40,7 +40,7 @@ fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_
             Outcome::Ok((network, subnet, BTreeSet::from([stated])))
         };
         for is_stated in [false, true] {
-            keeps_the_contract(internet, gateways, &beside_another, |(network, subnet, stated)| Translation {
+            keeps_the_contract::<NatGateway, _>(internet, &account, &beside_another, |(network, subnet, stated)| Translation {
                 network,
                 subnet,
                 size: None,

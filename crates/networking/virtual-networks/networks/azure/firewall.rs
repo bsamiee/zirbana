@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
 use futures::future::join_all;
 use ipnet::IpNet;
@@ -9,11 +8,11 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Reference, Resource as Native, ResourceType, Revision, Subscription, failure, is_pending};
-use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::azure::{Reference, Resource as Native, ResourceType, Subscription, failure, is_pending};
+use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, ProviderError, Refusal};
 
 use super::{NETWORKS, NativeSubnet, PROVIDER, VirtualNetwork, attached, observed, owner_of, refer, rewrite, sibling};
-use crate::networks::{named, part_name};
+use crate::networks::part_name;
 use crate::resources::{Firewall, IngressRule, NativeRule, Perimeter, Protocol};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -104,16 +103,13 @@ impl Kind<Subscription> for Firewall {
         firewall(account, native, Some((sibling(account, GROUPS, owner)?, wanted))).await.map(Some)
     }
 
-    async fn create(account: &Subscription, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let url = account.url(GROUPS, &named(owner))?;
-        let body = account.tracked(owner, json!({ "properties": { "securityRules": governed(&wanted, owner, Vec::new())? } }))?;
-        let operation = account.client.change(Method::Put, &url, Some(Revision::New), owner, Some(&body)).await?;
-        Ok(Submission::new(wanted.network, operation))
-    }
-
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Perimeter<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "its rules need an owner"))?;
+        let owner = PROVIDER.owner(found)?;
         let (held, group) = (&found.observed, sibling(account, GROUPS, owner)?);
+        if account.fetch(GROUPS, &group).await?.is_none() {
+            let body = account.tracked(owner, json!({ "properties": { "securityRules": governed(wanted, owner, Vec::new())? } }))?;
+            return account.place(GROUPS, &group, attempt, body).await.map(|placed| placed.operation);
+        }
         let is_ruled = held.opens(wanted).is_empty() && held.closes(wanted).is_empty();
         match wanted.subnets.iter().find(|(range, _)| is_ruled && !held.covers([*range])) {
             Some((_, subnet)) => refer(account, GROUPS, subnet, (None, Some(&group)), attempt).await,
@@ -122,20 +118,18 @@ impl Kind<Subscription> for Firewall {
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "removing it needs an owner"))?;
-        let url = account.url(GROUPS, &named(owner))?;
-        let Some(group) = account.client.resource::<SecurityGroup>(&url).await? else { return Ok(None) };
+        let id = sibling(account, GROUPS, PROVIDER.owner(found)?)?;
+        let Some(group) = account.client.resource::<SecurityGroup>(&account.url(GROUPS, &id)?).await? else { return Ok(None) };
         match group.properties.and_then(|held| attached(held.subnets.first())) {
-            Some(subnet) => refer(account, GROUPS, &subnet, (Some(url.path()), None), attempt).await,
-            None => account.client.change(Method::Delete, &url, group.etag.as_deref().map(Revision::Match), attempt, None::<&Value>).await,
+            Some(subnet) => refer(account, GROUPS, &subnet, (Some(&id), None), attempt).await,
+            None => account.discard(GROUPS, &id, group.etag.as_deref(), attempt).await,
         }
     }
 }
 
 async fn firewall(account: &Subscription, native: Native<Value>, asked: Option<(String, &Perimeter<'_>)>) -> Result<Observation<Firewall>, ProviderError> {
-    let subnets = native.decode::<VirtualNetwork>()?.subnets;
-    let subnets = subnets.iter().map(|subnet| subnet.decode::<NativeSubnet>().map(|held| (attached(held.network_security_group.as_ref()), held)));
-    let subnets = subnets.collect::<Result<Vec<_>, _>>()?;
+    let guarded = |subnet: Native<Value>| subnet.decode::<NativeSubnet>().map(|held| (attached(held.network_security_group.as_ref()), held));
+    let subnets = native.decode::<VirtualNetwork>()?.subnets.into_iter().map(guarded).collect::<Result<Vec<_>, _>>()?;
     let guards = || subnets.iter().filter_map(|(guard, _)| guard.as_ref());
     let (asked, wanted) = asked.unzip();
     let stated = wanted.map_or(const { &BTreeSet::new() }, |wanted| &wanted.ingress);
@@ -155,14 +149,13 @@ async fn firewall(account: &Subscription, native: Native<Value>, asked: Option<(
         held.undecoded.iter().cloned().chain(partial)
     });
     let undecoded = undecoded.collect();
-    let behind = covered.iter().flat_map(|subnet| subnet.prefixes()).collect();
-    let firewall = Firewall { subnets: Some(behind), unmanaged, undecoded, ..group.map_or_default(|(held, _)| held.clone()) };
+    let firewall = Firewall { subnets: Some(covered.iter().flat_map(|subnet| subnet.prefixes()).collect()), unmanaged, undecoded, ..group.map_or_default(|(held, _)| held.clone()) };
     let ready = group.is_none_or(|(_, state)| *state == Some(PollerStatus::Succeeded)) && !covered.iter().any(|subnet| subnet.provisioning_state.as_ref().is_some_and(is_pending));
-    let guarded = |range: &IpNet| {
+    let foreign = |range: &IpNet| {
         let (guard, _) = subnets.iter().find(|(_, subnet)| subnet.prefixes().contains(range))?;
         guard.as_ref().filter(|_| *guard != own).map(|guard| format!("{guard} stands in front of {range}"))
     };
-    let obstacle = wanted.and_then(|wanted| wanted.subnets.keys().find_map(guarded)).or_else(|| firewall.obstacle(stated));
+    let obstacle = wanted.and_then(|wanted| wanted.subnets.keys().find_map(foreign)).or_else(|| firewall.obstacle(stated));
     let failure = group.and_then(|(_, state)| failure(state.as_ref())).or(obstacle);
     Ok(Observation { owner: owner.filter(|_| group.is_some()).map(Owner::Request), ready, failure, ..observed(native, firewall)? })
 }

@@ -452,7 +452,7 @@ impl<'plan> Relations<'plan> {
             started: open.filter_map(|(task, record)| Some((task.clone(), TaskRun::latest(record)?.machine?.name().clone()))).collect(),
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
-            former: crate::ingress::former(&planning.placement, planning.state)?,
+            former: dns::former(&planning.placement, planning.state)?,
             unclaimed: planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, left)| !left.is_empty()).collect(),
         })
     }
