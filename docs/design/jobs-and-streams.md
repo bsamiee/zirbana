@@ -29,7 +29,7 @@ Sending apps without a PostgreSQL database need no relay. Their `getReceipts()` 
 
 ## [02]-[SENDING]
 
-Pass the open transaction to `send`. When it commits, the order and its job exist together. When it rolls back, neither does. If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
+Pass the open transaction to `send`. The order and its job then commit together, or neither does. If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
 
 ```ts
 import postgres from 'postgres';
@@ -94,7 +94,7 @@ await work(getReceipts(), async (job, signal) => {
 }, { slots: 10, timeout: '2m', retry: { attempts: 20 } });
 ```
 
-Jobs run at least once. A worker can die after the mail left and before the database recorded it, and then the job runs again. No setting prevents this, so write each handler to stand a repeat:
+Jobs run at least once. A worker can die after the mail left and before the database recorded it, and no setting prevents this. Write each handler to stand a repeat:
 - For an outside service, pass `job.id` as its idempotency key. Every attempt and every replay has the same ID
 - For your own rows, insert `job.id` into a unique column in the same transaction. A repeat then finds it there
 - In Rust, `complete_in_transaction` commits rows, sends and completion together when the app's database holds the queue
@@ -163,9 +163,7 @@ Deployments with other steps meet jobs that started with the old ones. Workers c
 - Before you rename, remove, insert or reorder steps, give `work` a new `version`. Keep a worker of the old version running until its jobs ended
 - After an accident, deploy the former order and replay the dead letters. They continue after their recorded steps
 
-New jobs go to the newest `version` that has a worker, and a started job stays with its own. An old worker therefore runs empty beside the new one. About 30 seconds after the last old worker stopped, the newest version takes its jobs and compares their steps.
-
-In a rolling release, the first replica of a new version takes all new jobs until the others follow.
+New jobs go to the newest `version` that has a worker, so in a rolling release its first replica takes them all until the others follow. A started job stays with its own version. About 30 seconds after the last old worker stopped, the newest version takes its jobs and compares their steps.
 
 ## [06]-[SCHEDULES]
 
@@ -173,8 +171,8 @@ State schedules in the options of `work`, such as `schedules: [{ name: 'digest',
 
 - `missed` states what to send for times without a worker: `newest` by default, `all` or `skip`
 - New names start with their newest past time. A schedule for 04:00 deployed at noon sends a job at once, except with `skip`
-- Renaming starts a new schedule. Changing the expression under the same name continues it
-- Schedules do not wait for the previous job. With more than one slot or replica, both can run at once
+- Renaming starts a new schedule
+- With more than one slot or replica, a job can start while the previous one of its schedule still runs
 - Expressions without a zone are in UTC. A single daily time runs once on days when clocks change
 - Lists, ranges and steps of hours or minutes skip a missing hour and run twice in a repeated one
 
@@ -245,7 +243,7 @@ Queues change their database only when they are empty. If you change the receivi
 
 ## [09]-[LANGUAGES]
 
-TypeScript and Python have the calls of this page. C# has no steps, signals, schedules or streams. Rust alone commits rows together with the completion, and its `Schema` can also pause a queue, list dead letters, resolve messages set aside and move the position of a reader.
+TypeScript and Python have the calls of this page. C# has no steps, signals, schedules or streams. Rust alone commits rows together with the completion. [Operator calls](../../crates/messaging/jobs/README.md#041-operator) in Rust and SQL pause a queue and move the position of a reader.
 
 Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md), [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md), and for C# [sending](../../sdks/dotnet/Zirbana/README.md) and [handling](../../sdks/dotnet/Zirbana.Engine/README.md). Where a call is missing, any PostgreSQL client can run `SELECT jobs.send('receipts', '{"order":"A-1"}')` or `SELECT jobs.signal('receipts', 'approved ch_1', 'true')`. Handlers in other languages use the [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
