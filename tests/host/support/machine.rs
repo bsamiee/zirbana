@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -50,6 +51,7 @@ type Relay = AbortOnDropHandle<io::Result<()>>;
 pub(crate) struct Machine {
     pub(crate) docker: Docker,
     pub(crate) project: Project,
+    pub(crate) private: String,
     container: String,
     author: TempDir,
     folder: TempDir,
@@ -79,6 +81,7 @@ impl Machine {
         host.write_openssh_file(sshd.join("host"), LineEnding::LF)?;
         fs_err::write(sshd.join("authorized"), login.public_key().to_openssh()?)?;
         let [third, second, first] = UnwrapErr(SysRng).random::<[u8; 3]>();
+        let private = format!("10.{first}.{second}.{third}");
         let address = format!("127.{first}.{second}.{}", third.max(2));
         let settings = format!("ListenAddress {address}:{SSH}\nHostKey /etc/ssh/sshd_config.d/host\nAuthorizedKeysFile /etc/ssh/sshd_config.d/authorized\nStrictModes no\nUsePAM no\n");
         fs_err::write(sshd.join("machine.conf"), settings)?;
@@ -91,9 +94,10 @@ impl Machine {
             }
         })
         .await?;
+        native(&[&["exec", &container], holding(&private).as_slice()].concat(), "")?;
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
         let author = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-        let machine = Self { docker, project, container, author, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
+        let machine = Self { docker, project, private, container, author, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
         machine.through(&Arc::new(Line::intact()), |_, _| false)?;
         Ok(machine)
     }
@@ -111,9 +115,11 @@ impl Machine {
 
     pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
 
-    pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> {
+    pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> { self.define_in(&Value::Null, apps, environment) }
+
+    pub(crate) fn define_in(&self, network: &Value, apps: &Value, environment: &Value) -> io::Result<()> {
         let production = with(json!({ "id": "environment:production", "machines": [self.named("machine:web")] }), environment);
-        let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "apps": apps, "environments": [production] });
+        let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "network": network, "apps": apps, "environments": [production] });
         fs_err::write(self.author.path().join("backend.ts"), format!("export default {document};\n"))
     }
 
@@ -137,8 +143,13 @@ impl Machine {
     pub(crate) fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
     pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> {
-        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["apply", "--json", "production"]).output()).await??;
+        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["apply", "--json", "production"]).envs(network()).output()).await??;
         Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(&stderr), String::from_utf8_lossy(&stdout)))?)
+    }
+
+    pub(crate) async fn plan(&self) -> Result<Value, Box<dyn Error>> {
+        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["plan", "--json", "production"]).envs(network()).output()).await??;
+        Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&stderr)))?)
     }
 
     pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> {
@@ -154,7 +165,7 @@ impl Machine {
     }
 
     pub(crate) async fn served(&self, host: &str) -> Result<String, DockerError> {
-        let command = ["wget", "-qO-", "--header", &format!("Host: {host}"), "http://127.0.0.1:8081/"].map(str::to_owned);
+        let command = ["wget", "-qO-", "--header", &format!("Host: {host}"), &format!("http://{}:8081/", self.private)].map(str::to_owned);
         let answer = self.docker.output(&self.project.container_name("ingress.proxy"), ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
         Ok(String::from_utf8_lossy_owned(answer))
     }
@@ -173,8 +184,15 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
 }
 
-pub(crate) fn routed(process: &str) -> Value {
+pub(crate) fn holding(address: &str) -> [&str; 11] { ["ip", "address", "add", address, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"] }
+
+fn network() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "SSL_CERT_FILE", "NETBIRD_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+
+pub(crate) fn subnet(address: &str) -> Value { json!([{ "id": "network:office", "blocks": [format!("{address}/32")], "subnets": [{ "cidr": format!("{address}/32"), "machines": ["machine:web"] }] }]) }
+
+pub(crate) fn routed(process: &str, private: &str) -> Value {
     json!({
+        "networks": subnet(private),
         "zone": { "cloudflare.zone": { "id": "zone:example.org" } }, "ingress": { "machine": "machine:web" },
         "routes": [{ "target": process, "visibility": "private" }], "place": [{ "workload": process, "on": "machine:web", "replicas": 2 }]
     })

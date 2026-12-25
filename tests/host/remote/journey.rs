@@ -31,7 +31,7 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
         "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
     });
     let web = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
-    let environment = with(routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
+    let environment = with(routed("app:web/process:serve", &machine.private), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
     machine.define(
         &Value::from(vec![web, app("notes", &json!({}), &json!({ "serve": { "entry": ["httpd", "-f", "-p", "8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL" } } } }))]),
         &environment,

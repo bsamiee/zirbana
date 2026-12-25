@@ -15,6 +15,7 @@ use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
+use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rstest::rstest;
@@ -54,6 +55,7 @@ use zirbana_state::records::Fingerprint;
 
 use crate::database::server::{login, sqlstate};
 use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::machine::{holding, subnet};
 use crate::support::registry::started;
 use crate::support::services::{credential, recorded_port, secret};
 use crate::support::{home, own, unique};
@@ -74,6 +76,7 @@ pub(super) struct Machine {
     pub(super) writes: UnboundedReceiver<String>,
     pub(super) holding: watch::Sender<fn(&str) -> bool>,
     cutting: watch::Sender<fn(&str) -> bool>,
+    private: String,
     port: u16,
 }
 
@@ -90,7 +93,10 @@ impl Machine {
         native(&["build", "--progress=plain", "--label", container, "--tag", container, "-"], MACHINE).await?;
         let keys = format!("--volume={}:/etc/release:ro", folder.display());
         let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
-        native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
+        native(&["run", "--detach", "--init", "--network=host", "--cap-add=NET_ADMIN", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
+        let [first, second, third] = UnwrapErr(SysRng).random::<[u8; 3]>();
+        let private = format!("10.{first}.{second}.{third}");
+        native(&[&["exec", container], holding(&private).as_slice()].concat(), "").await?;
         let (seen, writes) = unbounded_channel();
         let [(holding, held), (cutting, cut)] = [(); 2].map(|()| watch::channel::<fn(&str) -> bool>(|_| false));
         let (port, container, endpoint) = (ssh.local_addr()?.port(), container.to_owned(), docker_host()?);
@@ -103,7 +109,7 @@ impl Machine {
                 };
             }
         };
-        Ok((Self { writes, holding, cutting, port }, serve))
+        Ok((Self { writes, holding, cutting, private, port }, serve))
     }
 
     async fn application_create(&mut self) -> Result<(), Box<dyn Error>> {
@@ -853,8 +859,9 @@ async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[cas
             let text = fs_err::read_to_string(&definition)?;
             fs_err::write(&definition, changes.iter().fold(text, |text, (from, to)| text.replace(from, to)))
         };
+        let networks = subnet(&trial.machine.private);
         let routes = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"ingress":{"machine":"machine:web"},"routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
-        stated(&[(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{routes}"#))])?;
+        stated(&[(r#""id":"environment:production""#, &format!(r#""id":"environment:production","networks":{networks},{routes}"#))])?;
         let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
         let served = async || -> Option<String> {
             let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);
@@ -881,6 +888,7 @@ async fn a_rename_keeps_the_database_the_routes_and_the_releases_of_an_app(#[cas
             (r#""workload":"app:web"#, r#""workload":"app:shop"#),
             (r#""on":"machine:web""#, r#""on":"machine:edge""#),
             (r#""machine":"machine:web""#, r#""machine":"machine:edge""#),
+            (r#""machines":["machine:web"]"#, r#""machines":["machine:edge"]"#),
             ("first", "other"),
         ])?;
         let plan = String::from_utf8(run(&["plan", &environment]).await?)?;
@@ -1068,8 +1076,9 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
         let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
         let stated = |from: &str, to: &str| -> io::Result<()> { fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(from, to)) };
         let zone = r#""zone":{"cloudflare.zone":{"id":"zone:example.org"}},"#;
+        let networks = subnet(&trial.machine.private);
         let routes = r#","routes":[{"target":"app:web/process:serve","visibility":"private"}]"#;
-        stated(r#""id":"environment:production""#, &format!(r#""id":"environment:production",{zone}"ingress":{{"machine":"machine:web"}}{routes}"#))?;
+        stated(r#""id":"environment:production""#, &format!(r#""id":"environment:production","networks":{networks},{zone}"ingress":{{"machine":"machine:web"}}{routes}"#))?;
         let proxy = format!("zirbana.{}.ingress.proxy", trial.project);
         let served = async |held: &Trial| -> Option<String> {
             let command = ["wget", "-qO-", "--header", "Host: example.org", "http://127.0.0.1:8081/"].map(str::to_owned);

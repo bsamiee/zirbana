@@ -326,18 +326,6 @@ async fn an_r2_endpoint_names_the_account_that_says_who_reads_its_buckets(#[case
     Ok(())
 }
 
-#[rstest]
-#[case::the_store_has_no_such_setting(Refusal::Unsupported("it has no policies"), Ok(Vec::new()))]
-#[case::another_api_states_it(Refusal::State("another API states it"), Err(1))]
-#[case::the_key_may_not_read_it(Refusal::Foreign, Err(1))]
-fn a_bucket_whose_readers_are_unknown_never_passes_for_a_private_one(#[case] unread: Refusal, #[case] private: Result<Vec<BucketChange>, usize>) {
-    let provider = Provider::S3Compatible;
-    let bucket = Bucket { access: Err(provider.refuse("files", unread)), .. };
-    let planned = |spec: Option<BucketSpec>| bucket.changes("files", spec, provider).map_err(|refused| refused.len().get());
-    let public = Some(BucketSpec { public: true, ..BucketSpec::default() });
-    assert_eq!([planned(Some(BucketSpec::default())), planned(public), planned(None)], [private, Err(1), Ok(Vec::new())], "private, public and no longer stated");
-}
-
 #[property_test]
 fn a_login_that_reads_the_bucket_of_another_changes_none_of_its_settings(#[strategy = finishable(Just(true))] change: Change) {
     let (before, after, _) = change.buckets()?;
@@ -416,7 +404,7 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
         0 => {
             observed.access = Err(failure);
             readable.policy = None;
-            spec.public
+            spec.public || !is_lacking
         }
         1 => {
             observed.public_access_block = Err(failure);
@@ -442,7 +430,7 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
     };
     let changes = observed.changes("files", Some(spec), Provider::S3Compatible);
     let is_refused = is_needed || readable.contradicts(spec, Provider::S3Compatible);
-    prop_assert_eq!(changes.is_err(), is_refused, "{:?} is refused for the missing setting only when it needs that setting", spec);
+    prop_assert_eq!(changes.is_err(), is_refused, "{:?} is refused for a setting it needs, and for readers it cannot tell", spec);
     let is_overwritten = changes.unwrap_or_default().iter().any(|change| match change {
         BucketChange::SetPublic(_) => field == 0,
         BucketChange::PutVersioning(_) => field == 2,
