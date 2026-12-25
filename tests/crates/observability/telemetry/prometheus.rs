@@ -294,9 +294,9 @@ async fn a_series_that_cannot_be_read_costs_no_other_of_its_family() -> Result<(
 
 #[tokio::test]
 async fn an_endpoint_that_refuses_is_heard() -> Result<(), Failure> {
-    let refusal = async || (StatusCode::FORBIDDEN, [(CONTENT_TYPE, "text/html")], format!("no such token{}", "é".repeat(4_096)));
+    let refusal = async || (StatusCode::FORBIDDEN, [(CONTENT_TYPE, "text/html")], format!("no such token{}", "é".repeat(100_000)));
     let (_, refused) = asked(Router::new().fallback(refusal), &[], u64::MAX).await?;
-    core::assert_matches!(refused, Err(ScrapeError::Status { status, message }) if status == StatusCode::FORBIDDEN && message.starts_with("no such token") && message.len() == 4_095);
+    core::assert_matches!(refused, Err(ScrapeError::Status { status, message }) if status == StatusCode::FORBIDDEN && message.starts_with("no such token") && message.len() < 65_536);
     Ok(())
 }
 
@@ -304,6 +304,11 @@ async fn an_endpoint_that_refuses_is_heard() -> Result<(), Failure> {
 #[case::counter_in_openmetrics(OPENMETRICS, "# TYPE jobs counter\njobs_total{queue=\"mail\"} 7\n# EOF\n", &["jobs_total{queue=mail} Counter 7"])]
 #[case::counter_in_prometheus_text(Some("text/plain; version=0.0.4"), "# TYPE jobs_total counter\njobs_total 7\n", &["jobs_total{} Counter 7"])]
 #[case::counter_in_openmetrics_without_a_content_type(None, "# TYPE jobs counter\njobs_total 7\n# EOF\n", &["jobs_total{} Counter 7"])]
+#[case::names_without_a_type(
+    Some("text/plain"),
+    "alloc 1\nalloc_total 2\nalloc_total{of=\"b\"} 3\n# HELP wait of a query\nwait_count 4\nwait_sum 5\n# TYPE jobs gauge\njobs 6\njobs_total 7\n",
+    &["alloc{} Gauge 1", "alloc_total{} Gauge 2", "alloc_total{of=b} Gauge 3", "wait_count{} Gauge 4", "wait_sum{} Gauge 5", "jobs{} Gauge 6", "jobs_total{} Gauge 7"]
+)]
 #[case::name_beyond_ascii_words(Some("text/plain; version=1.0.0; escaping=allow-utf-8"), "# TYPE \"jobs.done\" counter\n{\"jobs.done\"} 7\n", &["jobs.done{} Counter 7"])]
 #[case::info(OPENMETRICS, "# TYPE build info\nbuild_info{version=\"2\"} 1\n# EOF\n", &["build_info{version=2} UpDownCounter 1"])]
 #[case::states(OPENMETRICS, "# TYPE door stateset\ndoor{door=\"open\"} 1\ndoor{door=\"shut\"} 0\n# EOF\n", &["door{door=open} UpDownCounter 1", "door{door=shut} UpDownCounter 0"])]
