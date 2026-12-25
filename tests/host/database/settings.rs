@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use secrecy::SecretString;
 use sqlx::{Connection, PgConnection};
@@ -78,9 +78,9 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
             let (observed, unread) = administered.observe(&spec, &credentials).await.map_err(io::Error::other)?;
             let (plan, refusals) = spec.plan(&observed, administered.concurrency);
             let failures = Mutex::new(Vec::new());
-            let settled = async |_: &str, result: Result<(), PostgresError>| failures.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err());
+            let settled = async |_: &str, result: Result<(), PostgresError>| failures.lock().extend(result.err());
             let left = administered.apply::<PostgresError>(&plan, &BTreeSet::new(), &|_| Some(&password), async |_, _| Ok(()), settled).await;
-            let failures = failures.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let failures = failures.into_inner();
             assert!(unread.is_empty() && refusals.is_empty() && left.is_empty() && failures.is_empty(), "{unread:?} {refusals:?} {left:?} {failures:?}");
             Ok::<_, io::Error>((observed, plan))
         };

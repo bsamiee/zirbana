@@ -79,11 +79,11 @@ async fn a_private_image_is_written_and_pulled_only_with_the_credential_of_its_r
     let refused = Client::new(AuthConfig::default()).publish(&layout, &target).await;
     assert_matches!(refused, Err(RegistryError::Unauthorized { host: named, .. }) if named.to_string() == host);
     let signed = AuthConfig { hosts: BTreeMap::from([(host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() };
-    let image = Client::new(signed).publish(&layout, &target).await?;
+    let image = Client::new(signed.clone()).publish(&layout, &target).await?;
     let anonymous = PinnedImage { credential: None, ..image.clone() };
     docker.prune_images(|held| !held.has_digest(&digest), NonZero::<usize>::MIN).await.map_err(shown)?;
     assert_matches!(docker.acquire(&anonymous, None).await, Err(DockerError::Operation { operation: "pull", .. }));
-    assert_eq!(docker.acquire(&image, None).await?.id, image.digest);
+    assert_eq!(docker.acquire(&Client::new(signed).authorize(anonymous).await?, None).await?.id, image.digest);
     Ok(())
 }
 

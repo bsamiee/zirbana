@@ -9572,6 +9572,7 @@ dependencies = [
  "aws-sdk-route53",
  "aws-sdk-sts",
  "aws-smithy-async",
+ "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "aws-smithy-types-convert",
@@ -9946,6 +9947,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
+ "rstest",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -10657,8 +10659,11 @@ name = "zirbana-secret-stores"
 version = "0.0.0"
 dependencies = [
  "reqwest",
+ "rstest",
  "secrecy",
+ "serde_json",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
 ]
 
 [[package]]

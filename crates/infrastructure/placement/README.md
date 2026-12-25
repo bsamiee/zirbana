@@ -93,6 +93,8 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - `Placement::dependencies` orders app starts with `waves`
 - `Placement::connections` lists the instances that each machine reaches on another machine
 - `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
+- An amount left out of `Limits` was not read. It refuses the `cpus`, `memory` and `gpus` a definition states
+- Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
 - Processes, containers and services reserve what their rotated logs can take
 - Ports that `Ingress` opens stay taken on its machine
 
