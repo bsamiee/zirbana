@@ -41,7 +41,6 @@ use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::record::Record;
 use crate::release::{Running, kept};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
@@ -210,9 +209,9 @@ impl<'run> Deploying<'run> {
         refused.into_iter().filter(|(owner, _)| owner.kind() == Kind::Instance).for_each(|(owner, error)| settle(step, &owner, Err(error)));
         let connectivity = self.connectivity()?;
         let prepare = async |taken: &BTreeSet<_>, owners: Option<&BTreeSet<Address>>| {
-            let (record, operations) = self.drawn(host, &services, &connectivity, taken, owners).await?;
+            let operations = self.drawn(host, &services, &connectivity, taken, owners).await?;
             let operations = Operations { plan: operations.plan.without_removals(), ..operations };
-            Ok((record, operations.of(|owner| self.includes(owner))?))
+            Ok(operations.of(|owner| self.includes(owner))?)
         };
         start(&host.ready()?.docker, &self.operator.project, self.bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
@@ -224,7 +223,7 @@ impl<'run> Deploying<'run> {
         connectivity: &Connectivity,
         taken: &BTreeSet<NonZero<u16>>,
         owners: Option<&BTreeSet<Address>>,
-    ) -> Result<(Record, Operations), DeploymentError> {
+    ) -> Result<Operations, DeploymentError> {
         let id = &host.machine.id;
         let Runtime { connection, docker, daemon, observed, .. } = host.ready()?;
         let retained = retained_backends(&self.claim.state())?.remove(id.name()).unwrap_or_default();
@@ -273,8 +272,7 @@ impl<'run> Deploying<'run> {
             let (declared, private) = (host.target.containers.as_slice(), connectivity.publications(id));
             let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(scope), private, lifetime: ServiceLifetime::Durable };
             let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
-            let operations = services.changes(&machine, &record, refused, observed, image).await?;
-            Ok((record, operations))
+            services.changes(&machine, &record, refused, observed, image).await
         }
         .await;
         let closing = stream::iter(reservations).map(Forward::close).buffered(self.bound.get());
@@ -306,10 +304,10 @@ impl<'run> Deploying<'run> {
         DeploymentError::all(failures)
     }
 
-        let state = self.claim.state();
-        let unclaimed = unclaimed(instance, &state);
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let state = self.claim.state();
+        let unclaimed = unclaimed(instance, &state);
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
             (Hosting::Provider(_), Some(change)) if !unclaimed.is_empty() => {
@@ -358,7 +356,7 @@ impl<'run> Deploying<'run> {
             let scope = ContainerScope { origin: None, routed: &self.routed_containers, retained: Some(&runtime.settled.serving) };
             scope.completed((&runtime.docker, &self.operator.project), &runtime.docker.observe_project(&self.operator.project, self.bound).await?, &desired).await?;
             if self.has_undeclared(name) {
-                let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
+                let operations = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
                 runtime.docker.apply_plan(&self.operator.project, operations.plan.removals(), self.bound).await?;
             }
             Ok(Outputs::default())

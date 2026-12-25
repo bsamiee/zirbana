@@ -15,7 +15,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 use super::ServiceTarget;
 use super::postgres::InstalledServer;
 use crate::DeploymentError;
-use crate::record::{Record, created};
+use crate::record::created;
 use crate::state::Claim;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -74,12 +74,11 @@ pub(crate) async fn start(
     project: &Project,
     bound: NonZero<usize>,
     refused: &BTreeSet<NonZero<u16>>,
-    prepare: impl AsyncFn(&BTreeSet<NonZero<u16>>, Option<&BTreeSet<Address>>) -> Result<(Record, Operations), DeploymentError>,
+    prepare: impl AsyncFn(&BTreeSet<NonZero<u16>>, Option<&BTreeSet<Address>>) -> Result<Operations, DeploymentError>,
     claim: &Claim,
     step: &Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
-    let (_, planned) = prepare(refused, None).await?;
-    let started = join_all(planned.separated().into_iter().map(async |(owners, mut operations)| {
+    let started = join_all(prepare(refused, None).await?.separated().into_iter().map(async |(owners, mut operations)| {
         let mut taken = refused.clone();
         let Progress { failed, withheld, .. } = loop {
             let progress = docker.advance_plan(project, core::mem::take(&mut operations.plan), bound).await;
@@ -96,8 +95,7 @@ pub(crate) async fn start(
             }
             redrawn.extend(owners.iter().cloned());
             taken.extend(occupied);
-            let (_, again) = prepare(&taken, Some(&redrawn)).await?;
-            operations = again.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_default(|(_, group)| group);
+            operations = prepare(&taken, Some(&redrawn)).await?.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_default(|(_, group)| group);
         };
         let left = withheld.into_iter().map(|(resource, needs)| (resource.clone(), DockerError::Withheld { resource, needs }));
         let unstarted = failed.into_iter().chain(left).map(|(resource, error)| (operations.units.get(resource.name()).cloned(), [error.into()]));
