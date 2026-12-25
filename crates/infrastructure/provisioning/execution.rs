@@ -280,7 +280,9 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
         };
         let recorded = || self.scheduler.records(self.change)?.read(&self.change.address);
-        receipt.is_none() && *action != Action::Remove && recorded().is_some_and(|record| record.latest.is_none() && record.left.len() == self.left.len() && record.standing.as_ref().is_some_and(is_same))
+        receipt.is_none()
+            && *action != Action::Remove
+            && recorded().is_some_and(|record| record.latest.is_none() && record.left.len() == self.left.len() && record.standing.as_ref().is_some_and(is_same))
     }
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {

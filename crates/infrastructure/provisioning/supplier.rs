@@ -365,8 +365,10 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
         let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
-        if matches!(taken, Some(Taken::Created)) && self.standing().is_some() {
+        let id = self.request.id;
+        if matches!(taken, Some(Taken::Created)) && self.standing.as_ref().is_some_and(|earlier| earlier.id != id) {
             self.request.settle(Err(reason));
+            self.left.retain(|earlier| earlier.id != id);
             self.left.push(self.request.clone());
             return self.save(Record { standing: self.standing.clone(), left: self.left.clone(), latest: None }).await;
         }
