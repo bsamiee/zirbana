@@ -137,6 +137,6 @@ impl ServiceTarget<'_> {
 }
 
 fn expiring(project: &Project, within: Duration) -> Result<HashMap<String, String>, DockerError> {
-    let time = SignedDuration::try_from(within)?;
-    Ok(Lifetime::new(time, false)?.labels(&project.namespace, Timestamp::now().checked_add(time)?))
+    let lifetime = Lifetime::new(SignedDuration::try_from(within).unwrap_or(SignedDuration::MAX), false)?;
+    Ok(lifetime.labels(&project.namespace, lifetime.after(Timestamp::now())))
 }
