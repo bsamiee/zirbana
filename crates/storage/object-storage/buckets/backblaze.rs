@@ -173,9 +173,7 @@ impl FileLock {
 }
 
 impl From<DefaultRetention> for NativeRetention {
-    fn from(value: DefaultRetention) -> Self {
-        Self { mode: value.mode.map(|mode| mode.as_str().to_ascii_lowercase()), period: value.days.map(Period::Days).or(value.years.map(Period::Years)) }
-    }
+    fn from(value: DefaultRetention) -> Self { Self { mode: value.mode.map(|mode| mode.as_str().to_ascii_lowercase()), period: value.days.map(Period::Days).or(value.years.map(Period::Years)) } }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]

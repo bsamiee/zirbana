@@ -371,7 +371,11 @@ pub(crate) async fn share(
         let reconciled = Reconciled { failures: reconciled.failures.into_iter().chain(closed.err()).collect(), ..reconciled };
         let pool = Some(if pooling.is_some() { PostgresPool::Named(named.into_inner()) } else { PostgresPool::Shared { host: host.clone(), port } });
         let tls = access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority });
-        Ok::<_, DeploymentError>(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: opened.server.location.region.clone(), tls }, databases: databases.into_inner(), reconciled })
+        Ok::<_, DeploymentError>(Shared {
+            endpoint: HostedEndpoint { host, port, pool, reader: None, region: opened.server.location.region.clone(), tls },
+            databases: databases.into_inner(),
+            reconciled,
+        })
     };
     opened.administer(&address, &state, bound, reconciling).await
 }

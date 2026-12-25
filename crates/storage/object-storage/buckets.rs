@@ -19,9 +19,7 @@ use serde_json::json;
 use uuid::Uuid;
 use validated::Validated;
 use zirbana_accounts::aws_sdk::ThrottledAlone;
-use zirbana_accounts::{
-    Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier, present,
-};
+use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier, present};
 
 use self::access::{Access, CONTESTED, is_open, public_policies, public_read};
 use self::cors::allowing;

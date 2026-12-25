@@ -210,8 +210,7 @@ impl Server {
                 Err(error) if error.code() == Some("EntityAlreadyExists") => Ok(()),
                 answer => answer.map(drop).map_err(storage.write_error("create the user")),
             },
-            TenantChange::PutUserPolicy(policy) =>
-                storage.written("write the user's policy", iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string()).send()).await,
+            TenantChange::PutUserPolicy(policy) => storage.written("write the user's policy", iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string()).send()).await,
             TenantChange::CreateAccessKey(AccessKey { id, secret, .. }) => {
                 let stated = [("AccessKeyId", (*id).to_owned()), ("SecretAccessKey", (*secret).to_owned())];
                 let once = aws_sdk_iam::config::Builder::new().retry_classifier(ThrottledAlone);
@@ -223,8 +222,7 @@ impl Server {
                 });
                 storage.written("create the access key", request.send()).await
             }
-            TenantChange::ActivateAccessKey(id) =>
-                storage.written("activate the access key", iam.update_access_key().user_name(user).access_key_id(*id).status(StatusType::Active).send()).await,
+            TenantChange::ActivateAccessKey(id) => storage.written("activate the access key", iam.update_access_key().user_name(user).access_key_id(*id).status(StatusType::Active).send()).await,
             TenantChange::ConfirmAccess(key) => {
                 let login = Builder::new().credentials_provider(key.credentials());
                 let listed = storage.s3.list_objects_v2().bucket(bucket).max_keys(1).customize().config_override(login).send().await;

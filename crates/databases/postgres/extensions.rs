@@ -41,9 +41,10 @@ impl Server<'_> {
         databases: &[DatabaseSpec<'_>],
         held: &BTreeMap<String, Database>,
     ) -> Result<(BTreeMap<String, Vec<ExtensionChange>>, Vec<(String, PostgresError)>), PostgresError> {
-        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).into_group_map_by(|database| {
-            PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>()
-        });
+        let wanted = databases
+            .iter()
+            .filter(|database| !database.extensions.is_empty())
+            .into_group_map_by(|database| PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>());
         if wanted.is_empty() {
             return Ok(Default::default());
         }

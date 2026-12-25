@@ -83,9 +83,8 @@ impl ObjectStorage {
 
     pub(super) async fn expire(&self, bucket: &str, days: Option<NonZero<i32>>, replaced_days: Option<NonZero<i32>>) -> Result<(), ProviderError> {
         const WRITE: &str = "write the bucket's lifecycle rules";
-        let merged = |(rules, smallest): &(Vec<LifecycleRule>, Option<TransitionDefaultMinimumObjectSize>)| {
-            Ok::<_, Refusal>(expiring(rules, days, replaced_days)?.map(|rules| (rules, smallest.clone())))
-        };
+        let merged =
+            |(rules, smallest): &(Vec<LifecycleRule>, Option<TransitionDefaultMinimumObjectSize>)| Ok::<_, Refusal>(expiring(rules, days, replaced_days)?.map(|rules| (rules, smallest.clone())));
         let write = async |(rules, smallest)| match BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build() {
             Ok(stated) if stated.rules.is_empty() => self.written("delete the bucket's lifecycle rules", self.s3.delete_bucket_lifecycle().bucket(bucket).send()).await,
             Ok(stated) => {

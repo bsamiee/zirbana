@@ -213,9 +213,11 @@ async fn receive(State(receiver): State<Arc<Shared>>, signal: Signal, request: R
         let arriving = async {
             match protocol {
                 Protocol::Grpc => unframed(mem::take(&mut body), coding, limit.get() as usize).await.map_err(|refused| refused.map_or_else(oversized, |status| Refusal::malformed(status.message()))),
-                Protocol::HttpProtobuf | Protocol::HttpJson => Limited::new(&mut body, limit.get() as usize).collect().await.map(Collected::to_bytes).map_err(|error| {
-                    if error.is::<LengthLimitError>() { oversized() } else { Refusal::new("interrupted", Code::Unavailable, "Request ended before its body") }
-                }),
+                Protocol::HttpProtobuf | Protocol::HttpJson => Limited::new(&mut body, limit.get() as usize)
+                    .collect()
+                    .await
+                    .map(Collected::to_bytes)
+                    .map_err(|error| if error.is::<LengthLimitError>() { oversized() } else { Refusal::new("interrupted", Code::Unavailable, "Request ended before its body") }),
             }
         };
         let arrived = timeout(limits.remaining(started), arriving).await.map_err(late)??;

@@ -111,7 +111,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
         status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
         let format = media.map(|header| {
             let answered = header.to_str().unwrap_or_default().split(';').next().unwrap_or_default().trim();
-            let known = FORMATS.iter().find(|(offered, _)| offered.split(';').next().is_some_and(|kind| kind.eq_ignore_ascii_case(answered)));
+            let known = FORMATS.iter().find(|(accepted, _)| accepted.split(';').next().is_some_and(|kind| kind.eq_ignore_ascii_case(answered)));
             known.map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
         });
         let format = format.transpose()?;
@@ -207,9 +207,7 @@ fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, re
     });
     let (mut points, lost): (Vec<_>, Vec<_>) = converted.partition_result();
     points.sort_by(|(first, one), (second, other)| first.cmp(second).then(matches!(one, Data::ExponentialHistogram(_)).cmp(&matches!(other, Data::ExponentialHistogram(_)))));
-    points.dedup_by(|(origin, more), (kept, data)| {
-        origin == kept && metric_points!(held = data, next = more => { held.data_points.append(&mut next.data_points); true }, _ => false)
-    });
+    points.dedup_by(|(origin, more), (kept, data)| origin == kept && metric_points!(held = data, next = more => { held.data_points.append(&mut next.data_points); true }, _ => false));
     let metrics = points.into_iter().map(|(origin, data)| (origin, Metric { data: Some(data), ..described.clone() })).collect();
     let lost = lost.into_iter().into_group_map().into_iter().sorted_by_key(|(fault, _)| *fault);
     (metrics, lost.map(|(source, series)| FamilyError::Series { metric: described.name.clone(), series, source }).collect())

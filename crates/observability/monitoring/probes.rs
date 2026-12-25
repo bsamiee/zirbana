@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
-use jiff::fmt::friendly::SpanPrinter;
 use jiff::Timestamp;
+use jiff::fmt::friendly::SpanPrinter;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
@@ -209,8 +209,8 @@ impl<'name> Probe<'name> {
                 sleep(probe.interval.0.saturating_sub(now.duration_since(start).unsigned_abs())).await;
             }
             let check = probe.check().await;
-            let checked = probe.interval.start(check.started);
-            Some((check, (Some(checked), probe)))
+            let interval = probe.interval.start(check.started);
+            Some((check, (Some(interval), probe)))
         })
     }
 }

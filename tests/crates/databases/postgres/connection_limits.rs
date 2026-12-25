@@ -38,7 +38,8 @@ fn demand<'wanted>(wanted: &ServerSpec<'wanted>) -> (BTreeMap<&'wanted str, u64>
 }
 
 fn limits(plan: &ServerPlan) -> (BTreeMap<&str, i32>, BTreeMap<&str, i32>) {
-    let seats = plan.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role.as_str(), *limit)) } else { None }));
+    let seats =
+        plan.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role.as_str(), *limit)) } else { None }));
     let disk = plan.databases.iter().flat_map(|(database, changes)| {
         changes.iter().filter_map(move |change| if let DatabaseChange::SetTempFileLimit { kibibytes, .. } = change { Some((database.as_str(), (*kibibytes)?)) } else { None })
     });

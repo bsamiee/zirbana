@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, ResourcesUlimits};
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
+use zirbana_docker::ContainerSpec;
 use zirbana_docker::containers::files::{Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::ContainerSpec;
 
 use super::{Configuration, Container};
 use crate::configuration;
@@ -78,11 +78,7 @@ impl Container<'_> {
             ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY, .. }, uploads, ..service }
         };
         let (body, uploads) = server(password, &configuration.parameters()?, (!keeps_data).then_some(&[][..]));
-        let host = HostConfig {
-            mounts: Some(vec![storage(keeps_data.then(|| self.unit()))]),
-            shm_size: i64::try_from(configuration.planned().unwrap_or(1 << 30)).ok(),
-            ..HostConfig::default()
-        };
+        let host = HostConfig { mounts: Some(vec![storage(keeps_data.then(|| self.unit()))]), shm_size: i64::try_from(configuration.planned().unwrap_or(1 << 30)).ok(), ..HostConfig::default() };
         let primary = spec(name, (PORT, published.map(|(server, _)| server)), uploads, ContainerCreateBody { host_config: Some(host), ..body });
         let ini = format!(
             "[databases]

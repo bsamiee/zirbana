@@ -248,12 +248,12 @@ impl OtlpExporter {
         if batch.is_empty() {
             return Ok(Delivery::Accepted { warning: None });
         }
-        let route = &self.0[batch.signal() as usize];
+        let route = self.route(batch.signal());
         route.export(batch.encode(route.protocol).map_err(io::Error::from)?.into()).await
     }
 
     pub async fn forward(&self, signal: Signal, protobuf: Bytes) -> Result<Delivery, DeliveryError> {
-        let route = &self.0[signal as usize];
+        let route = self.route(signal);
         match route.protocol {
             Protocol::Grpc | Protocol::HttpProtobuf => route.export(protobuf).await,
             Protocol::HttpJson => self.send(&Batch::decode(signal, Protocol::HttpProtobuf, &protobuf).map_err(io::Error::other)?).await,
@@ -261,6 +261,15 @@ impl OtlpExporter {
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = &Url> { self.0.iter().map(|route| &route.endpoint) }
+
+    fn route(&self, signal: Signal) -> &Route {
+        let [metrics, logs, traces] = &*self.0;
+        match signal {
+            Signal::Metrics => metrics,
+            Signal::Logs => logs,
+            Signal::Traces => traces,
+        }
+    }
 }
 
 // --- [SETTINGS]
@@ -383,19 +392,19 @@ impl Route {
         }
         let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(DeliveryError::ResponseSize { limit }, |error| error.without_url().into()))?;
         let ended = reply.trailers().into_iter().chain([&headers]).find_map(Status::from_header_map);
-        let body = reply.to_bytes();
-        let reply = match (self.protocol, ended, Protocol::from_headers(&headers)) {
+        let received = reply.to_bytes();
+        let decoded = match (self.protocol, ended, Protocol::from_headers(&headers)) {
             (Protocol::Grpc, None, _) => Err(outside("the reply holds no gRPC status")),
-            (Protocol::Grpc, Some(status), _) if status.code() != Code::Ok => Err(status.into()),
-            _ if body.is_empty() => Ok(Reply::default()),
+            (Protocol::Grpc, Some(refused), _) if refused.code() != Code::Ok => Err(refused.into()),
+            _ if received.is_empty() => Ok(Reply::default()),
             (Protocol::Grpc, Some(_), _) => {
-                let message = unframed(Full::new(body), Some(CompressionEncoding::Gzip), limit).await.map_err(|refused| refused.map_or(DeliveryError::ResponseSize { limit }, outside));
+                let message = unframed(Full::new(received), Some(CompressionEncoding::Gzip), limit).await.map_err(|refused| refused.map_or(DeliveryError::ResponseSize { limit }, outside));
                 message.and_then(|message| Protocol::Grpc.decode(&message).map_err(outside))
             }
-            (_, _, Some(stated @ (Protocol::HttpProtobuf | Protocol::HttpJson))) => stated.decode(&body).map_err(outside),
+            (_, _, Some(stated @ (Protocol::HttpProtobuf | Protocol::HttpJson))) => stated.decode(&received).map_err(outside),
             (_, _, Some(Protocol::Grpc) | None) => Err(outside(format!("a reply of type {:?} to {}", headers.get(CONTENT_TYPE), self.protocol.content_type()))),
         };
-        Ok(reply?.partial_success.unwrap_or_default())
+        Ok(decoded?.partial_success.unwrap_or_default())
     }
 }
 
@@ -429,11 +438,7 @@ impl Protocol {
     }
 }
 
-pub(crate) async fn unframed(
-    body: impl BodyExt<Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static,
-    coding: Option<CompressionEncoding>,
-    limit: usize,
-) -> Result<Bytes, Option<Status>> {
+pub(crate) async fn unframed(body: impl BodyExt<Error: Into<Box<dyn Error + Send + Sync>>> + Send + 'static, coding: Option<CompressionEncoding>, limit: usize) -> Result<Bytes, Option<Status>> {
     let messages = Streaming::new_request(EncodedMessage, body, coding, Some(limit)).take(2).try_collect::<Vec<_>>().await;
     let messages = messages.map_err(|status| (!matches!(status.code(), Code::OutOfRange | Code::ResourceExhausted)).then_some(status))?;
     <[Bytes; 1]>::try_from(messages).map(|[message]| message).map_err(|_| Some(Status::invalid_argument("Expected one message")))

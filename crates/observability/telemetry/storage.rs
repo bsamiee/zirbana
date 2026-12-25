@@ -268,10 +268,10 @@ impl TelemetryStore {
              )
              SELECT sequence, received, signal, payload, (
                  SELECT json_group_array(position) FROM telemetry_source JOIN telemetry_resource AS resource ON resource.id = resource WHERE batch = sequence AND {MATCHED}
-             ) AS sources, (
+             ) AS sources, iif(?1 ->> 'contains' IS NULL, '[]', (
                  SELECT json_group_array(rowid & (1 << 28) - 1) FROM telemetry_text
                  WHERE telemetry_text MATCH ?1 ->> 'contains' AND rowid BETWEEN sequence << 28 AND (sequence + 1 << 28) - 1
-             ) AS positions
+             )) AS positions
              FROM period CROSS JOIN telemetry_batch USING (sequence) WHERE sources <> '[]' ORDER BY sequence DESC"
         );
         let mut snapshot = self.snapshot().await?;
