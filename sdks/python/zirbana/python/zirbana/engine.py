@@ -34,6 +34,17 @@ def _executable() -> Path:
         raise FileNotFoundError(f"No engine is installed with the package `{name}`. Install its wheel, or name an engine with `Engine(executable=...)`") from None
 
 
+def _drained(child: Popen[bytes]) -> tuple[bytes, bytes]:
+    """Read both streams until the engine stops, whatever a process it started still holds open."""
+    while True:
+        stopped = child.poll() is not None
+        try:
+            return child.communicate(timeout=1)
+        except TimeoutExpired as pending:
+            if stopped:
+                return bytes(pending.output or b""), bytes(pending.stderr or b"")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Engine:
     """The native engine, and the working directory and environment its commands start in."""
@@ -63,7 +74,7 @@ class Engine:
                 output, errors = child.communicate(timeout=timeout)
             except BaseException as cause:
                 child.terminate()
-                ended = child.communicate()
+                ended = _drained(child)
                 if isinstance(cause, TimeoutExpired):
                     cause.output, cause.stderr = ended
                 raise

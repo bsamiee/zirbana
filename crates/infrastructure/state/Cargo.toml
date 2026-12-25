@@ -10,13 +10,9 @@ categories = ["data-structures", "asynchronous"]
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
-doctest = false # No doc comment holds an example to run
-bench   = false # No benchmark exists, so no harness builds
-
-[[test]]
-name = "state"
-path = "../../../tests/crates/infrastructure/state/main.rs"
+test    = false
+doctest = false
+bench   = false
 
 [features]
 postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres"]
@@ -32,6 +28,7 @@ futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 object_store.workspace = true
@@ -49,9 +46,6 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 walkdir.workspace = true
 zirbana-filesystem.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

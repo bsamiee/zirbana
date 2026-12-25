@@ -1,30 +1,36 @@
 use core::fmt;
-use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
 
 use bollard::models::{
     ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum,
+    HostConfig,
 };
 use bollard::query_parameters::StatsOptions;
-use futures::future::{self, OptionFuture};
-use futures::{Stream, TryFutureExt, TryStreamExt};
+use bytesize::ByteSize;
+use futures::{Stream, TryStreamExt, future, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Serialize, Serializer};
-use tokio::time::{Instant, timeout_at};
+use serde::Serialize;
+use tokio::time::{Instant, sleep, sleep_until};
+use zirbana_machine::facts;
 
-use crate::client::Docker;
+use crate::client::{Docker, within};
+use crate::containers::instant;
+use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct ContainerUsage {
-    #[serde(serialize_with = "outcome")]
-    pub container: Result<ContainerState, SampleError>,
-    #[serde(serialize_with = "outcome")]
-    pub sample: Result<Option<Measurements>, SampleError>,
+    #[serde(serialize_with = "facts::outcome")]
+    pub container: Result<ContainerState, DockerError>,
+    #[serde(serialize_with = "facts::outcome")]
+    pub sample: Result<Option<Measurements>, DockerError>,
 }
+
+// --- [STATE]
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ContainerState {
@@ -38,11 +44,39 @@ pub struct ContainerState {
     pub restarts: Option<i64>,
     pub health: Option<HealthStatusEnum>,
     pub failing_streak: Option<i64>,
-    pub network_mode: Option<String>,
     pub cpu_limit: Option<f64>,
     pub memory_limit_bytes: Option<u64>,
     pub task_limit: Option<u64>,
+    pub network_mode: Option<String>,
 }
+
+impl ContainerState {
+    pub fn new(inspection: ContainerInspectResponse, received: Timestamp) -> Result<Self, DockerError> {
+        let state = inspection.state.unwrap_or_default();
+        let health = state.health.unwrap_or_default();
+        let host = inspection.host_config.unwrap_or_default();
+        let started = instant("start time of a container", state.started_at.as_deref())?;
+        let finished = instant("end time of a container", state.finished_at.as_deref())?.filter(|at| Some(*at) >= started);
+        Ok(Self {
+            time: received,
+            status: state.status.filter(|status| *status != ContainerStateStatusEnum::EMPTY).ok_or_else(|| DockerError::missing("state of a container"))?,
+            started,
+            finished,
+            exit_code: state.exit_code.filter(|code| finished.is_some() || *code != 0),
+            oom_killed: state.oom_killed,
+            start_error: state.error.filter(|error| !error.is_empty()),
+            restarts: inspection.restart_count,
+            health: health.status.filter(|status| !matches!(status, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE)),
+            failing_streak: health.failing_streak,
+            cpu_limit: cpu_limit(&host),
+            memory_limit_bytes: limit(host.memory),
+            task_limit: limit(host.pids_limit),
+            network_mode: host.network_mode,
+        })
+    }
+}
+
+// --- [MEASUREMENTS]
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Measurements {
@@ -70,20 +104,53 @@ pub struct Cores {
     pub system: Option<f64>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SampleError {
-    #[error("Docker returned no current container sample")]
-    NoSample,
-    #[error("Docker did not answer before the deadline")]
-    Deadline(#[from] tokio::time::error::Elapsed),
-    #[error("Docker omitted the container state")]
-    NoState,
-    #[error("Docker returned an invalid time")]
-    Time(#[from] jiff::Error),
-    #[error("Container metrics are unavailable for Docker platform {0}")]
-    Platform(String),
-    #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+impl Measurements {
+    pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>, previous: Option<&Self>) -> Result<Option<Self>, DockerError> {
+        let read = instant("time of a container sample", frame.read.as_deref())?;
+        Ok(read.map(|time| {
+            let processor = frame.cpu_stats.unwrap_or_default();
+            let cpu = processor.cpu_usage.filter(|spent| spent.total_usage > Some(0)).unwrap_or_default();
+            let started = container.and_then(|held| held.started);
+            let memory = frame.memory_stats.filter(|memory| memory.usage.is_some()).unwrap_or_default();
+            let count = |name: &str| {
+                let counts = memory.stats.as_ref()?;
+                counts.get(&format!("total_{name}")).or_else(|| counts.get(name)).copied()
+            };
+            let major_faults = count("pgmajfault");
+            let owns_network = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:"));
+            let cores = started.zip(previous).and_then(|(started, earlier)| Cores::between(started, earlier, time, &cpu));
+            Self {
+                time,
+                cpu,
+                cores,
+                online_cpus: processor.online_cpus,
+                throttling: processor.throttling_data.filter(|data| data.periods > Some(0)),
+                memory_bytes: memory.usage,
+                working_set_bytes: memory.usage.zip(count("inactive_file")).map(|(usage, inactive)| usage.saturating_sub(inactive)),
+                rss_bytes: count("anon").or_else(|| count("rss")),
+                memory_limit_hits: memory.usage.map(|_| memory.failcnt.unwrap_or_default()),
+                minor_faults: count("pgfault").zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
+                major_faults,
+                tasks: frame.pids_stats.and_then(|counts| counts.current),
+                networks: frame.networks.filter(|_| owns_network).map(|networks| networks.into_iter().map(|(name, io)| (name, counted(io))).collect()),
+                disk_bytes: frame.blkio_stats.and_then(|disks| disks.io_service_bytes_recursive).map(|rows| rows.into_iter().filter_map(transfer).collect()),
+            }
+        }))
+    }
+}
+
+impl Cores {
+    fn between(started: Timestamp, earlier: &Measurements, time: Timestamp, spent: &ContainerCpuUsage) -> Option<Self> {
+        let since = earlier.time;
+        let window = Duration::try_from(time.duration_since(since)).ok().filter(|window| started <= since && !window.is_zero())?;
+        let used = |now: Option<u64>, before: Option<u64>| Some(Duration::from_nanos(now?.checked_sub(before?)?).div_duration_f64(window));
+        Some(Self {
+            since,
+            total: used(spent.total_usage, earlier.cpu.total_usage)?,
+            user: used(spent.usage_in_usermode, earlier.cpu.usage_in_usermode),
+            system: used(spent.usage_in_kernelmode, earlier.cpu.usage_in_kernelmode),
+        })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -91,159 +158,130 @@ pub enum SampleError {
 // --- [SAMPLING]
 
 impl Docker {
-    pub fn usage(&self, id: &str) -> impl Stream<Item = Result<Measurements, SampleError>> {
-        let frames = async move {
-            let container = ContainerState::new(self.api().inspect_container(id, None).await?, Timestamp::now())?;
-            let frames = self.api().stats(id, Some(StatsOptions { stream: true, one_shot: false })).map_err(SampleError::from);
-            Ok(frames.try_filter_map(move |frame| ready(Measurements::new(frame, Some(&container), None))))
-        };
-        frames.try_flatten_stream()
+    pub fn usage(&self, id: &str, every: Duration) -> impl Stream<Item = ContainerUsage> { stream::unfold((Instant::now(), None), move |(due, previous)| self.sampled(id, every, due, previous)) }
+
+    async fn sampled(&self, id: &str, every: Duration, due: Instant, previous: Option<Measurements>) -> Option<(ContainerUsage, (Instant, Option<Measurements>))> {
+        sleep_until(due).await;
+        let next = Instant::now() + every;
+        let usage = self.statistics(id, previous.as_ref(), next).await;
+        let latest = usage.sample.as_ref().ok().cloned().flatten().or(previous);
+        Some((usage, (next, latest)))
     }
 
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
-        let now = Instant::now();
-        let sampling = now + deadline.saturating_duration_since(now) / 2;
-        let read = async |one_shot, limit| Ok::<_, SampleError>(timeout_at(limit, self.api().stats(id, Some(StatsOptions { stream: false, one_shot })).try_next()).await??.unwrap_or_default());
-        let inspecting = async { ContainerState::new(timeout_at(deadline, self.api().inspect_container(id, None)).await??, Timestamp::now()) };
-        let (frame, container) = future::join(read(previous.is_some(), sampling), inspecting).await;
-        let blank = matches!(&frame, Ok(frame) if instant(frame.read.as_deref()).is_ok_and(|time| time.is_none()));
-        let direct = OptionFuture::from((blank && !stopped(container.as_ref().ok()) && Instant::now() < deadline).then(|| read(true, deadline))).await;
-        let build = |sample| Measurements::new(sample, container.as_ref().ok(), previous);
-        let sample = match (direct, frame.and_then(build)) {
-            (Some(Ok(one_shot)), _) => build(one_shot),
-            (Some(Err(error)), Err(SampleError::NoSample)) => Err(error),
-            (_, sample) => sample,
+        const WINDOW: Duration = Duration::from_secs(1);
+        let (container, sampled) = future::join(self.inspected_state(id, deadline), self.frame(id, deadline)).await;
+        let held = container.as_ref().ok();
+        let sample = match (sampled.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
+            (Ok(Some(first)), None) if held.is_some() && Instant::now() + WINDOW < deadline => {
+                sleep(WINDOW).await;
+                let second = self.frame(id, deadline).await.and_then(|frame| Measurements::new(frame, held, Some(&first)));
+                Ok(second.ok().flatten().or(Some(first)))
+            }
+            (sample, _) => sample,
         };
         ContainerUsage { container, sample }
     }
-}
 
-impl ContainerState {
-    pub fn new(inspection: ContainerInspectResponse, received: Timestamp) -> Result<Self, SampleError> {
-        let state = inspection.state.unwrap_or_default();
-        let health = state.health.unwrap_or_default();
-        let host = inspection.host_config.unwrap_or_default();
-        let started = instant(state.started_at.as_deref())?;
-        let finished = instant(state.finished_at.as_deref())?.filter(|at| Some(*at) >= started);
-        let limit = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok()).filter(|value| *value > 0);
-        let period = limit(host.cpu_period).map_or(Duration::from_millis(100), Duration::from_micros);
-        let pinned = host.cpuset_cpus.iter().flat_map(|set| set.split(',')).filter_map(|range| {
-            let (first, last) = range.split_once('-').unwrap_or((range, range));
-            last.parse::<u32>().ok()?.checked_sub(first.parse().ok()?)?.checked_add(1).map(f64::from)
-        });
-        let cpus = [
-            limit(host.nano_cpus).map(|nanos| Duration::from_nanos(nanos).as_secs_f64()),
-            limit(host.cpu_quota).map(|quota| Duration::from_micros(quota).div_duration_f64(period)),
-            pinned.reduce(|total, count| total + count),
-        ];
-        Ok(Self {
-            time: received,
-            status: state.status.filter(|status| *status != ContainerStateStatusEnum::EMPTY).ok_or(SampleError::NoState)?,
-            started,
-            finished,
-            exit_code: state.exit_code.filter(|code| finished.is_some() || *code != 0),
-            oom_killed: state.oom_killed,
-            start_error: state.error.filter(|error| !error.is_empty()),
-            restarts: inspection.restart_count,
-            health: health.status.filter(|status| !matches!(status, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE)),
-            failing_streak: health.failing_streak,
-            network_mode: host.network_mode,
-            cpu_limit: cpus.into_iter().flatten().min_by(f64::total_cmp),
-            memory_limit_bytes: limit(host.memory),
-            task_limit: limit(host.pids_limit),
-        })
+    async fn inspected_state(&self, id: &str, deadline: Instant) -> Result<ContainerState, DockerError> {
+        let inspection = within(deadline.saturating_duration_since(Instant::now()), id, self.api().inspect_container(id, None)).await?;
+        ContainerState::new(inspection, Timestamp::now())
+    }
+
+    async fn frame(&self, id: &str, deadline: Instant) -> Result<ContainerStatsResponse, DockerError> {
+        let mut frames = self.api().stats(id, Some(StatsOptions { stream: false, one_shot: true }));
+        let frame = within(deadline.saturating_duration_since(Instant::now()), id, frames.try_next()).await?;
+        frame.ok_or_else(|| DockerError::missing(format!("statistics of container {id}")))
     }
 }
 
-impl Measurements {
-    pub fn new(frame: ContainerStatsResponse, container: Option<&ContainerState>, previous: Option<&Self>) -> Result<Option<Self>, SampleError> {
-        let time = instant(frame.read.as_deref())?;
-        frame.os_type.filter(|platform| !platform.is_empty() && platform != "linux").map_or(Ok(()), |platform| Err(SampleError::Platform(platform)))?;
-        (time.is_some() || stopped(container)).then_some(()).ok_or(SampleError::NoSample)?;
-        let Some(time) = time else { return Ok(None) };
-        let cpu = frame.cpu_stats.unwrap_or_default();
-        let spent = cpu.cpu_usage.unwrap_or_default();
-        let (since, before) = match previous {
-            Some(earlier) => (Some(earlier.time), earlier.cpu.clone()),
-            None => (instant(frame.preread.as_deref())?, frame.precpu_stats.and_then(|stats| stats.cpu_usage).unwrap_or_default()),
-        };
-        let started = container.and_then(|held| held.started);
-        let cores = since.filter(|&since| started.is_some_and(|started| started <= since) && since < time).and_then(|since| {
-            let window = time.duration_since(since).unsigned_abs();
-            let used = |counter: fn(&ContainerCpuUsage) -> Option<u64>| Some(Duration::from_nanos(counter(&spent)?.checked_sub(counter(&before)?)?).div_duration_f64(window));
-            Some(Cores { since, total: used(|usage| usage.total_usage)?, user: used(|usage| usage.usage_in_usermode), system: used(|usage| usage.usage_in_kernelmode) })
-        });
-        let memory = frame.memory_stats.unwrap_or_default();
-        let count = |name: &str| memory.stats.as_ref()?.get(name).copied();
-        let major_faults = count("pgmajfault");
-        let owned = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:") && !matches!(mode, "host" | "none"));
-        let transfers = |rows: Vec<ContainerBlkioStatEntry>| {
-            let rows = rows.into_iter().map(|row| ContainerBlkioStatEntry { op: row.op.map(|op| op.to_ascii_lowercase()), ..row });
-            rows.filter(|row| matches!(row.op.as_deref(), Some("read" | "write"))).collect()
-        };
-        Ok(Some(Self {
-            time,
-            cpu: spent,
-            cores,
-            online_cpus: cpu.online_cpus,
-            throttling: cpu.throttling_data.filter(|data| data.periods > Some(0)),
-            memory_bytes: memory.usage,
-            working_set_bytes: memory.usage.zip(count("inactive_file")).map(|(usage, inactive)| usage.saturating_sub(inactive)),
-            rss_bytes: count("anon"),
-            memory_limit_hits: memory.failcnt,
-            minor_faults: count("pgfault").zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
-            major_faults,
-            tasks: frame.pids_stats.and_then(|counts| counts.current),
-            networks: frame.networks.filter(|_| owned).map(|networks| networks.into_iter().map(|(name, io)| (name, ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io })).collect()),
-            disk_bytes: frame.blkio_stats.and_then(|disks| disks.io_service_bytes_recursive).map(transfers),
-        }))
-    }
+// --- [DECODING]
+
+fn limit(value: Option<i64>) -> Option<u64> { u64::try_from(value?).ok().filter(|value| *value > 0) }
+
+fn cpu_limit(host: &HostConfig) -> Option<f64> {
+    let period = limit(host.cpu_period).map_or(Duration::from_millis(100), Duration::from_micros);
+    let pinned = host.cpuset_cpus.iter().flat_map(|set| set.split(',')).filter_map(|range| {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        last.parse::<u32>().ok()?.checked_sub(first.parse().ok()?)?.checked_add(1).map(f64::from)
+    });
+    let limits = [
+        limit(host.nano_cpus).map(|nanos| Duration::from_nanos(nanos).as_secs_f64()),
+        limit(host.cpu_quota).map(|quota| Duration::from_micros(quota).div_duration_f64(period)),
+        pinned.reduce(|total, count| total + count),
+    ];
+    limits.into_iter().flatten().min_by(f64::total_cmp)
 }
 
-const fn stopped(container: Option<&ContainerState>) -> bool { matches!(container, Some(held) if !matches!(held.status, ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::PAUSED)) }
+fn counted(io: ContainerNetworkStats) -> ContainerNetworkStats { ContainerNetworkStats { rx_errors: None, tx_errors: None, ..io } }
 
-fn instant(text: Option<&str>) -> Result<Option<Timestamp>, SampleError> { Ok(text.filter(|text| !text.is_empty()).map(str::parse::<Timestamp>).transpose()?.filter(|at| *at > Timestamp::UNIX_EPOCH)) }
-
-// --- [PRESENTATION]
-
-impl fmt::Display for ContainerUsage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.container {
-            Ok(held) => {
-                write!(f, "  Container {}{}{}", held.status, fact(" since ", held.finished.or(held.started), ""), fact(" with exit code ", held.exit_code, ""))?;
-                write!(f, "{}{}", fact(" · ", held.oom_killed.filter(|killed| *killed).map(|_| "out of memory kill"), ""), fact(" · start failed: ", held.start_error.as_ref(), ""))?;
-                write!(f, "{}{}{}", fact(" · ", held.health, ""), fact(" · failed checks ", held.failing_streak, ""), fact(" · restarts ", held.restarts, ""))?;
-                write!(f, "{}{}", fact(" · network ", held.network_mode.as_ref(), ""), fact(" · limit ", held.cpu_limit, " CPUs"))?;
-                writeln!(f, "{}{}", fact(" · limit ", held.memory_limit_bytes, " B"), fact(" · limit ", held.task_limit, " tasks"))
-            }
-            Err(error) => writeln!(f, "  Container inspection failed: {}", Report::new(error)),
-        }?;
-        match &self.sample {
-            Ok(Some(sample)) => {
-                let seconds = |nanos: Option<u64>| nanos.map(|nanos| format!("{:.1?}", Duration::from_nanos(nanos)));
-                let cores = sample.cores.map(|cores| format!("{:.2}", cores.total));
-                let throttled = sample.throttling.as_ref().and_then(|data| Some(format!("{} of {} periods for {}", data.throttled_periods?, data.periods?, seconds(data.throttled_time)?)));
-                writeln!(f, "  Sample {}{}", sample.time, fact(" · tasks ", sample.tasks, ""))?;
-                write!(f, "  CPU{}{}{}", fact(" ", cores, " cores"), fact(" · user ", seconds(sample.cpu.usage_in_usermode), ""), fact(" · system ", seconds(sample.cpu.usage_in_kernelmode), ""))?;
-                writeln!(f, "{}{}", fact(" · online CPUs ", sample.online_cpus, ""), fact(" · throttled ", throttled, ""))?;
-                write!(f, "  Memory{}{}", fact(" ", sample.memory_bytes, " B"), fact(" · working set ", sample.working_set_bytes, " B"))?;
-                writeln!(f, "{}", fact(" · limit hits ", sample.memory_limit_hits, ""))?;
-                sample.networks.iter().flatten().try_for_each(|(name, io)| writeln!(f, "  Network {name}{}{}", fact(" received ", io.rx_bytes, " B"), fact(" · transmitted ", io.tx_bytes, " B")))?;
-                sample.disk_bytes.iter().flatten().try_for_each(|row| writeln!(f, "  Disk{}{}{}", fact(" ", device(row), ""), fact(" ", row.op.as_ref(), ""), fact(" ", row.value, " B")))
-            }
-            Ok(None) => Ok(()),
-            Err(error) => writeln!(f, "  Container sample failed: {}", Report::new(error)),
-        }
-    }
+fn transfer(row: ContainerBlkioStatEntry) -> Option<ContainerBlkioStatEntry> {
+    let direction = row.op?.to_ascii_lowercase();
+    matches!(direction.as_str(), "read" | "write").then_some(ContainerBlkioStatEntry { op: Some(direction), ..row })
 }
 
 pub(crate) fn device(row: &ContainerBlkioStatEntry) -> Option<String> { Some(format!("{}:{}", row.major?, row.minor?)) }
 
-fn fact<T: fmt::Display>(before: &str, value: Option<T>, after: &str) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{before}{value}{after}"))) }
+// --- [PRESENTATION]
 
-fn outcome<T: Serialize, S: Serializer>(outcome: &Result<T, SampleError>, serializer: S) -> Result<S::Ok, S::Error> {
-    match outcome {
-        Ok(value) => value.serialize(serializer),
-        Err(error) => serializer.collect_map([("error", Report::new(error).to_string())]),
+impl fmt::Display for ContainerUsage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.container {
+            Ok(container) => write!(out, "{container}"),
+            Err(error) => writeln!(out, "  Container inspection failed: {}", Report::new(error)),
+        }?;
+        match &self.sample {
+            Ok(sample) => sample.iter().try_for_each(|sample| write!(out, "{sample}")),
+            Err(error) => writeln!(out, "  Container sample failed: {}", Report::new(error)),
+        }
+    }
+}
+
+impl fmt::Display for ContainerState {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let status = self.status;
+        let facts = [
+            Some(self.finished.or(self.started).map_or_else(|| status.to_string(), |since| format!("{status} since {since}"))),
+            self.exit_code.map(|code| format!("exit code {code}")),
+            self.oom_killed.filter(|killed| *killed).map(|_| "out of memory kill".to_owned()),
+            self.start_error.as_ref().map(|error| format!("start failed: {error}")),
+            self.health.map(|health| health.to_string()),
+            self.failing_streak.map(|count| format!("failed checks {count}")),
+            self.restarts.map(|count| format!("restarts {count}")),
+            self.network_mode.as_ref().map(|mode| format!("network {mode}")),
+            self.cpu_limit.map(|cpus| format!("limit {cpus} CPUs")),
+            self.memory_limit_bytes.map(|bytes| format!("limit {}", ByteSize(bytes))),
+            self.task_limit.map(|tasks| format!("limit {tasks} tasks")),
+        ];
+        line(out, "Container", facts)
+    }
+}
+
+impl fmt::Display for Measurements {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let spent = |mode: &str, nanos: Option<u64>| nanos.map(|nanos| format!("{mode} {:.1?}", Duration::from_nanos(nanos)));
+        let size = |subject: &str, bytes: Option<u64>| bytes.map(|bytes| format!("{subject} {}", ByteSize(bytes)));
+        let throttled = |data: &ContainerThrottlingData| Some(format!("throttled {} of {} periods for {:.1?}", data.throttled_periods?, data.periods?, Duration::from_nanos(data.throttled_time?)));
+        let processor = [
+            self.cores.map(|cores| format!("{:.2} cores", cores.total)),
+            spent("user", self.cpu.usage_in_usermode),
+            spent("system", self.cpu.usage_in_kernelmode),
+            self.online_cpus.map(|count| format!("online CPUs {count}")),
+            self.throttling.as_ref().and_then(throttled),
+        ];
+        let memory =
+            [size("used", self.memory_bytes), size("working set", self.working_set_bytes), size("anonymous", self.rss_bytes), self.memory_limit_hits.map(|count| format!("limit hits {count}"))];
+        line(out, "Sample", [Some(self.time.to_string()), self.tasks.map(|count| format!("tasks {count}"))])?;
+        line(out, "CPU", processor)?;
+        line(out, "Memory", memory)?;
+        self.networks.iter().flatten().try_for_each(|(name, io)| line(out, "Network", [Some(name.clone()), size("received", io.rx_bytes), size("transmitted", io.tx_bytes)]))?;
+        self.disk_bytes.iter().flatten().try_for_each(|row| line(out, "Disk", [device(row), size(row.op.as_deref().unwrap_or_default(), row.value)]))
+    }
+}
+
+fn line(out: &mut fmt::Formatter<'_>, subject: &str, facts: impl IntoIterator<Item = Option<String>>) -> fmt::Result {
+    match facts.into_iter().flatten().collect::<Vec<_>>().as_slice() {
+        [] => Ok(()),
+        stated => writeln!(out, "  {subject} {}", stated.iter().format(" · ")),
     }
 }

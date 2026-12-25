@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
 export type Droplet = {
@@ -34,7 +34,7 @@ export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -61,8 +61,8 @@ function postgres(...stated: unknown[]): unknown {
 }
 
 /** DigitalOcean Spaces for app object storage. Provisioning is unavailable. */
-function spaces(options: import("#/definition").ObjectStorage): {
-    readonly "digitalocean.spaces": import("#/definition").ObjectStorage;
+function spaces(options: import("#definition").ObjectStorage): {
+    readonly "digitalocean.spaces": import("#definition").ObjectStorage;
 };
 function spaces(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, stated);
@@ -77,7 +77,7 @@ function vpc(region: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, stated);
+    return build({"arguments":["region"],"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc"}, stated);
 }
 
 /**
@@ -95,7 +95,7 @@ function zone(domain: string, options?: Pick<Zone,
     readonly "digitalocean.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"digitalocean.zone","identity":["id","zone"],"kind":"Zone","tag":"digitalocean.zone"}, stated);
 }
 
 export const digitalocean = { droplet, postgres, spaces, vpc, zone };
