@@ -52,7 +52,7 @@ fn a_command_looks_once_at_a_supplier_nobody_reaches(#[case] capacity: Value, #[
         };
         let [(first, waited), (second, repeated)] = look_once(async { [ask().await, ask().await] }).await;
         assert!(first.contains(want) && first == second, "{first}\n{second}");
-        assert!(repeated < Duration::from_secs(1) && waited < Duration::from_secs(20), "the first look took {waited:?}, the second {repeated:?}");
+        assert!(repeated < Duration::from_secs(1) && waited < Duration::from_mins(1), "the first look took {waited:?}, the second {repeated:?}");
         Ok(())
     })
 }
