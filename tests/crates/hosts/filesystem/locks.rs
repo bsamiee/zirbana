@@ -2,7 +2,9 @@ use core::error::Error;
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
+use std::{io, thread};
 
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all};
@@ -78,4 +80,25 @@ fn waiters_beyond_the_blocking_threads_leave_these_to_other_work() -> Result<(),
     })??;
     assert_eq!(worked, Some("done"));
     Ok(())
+}
+
+#[test]
+fn a_lock_given_back_is_free_while_other_threads_start_programs() -> io::Result<()> {
+    let folder = TempDir::new()?;
+    let file = folder.path().join("lock");
+    let done = AtomicBool::new(false);
+    let start = || {
+        while !done.load(Ordering::Relaxed) {
+            Command::new("true").status()?;
+        }
+        Ok::<_, io::Error>(())
+    };
+    thread::scope(|scope| {
+        let starting = [(); 4].map(|()| scope.spawn(start));
+        let refused = iter::repeat_with(|| Lock::try_acquire(&file, Access::Exclusive).map(|held| held.is_none())).take(2_000).collect::<io::Result<Vec<_>>>();
+        done.store(true, Ordering::Relaxed);
+        starting.into_iter().try_for_each(|started| started.join().map_err(|_| io::Error::other("a thread panicked"))?)?;
+        assert!(!refused?.contains(&true), "a program inherits the file until it runs, and the lock with it");
+        Ok(())
+    })
 }

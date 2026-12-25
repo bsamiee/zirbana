@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Scope, Signal};
-use zirbana_service_manager::{Control, LogEntry, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity};
+use zirbana_service_manager::{Control, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity};
 use zirbana_ssh_tests::Container;
 
 use super::fixtures::{PARALLEL, PREFIX, actions, first, manager, sleeper};
@@ -75,7 +75,7 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
     let script = "trap 'echo hangup' HUP; printf '%05000d\\n' 0; echo '<4>started'; while :; do sleep 0.1; done";
     let web = Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper("web", Scope::System, "") };
     converge(&services, core::slice::from_ref(&web)).await.map_err(first)?;
-    let mut lines = services.logs(&web.id, 10, true).await?;
+    let mut lines = services.logs(&web.id, &LogStart::Last(10), true).await?;
     let mut seen = async |message: &str| {
         loop {
             let entry = lines.next().await.ok_or("the journal ended")??;
