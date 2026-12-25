@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::FileType;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -55,13 +57,27 @@ impl Cache {
     }
 
     fn keep(&self, key: &str, purpose: &str) -> io::Result<()> {
-        let (links, owner) = (links(&self.folder), path::absolute(&self.owner)?);
-        let needing = links.join(name(owner.as_os_str().as_encoded_bytes()));
+        let owner = path::absolute(&self.owner)?;
+        let needing = self.needing(&owner);
         let kept = needing.with_added_extension(purpose);
-        fs_err::create_dir_all(links)?;
+        fs_err::create_dir_all(links(&self.folder))?;
         present(symlink(owner, needing))?;
         existing(fs_err::remove_file(&kept))?;
         present(fs_err::hard_link(self.folder.join(key), kept))
+    }
+
+    fn needing(&self, owner: &Path) -> PathBuf { links(&self.folder).join(name(owner.as_os_str().as_encoded_bytes())) }
+
+    pub async fn retain(&self, purposes: impl IntoIterator<Item: AsRef<str>>) -> io::Result<()> {
+        let (cache, stated) = (self.clone(), purposes.into_iter().map(|purpose| name(purpose.as_ref())).collect::<BTreeSet<_>>());
+        let retaining = blocking(move || {
+            let _open = open(&cache.folder, Access::Exclusive)?;
+            let needing = cache.needing(&path::absolute(&cache.owner)?);
+            let is_left = |link: &Path| link.file_stem() == needing.file_name() && link.extension().and_then(OsStr::to_str).is_some_and(|purpose| !stated.contains(purpose));
+            let (_, failed) = sweep(&links(&cache.folder), |link, _| Ok::<_, io::Error>(is_left(link)))?;
+            failed.into_iter().next().map_or(Ok(()), Err)
+        });
+        retaining.await
     }
 
     pub async fn prune(folder: PathBuf) -> io::Result<usize> {

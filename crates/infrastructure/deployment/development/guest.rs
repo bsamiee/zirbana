@@ -1,5 +1,6 @@
 use core::iter;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -93,8 +94,7 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
             }
             let installation = Installation::observe(&Machine::Local, GROUP).await?;
             let release = installation.release.clone().unwrap_or(RELEASE);
-            let fetch = async || INSTALLER.read().await;
-            prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, fetch).await?;
+            prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, Duration::from_mins(2)).await?;
             match (installation.membership, connect(home).await) {
                 (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
                 (_, answered) => Ok(answered.map(drop)?),

@@ -215,8 +215,10 @@ pub(crate) async fn initialized(machine: &Machine, connection: zirbana_ssh::Clie
         return Ok(connection);
     }
     let mut host = zirbana_machine::Machine::from(connection);
-    if let CloudInit::Degraded { detail } = wait(&mut host, within).await? {
-        tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings");
+    match wait(&mut host, within).await? {
+        CloudInit::Absent | CloudInit::Complete => (),
+        CloudInit::Disabled { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init is off, so the machine applied no user data"),
+        CloudInit::Degraded { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings"),
     }
     Ok(host.into_client()?)
 }

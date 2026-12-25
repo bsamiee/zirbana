@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 
 use zirbana::app::process::{Ready, Restart, Start, Supervision};
@@ -8,7 +9,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Daemon, Docker};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, INSTALLER, Installation, RELEASE, prepare};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE, prepare};
 use zirbana_placement::services::Instance;
 
 use crate::DeploymentError;
@@ -44,7 +45,7 @@ impl Target {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
+pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let docker = Docker::connect(zirbana_docker::Host::from(&connection))?;
     match docker.daemon().await {
         Ok(daemon) => Ok((connection, docker, daemon)),
@@ -61,7 +62,7 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client) -> Result<(zirbana_s
                             let daemon = docker.daemon().await.map_err(|_| error)?;
                             Ok((connection, docker, daemon))
                         } else {
-                            prepare(&mut machine, &changes, &RELEASE, GROUP, async || INSTALLER.read().await).await?;
+                            prepare(&mut machine, &changes, &RELEASE, GROUP, within).await?;
                             let client = machine.into_client()?;
                             let prepared = Docker::connect(zirbana_docker::Host::from(&client))?;
                             let daemon = prepared.daemon().await?;
