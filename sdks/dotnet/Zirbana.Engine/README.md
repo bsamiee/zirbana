@@ -28,9 +28,9 @@ internal sealed class Receipts(Engine engine, Mailer mailer) : BackgroundService
 - Handlers that return complete their job. An exception requests a retry with backoff
 - Return `Outcome.Retry(delay)` to choose the delay, or `Outcome.Failed(reason)` to keep a job as a dead letter without another attempt
 - Dead letters keep the reason of the last attempt, which is the type and message of its exception unless the handler states one
-- Token `cancelled` ends an attempt past its `Timeout`, at the end of a drain or after its lease is lost
+- Token `cancelled` ends an attempt past its `Timeout`, at the end of a drain or after its lease is lost. The job is tried again even if its handler then completes
 - `WorkerOptions` also takes `Retry` limits, the `GracePeriod` of a drain, 8 seconds unless stated, and a worker `Version`
-- `Failed` receives the exception of each attempt. Set it to call your logger in place of writing to standard error
+- `Failed` receives the exception of each attempt that was not cancelled. Set it to call your logger in place of writing to standard error
 - If `Failed` throws, the worker ends
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry to record a span per attempt, in the trace of the sender
 - `EngineException` reports an engine that ended early, with its status or signal, or wrote a line the package cannot read, and shows that line
