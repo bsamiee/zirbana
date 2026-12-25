@@ -33,6 +33,7 @@ pub(crate) struct ServiceContainer {
     pub(super) command: NEVec<String>,
     pub(super) env: Vec<(&'static str, SecretString)> = Vec::new(),
     pub(super) uploads: Vec<Upload> = Vec::new(),
+    pub(super) volume: Option<&'static str> = None,
     pub(super) port: NonZero<u16>,
     pub(super) ready: Ready<NonZero<u16>>,
 }
@@ -49,7 +50,6 @@ pub(crate) struct ServiceInstance<'record> {
     pub(super) image: PinnedImage,
     pub(super) category: ServiceKind,
     pub(super) engine: ServiceEngine,
-    pub(super) volume: Option<&'static str>,
     pub(super) containers: Definition,
     pub(super) ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
@@ -105,7 +105,7 @@ pub(super) fn specs(
     let shared = project.network().name;
     let assembled = instances.into_iter().map(|instance| {
         let is_proxied = instance.is_proxied();
-        let ServiceInstance { name, image, category, engine, volume, containers, ports } = instance;
+        let ServiceInstance { name, image, category, engine, containers, ports } = instance;
         let unit = project.container_name(&name);
         let (kept, restart, owned) = match lifetime {
             ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Lifetime::Ephemeral, Restart::Never, project.clone().owned_by(owner.clone())),
@@ -126,7 +126,7 @@ pub(super) fn specs(
                 return labelled.collect::<Result<Vec<_>, DeploymentError>>();
             }
         };
-        let ServiceContainer { command, env, uploads, port, ready } = container;
+        let ServiceContainer { command, env, uploads, volume, port, ready } = container;
         let is_proxy = category == ServiceKind::ReverseProxy;
         let networks = match (is_proxy, is_proxied) {
             (true, _) => NEVec::from((shared.clone(), fronts.iter().map(|(front, ..)| project.container_name(front)).unique().collect())),

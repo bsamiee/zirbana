@@ -10380,6 +10380,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-postgres",
+ "zirbana-valkey",
 ]
 
 [[package]]

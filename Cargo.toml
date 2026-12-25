@@ -60,7 +60,7 @@ zirbana-state             = { path = "crates/infrastructure/state", version = "=
 zirbana-state-tests       = { path = "tests/crates/infrastructure/state" }
 zirbana-telemetry         = { path = "crates/observability/telemetry", version = "=0.0.0" }
 zirbana-terminal          = { path = "crates/hosts/terminal", version = "=0.0.0" }
-zirbana-valkey            = { path = "crates/databases/valkey", version = "=0.0.0" }
+zirbana-valkey            = { path = "crates/databases/valkey", version = "=0.0.0", default-features = false }
 zirbana-virtual-networks  = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 
 # --- [ARCHIVES]

@@ -56,6 +56,7 @@ async fn run_carts(image: &str, administrator: &SecretString, former: &SecretStr
 |  [02]   | `Durable` | Refuses writes, reads still work | Users and every write, flushed each second |
 
 - Without `max_memory`, nothing limits the server
+- `PORT` is there without the default feature `client`, which brings everything else and the connection to a server
 - Reconcile the users of a cache again when its container was replaced, as they go with it
 - `Server::connect` opens a port of this computer without TLS. Its timeout bounds the connection and each answer
 - For another host or TLS, open a `MultiplexedConnection` of the `redis` crate as the user `default` and pass it to `Server::from`

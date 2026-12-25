@@ -9,12 +9,12 @@ use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_registry::PinnedImage;
 
+use crate::PORT;
 use crate::server::{ADMINISTRATOR, password_hash};
 use crate::statistics::ServerSample;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
 pub const DATA: &str = "/data";
 pub const SNAPSHOT: &str = "/data/appendonly.aof";
 

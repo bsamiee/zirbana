@@ -7,8 +7,8 @@ use zirbana::app::process::{Probe, Ready};
 use zirbana::hosting::ServiceKind;
 use zirbana::quantities::Size;
 use zirbana_placement::catalog::Generated;
-use zirbana_valkey::Server;
-use zirbana_valkey::container::{Engine, PORT, ServerConfig, Storage};
+use zirbana_valkey::container::{DATA, Engine, ServerConfig, Storage};
+use zirbana_valkey::{PORT, Server};
 
 use super::containers::ServiceContainer;
 use super::{ServiceTarget, ShareRequest};
@@ -23,7 +23,7 @@ pub(super) fn container(engine: Engine, category: ServiceKind, memory: Option<Si
     let storage = if category == ServiceKind::KeyValue { Storage::Durable } else { Storage::Cache };
     let server = ServerConfig { engine, storage, max_memory: memory.map(|Size(bytes)| bytes), administrator: password };
     let (port, ready) = ready(engine);
-    ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], port, ready }
+    ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], volume: Some(DATA), port, ready }
 }
 
 async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {

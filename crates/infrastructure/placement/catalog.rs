@@ -54,17 +54,17 @@ impl ServiceEngine {
             Self::Postgres => Offering {
                 serves: const { &[(ServiceKind::RelationalDatabase, Some(Size(NonZero::new(512 << 20).unwrap())))] },
                 ports: &[PORT, pgbouncer::PORT],
-                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
+                requirements: Some(Requirements { secrets: &[Generated::Password], has_volume: true }),
             },
             Self::Valkey | Self::Redis => Offering {
                 serves: const { &[(ServiceKind::Cache, Some(Size(NonZero::new(512 << 20).unwrap()))), (ServiceKind::KeyValue, Some(Size(NonZero::new(1024 << 20).unwrap())))] },
-                ports: const { &[NonZero::new(6379).unwrap()] },
-                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
+                ports: &[zirbana_valkey::PORT],
+                requirements: Some(Requirements { secrets: &[Generated::Password], has_volume: true }),
             },
             Self::Seaweedfs => Offering {
                 serves: const { &[(ServiceKind::ObjectStorage, Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
-                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
+                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], has_volume: true }),
             },
             Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
             Self::Rustfs => Offering { serves: &[(ServiceKind::ObjectStorage, None)], .. },
@@ -101,7 +101,7 @@ pub struct Interface {
 #[derive(Debug, Clone, Copy)]
 pub struct Requirements {
     pub secrets: &'static [Generated] = &[],
-    pub volume: Option<&'static str> = None,
+    pub has_volume: bool = false,
 }
 
 struct Offering {

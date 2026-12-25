@@ -50,7 +50,7 @@ pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, Secr
     let env = env.into_iter().filter_map(|(word, variable)| Some((variable, secrets.get(&word)?.clone()))).chain([("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1".into())]);
     let env = env.chain(memory.map(|Size(bytes)| ("GOMEMLIMIT", bytes.to_string().into())));
     let (port, ready) = ready();
-    ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), port, ready, .. }
+    ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), volume: Some("/data"), port, ready, .. }
 }
 
 async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
