@@ -64,6 +64,7 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - Without an owner mark, nobody can tell who made a bucket. After a lost reply, `made` and a repeated `create` are then refused
 - Read such a bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity
 - R2 and B2 have their object operations in the field `storage`
+- Every store but Amazon S3 opens with an `aws_sdk::AccessKey` of `zirbana-accounts`
 - `ObjectStorage::from` takes a finished SDK client, and `configured` changes timeouts, retries or checksums of any store
 
 ## [03]-[SETTINGS]

@@ -1,5 +1,6 @@
 use core::error;
 
+use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
@@ -15,6 +16,18 @@ use crate::http::retry_after;
 use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessKey<'credential> {
+    pub id: &'credential str,
+    pub secret: &'credential str,
+    pub session_token: Option<&'credential str>,
+}
+
+impl AccessKey<'_> {
+    #[must_use]
+    pub fn credentials(self) -> Credentials { Credentials::new(self.id, self.secret, self.session_token.map(str::to_owned), None, "configured") }
+}
 
 #[derive(Debug)]
 pub struct ThrottledAlone;

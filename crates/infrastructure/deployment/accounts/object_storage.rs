@@ -15,10 +15,11 @@ use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Location, Provider, ProviderError, aws, azure, google};
 use zirbana_backup::{Objects, S3};
 use zirbana_object_storage::buckets::backblaze::Buckets;
-use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_state::{Postgres, StateFailure};
 
 use super::credentials::{self, BACKBLAZE, CredentialSets, R2, R2_SESSION_TOKEN, S3_SESSION_TOKEN, SPACES, Secret};

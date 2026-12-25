@@ -8,7 +8,7 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::sts::AssumeRoleProvider;
 use aws_config::web_identity_token::{self, StaticConfiguration};
-use aws_sdk_sts::config::{Credentials, Region, SharedCredentialsProvider};
+use aws_sdk_sts::config::{Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_http_client::proxy::ProxyConfig;
@@ -20,7 +20,7 @@ use aws_smithy_types_convert::stream::PaginationStreamExt;
 use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
 
-use crate::aws_sdk;
+use crate::aws_sdk::{self, AccessKey};
 use crate::cache::Cache;
 use crate::errors::ProviderError;
 use crate::provider::Provider;
@@ -45,7 +45,7 @@ const SESSION: &str = "resource-operations";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'credential> {
-    Key { id: &'credential str, secret: &'credential str, session_token: Option<&'credential str> },
+    Key(AccessKey<'credential>),
     WebIdentity { role: &'credential str, token_file: &'credential Path },
     AssumeRole { role: &'credential str, external_id: Option<&'credential str> },
     Environment,
@@ -108,7 +108,7 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
     let config = aws_config::defaults(BehaviorVersion::latest()).region(region).load().await;
     let credentials = match credential {
         Credential::Environment => return config,
-        Credential::Key { id, secret, session_token } => SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
+        Credential::Key(key) => SharedCredentialsProvider::new(key.credentials()),
         Credential::WebIdentity { role, token_file } => {
             let identity = StaticConfiguration { web_identity_token_file: token_file.to_path_buf(), role_arn: role.to_owned(), session_name: SESSION.to_owned() };
             let settings = ProviderConfig::default().with_region(config.region().cloned());

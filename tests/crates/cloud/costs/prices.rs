@@ -8,6 +8,7 @@ use reqwest::Url;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{ProviderError, aws, digitalocean};
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
 use zirbana_costs::prices::Charge::{Cap, Usage};
@@ -100,7 +101,7 @@ fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
 }
 
 async fn frankfurt(address: &str, term: (&str, &str)) -> Listing {
-    let config = aws::connect(aws::Credential::Key { id: "testing", secret: "testing", session_token: None }, Some("eu-central-1")).await;
+    let config = aws::connect(aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("eu-central-1")).await;
     on_demand(&config.into_builder().endpoint_url(address).build(), "AmazonEC2", [term]).await
 }
 
