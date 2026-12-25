@@ -2,7 +2,6 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use http::uri::PathAndQuery;
 use itertools::Itertools;
 use nonempty_collections::NonEmptyArrayExt;
 use secrecy::{ExposeSecret, SecretString};

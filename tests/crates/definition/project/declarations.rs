@@ -4,7 +4,7 @@ use rstest::rstest;
 use serde_json::json;
 use zirbana::errors::Site;
 use zirbana::machine::ProviderLocation::{Aws, Azure, Digitalocean, Google, Incus};
-use zirbana::machine::{ProviderLocation, Reach, ServerConnection};
+use zirbana::machine::{ProviderLocation, ProviderScope, Reach, ServerConnection};
 use zirbana::provider::incus::Endpoint;
 use zirbana::reference::Address;
 use zirbana::{App, Environment};
@@ -22,6 +22,9 @@ const ENTRANCE: &str = r#""machines":[{"id":"machine:web","capacity":{"ssh":{"ho
 fn studio(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio",{fields}}}"#) }
 
 fn production(fields: &str) -> String { studio(&format!(r#""environments":[{{"id":"environment:production",{fields}}}]"#)) }
+
+#[expect(clippy::expect_used, reason = "Each path is a literal of a case")]
+fn socket(path: &str) -> Endpoint { Endpoint::Unix(path.parse().expect("the path of a socket")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -91,17 +94,18 @@ fn a_server_is_reached_as_its_offering_and_origin_say(#[case] stated: &str, #[ca
 #[case::azure_spelling(Azure { subscription: "ABC", region: "WestUS2", zone: None }, Azure { subscription: "abc", region: "westus2", zone: None }, [true, true])]
 #[case::azure_regions(Azure { subscription: "a", region: "westus2", zone: None }, Azure { subscription: "a", region: "eastus2", zone: None }, [false, false])]
 #[case::azure_subscriptions(Azure { subscription: "a", region: "westus2", zone: None }, Azure { subscription: "b", region: "westus2", zone: None }, [false, false])]
-#[case::google_zones(Google { project: "p", zone: "us-east1-b" }, Google { project: "p", zone: "us-east1-c" }, [false, true])]
-#[case::google_projects(Google { project: "p", zone: "us-east1-b" }, Google { project: "q", zone: "us-east1-b" }, [false, false])]
+#[case::google_zones(Google { project: "p", zone: Some("us-east1-b") }, Google { project: "p", zone: Some("us-east1-c") }, [false, true])]
+#[case::google_projects(Google { project: "p", zone: Some("us-east1-b") }, Google { project: "q", zone: Some("us-east1-b") }, [false, false])]
 #[case::digitalocean_regions(Digitalocean { region: Some("fra1") }, Digitalocean { region: Some("sfo3") }, [false, false])]
 #[case::digitalocean_unstated_region(Digitalocean { region: Some("fra1") }, Digitalocean { region: None }, [true, true])]
-#[case::incus_servers(Incus { endpoint: &Endpoint::Unix("/run/a".into()), project: "p" }, Incus { endpoint: &Endpoint::Unix("/run/b".into()), project: "p" }, [false, false])]
-#[case::incus_projects(Incus { endpoint: &Endpoint::Unix("/run/a".into()), project: "p" }, Incus { endpoint: &Endpoint::Unix("/run/a".into()), project: "q" }, [false, false])]
+#[case::incus_servers(Incus { endpoint: &socket("/run/a"), project: "p" }, Incus { endpoint: &socket("/run/b"), project: "p" }, [false, false])]
+#[case::incus_projects(Incus { endpoint: &socket("/run/a"), project: "p" }, Incus { endpoint: &socket("/run/a"), project: "q" }, [false, false])]
 fn a_disk_moves_within_its_zone_and_a_snapshot_within_its_region(#[case] from: ProviderLocation<'_>, #[case] to: ProviderLocation<'_>, #[case] want: [bool; 2]) -> Result<(), Failure> {
     let document = decode(&production(
         r#""machines":[{"id":"machine:web","capacity":{"digitalocean.droplet":{"size":"s"}}}],
         "disks":[{"id":"disk:data","on":"machine:web","size":"1GB"}],"snapshots":[{"id":"snapshot:copy","source":"disk:data"}]"#,
     ))?;
+    let [from, to] = [from, to].map(|location| ProviderScope { credential: None, location });
     let moves = document.environments.iter().flat_map(Environment::assets).map(|asset| [asset.compatible_with(from, to), asset.compatible_with(to, from)]);
     assert_eq!(moves.collect_vec(), want.map(|allowed| [allowed; 2]), "a disk, then a snapshot, in both directions");
     Ok(())
