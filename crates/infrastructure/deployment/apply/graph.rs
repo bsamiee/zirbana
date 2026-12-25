@@ -262,7 +262,7 @@ impl<'plan> Planning<'plan> {
     // --- [DECLARATIONS]
 
     fn infrastructure(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let zones = dns::recorded_zones(self.named, self.state).map(|(address, zone, origin)| {
+        let zones = dns::followed(self.named, self.state).map(|(address, zone, origin)| {
             let first = if matches!(origin, Origin::Adopt(_)) { Action::Adopt } else { Action::Read };
             Ok(Wanted::new(address, Goal::Supplied(first), stated(zone, &["aliases", "protect"])?))
         });

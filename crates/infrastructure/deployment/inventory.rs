@@ -17,7 +17,7 @@ use zirbana::hosting::{HostedService, Replicas};
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_accounts::{Observation, Resource, Scope, Standing};
+use zirbana_accounts::{Observation, Recorded, Resource, Scope, Standing};
 use zirbana_compute::machines;
 use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
@@ -465,13 +465,14 @@ impl Inventory {
                 None => (),
             }
         }
-        for (address, _, origin) in dns::recorded_zones(named, held) {
-            inventory.settle(address.clone(), held.acquired(&address, origin));
-            let is_held = |found: &Observation<Zone>| {
-                let acquired = held.acquired(&address, &dns::selected(origin, &found.identity)).ok().flatten().zip(found.observed.provider);
-                acquired.is_some_and(|(acquired, provider)| found.is(provider, &acquired.identity) && (acquired.owner.is_none() || found.owning_request().is_none_or(|owner| Some(owner) == acquired.owner)))
-            };
-            let is_standing = inventory.zones.iter().any(is_held);
+        for (address, zone, origin) in dns::followed(named, held) {
+            let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain.as_ref())).cloned();
+            let stated = serving.as_ref().map_or_else(|| origin.clone(), |found| dns::selected(origin, &found.identity));
+            let acquired = inventory.settle(address.clone(), held.acquired(&address, &stated)).flatten();
+            let is_standing = serving.zip(acquired).is_some_and(|(found, Recorded { identity, owner })| {
+                let is_marked = owner.zip(found.owning_request()).is_none_or(|(owner, marked)| owner == marked);
+                is_marked && found.observed.provider.is_some_and(|provider| found.is(provider, &identity))
+            });
             inventory.standing.extend(is_standing.then_some(address));
         }
         inventory.standing.extend(topology.standing(&inventory.connectivity, held)?);

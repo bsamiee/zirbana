@@ -25,6 +25,8 @@ use crate::machines::incus::{PROVIDER, Properties, edit, is_volume, mark_key, ma
 
 const FILESYSTEM: &str = "filesystem";
 
+const INSCRIBED: &str = "marked-snapshot=";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +50,8 @@ struct Volume {
 
 impl Volume {
     fn immutable(&self, id: &str) -> String { format!("{id}@{}", self.created_at) }
+
+    fn inscription(&self) -> String { format!("{INSCRIBED}{}", self.created_at) }
 
     fn bytes(&self) -> Result<Option<u64>, ProviderError> {
         let size = self.config.as_ref().and_then(|config| config.get("size")).filter(|size| !size.is_empty()).map(|size| size.parse::<ByteSize>()).transpose();
@@ -281,7 +285,9 @@ impl Kind<Project> for Snapshot {
     async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let taken = PROVIDER.decode::<Volume>(native)?;
         let (source, name) = id.rsplit_once('/').unwrap_or_default();
-        let owner = Owner::named("volume", name).or_else(|| Owner::inscribed(&taken.description));
+        let own = taken.inscription();
+        let inscribed = Owner::inscribed(&taken.description).filter(|_| taken.description.split_whitespace().any(|word| word == own));
+        let owner = inscribed.or_else(|| Owner::named("volume", name));
         let observed = Self { bytes: taken.bytes()?, source: Some(source.to_owned()), created_at: Some(taken.created_at) };
         Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, taken.immutable(&id), owner, true, observed) })
     }
@@ -295,7 +301,8 @@ impl Kind<Project> for Snapshot {
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let (held, etag) = project.unchanged(found, |held: &Volume| Some(held.immutable(id))).await?;
-        let description = Owner::inscribe(Some(&held.description), owner);
+        let kept = held.description.split_whitespace().filter(|word| !word.starts_with(INSCRIBED)).join(" ");
+        let description = format!("{} {}", Owner::inscribe(Some(&kept), owner), held.inscription());
         project.client.submit(Method::PATCH, &<Self as Kind<Project>>::ENDPOINT.at(id)?, Some(etag), Some(json!({ "description": description }))).await
     }
 }

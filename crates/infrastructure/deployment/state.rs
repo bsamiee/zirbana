@@ -23,6 +23,7 @@ use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use crate::application::task::Attempt;
+use crate::changes::{Protections, machine};
 use crate::development::checkouts::Checkout;
 use crate::ownership::unit;
 use crate::storage::refused;
@@ -40,6 +41,8 @@ pub(crate) use claims::{local, state_key};
 pub(crate) const OBJECT: &str = "object";
 
 const ORIGIN: &str = "origin";
+
+pub(crate) const DEFAULT: &str = "default";
 
 pub(crate) const VOLUME: &str = "volume";
 
@@ -121,6 +124,8 @@ impl Snapshot {
 
     pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
 
+    pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Result<Origin, DeploymentError> { Ok(sustained(self.output(address, ORIGIN)?, stated)) }
+
     pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }
 
     pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
@@ -177,15 +182,16 @@ impl Snapshot {
 
     // --- [PROTECTION]
 
-    pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
+    pub(crate) fn protections<'state>(&'state self, address: &Address) -> impl Iterator<Item = &'state Address> {
         let holds = |held: &Address| address.contains(held) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address));
-        self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
+        self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).filter(move |held| holds(held))
     }
 
-    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_stated: impl Fn(&Address) -> bool, is_written: impl Fn(&Address) -> bool) {
+    pub(crate) fn protection(&self, address: &Address) -> Option<&Address> { self.protections(address).next() }
+
+    pub(crate) fn guard(&mut self, stated: &Protections, is_written: impl Fn(&Address) -> bool) {
         let written = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address));
-        let guarded = written.map(|(address, record)| (protected.iter().any(|held| held.contains(address)), address, record));
-        guarded.filter(|(is_protected, address, _)| *is_protected || is_stated(address)).for_each(|(is_protected, _, record)| record.protect(is_protected));
+        written.filter_map(|(address, record)| Some((stated.of(address)?, record))).for_each(|(is_protected, record)| record.protect(is_protected));
     }
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
@@ -231,11 +237,11 @@ impl Snapshot {
     }
 
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
-        let borrowed = self.records.keys().filter(|address| self.is_borrowed(address)).filter_map(|address| if let [Segment::Machine(name)] = address.segments() { Some(name) } else { None });
-        let known = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Id::name).collect::<BTreeSet<_>>();
-        let left = self.hosts.keys().chain(borrowed).unique().filter(move |name| !known.contains(name) && self.volumes.values().all(|on| on != *name));
-        let left = left.map(|name| Address::from(Segment::Machine(name.clone())));
-        left.filter(|machine| self.is_borrowed(machine) || self.record(machine).is_none_or(Record::is_vacant))
+        let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
+        let needed = stated.chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
+        let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
+        let known = self.hosts.keys().map(|name| machine(name, None)).chain(recorded).unique();
+        known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {
@@ -393,6 +399,9 @@ pub(crate) fn earlier<T: DeserializeOwned, E>(step: &Step<'_, Address, E>, name:
 }
 
 pub(crate) fn object<E>(step: &Step<'_, Address, E>, held: &Recorded, stated: &Origin) -> Result<Outputs, DeploymentError> {
-    let adopted = earlier::<Origin, _>(step, ORIGIN)?.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_)));
-    Ok(Outputs::default().with(OBJECT, held)?.with(ORIGIN, adopted.as_ref().unwrap_or(stated))?)
+    Ok(Outputs::default().with(OBJECT, held)?.with(ORIGIN, &sustained(earlier(step, ORIGIN)?, stated))?)
+}
+
+fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin {
+    recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone())
 }

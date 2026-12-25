@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -30,7 +30,7 @@ use zirbana_virtual_networks::topology::{self, NatSpec, NetworkSpec, Observed, P
 use self::internet_access::InternetAccess;
 use crate::accounts::Accounts;
 use crate::accounts::providers::Place;
-use crate::state::{Snapshot, object};
+use crate::state::{DEFAULT, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{Identities, unsupported_by};
 use crate::{DeploymentError, ownership};
@@ -39,8 +39,6 @@ use crate::{DeploymentError, ownership};
 
 pub mod connectivity;
 pub mod internet_access;
-
-// --- [VALUES] --------------------------------------------------------------------------
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,26 +90,31 @@ impl<'deployment> Topology<'deployment> {
         rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>,
     ) -> Result<topology::Topology, DeploymentError> {
         let ids = clients.iter().map(|(declared, _)| &declared.id).collect::<BTreeSet<_>>();
+        let source = |address: &Address, stated: &Origin| identities.map_or_else(|| Ok(stated.clone()), |identities| identities.state.origin(address, stated)).map(source_of);
         let specs = clients.iter().map(|(declared, _)| {
             let subnets = declared.subnets.iter().map(|subnet| {
                 let routes = subnet.routes.iter().map(|route| (route.to, Some(route.via.name().to_string())));
-                let (stated, table) = (self.destinations(declared, subnet), Address::from(&declared.id).child(Segment::Subnet(subnet.cidr)).child(Segment::RouteTable));
+                let address = Address::from(&declared.id).child(Segment::Subnet(subnet.cidr));
+                let (stated, table) = (self.destinations(declared, subnet), address.child(Segment::RouteTable));
                 let requests = identities.and_then(|identities| identities.state.record(&table)).into_iter().flat_map(Record::requests);
                 let recorded = requests.map(|request| serde_path_to_error::deserialize::<_, BTreeSet<IpNet>>(&request.work)).collect::<Result<Vec<_>, _>>()?;
                 let withdrawn = recorded.into_iter().flatten().filter(|destination| !stated.contains(destination)).map(|destination| (destination, None));
-                let nat = subnet.nat.as_ref().map(|nat| NatSpec { source: source(&nat.origin), size: nat.size, addresses: nat.address.into_iter().collect(), ..NatSpec::default() });
+                let nat = subnet.nat.as_ref().map(|nat| {
+                    let source = source(&address.child(Segment::Gateway), &nat.origin)?;
+                    Ok::<_, DeploymentError>(NatSpec { source, size: nat.size, addresses: nat.address.into_iter().collect(), ..NatSpec::default() })
+                });
                 let spec = SubnetSpec {
-                    source: source(&subnet.origin),
+                    source: source(&address, &subnet.origin)?,
                     location: subnet.location.clone(),
                     machines: subnet.machines.iter().map(|machine| machine.name().to_string()).collect(),
                     routes: withdrawn.chain(routes).collect(),
-                    nat,
+                    nat: nat.transpose()?,
                 };
                 Ok((subnet.cidr, spec))
             });
             let spec = NetworkSpec {
                 owner: self.owner(declared.id.name()),
-                source: source(&declared.origin),
+                source: source(&(&declared.id).into(), &declared.origin)?,
                 prefixes: declared.blocks.iter().copied().collect(),
                 subnets: subnets.collect::<Result<_, DeploymentError>>()?,
                 peers: declared.peers.iter().filter(|peer| ids.contains(peer)).map(|peer| peer.name().to_string()).collect(),
@@ -279,26 +282,29 @@ impl<'deployment> Topology<'deployment> {
             return Ok(Outputs::default());
         }
         let origin = self.declared_parts()?.into_iter().find(|part| part.address == *address).and_then(|part| part.origin);
-        let stated = origin.unwrap_or(&Origin::Create);
+        let (stated, request) = (origin.unwrap_or(&Origin::Create), step.request.id);
         let acquired = state.acquired(address, stated)?;
+        let is_new = acquired.is_none() && origin == Some(&Origin::Create);
         let group = self.group(native, address, Goal::Stated)?;
         let supplier: &dyn Supplier<Members> = &group;
-        if matches!(stated, Origin::Existing(_)) {
-            if state.held(address)?.is_some_and(|held| held.owner.is_some()) {
-                let releasing = self.group(native, address, Goal::Released)?;
-                step.change(&releasing as &dyn Supplier<Members>, &releasing.recorded(None, step.request.id), (), None).await?;
-            }
-            let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.ready);
-            let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
-            return object(step, &Recorded { identity: found.identity, owner: None }, stated);
-        }
-        let is_new = acquired.is_none() && origin == Some(&Origin::Create);
-        let is_found = is_new && supplier.read(Lookup::Owner(step.request.id)).await?.is_some_and(|found| step.request.receipt.is_none() || found.observed.is_default());
-        let created = if is_new && !is_found { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
-        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
-        let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
-        let acquisition = if is_found { &Origin::Adopt(made.identity.id.clone()) } else { stated };
-        object(step, &made, acquisition)
+        let looking = origin.filter(|_| acquired.is_none()).map(|_| supplier.read(if is_new { Lookup::Owner(request) } else { Lookup::Id("") }));
+        let found = OptionFuture::from(looking).await.transpose()?.flatten().map(|found| (found.identity, found.observed.is_default()));
+        let found = found.filter(|(_, is_default)| !is_new || step.request.receipt.is_none() || *is_default);
+        let is_default = match &found {
+            _ if *stated != Origin::Create => false,
+            Some((_, is_default)) => *is_default,
+            None => state.output(address, DEFAULT)?.unwrap_or_default(),
+        };
+        let acquisition = if let Some((identity, false)) = found.as_ref().filter(|_| is_new) { &Origin::Adopt(identity.id.clone()) } else { stated };
+        let native_identity = match found {
+            Some((identity, _)) => Some(identity),
+            None if is_new => Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity),
+            None => None,
+        };
+        let held = group.recorded(native_identity.map(|identity| Recorded { identity, owner: None }).or(acquired), request);
+        let settled = step.change(supplier, &held, (), None).await?;
+        let made = Recorded { identity: settled.identity, owner: held.owner.filter(|_| !matches!(stated, Origin::Existing(_))) };
+        Ok(object(step, &made, acquisition)?.with(DEFAULT, &is_default)?)
     }
 
     // --- [REMOVAL]
@@ -393,10 +399,10 @@ fn parts_of(address: &Address) -> Vec<ResourceKey> {
     }
 }
 
-fn source(origin: &Origin) -> Source {
+fn source_of(origin: Origin) -> Source {
     match origin {
         Origin::Create => Source::Create,
-        Origin::Existing(id) => Source::Read(id.clone()),
-        Origin::Adopt(id) => Source::Adopt(id.clone()),
+        Origin::Existing(id) => Source::Read(id),
+        Origin::Adopt(id) => Source::Adopt(id),
     }
 }

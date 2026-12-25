@@ -14,7 +14,7 @@ use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
-use zirbana::project::{Declaration, Document};
+use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_costs::prices::{self, Measure, Period, Price};
@@ -470,11 +470,27 @@ pub(crate) fn apps<'app, On: Serialize>(
 
 // --- [ADDRESSES] -----------------------------------------------------------------------
 
-pub(crate) fn protected(document: &Document, environment: Option<&Environment>) -> BTreeSet<Address> {
-    let declared = document.declarations(environment).into_iter().filter(Declaration::is_protected).map(|declaration| declaration.address);
-    let tunnels = environment.map(tunnels).into_iter().flatten().filter(|(_, (_, tunnel))| tunnel.options.protect).map(|(address, _)| address);
-    declared.chain(tunnels).collect()
+pub(crate) struct Protections(BTreeMap<Address, bool>);
+
+impl Protections {
+    pub(crate) fn stated(document: &Document, environment: Option<&Environment>) -> Self {
+        let declared = document.declarations(environment).into_iter().map(|declaration| (declaration.address.clone(), declaration.is_protected()));
+        let tunnels = environment.map(tunnels).into_iter().flatten().map(|(address, (_, tunnel))| (address, tunnel.options.protect));
+        Self(declared.chain(tunnels).into_grouping_map().max().into_iter().collect())
+    }
+
+    pub(crate) fn protected(&self) -> impl Iterator<Item = &Address> { self.0.iter().filter(|(_, is_protected)| **is_protected).map(|(address, _)| address) }
+
+    pub(crate) fn of(&self, address: &Address) -> Option<bool> {
+        let is_declared_apart = |held: &Address| {
+            held.segments().len() == 1 || matches!(held.kind(), Kind::Database | Kind::Cache | Kind::Kv | Kind::Bucket | Kind::Queue | Kind::Stream | Kind::Identity | Kind::Subnet | Kind::Gateway | Kind::Tunnel)
+        };
+        let is_protected = self.protected().any(|held| held.contains(address));
+        if is_protected { Some(true) } else { self.0.get(&above(address).find(is_declared_apart)?).copied() }
+    }
 }
+
+pub(crate) fn protected(document: &Document, environment: Option<&Environment>) -> BTreeSet<Address> { Protections::stated(document, environment).protected().cloned().collect() }
 
 pub(crate) fn above(address: &Address) -> impl Iterator<Item = Address> + use<> { iter::successors(Some(address.clone()), Address::parent) }
 

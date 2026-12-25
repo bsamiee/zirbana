@@ -179,7 +179,7 @@ where
             (Source::Read(id) | Source::Adopt(id), _) => self.supplier.find(Lookup::Id(id)).await?,
         };
         let is_unmarked = matches!(self.source, Source::Adopt(_)) && !self.supplier.marks();
-        Ok(found.map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
+        Ok(found.map(Observation::without_released_mark).map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
     }
 
     fn action(&self, goal: Goal, found: Option<&Observation<Resource>>) -> Result<Option<Action>, ProviderError> {
@@ -190,7 +190,6 @@ where
                 let is_held = |held: &Observation<T>| !matches!(source, Source::Read(_)) && held.is_owned_by(self.owner) && T::removal(held) != Standing::Settled;
                 return Ok(found.filter(is_held).map(|_| Action::Remove));
             }
-            (Goal::Released, found, _) => return Ok(found.filter(|held| self.supplier.marks() && held.is_owned_by(self.owner)).map(|_| Action::Adopt)),
             (_, None, Source::Create) => return Ok(Some(Action::Create)),
             (_, None, Source::Read(_) | Source::Adopt(_)) => return refused(Refusal::Absent),
             (_, Some(found), _) => found,
@@ -198,6 +197,7 @@ where
         let standing = self.request.as_ref().map_or(Standing::Differs, |request| T::compare(&found, request, provider));
         match (standing, self.source) {
             (_, Source::Adopt(_)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
+            (_, Source::Read(_)) if self.supplier.marks() && found.is_owned_by(self.owner) => Ok(Some(Action::Read)),
             (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
             (Standing::Refused(refusal), _) => refused(refusal),
             (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
@@ -214,7 +214,8 @@ where
         let operation = match (action, &found, self.known()) {
             (Action::Create, _, Some(wanted)) => return self.supplier.create(wanted.clone(), self.owner).await,
             (Action::Create | Action::Update, _, None) => return Err(provider.refuse(self.key, Refusal::State("a resource it refers to does not exist yet"))),
-            (Action::Adopt, Some(found), _) => self.supplier.mark(found, if matches!(self.source, Source::Read(_)) { Owner::NOBODY } else { self.owner }).await?,
+            (Action::Adopt, Some(found), _) => self.supplier.mark(found, self.owner).await?,
+            (Action::Read, Some(found), _) => self.supplier.mark(found, Owner::NOBODY).await?,
             (Action::Remove, Some(found), _) if T::removal(found) == Standing::Differs => self.supplier.delete(found, request).await?,
             (Action::Update, Some(found), Some(wanted)) if T::compare(found, wanted, provider) == Standing::Differs => self.supplier.apply(found, wanted, request).await?,
             _ => None,
@@ -421,7 +422,7 @@ impl Topology {
         let changes = keys.iter().map(|key| {
             let dependencies = match goal {
                 Goal::Absent => keys.iter().filter(|user| self.dependencies(user).contains(key)).cloned().collect::<BTreeSet<_>>(),
-                Goal::Stated | Goal::Usable | Goal::Released => &self.dependencies(key) & keys,
+                Goal::Stated | Goal::Usable => &self.dependencies(key) & keys,
             };
             Change { address: key.clone(), action: Action::Update, reason: Reason::Requested, work: (), dependencies, recorded: false, within, .. }
         });
@@ -432,7 +433,7 @@ impl Topology {
                 let held = group.recorded(None, step.request.id);
                 match goal {
                     Goal::Absent => step.remove(&group as &dyn Supplier<Members>, &held).await?,
-                    Goal::Stated | Goal::Usable | Goal::Released => {
+                    Goal::Stated | Goal::Usable => {
                         let members = step.change(&group as &dyn Supplier<Members>, &held, (), None).await?.observed;
                         known.lock().extend(members.found.0);
                     }

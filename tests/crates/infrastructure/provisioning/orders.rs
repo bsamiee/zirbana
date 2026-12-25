@@ -40,6 +40,7 @@ enum Act {
     Create(u32),
     CreateThenResize,
     Adopt,
+    AdoptThenResize,
     Resize,
 }
 
@@ -74,11 +75,15 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
                 step.change(cloud, &made, Alteration::Resize(2), None).await?;
             }
             (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity).await?),
+            (Act::AdoptThenResize, Some(held)) => {
+                let taken = Recorded { identity: step.adopt(cloud, &held.identity).await?.identity, owner: Some(step.request.id) };
+                step.change(cloud, &taken, Alteration::Resize(2), None).await?;
+            }
             (Act::Resize, Some(held)) => {
                 step.change(cloud, held, Alteration::Stop, Some(Alteration::Cut)).await?;
                 step.change(cloud, held, Alteration::Resize(2), None).await?;
             }
-            (Act::Adopt | Act::Resize, None) => return Err(Failed::Drawn),
+            (Act::Adopt | Act::AdoptThenResize | Act::Resize, None) => return Err(Failed::Drawn),
         }
         Ok(Outputs::default())
     });
@@ -139,6 +144,7 @@ async fn the_next_plan_continues_replaces_or_respects_the_last_order(
 #[case::an_order_that_waits_for_somebody_stays_open(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Awaiting("a signature".to_owned()), false); None }, Answer::Unfinished, 1, false)]
 #[case::an_object_stands_when_a_later_call_of_its_change_is_refused(Act::CreateThenResize, |_: &Cloud| None, Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
 #[case::adoption_marks_what_nobody_owns(Act::Adopt, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Done, 1, true)]
+#[case::an_adopted_object_stands_when_a_later_call_of_its_change_is_refused(Act::AdoptThenResize, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
 #[case::adoption_leaves_what_another_owns(Act::Adopt, |cloud: &Cloud| Some(placed(cloud)), Answer::Refused(Refusal::Foreign), 0, false)]
 #[case::a_change_leaves_what_took_the_place_of_its_object(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.identity.immutable.push('2')); Some(held) }, Answer::Refused(Refusal::Replaced), 0, false)]
 #[case::a_change_leaves_what_another_took_over(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Answer::Refused(Refusal::Foreign), 0, false)]

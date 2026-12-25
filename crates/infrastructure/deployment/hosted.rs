@@ -78,7 +78,7 @@ impl Configuration {
 
     async fn recorded(&self, servers: &dyn Supplier<Server>, address: &Address, held: &Recorded) -> Result<Observation<Server>, DeploymentError> { self.running(address, servers.require(held).await?) }
 
-    fn holder(&self, held: &Recorded) -> Uuid { held.owner.unwrap_or_else(|| Uuid::new_v5(&Uuid::NAMESPACE_OID, self.resource.as_bytes())) }
+    fn holder(&self) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, self.resource.as_bytes()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -190,7 +190,7 @@ pub(crate) async fn share(
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
     let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts).await?;
-    let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, change.configuration.holder(&held), &team as &dyn Supplier<Pool>);
+    let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, change.configuration.holder(), &team as &dyn Supplier<Pool>);
     let access = team.connection(&cluster, false).await?;
     let ((host, port), endpoints) = (endpoint(name, &access.endpoint)?, administered(name, &access)?);
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
@@ -239,7 +239,7 @@ pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot
 
 pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>, accounts: &Accounts) -> Result<(), DeploymentError> {
     let Some(held) = &change.held else { return Ok(()) };
-    let (identity, owner) = (&held.identity, change.configuration.holder(held));
+    let (identity, owner) = (&held.identity, change.configuration.holder());
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
     for pool in pools::held(&team, &identity.id).await? {

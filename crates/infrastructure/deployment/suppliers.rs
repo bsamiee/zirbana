@@ -89,8 +89,9 @@ pub(crate) async fn obtain<T: Native>(
             Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", identity.id))),
         }
     });
-    let managed = earlier::<Recorded, _>(step, OBJECT)?.filter(|managed| managed.owner.is_some());
-    let (found, owner) = match (origin, held.or(left.transpose()?)) {
+    let left = left.transpose()?;
+    let managed = earlier::<Recorded, _>(step, OBJECT)?.or_else(|| left.clone()).filter(|managed| managed.owner.is_some());
+    let (found, owner) = match (origin, held.or(left)) {
         (Origin::Existing(id), _) if let Some(managed) = managed => {
             step.release(supplier, &managed).await?;
             Ok((stated(id).await?, None))

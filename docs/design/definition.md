@@ -81,7 +81,7 @@ Removing a declaration deletes no data, with or without `protect`. The next `app
 
 Protected apps cover their own databases, but not a named bucket or queue they use. Protection also guards the object and not its content. SQL of the app, `allow` in a [declared schema](postgresql.md#03-declarative_schema) and `expire` on a bucket delete as before.
 
-To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first.
+To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first. Data on a machine that left the definition is released [without an `apply`](machines.md#07-loss).
 
 ## [03]-[EXISTING_OBJECTS]
 

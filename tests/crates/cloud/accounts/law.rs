@@ -57,6 +57,9 @@ where T: Resource + PartialEq {
     let is_adoptable = supplier.marks() && order.opened().await?.1.iter().any(|found| found.owner.is_none());
     for &(fault, loss) in internet.losses() {
         swept(fault, async |line| order.is_bought_once_and_found_again(line, loss).await).await?;
+        if supplier.marks() {
+            swept(fault, async |line| order.is_let_go_of_once(line, loss).await).await?;
+        }
         if is_adoptable {
             swept(fault, async |line| order.is_taken_over_once(line, loss).await).await?;
         }
@@ -182,6 +185,27 @@ where
         assert_eq!((free.owner, free.observed == unmarked.observed, self.internet.written()), (None, true, 0), "{case}, then let go of twice");
         self.is_followed(&supplier.adopt(&next).await).await?;
         assert!(supplier.require(&next).await?.is_owned_by(next.owner.unwrap_or_default()), "{case}, let go of and adopted by the next owner");
+        Ok(())
+    }
+
+    async fn is_let_go_of_once(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
+        let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} let go of, {line} {loss}", type_name::<T>()));
+        let (held, _) = self.opened().await?;
+        let found = bought(supplier, (self.request)(&held), owner).await?;
+        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner) };
+        self.internet.written();
+        let answer = self.internet.losing(line, loss, supplier.release(&recorded)).await;
+        let left = supplier.require(&Recorded { owner: None, ..recorded.clone() }).await?;
+        assert!(self.is_told(&answer, left.owner.is_none(), loss), "{case} answered {answer:?} and left {left:?}");
+        self.is_followed(&answer).await?;
+        supplier.release(&recorded).await?;
+        self.internet.written();
+        supplier.release(&recorded).await?;
+        let free = supplier.require(&Recorded { owner: None, ..recorded.clone() }).await?;
+        assert_eq!((free.owner, free.observed == found.observed, self.internet.written()), (None, true, 0), "{case}, then twice more, leaves the object as it was made");
+        let next = Recorded { owner: Some(Uuid::new_v4()), ..recorded };
+        self.is_followed(&supplier.adopt(&next).await).await?;
+        assert!(supplier.require(&next).await?.is_owned_by(next.owner.unwrap_or_default()), "{case} and adopted by the next owner");
         Ok(())
     }
 

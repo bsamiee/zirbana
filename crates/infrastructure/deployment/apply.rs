@@ -31,7 +31,7 @@ use self::graph::{Assignment, CONTAINERS, Planning};
 use self::hosts::Host;
 use self::releases::AppRelease;
 use crate::DeploymentError;
-use crate::changes::{change, protected};
+use crate::changes::{Protections, change, machine, protected};
 use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
@@ -123,8 +123,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    let current = graph.iter().filter(|change| change.action != Action::Remove).map(|change| change.address.clone()).collect();
-    let release = begin(&planning, deployment, (&protected, &current), Revision::new(host.started), source, &covered, claim).await?;
+    let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -285,9 +284,10 @@ impl Deploying<'_> {
             let Some(covered) = finished else { return Ok(()) };
             if self.is_complete() {
                 state.forget(|address| self.includes_placed(address) || !self.claim.writes(address));
-                let is_read = |address: &Address| self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
-                state.records.retain(|address, _| !(is_read(address) && self.claim.writes(address)));
-                state.hosts.retain(|name, _| !is_read(&crate::changes::machine(name, None)));
+                let is_left = |address: &Address| self.claim.writes(address) && self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
+                state.records.retain(|address, _| !is_left(address));
+                state.hosts.retain(|name, _| !is_left(&machine(name, None)));
+                state.declared = Some(Box::new(state.declaration(self.named)));
             }
             state.prune(|address| covers(covered, address) && self.claim.writes(address));
             state.commit_release(covered).map(drop)
@@ -324,7 +324,6 @@ impl Deploying<'_> {
 async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
-    (protected, current): (&BTreeSet<Address>, &BTreeSet<Address>),
     revision: Revision,
     source: Option<Commit>,
     covered: &BTreeSet<Address>,
@@ -362,7 +361,7 @@ async fn begin(
             }
         }
         state.begin_release(&identity, covered)?;
-        state.guard(protected, |address| current.contains(address), |address| claim.writes(address));
+        state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
         state.services = core::mem::take(&mut state.services).place(owned(placement)).0;
         Ok(identity)
     });

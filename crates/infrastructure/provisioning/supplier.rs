@@ -23,7 +23,13 @@ pub struct Receipt {
 #[derive(Debug, Default)]
 pub(crate) struct Calls {
     made: usize,
-    has_created: bool,
+    taken: Option<Taken>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Taken {
+    Adopted,
+    Created,
 }
 
 pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as Resource>::Request<'input>: Clone;
@@ -80,6 +86,14 @@ impl<T: Native> Wanted<'_, T> {
             Self::Released(held) => supplier.release(held).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
+        }
+    }
+
+    fn taken(&self, supplier: &dyn Supplier<T>) -> Option<Taken> {
+        match self {
+            Self::Created(_) => Some(Taken::Created),
+            Self::Adopted(_) => supplier.marks().then_some(Taken::Adopted),
+            Self::Released(_) | Self::Changed { .. } | Self::Removed(_) => None,
         }
     }
 
@@ -159,7 +173,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             let accepted = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref());
             let (found, standing) = wanted.read(supplier, id, accepted).await.map_err(Failure::Effect)?;
             if is_passed || standing == Standing::Settled {
-                self.calls.has_created |= replay.is_some();
+                self.calls.taken = wanted.taken(supplier).or(self.calls.taken);
                 return Ok(found);
             }
             let is_left = replay.is_some() && accepted.is_some() && found.is_some();
@@ -231,8 +245,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let stands = is_left || self.calls.has_created;
-        if stands && self.standing.is_some() { Ok(()) } else { self.settle(Err(reason), stands).await }
+        let taken = self.calls.taken.or_else(|| is_left.then_some(Taken::Created));
+        match taken {
+            Some(Taken::Created) if self.standing.is_some() => Ok(()),
+            taken => self.settle(Err(reason), taken.is_some()).await,
+        }
     }
 
     async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> { self.submit(&receipt).await.map(|()| receipt) }

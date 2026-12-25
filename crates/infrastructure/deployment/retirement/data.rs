@@ -23,6 +23,7 @@ pub(super) struct Server<'held> {
     pub(super) address: Address,
     name: &'held Name,
     machine: Option<&'held Name>,
+    is_abandoned: bool,
     stored: &'held Instance,
     is_leaving: bool,
     inputs: &'held Inputs<'held>,
@@ -56,29 +57,33 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
+    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
+        let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name));
+        name.and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
+    }
+
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name))?;
         let (address, machine) = (state.services.address(name), state.volumes.get(name));
         let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
-        Some(Server { address, name, machine, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
+        let is_abandoned = machine.is_some_and(|on| self.has_left(on));
+        Some(Server { address, name, machine, is_abandoned, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
     }
 }
 
 // --- [REMOVAL]
 
-impl<'held> Server<'held> {
+impl Server<'_> {
     pub(super) fn whole(&self) -> Address { self.address.child(Segment::Runtime) }
 
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
-
-    pub(super) fn abandoned(&self) -> Option<&'held Name> { self.machine.filter(|name| self.inputs.is_abandoned(name)) }
 
     fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
         self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))).transpose()
     }
 
     pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
-        if let Some(machine) = self.abandoned() {
+        if let Some(machine) = self.machine.filter(|_| self.is_abandoned) {
             return Ok(Effect::Abandoned(changes::machine(machine, None)));
         }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
@@ -93,7 +98,7 @@ impl<'held> Server<'held> {
     }
 
     pub(super) async fn clear(&self, named: &BTreeSet<&Address>, machines: &BTreeMap<Name, Runtime>, is_blocked: bool, bound: NonZero<usize>) -> Result<Cleared, DeploymentError> {
-        if self.abandoned().is_some() {
+        if self.is_abandoned {
             return self.given_up(named);
         }
         let project = &self.inputs.operator.project;
@@ -106,9 +111,10 @@ impl<'held> Server<'held> {
     }
 
     fn given_up(&self, named: &BTreeSet<&Address>) -> Result<Cleared, DeploymentError> {
-        let (is_last, whole) = (self.shares().all(|(share, _)| named.contains(share)), self.whole());
-        let outputs = if is_last { Outputs::default().with(VOLUME, self.name)? } else { Outputs::default() };
-        let settled = named.iter().filter(|owner| is_last || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
+        let (whole, is_protected) = (self.whole(), self.inputs.protection(self.state, &self.address).is_some());
+        let is_whole = !is_protected && self.shares().all(|(share, _)| named.contains(share));
+        let outputs = if is_whole { Outputs::default().with(VOLUME, self.name)? } else { Outputs::default() };
+        let settled = named.iter().filter(|owner| is_whole || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
         Ok(Cleared { settled: settled.collect(), ..Cleared::default() })
     }
 

@@ -125,7 +125,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 2. Run `destroy production --apply` with `--delete app:shop/database:db` for each database, bucket and key-value store that is lost. State forgets the server and this data. Nothing is deleted on a machine that left the definition, so a volume stays there if the machine still exists
 3. Run `apply`. The apps start on the new machine, and their databases are empty
 
-Data under `protect: true` is kept until you set `protect` to `false` and apply. This `apply` lifts the protection also when it cannot reach the data.
+Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
 Services never start empty by accident. While state records a volume that the machine does not have, the service is refused and the error names the volume.
 

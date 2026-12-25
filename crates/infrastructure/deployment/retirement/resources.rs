@@ -26,7 +26,7 @@ use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::Topology;
 use crate::release::Running;
-use crate::state::Snapshot;
+use crate::state::{DEFAULT, Snapshot};
 use crate::storage::AssetWork;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -62,12 +62,14 @@ impl Inputs<'_> {
         data: &BTreeSet<String>,
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
-        let servers = state.volumes.keys().map(|name| state.services.address(name)).filter(|address| !self.declares(address)).map(|address| address.child(Segment::Runtime));
         let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
-        let abandoned = state.volumes.iter().filter(|(_, on)| self.is_abandoned(on)).filter_map(|(name, _)| state.services.instances.get(name)?.ownership.as_deref());
-        let abandoned = abandoned.flat_map(|held| held.shares.values().cloned());
-        let undeclared = undeclared.chain(servers.chain(abandoned).filter(|named| data.contains(&named.to_string()))).collect::<BTreeSet<_>>();
-        let defaults = undeclared.iter().map(|address| Ok(self.is_default_subnet(state, address)?.then(|| address.clone()))).filter_map(Result::transpose);
+        let placed = state.volumes.iter().flat_map(|(name, on)| {
+            let (address, held, has_left) = (state.services.address(name), state.services.instances.get(name), self.has_left(on));
+            let shares = held.filter(|_| has_left).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.values().cloned());
+            shares.chain((has_left || !self.declares(&address)).then(|| address.child(Segment::Runtime)))
+        });
+        let undeclared = undeclared.chain(placed.filter(|named| data.contains(&named.to_string()))).collect::<BTreeSet<_>>();
+        let defaults = undeclared.iter().map(|address| Ok(state.output::<bool>(address, DEFAULT)?.unwrap_or_default().then(|| address.clone()))).filter_map(Result::transpose);
         let defaults = defaults.collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let judged = (&undeclared - &defaults).into_iter().map(|target| {
             Ok(match self.refusal(state, &target, data.contains(&target.to_string()))? {
@@ -112,8 +114,8 @@ impl Inputs<'_> {
     fn free(&self, state: &Snapshot, targets: BTreeSet<Address>, beside: &BTreeSet<Address>) -> (BTreeSet<Address>, Vec<Outcome>) {
         let leaving = targets.iter().chain(beside).cloned().chain(self.retiring()).collect::<BTreeSet<_>>();
         let (free, needed): (BTreeSet<_>, Vec<_>) = targets.into_iter().partition_map(|target| match consumer(state, &target, &leaving) {
-            _ if self.server(state, &target).is_some_and(|server| server.abandoned().is_some()) => Either::Left(target),
             None => Either::Left(target),
+            Some(_) if self.is_abandoned(state, &target) => Either::Left(target),
             Some(consumer) => Either::Right(kept(target, needed_by(&consumer))),
         });
         match needed.as_slice() {
@@ -203,12 +205,6 @@ impl Inputs<'_> {
             _ => BTreeSet::new(),
         };
         Ok((!others.is_empty()).then(|| format!("it also holds {}, which nobody named", others.iter().join(", "))))
-    }
-
-    fn is_default_subnet(&self, state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
-        let [Segment::Network(network), Segment::Subnet(subnet)] = target.segments() else { return Ok(false) };
-        let declared = self.recorded.networks.iter().filter(|held| held.id.name() == network).flat_map(|held| &held.subnets);
-        Ok(!declared.into_iter().any(|held| held.cidr == *subnet && held.origin.id().is_some()) && state.is_adopted(target)?)
     }
 }
 

@@ -273,7 +273,6 @@ async fn a_protected_database_of_a_lost_machine_is_given_up_and_its_app_starts_o
         let refused = trial.destroy(&data).await?;
         assert!(!refused.status.success() && trial.holds(&data[0]).await?, "protected data stays, also on a machine that is gone: {}", String::from_utf8_lossy(&refused.stderr));
         trial.define(&[app(false)], &[], &[])?;
-        trial.run(&["apply", trial.environment.as_ref()]).await?;
         let given_up = trial.destroy(&data).await?;
         let state = trial.state().await?;
         let report = [&given_up.stdout, &given_up.stderr].map(|text| String::from_utf8_lossy(text).into_owned()).concat();

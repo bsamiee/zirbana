@@ -24,6 +24,8 @@ use zirbana_state::{Files, Holder, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const BUCKET: &str = "app:shop/bucket:media";
+
 const DATABASE: &str = "app:shop/database:db";
 
 const ZONE: &str = "zone:example.com";
@@ -72,9 +74,9 @@ fn declaring(apps: &Value, environment: Value) -> Result<Project, Box<dyn Error>
     Ok(Project::from_json(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "tools", "apps": apps, "environments": [environment] }).to_string().as_bytes())?)
 }
 
-fn shop(protect: bool) -> Value {
+fn shop(resources: &Value) -> Value {
     let image = format!("127.0.0.1:1/shop@sha256:{}", "0".repeat(64));
-    json!([{ "id": "app:shop", "source": { "image": { "reference": image } }, "resources": { "db": { "postgres": { "protect": protect } } }, "processes": { "serve": {} } }])
+    json!([{ "id": "app:shop", "source": { "image": { "reference": image } }, "resources": resources, "processes": { "serve": {} } }])
 }
 
 fn on(machine: &str) -> Value { json!({ "machines": [{ "id": format!("machine:{machine}"), "capacity": { "ssh": { "host": "127.0.0.1", "port": 1 } } }] }) }
@@ -90,15 +92,16 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
 
 fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner }) }
 
-fn data_on(state: &mut Snapshot, machine: &str, is_protected: bool) -> Result<(), Box<dyn Error>> {
-    let held = json!({ "shop-db": {
+fn data_on(state: &mut Snapshot, machine: &str, (address, is_protected): (&str, bool)) -> Result<(), Box<dyn Error>> {
+    let (category, engine) = if address == BUCKET { ("object-storage", "seaweedfs") } else { ("relational-database", "postgres") };
+    let held = json!({ "store": {
         "secrets": {}, "ports": {}, "shares": {}, "system_identifier": 7,
-        "ownership": { "category": "relational-database", "engine": "postgres", "declared": null, "shares": { "shop_db": DATABASE } },
+        "ownership": { "category": category, "engine": engine, "declared": null, "shares": { "shop": address } },
     } });
     state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
-    state.volumes = BTreeMap::from([(literal!(Name, "shop-db"), machine.parse()?)]);
+    state.volumes = BTreeMap::from([(literal!(Name, "store"), machine.parse()?)]);
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
-    record(state, DATABASE, is_protected, (json!({ "name": "shop_db" }), &[]))
+    record(state, address, is_protected, (json!({ "name": "shop" }), &[]))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -125,7 +128,7 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origi
 #[tokio::test]
 async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds_data_or_was_made_here() -> Result<(), Box<dyn Error>> {
     let studio = Studio::holding(|state| {
-        data_on(state, "store", false)?;
+        data_on(state, "store", (DATABASE, false))?;
         for name in ["old", "read", "made"] {
             state.hosts.insert(name.parse()?, "ssh-ed25519 AAAA".to_owned());
         }
@@ -141,21 +144,29 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
     Ok(())
 }
 
+#[rstest]
+#[case::a_database(DATABASE, |protect| json!({ "db": { "postgres": { "protect": protect } } }))]
+#[case::a_bucket_of_one_app(BUCKET, |protect| json!({ "media": { "bucket": { "protect": protect } } }))]
 #[tokio::test]
-async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it() -> Result<(), Box<dyn Error>> {
-    let studio = Studio::holding(|state| data_on(state, "old", false)).await?;
-    let protected = declaring(&shop(true), on("new"))?;
-    let released = declaring(&shop(false), on("new"))?;
-    let reached = studio.destroy(&declaring(&shop(false), on("old"))?, &[]).await?;
-    assert!(reached.outcomes.iter().all(|outcome| outcome.settlement != Settlement::Forgotten), "a declared machine that does not answer keeps its data: {reached}");
-    let recorded = Studio::holding(|state| data_on(state, "old", true)).await?;
-    for kept in [studio.destroy(&protected, &[DATABASE]).await, recorded.destroy(&released, &[DATABASE]).await] {
-        assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == DATABASE), "{kept:?}");
+async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it(#[case] data: &str, #[case] requested: fn(bool) -> Value) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| data_on(state, "old", (data, true))).await?;
+    let released = declaring(&shop(&requested(false)), on("new"))?;
+    let refusing = [
+        ("protected", declaring(&shop(&requested(true)), on("new"))?),
+        ("left out of its app", declaring(&shop(&json!({})), on("new"))?),
+        ("left out with its app", declaring(&json!([]), on("new"))?),
+        ("on its machine", declaring(&shop(&requested(false)), on("old"))?),
+    ];
+    for (stated, project) in &refusing {
+        let kept = studio.destroy(project, &[data]).await;
+        assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == data), "recorded as protected and {stated}: {kept:?}");
     }
-    let applied = studio.destroy(&released, &[DATABASE]).await?;
-    let database = Target::Resource(DATABASE.parse()?);
-    assert!(applied.outcomes.iter().any(|outcome| outcome.target == database && outcome.settlement == Settlement::Forgotten), "{applied}");
+    let unnamed = studio.destroy(&released, &[]).await?;
+    assert_eq!(studio.state().await?.volumes.len(), 1, "data nobody named stays: {unnamed}");
+    let applied = studio.destroy(&released, &[data]).await?;
+    let target = Target::Resource(data.parse()?);
+    assert!(applied.outcomes.iter().any(|outcome| outcome.target == target && outcome.settlement == Settlement::Forgotten), "{applied}");
     let state = studio.state().await?;
-    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&DATABASE.parse()?).is_some_and(|record| record.standing.is_some())), (0, true, false), "{applied}");
+    assert_eq!((state.volumes.len(), state.services.is_empty(), state.record(&data.parse()?).is_some_and(|held| held.standing.is_some())), (0, true, false), "{applied}");
     Ok(())
 }

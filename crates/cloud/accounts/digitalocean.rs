@@ -196,7 +196,7 @@ impl Natives<Value> for Team {
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
         self.client.tag(&owner_tag(owner), kind, [id]).await?;
         let former = found.owning_request().filter(|former| *former != owner).map(owner_tag);
-        OptionFuture::from(former.as_deref().map(|former| self.client.delete(["tags", former]))).await.transpose().map(|_| None)
+        OptionFuture::from(former.as_deref().map(|former| self.client.delete(["tags", former]))).await.transpose().map(|_| None).map_err(ProviderError::unconfirmed)
     }
 
     async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -214,7 +214,7 @@ pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
 
 pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> {
     let marks = tags.into_iter().filter_map(|tag| Owner::among(tag.split_once(':')));
-    marks.max_by_key(|mark| !mark.is_nobody())
+    marks.min_by_key(Owner::is_nobody)
 }
 
 fn sole<'wire, D, T>(answer: D) -> Result<T, D::Error>

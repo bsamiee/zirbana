@@ -23,7 +23,7 @@ use super::{RemovalError, Selection, unavailable};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
-use crate::changes::{self, protected};
+use crate::changes::{self, Protections};
 use crate::host::{Host, Run};
 use crate::ingress::dns;
 use crate::machines::servers;
@@ -40,7 +40,7 @@ pub(super) struct Inputs<'definition> {
     pub(super) accounts: Accounts,
     pub(super) placed: Option<Placement<Candidates, Candidates>>,
     pub(super) state: Snapshot,
-    protected: BTreeSet<Address>,
+    stated: Protections,
 }
 
 pub(super) struct Discovery {
@@ -62,7 +62,7 @@ impl<'definition> Inputs<'definition> {
         let placed = is_placed.then(|| crate::plan::placement(document, named, &state.native())).transpose()?;
         let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone()));
         let accounts = operator.accounts.clone();
-        Ok(Self { named, operator, recorded, accounts, placed, state, protected: protected(document, Some(named)) })
+        Ok(Self { named, operator, recorded, accounts, placed, state, stated: Protections::stated(document, Some(named)) })
     }
 
     // --- [DEFINITION]
@@ -78,10 +78,11 @@ impl<'definition> Inputs<'definition> {
         let shares = servers.flat_map(|(_, held)| &held.ownership).flat_map(|held| held.shares.values());
         let disposed = iter::once(address).chain(shares).collect::<Vec<_>>();
         let is_disposed = |held: &&Address| disposed.iter().any(|part| held.contains(part) || part.contains(held));
-        state.protection(release.as_ref().unwrap_or(address)).or_else(|| self.protected.iter().find(is_disposed))
+        let is_lifted = |held: &Address| self.stated.of(held) == Some(false) && self.is_abandoned(state, held);
+        state.protections(release.as_ref().unwrap_or(address)).find(|held| !is_lifted(held)).or_else(|| self.stated.protected().find(is_disposed))
     }
 
-    pub(super) fn is_abandoned(&self, machine: &Name) -> bool { self.named.machines.iter().all(|declared| declared.id.name() != machine) }
+    pub(super) fn has_left(&self, machine: &Name) -> bool { self.named.machines.iter().all(|declared| declared.id.name() != machine) }
 
     pub(super) fn retiring(&self) -> BTreeSet<Address> { self.named.retire_machines.iter().map(|request| Address::from(&request.machine)).collect() }
 
@@ -138,8 +139,8 @@ impl<'definition> Inputs<'definition> {
         let servers = state.services.instances.iter().filter(|(name, held)| {
             let address = held.address(name);
             let mut owners = held.ownership.iter().flat_map(|held| held.shares.values());
-            let is_open = state.volumes.get(*name).is_some_and(|on| self.is_abandoned(on)) || !self.declares(&address);
-            is_open && (leaving.contains(&address.child(Segment::Runtime)) || held.is_shared() && owners.all(|owner| leaving.contains(owner)))
+            let is_kept = self.declares(&address) && state.volumes.get(*name).is_none_or(|on| !self.has_left(on));
+            !is_kept && (leaving.contains(&address.child(Segment::Runtime)) || held.is_shared() && owners.all(|owner| leaving.contains(owner)))
         });
         servers.map(|(name, _)| self.operator.project.container_name(name)).collect()
     }
