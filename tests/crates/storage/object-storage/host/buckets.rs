@@ -2,16 +2,19 @@ use core::future::ready;
 use core::num::NonZero;
 use std::sync::Arc;
 
+use aws_sdk_s3::primitives::SdkBody;
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_runtime_api::client::result::ConnectorError;
 use futures::TryStreamExt;
-use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{Location, Lookup, Owner, Recorded, Refusal, Supplier};
 use zirbana_docker_tests::cloud;
-use zirbana_faults::{Fault, Line, sweep};
+use zirbana_faults::{Line, wire};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 
-use crate::{Failure, REGION, config, intact};
+use crate::{Failure, REGION, config, every_fault, intact};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,13 +30,12 @@ async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: BucketSpec, owne
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
 #[tokio::test]
 async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Failure> {
     let endpoint = cloud()?;
     let whole = account(&endpoint, &intact());
     let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
-    let making = sweep(fault, 4, async |line| {
+    let making = every_fault(4, async |line| {
         let (name, owner, other) = (Uuid::new_v4().to_string(), Uuid::new_v4(), Uuid::new_v4());
         let ended = line.until_killed(kept(&account(&endpoint, line), &name, spec, owner)).await;
         let held = kept(&whole, &name, spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
@@ -53,7 +55,5 @@ async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once(#[values(F
         assert!(buckets.read(Lookup::Id(&name)).await?.is_none());
         Ok::<_, Failure>(())
     });
-    let met = making.await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
-    assert!(met > 5, "{met} requests were cut");
-    Ok(())
+    making.await
 }

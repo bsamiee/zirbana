@@ -127,19 +127,19 @@ impl ObjectStorage {
         if until <= DateTime::from(clock.now()) {
             return Ok(());
         }
-        let mode = match self.s3.get_object_retention().bucket(bucket).key(key).version_id(id).send().await {
-            Ok(answer) => {
-                let retained = answer.retention().and_then(|hold| hold.mode().zip(hold.retain_until_date()));
-                match retained.ok_or_else(|| ProviderError::incomplete(self.provider, subject()))? {
-                    (_, expiry) if expiry >= &until => return Ok(()),
-                    (mode, _) => mode.clone(),
-                }
-            }
+        let held = match self.s3.get_object_retention().bucket(bucket).key(key).version_id(id).send().await {
+            Ok(answer) => answer.retention,
             Err(error) if is_gone(&error) => return Ok(()),
-            Err(error) if has_code(&error, "ObjectLockConfigurationNotFoundError") => default_mode.clone(),
+            Err(error) if has_code(&error, "NoSuchObjectLockConfiguration") || has_code(&error, "ObjectLockConfigurationNotFoundError") => None,
             Err(error) => return Err(ProviderError::unread(subject())(self.read_error(READ)(error))),
         };
-        let retention = ObjectLockRetention::builder().mode(mode).retain_until_date(until).build();
+        let mode = match held.as_ref().map(|hold| (hold.mode(), hold.retain_until_date())) {
+            None | Some((None, None)) => default_mode,
+            Some((Some(_), Some(expiry))) if expiry >= &until => return Ok(()),
+            Some((Some(mode), Some(_))) => mode,
+            Some(_) => return Err(ProviderError::incomplete(self.provider, subject())),
+        };
+        let retention = ObjectLockRetention::builder().mode(mode.clone()).retain_until_date(until).build();
         match self.s3.put_object_retention().bucket(bucket).key(key).version_id(id).retention(retention).send().await {
             Err(error) if !is_gone(&error) => Err(self.write_error("extend the retention of an object version")(error)),
             _ => Ok(()),

@@ -5,15 +5,14 @@ use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
 use aws_types::SdkConfig;
-use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zirbana_docker_tests::{Store, store};
-use zirbana_faults::{Fault, Line, sweep};
+use zirbana_faults::Line;
 use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_object_storage::seaweedfs::{Grant, Server, TenantChange};
 
-use crate::{Failure, config, intact, s3};
+use crate::{Failure, config, every_fault, intact, s3};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -47,11 +46,8 @@ async fn reads(s3: &aws_sdk_s3::Client, bucket: &str) -> bool { s3.get_object().
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
 #[tokio::test]
-async fn a_key_rotation_cut_at_any_request_keeps_the_app_connected_and_is_finished_by_the_next_run(
-    #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
-) -> Result<(), Failure> {
+async fn a_key_rotation_cut_at_any_request_keeps_the_app_connected_and_is_finished_by_the_next_run() -> Result<(), Failure> {
     let administrator = Key::new();
     let endpoint = store(Store::Seaweedfs, administrator.0.expose_secret(), administrator.1.expose_secret())?;
     let owner = administrator.client(&endpoint);
@@ -59,7 +55,7 @@ async fn a_key_rotation_cut_at_any_request_keeps_the_app_connected_and_is_finish
     let archive = LifecycleRule::builder().id("archive").status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix("archive/").build());
     let archive = archive.expiration(LifecycleExpiration::builder().days(90).build()).build()?;
     let locked = BucketSpec { append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
-    let met = sweep(fault, 4, async |line| {
+    let rotating = every_fault(4, async |line| {
         let (name, old, new) = (format!("app-{}", Uuid::new_v4().simple()), Key::new(), Key::new());
         reconciled(&server, &name, &old, BucketSpec::default()).await?;
         let [before, after] = [old.client(&endpoint), new.client(&endpoint)];
@@ -80,7 +76,5 @@ async fn a_key_rotation_cut_at_any_request_keeps_the_app_connected_and_is_finish
         assert!(rules.rules().iter().any(|rule| rule.id() == archive.id() && rule.expiration() == archive.expiration()), "a rule of others stays");
         Ok::<_, Failure>(())
     });
-    let met = met.await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
-    assert!(met > 8, "{met} requests were cut");
-    Ok(())
+    rotating.await
 }

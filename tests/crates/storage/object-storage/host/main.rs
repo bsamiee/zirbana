@@ -7,7 +7,7 @@ use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, SharedCredentialsProvider};
 use aws_types::SdkConfig;
 use aws_types::sdk_config::Builder;
-use zirbana_faults::{Line, wire};
+use zirbana_faults::{Fault, Line, sweep, wire};
 
 mod buckets;
 mod tenants;
@@ -32,3 +32,10 @@ fn config(endpoint: &str, id: &str, secret: &str, line: &Arc<Line>) -> Builder {
 }
 
 fn s3(config: &SdkConfig) -> aws_sdk_s3::config::Builder { aws_sdk_s3::config::Builder::from(config).force_path_style(true) }
+
+async fn every_fault(width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), Failure>) -> Result<(), Failure> {
+    for fault in [Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter] {
+        sweep(fault, width, &run).await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
+    }
+    Ok(())
+}

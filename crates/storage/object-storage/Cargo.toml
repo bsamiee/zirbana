@@ -54,6 +54,7 @@ validated.workspace = true
 zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
 
 [dev-dependencies]
+aws-smithy-runtime-api.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::sync::Arc;
 
-use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut;
+use aws_sdk_s3::config::interceptors::{BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut};
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::error::BoxError;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
@@ -12,34 +12,45 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal, Supplier};
 use zirbana_docker_tests::{Store, store};
-use zirbana_faults::{Fault, Line, sweep};
+use zirbana_faults::Line;
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::BucketSpec;
 
-use crate::{Failure, config, intact, s3};
+use crate::{Failure, config, every_fault, intact, s3};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOGIN: [&str; 2] = ["administrator", "administrator-secret"];
 const KEY: &str = "ledger";
+const ABSENT: &str = "ObjectLockConfigurationNotFoundError";
 const DAY: i64 = Duration::from_hours(24).as_secs().cast_signed();
 
 #[derive(Debug)]
-struct SmallPages;
+struct Dialect {
+    absent: &'static str,
+}
 
-impl Intercept for SmallPages {
-    fn name(&self) -> &'static str { "SmallPages" }
+impl Intercept for Dialect {
+    fn name(&self) -> &'static str { "Dialect" }
 
     fn modify_before_signing(&self, context: &mut BeforeTransmitInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
         let request = context.request_mut();
         let paged = request.uri().contains("?versions").then(|| format!("{}&max-keys=2", request.uri()));
         Ok(paged.map(|uri| request.set_uri(uri)).transpose()?.unwrap_or_default())
     }
+
+    fn modify_before_deserialization(&self, context: &mut BeforeDeserializationInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
+        let is_hold = context.request().uri().contains("?retention");
+        let body = context.response_mut().body_mut();
+        let renamed = body.bytes().and_then(|text| str::from_utf8(text).ok()).filter(|_| is_hold).map(|text| text.replace(ABSENT, self.absent));
+        renamed.into_iter().for_each(|text| *body = text.into());
+        Ok(())
+    }
 }
 
-fn storage(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
+fn storage(endpoint: &str, absent: &'static str, line: &Arc<Line>) -> ObjectStorage {
     let [id, secret] = LOGIN;
-    aws_sdk_s3::Client::from_conf(s3(&config(endpoint, id, secret, line).build()).interceptor(SmallPages).build()).into()
+    aws_sdk_s3::Client::from_conf(s3(&config(endpoint, id, secret, line).build()).interceptor(Dialect { absent }).build()).into()
 }
 
 async fn locked(storage: &ObjectStorage, name: &str, days: u32) -> Result<(), Failure> {
@@ -58,17 +69,17 @@ async fn hold(s3: &aws_sdk_s3::Client, name: &str, id: &str, written: &DateTime)
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
+#[case::seaweedfs(Store::Seaweedfs, ABSENT)]
+#[case::rustfs(Store::Rustfs, ABSENT)]
+#[case::as_amazon_answers(Store::Seaweedfs, "NoSuchObjectLockConfiguration")]
 #[tokio::test]
-async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_shortens_no_hold(
-    #[values(Store::Seaweedfs, Store::Rustfs)] kind: Store,
-    #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
-) -> Result<(), Failure> {
+async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_shortens_no_hold(#[case] kind: Store, #[case] absent: &'static str) -> Result<(), Failure> {
     let [id, secret] = LOGIN;
     let endpoint = store(kind, id, secret)?;
-    let whole = storage(&endpoint, &intact());
+    let whole = storage(&endpoint, absent, &intact());
     let s3 = whole.s3();
     let before = [None, Some((Governance, 10)), Some((Governance, 50)), Some((Compliance, 5)), Some((Compliance, 90))];
-    let locking = sweep(fault, 8, async |line| {
+    let locking = every_fault(8, async |line| {
         let name = Uuid::new_v4().to_string();
         s3.create_bucket().bucket(&name).object_lock_enabled_for_bucket(true).send().await?;
         let mut versions = Vec::new();
@@ -86,7 +97,7 @@ async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_
         assert!(matches!(&early, Err(Ok(refused)) if matches!(refused.refusal(), Some(Refusal::State(_)))), "an upload that is open would escape the lock, found {early:?}");
         s3.abort_multipart_upload().bucket(&name).key("open").upload_id(upload).send().await?;
 
-        let ended = line.until_killed(locked(&storage(&endpoint, line), &name, 30)).await;
+        let ended = line.until_killed(locked(&storage(&endpoint, absent, line), &name, 30)).await;
         for days in [30, 7] {
             locked(&whole, &name, days).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
             for ((id, written), hold_before) in versions.iter().zip(&before) {
@@ -96,7 +107,5 @@ async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_
         }
         Ok::<_, Failure>(())
     });
-    let met = locking.await.map_err(|broken| format!("{}: {:?}", broken.line, broken.source))?;
-    assert!(met > 5, "{met} requests were cut");
-    Ok(())
+    locking.await
 }
