@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 use core::pin::Pin;
 use std::collections::{BTreeSet, HashMap};
@@ -7,9 +6,9 @@ use std::io;
 use std::path::Path;
 
 use bollard::container::LogOutput;
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, Network, Volume};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, Network};
 use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions};
-use futures::{StreamExt, TryFutureExt, future};
+use futures::{StreamExt, future};
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
 use tokio_util::io::StreamReader;
@@ -33,27 +32,23 @@ pub struct Scope<'scope> {
     pub home: &'scope str,
     pub engine: &'scope str,
     pub session: Option<&'scope str>,
-    pub project: Option<&'scope str>,
 }
 
 impl Scope<'_> {
     fn stated(&self) -> impl Iterator<Item = (Label, &str)> {
-        [(Label::Home, Some(self.home)), (Label::Engine, Some(self.engine)), (Label::Session, self.session), (Label::Project, self.project)]
-            .into_iter()
-            .filter_map(|(label, value)| Some((label, value?)))
+        [(Label::Home, Some(self.home)), (Label::Engine, Some(self.engine)), (Label::Session, self.session)].into_iter().filter_map(|(label, value)| Some((label, value?)))
     }
 
-    fn filter(&self, present: Option<Label>) -> HashMap<String, Vec<String>> {
+    fn dependents_first(&self) -> [HashMap<String, Vec<String>>; 2] {
         let stated = self.stated().map(|(label, value)| format!("{}={value}", self.namespace.key(label)));
-        let present = iter::once(Label::Session).chain(present).map(|label| self.namespace.key(label));
-        filters("label", stated.chain(present).collect())
+        let every = stated.chain([self.namespace.key(Label::Session)]).collect::<Vec<_>>();
+        let managed = every.iter().cloned().chain([self.namespace.key(Label::Manager)]).collect();
+        [managed, every].map(|labels| filters("label", labels))
     }
-
-    fn dependents_first(&self) -> [HashMap<String, Vec<String>>; 2] { [Some(Label::Manager), None].map(|present| self.filter(present)) }
 
     fn reaper_name(&self) -> Result<String, DockerError> {
-        let filter = serde_json::to_vec(&self.filter(None))?;
-        Ok(format!("{}.reaper.{}", self.namespace, sha256(&filter).digest()))
+        let [_, every] = self.dependents_first();
+        Ok(format!("{}.reaper.{}", self.namespace, sha256(&serde_json::to_vec(&every)?).digest()))
     }
 }
 
@@ -68,11 +63,9 @@ pub struct Reaper {
 
 impl Reaper {
     async fn hold(&mut self, filters: [HashMap<String, Vec<String>>; 2]) -> Result<(), DockerError> {
-        for filter in &filters {
-            self.input.write_all(format!("{}\n", serde_json::to_string(filter)?).as_bytes()).await?;
-        }
-        self.input.flush().await?;
-        for _ in filters {
+        for filter in filters {
+            self.input.write_all(format!("{}\n", serde_json::to_string(&filter)?).as_bytes()).await?;
+            self.input.flush().await?;
             self.answered().await?;
         }
         Ok(())
@@ -144,11 +137,13 @@ impl Docker {
 
     pub async fn engines(&self, namespace: &Namespace, home: &str) -> Result<BTreeSet<String>, NEVec<DockerError>> {
         let held = filters("label", vec![format!("{}={home}", namespace.key(Label::Home)), namespace.key(Label::Engine)]);
-        let containers = self.containers(held.clone()).map_ok(|held| held.into_iter().filter_map(|held| held.labels).collect::<Vec<_>>());
-        let networks = self.networks(held.clone()).map_ok(|held| held.into_iter().filter_map(|held| held.labels).collect::<Vec<_>>());
-        let volumes = self.volumes(held.clone()).map_ok(|held| held.into_iter().map(|held| held.labels).collect::<Vec<_>>());
-        let listed = <[_; 3]>::from(future::join3(containers, networks, volumes).await).into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
-        Ok(listed.iter().flatten().filter_map(|labels| namespace.value(Some(labels), Label::Engine)).map(str::to_owned).collect())
+        let (containers, networks, volumes) = future::join3(self.containers(held.clone()), self.networks(held.clone()), self.volumes(held)).await;
+        let listed = Validated::from(containers).map3(Validated::from(networks), Validated::from(volumes), |containers, networks, volumes| {
+            let labels =
+                containers.iter().map(|container| container.labels.as_ref()).chain(networks.iter().map(|network| network.labels.as_ref())).chain(volumes.iter().map(|volume| Some(&volume.labels)));
+            labels.filter_map(|labels| namespace.value(labels, Label::Engine)).map(str::to_owned).collect()
+        });
+        listed.ok()
     }
 
     pub async fn remove_scope(&self, scope: Scope<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
@@ -169,30 +164,23 @@ impl Docker {
 
     async fn remove_networks(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
         let listed = self.networks(filter).await?;
-        let remove = async |held: &Network| {
-            let name = held.name.as_deref().unwrap_or_default();
-            let id = held.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of network {name}")))?;
-            match self.remove_network(id).await {
-                Err(used @ DockerError::Conflict(_)) => {
-                    tracing::warn!(network = name, %used, "a network of an ended scope stays while other containers use it");
-                    Ok(())
-                }
-                removed => removed,
-            }
-        };
-        each(listed.iter().map(remove).collect(), bound).await.map(drop)
+        let named = listed.iter().filter_map(|held| held.name.as_deref().zip(held.id.as_deref()));
+        each(named.map(async |(name, id)| unless_used(name, self.remove_network(name, id).await)).collect(), bound).await.map(drop)
     }
 
     async fn remove_volumes(&self, filter: HashMap<String, Vec<String>>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
         let listed = self.volumes(filter).await?;
-        let remove = async |held: &Volume| match self.remove_volume(&held.name).await {
-            Err(used) if used.status() == Some(409) => {
-                tracing::warn!(volume = held.name, used = %Report::new(used), "a volume of an ended scope stays while other containers use it");
-                Ok(())
-            }
-            removed => removed,
-        };
-        each(listed.iter().map(remove).collect(), bound).await.map(drop)
+        each(listed.iter().map(async |held| unless_used(&held.name, self.remove_volume(&held.name).await)).collect(), bound).await.map(drop)
+    }
+}
+
+fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), DockerError> {
+    match removed {
+        Err(used) if matches!(used, DockerError::Conflict(_)) || matches!(used.status(), Some(403 | 409)) => {
+            tracing::warn!(name, used = %Report::new(used), "a network or volume of an ended scope stays while other containers use it");
+            Ok(())
+        }
+        removed => removed,
     }
 }
 
@@ -200,17 +188,19 @@ impl Docker {
 
 impl Docker {
     pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        let Some(held) = self.container(id).await? else { return Ok(()) };
-        let owned = is_durable(project, id, held.id.as_ref(), labels(&held));
-        owned.ok_or_else(|| Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) })?;
-        self.stop_and_remove(id).await
+        match self.container(id).await? {
+            None => Ok(()),
+            Some(held) if is_durable(project, labels(&held)) => self.stop_and_remove(id).await,
+            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Container(held.id) }.into()),
+        }
     }
 
     pub async fn remove_owned_network(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        let Some(held) = self.network(id).await? else { return Ok(()) };
-        let owned = is_durable(project, id, held.id.as_ref(), held.labels.as_ref());
-        owned.ok_or_else(|| Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) })?;
-        self.remove_network(id).await
+        match self.network(id).await? {
+            None => Ok(()),
+            Some(held) if is_durable(project, held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), id).await,
+            Some(held) => Err(Conflict { name: id.to_owned(), owner: ConflictOwner::Network(held.id) }.into()),
+        }
     }
 
     pub async fn remove_each(&self, project: &Project, ids: impl IntoIterator<Item = &str>, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
@@ -218,6 +208,4 @@ impl Docker {
     }
 }
 
-fn is_durable(project: &Project, id: &str, held: Option<&String>, labels: Option<&HashMap<String, String>>) -> bool {
-    held.is_some_and(|held| held == id) && project.owns(labels) && project.namespace.value(labels, Label::Session).is_none()
-}
+fn is_durable(project: &Project, labels: Option<&HashMap<String, String>>) -> bool { project.owns(labels) && project.namespace.value(labels, Label::Session).is_none() }

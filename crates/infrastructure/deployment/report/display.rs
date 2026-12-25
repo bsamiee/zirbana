@@ -98,7 +98,7 @@ impl fmt::Display for Archiving {
         let Self { backup, coverage: Coverage { databases, excluded } } = self;
         writeln!(out, "PostgreSQL archive bucket {}", backup.store.name())?;
         match backup.schedule {
-            Some(policy) if !databases.is_empty() => writeln!(out, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
+            Some(policy) if !databases.is_empty() => writeln!(out, "Archive each covered database every {} within {}, retain {} per database", policy.every, policy.limit(), policy.keep)?,
             None if databases.is_empty() => writeln!(out, "No host-managed PostgreSQL databases to archive")?,
             Some(_) | None => (),
         }

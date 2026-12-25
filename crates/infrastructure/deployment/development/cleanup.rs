@@ -18,7 +18,7 @@ use serde::Serialize;
 use tokio::task;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::Docker;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::{Cache, existing};
 use zirbana_machine::Machine;
@@ -95,7 +95,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<Removed, DeploymentError> {
     let objects = async {
         let (docker, unreachable) = match guest::connect(home).await {
             Ok(docker) => (Some(docker), None),
-            Err(DockerError::Stopped { .. }) => (None, None),
+            Err(failure) if failure.is_stopped() => (None, None),
             Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
         let expired = OptionFuture::from(docker.as_ref().map(|docker| expire(docker, home, now, bound)));
@@ -132,7 +132,7 @@ pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'
     let versions = engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).unique();
     let ending = versions.map(async |engine| match sessions::endpoint(home, engine).try_reclaim() {
         Ok(Some(_locks)) if let Some(docker) = docker.filter(|_| engines.contains(engine)) => {
-            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine, session: None, project: None };
+            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine, session: None };
             docker.remove_scope(scope, bound).await.map_err(DeploymentError::from)
         }
         Ok(_) => Ok(()),
