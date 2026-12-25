@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Lookup, ProviderError, Recorded, Refusal};
+use zirbana_accounts::Recorded;
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, connected, converges, keeps_the_contract, online};
 use zirbana_edge::Tunnel;
-use zirbana_edge::cloudflare::{CacheRule, CacheRules, Tunnels};
+use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -107,17 +107,16 @@ fn every_hostname_reaches_its_narrowest_route_after_a_change() -> Outcome {
 }
 
 #[test]
-fn a_route_lost_to_another_writer_is_reported() -> Outcome {
+fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
     online(shelf(), async |_| {
         let tunnels = Tunnels::new(Client::connect("token")?, Uuid::from_u128(4));
         let owner = Uuid::new_v4();
         let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
         let (shop, api) = (changed([("shop.example.com", Some(8000))])?, changed([("api.example.com", Some(8001))])?);
         let (first, second) = join(tunnels.change(&held, &shop, Uuid::new_v4()), tunnels.change(&held, &api, Uuid::new_v4())).await;
+        drop((first?, second?));
         let routes = tunnels.require(&held).await?.observed.routes.unwrap_or_default();
-        let told = [&first, &second].into_iter().filter_map(|answer| answer.as_ref().err()).collect::<Vec<_>>();
-        assert_eq!((routes.len(), told.len()), (1, 1), "both wrote at once, {routes:?} stayed and {told:?} was told");
-        assert!(told.into_iter().all(|error| !error.rejected()), "its own route was written");
+        assert_eq!(routes.into_keys().collect::<Vec<_>>(), ["api.example.com", "shop.example.com"]);
         Ok(())
     })
 }
@@ -125,28 +124,44 @@ fn a_route_lost_to_another_writer_is_reported() -> Outcome {
 // --- [CACHE_RULES]
 
 #[test]
-fn a_cache_rule_keeps_the_contract() -> Outcome {
+fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome {
     let shelf = Shelf::cloudflare(|objects| {
-        let rule = json!({ "id": "other", "ref": "other", "expression": "http.host eq \"www.example.com\"", "action": "set_cache_settings", "action_parameters": { "cache": false }, "enabled": true });
+        let rule = json!({ "id": "other", "ref": "other", "expression": "http.host eq \"api.example.com\"", "action": "set_cache_settings", "action_parameters": { "cache": false }, "enabled": true });
         objects.stock("rulesets", "zones/shop/rulesets/held", &json!({ "id": "held", "rules": [rule] }));
     });
     online(shelf, async |internet| {
-        let (client, owner) = (Client::connect("token")?, Uuid::new_v4());
+        let (client, owner) = (Client::connect("token")?, Uuid::from_u128(7));
         let rules = CacheRules::new(client.clone(), "shop".to_owned());
-        keeps_the_contract::<CacheRule, _>(internet, &*rules, nothing, |()| "api.example.com").await?;
-        let edited = async || {
-            let id = bought::<CacheRule>(&*rules, "api.example.com", owner).await?.identity.id;
-            let path = ["zones", "shop", "rulesets"].into_iter().chain(id.split('/').next()).chain(["rules"]).chain(id.split('/').nth(1));
-            let by_hand = json!({ "ref": "api.example.com", "description": format!("owning-request={owner}"), "expression": "http.host eq \"api.example.com\"", "action": "set_cache_settings", "enabled": false });
-            client.write::<Value>(client.request(Method::PATCH, path)?.json(&by_hand)).await?;
-            Ok(id)
+        let held = async || {
+            let ruleset = client.read::<Value>(client.request(Method::GET, ["zones", "shop", "rulesets", "phases", "http_request_cache_settings", "entrypoint"])?).await?;
+            Ok::<_, Box<dyn core::error::Error>>(ruleset.pointer("/rules").and_then(Value::as_array).cloned().unwrap_or_default())
         };
-        let kept = async |id: &String| Ok(rules.read(Lookup::Id(id)).await?.map(|found| (found.observed, found.owner)));
-        converges(internet, edited, async |_| Ok(rules.respect_origin("api.example.com", owner).await.map(drop)?), kept).await?;
+        let edited = async || -> Outcome<Value> {
+            rules.respect_origin("api.example.com", owner).await?;
+            let rule = held().await?.pop().ok_or("the rule is missing")?;
+            let id = rule.pointer("/id").and_then(Value::as_str).unwrap_or_default();
+            let stated = |field: &str| rule.get(field).cloned();
+            let by_hand = json!({ "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "description": format!("keep owning-request={owner} until May"), "enabled": false });
+            client.write::<Value>(client.request(Method::PATCH, ["zones", "shop", "rulesets", "held", "rules", id])?.json(&by_hand)).await?;
+            let later = json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
+            client.write::<Value>(client.request(Method::POST, ["zones", "shop", "rulesets", "held", "rules"])?.json(&later)).await?;
+            Ok(rule)
+        };
+        let settled = async |_: &Value| {
+            let rows = held().await?;
+            Ok(rows.iter().map(|rule| ["ref", "enabled", "description", "action_parameters", "expression"].map(|field| rule.get(field).cloned())).collect::<Vec<_>>())
+        };
+        converges(internet, edited, async |_| Ok(rules.respect_origin("api.example.com", owner).await?), settled).await?;
+        let rows = held().await?;
+        let last = rows.last().ok_or("the rule is missing")?;
+        assert_eq!((rows.len(), last.pointer("/enabled"), last.pointer("/action_parameters/edge_ttl/mode")), (3, Some(&json!(true)), Some(&json!("bypass_by_default"))), "it decides over a later rule: {rows:?}");
+        assert_eq!(last.pointer("/description"), Some(&json!(format!("keep until May owning-request={owner}"))), "a team's words stay");
+
         internet.written();
-        let refused = [rules.respect_origin("www.example.com", owner).await.map(drop), rules.withdraw("www.example.com", owner).await];
-        let refused = refused.map(|answer| answer.err().and_then(|error: ProviderError| error.refusal()));
-        assert_eq!((refused, internet.written()), ([Some(Refusal::Foreign); 2], 0), "a rule nobody recorded belongs to someone else");
+        rules.withdraw("api.example.com", Uuid::from_u128(8)).await?;
+        assert_eq!(internet.written(), 0, "another owner has no rule here");
+        rules.withdraw("api.example.com", owner).await?;
+        assert_eq!(held().await?.iter().filter_map(|rule| rule.pointer("/expression")?.as_str().map(str::to_owned)).collect::<Vec<_>>(), ["http.host eq \"api.example.com\"", "true"], "the rules of others stay");
         Ok(())
     })
 }
