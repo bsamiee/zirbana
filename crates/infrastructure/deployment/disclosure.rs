@@ -7,6 +7,7 @@ use secrecy::{SecretBox, SecretString};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
+use url::form_urlencoded::Serializer;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
@@ -124,10 +125,9 @@ impl Disclose for Value {
 #[expect(clippy::expect_used, reason = "The origin, path and names of an HTTP address are an HTTP address")]
 fn address<Stated: AsRef<Url> + FromStr<Err: fmt::Debug>>(stated: &Stated) -> Stated {
     let url = stated.as_ref();
-    let mut shown = Url::parse(&url.origin().ascii_serialization()).expect("an HTTP address");
-    shown.set_path(url.path());
-    url.query().into_iter().for_each(|_| drop(shown.query_pairs_mut().extend_pairs(url.query_pairs().map(|(name, _)| (name, "withheld")))));
-    shown.as_str().parse().expect("an HTTP address")
+    let withheld = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| name).collect::<Vec<_>>();
+    let query = if withheld.is_empty() { String::new() } else { format!("?{}", Serializer::new(String::new()).extend_pairs(withheld.iter().map(|name| (name, "withheld"))).finish()) };
+    format!("{}{}{query}", url.origin().ascii_serialization(), url.path()).parse().expect("an HTTP address")
 }
 
 // --- [RECORDS]
