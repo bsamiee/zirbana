@@ -91,9 +91,9 @@ begin
         insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
             select u.job, u.stream, u.payload, u.headers,
                    case when u.key is not null and (row_number() over (partition by u.key order by u.position) > 1 or u.key in (select b.ordering_key from blocking b))
-                        then 'infinity' else jobs.now() end,
+                        then 'infinity' else clock.at + row_number() over (order by u.position) * interval '1 microsecond' end,
                    u.sent_at, held.name, u.position, u.key
-            from unfed u order by u.position
+            from unfed u cross join (select jobs.now() as at) clock order by u.position
     )
     update jobs.consumer_group g
         set position = advanced.position, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)

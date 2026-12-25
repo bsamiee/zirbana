@@ -137,15 +137,22 @@ impl Model {
     fn finished_through(&self) -> usize { self.open().filter_map(|job| job.position).min().or(self.group).unwrap_or_default() }
 
     fn feed(&mut self) -> bool {
-        let position = *self.group.get_or_insert_default();
-        let Some(&(number, key)) = self.log.get(position).filter(|_| position - self.finished_through().min(position) < PARTITION) else { return false };
-        let fed = Job { position: Some(position), ..Job::new(number, key, self.now) };
-        match self.job(number) {
-            Some(held) => *held = Job { id: held.id, ..fed },
-            None => self.jobs.push(fed),
+        let start = *self.group.get_or_insert_default();
+        let end = self.log.len().min(self.finished_through() + PARTITION);
+        for position in start..end {
+            let (number, key) = self.log[position];
+            let is_behind = key.is_some() && self.open().any(|job| job.key == key);
+            let due = if is_behind { Duration::MAX } else { self.now + Duration::from_nanos((position - start) as u64) };
+            self.jobs.push(Job { position: Some(position), ..Job::new(number, key, due) });
         }
-        self.group = Some(position + 1);
-        true
+        self.group = Some(end.max(start));
+        end > start
+    }
+
+    fn unblock(&mut self) {
+        let now = self.now;
+        let freed = self.jobs.iter().filter(|job| job.is_open() && job.due == Duration::MAX && !self.blocks(job)).map(|job| job.number).collect::<Vec<_>>();
+        self.jobs.iter_mut().filter(|job| freed.contains(&job.number)).for_each(|job| job.due = now);
     }
 
     fn lease(&mut self, is_stream: bool) -> Vec<u32> {
@@ -158,7 +165,10 @@ impl Model {
                 break Vec::new();
             };
             match self.job(number).filter(|job| job.attempt >= ATTEMPTS.get()) {
-                Some(spent) => spent.state = State::Dead(DeadLetterCause::Attempts),
+                Some(spent) => {
+                    spent.state = State::Dead(DeadLetterCause::Attempts);
+                    self.unblock();
+                }
                 None => break due.into_iter().filter(|(at, _)| *at == first).map(|(_, tied)| tied).collect(),
             }
         }
@@ -224,8 +234,9 @@ impl Model {
         if self.group.is_none() || self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > now) {
             return false;
         }
-        self.jobs.retain(|job| to.is_some() && !job.is_open());
-        self.group = to.map(|position| usize::try_from(position).unwrap_or(usize::MAX).min(if position == u64::MAX { self.log.len() } else { usize::MAX }));
+        let target = to.map(|position| if position == u64::MAX { self.log.len() } else { usize::try_from(position).unwrap_or(usize::MAX) });
+        self.jobs.retain(|job| !job.is_open() && job.position < target);
+        self.group = target;
         true
     }
 
@@ -459,6 +470,7 @@ impl<S: Store> Run<'_, S> {
             Command::Maintain => self.store.maintain().await?,
             Command::Operate { .. } | Command::Signal { .. } | Command::MoveGroup { .. } => {}
         }
+        self.model.unblock();
         self.agrees(command).await
     }
 

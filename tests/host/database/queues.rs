@@ -292,9 +292,15 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
         schema.maintain(&pool).await?;
     }
     reader.complete(first.lease.completion(Outcome::Completed)).await?;
-    let next = work(&reader).await?;
+    let mut positions = Vec::new();
+    while positions.last() != Some(&24) {
+        let next = work(&reader).await?;
+        positions.extend(next.position);
+        reader.complete(next.lease.completion(Outcome::Completed)).await?;
+    }
     let groups = schema.statistics(&pool).await?.consumer_groups;
-    assert_eq!((next.position, groups.iter().map(|group| group.dropped).sum::<u64>()), (Some(20), 19), "the next position and the records the group never read");
+    let dropped = groups.iter().map(|group| group.dropped).sum::<u64>();
+    assert_eq!((dropped, positions), (10, (1..10).chain(20..25).collect()), "the records the group never read, and the positions it read after its first");
     Ok(server.dropped(&pool).await?)
 }
 
