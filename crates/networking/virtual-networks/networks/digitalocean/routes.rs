@@ -10,17 +10,17 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::{CONCURRENT_READS, PROVIDER};
+use super::PROVIDER;
 use crate::networks::{each, held};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing, Subnet};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DROPLET: &str = "do:droplet:";
+const DROPLET: &str = "do:droplet";
 
-const NAT_GATEWAY: &str = "do:nat_gateway:";
+const NAT_GATEWAY: &str = "do:nat_gateway";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,13 +58,14 @@ impl Supplier<RouteTable> for Team {
     async fn apply(&self, found: &Observation<RouteTable>, wanted: &Routing<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let table = &found.observed;
         let path = ["vpcs", wanted.network, "subnets", wanted.subnet, "routes"];
-        let writes = wanted.routes.iter().map(async |(destination, hop)| {
-            let target = match hop {
-                Some(NextHop::Machine(id)) => Some(format!("{DROPLET}{id}")),
-                Some(NextHop::NatGateway(id)) => Some(format!("{NAT_GATEWAY}{id}")),
-                Some(_) => return Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
-                None => None,
-            };
+        let targets = wanted.routes.values().map(|hop| match hop {
+            Some(NextHop::Machine(id)) => Ok(Some(format!("{DROPLET}:{id}"))),
+            Some(NextHop::NatGateway(id)) => Ok(Some(format!("{NAT_GATEWAY}:{id}"))),
+            Some(_) => Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
+            None => Ok(None),
+        });
+        let targets = targets.collect::<Result<Vec<_>, _>>()?;
+        let writes = wanted.routes.iter().zip(&targets).map(async |((destination, hop), target)| {
             let leads = |route: &Route| route.destination == *destination && route.next_hop == *hop;
             match (table.at(*destination), target) {
                 (route, Some(_)) if route.map_or_else(|| table.inherited.iter().any(leads), leads) => Ok(()),
@@ -86,9 +87,10 @@ impl Supplier<RouteTable> for Team {
 
 async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &Routing<'_>)>) -> Result<Option<Observation<RouteTable>>, ProviderError> {
     let read = |Native { id, destination_cidr: destination, target_urns, modifiable }: Native| {
-        let next_hop = target_urns.iter().exactly_one().ok().and_then(|urn| {
-            let machine = urn.strip_prefix(DROPLET).map(|machine| NextHop::Machine(machine.to_owned()));
-            machine.or_else(|| urn.strip_prefix(NAT_GATEWAY).map(|gateway| NextHop::NatGateway(gateway.to_owned())))
+        let next_hop = target_urns.iter().exactly_one().ok().and_then(|urn| match urn.rsplit_once(':')? {
+            (DROPLET, machine) => Some(NextHop::Machine(machine.to_owned())),
+            (NAT_GATEWAY, gateway) => Some(NextHop::NatGateway(gateway.to_owned())),
+            _ => None,
         });
         let is_own = modifiable == Some(true);
         let owned = is_own && asked.is_some_and(|(_, wanted)| wanted.routes.contains_key(&destination));

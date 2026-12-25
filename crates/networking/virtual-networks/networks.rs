@@ -1,12 +1,16 @@
 use core::future::ready;
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+use core::time::Duration;
 use std::collections::BTreeSet;
 
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
 use itertools::Itertools;
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::{Owner, Provider, Standing};
+use zirbana_accounts::{Owner, Provider, Refusal, Standing};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
@@ -50,14 +54,9 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
 impl dyn Networks + '_ {
     pub fn discover(&self) -> Discovery<'_, Resource> {
-        fn placed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
-        where Resource: From<T> {
-            supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
-        }
-        let held = [placed::<Network>(self), placed::<Subnet>(self), placed::<Firewall>(self), placed::<Peering>(self), placed::<RouteTable>(self), placed::<IpForwarding>(self)]
-            .into_iter()
-            .chain(self.nat_gateways().map(placed));
-        stream::select_all(held).boxed()
+        let held = [listed::<Network>(self), listed::<Subnet>(self), listed::<Firewall>(self), listed::<Peering>(self), listed::<RouteTable>(self), listed::<IpForwarding>(self)];
+        let held = stream::select_all(held.into_iter().chain(self.nat_gateways().map(listed)));
+        held.try_filter(|found| ready(self.location().contains(self.provider(), &found.location))).boxed()
     }
 
     pub async fn contents(&self, network: &str) -> Result<Vec<Observation<Resource>>, ProviderError> {
@@ -85,13 +84,28 @@ fn held<T: zirbana_accounts::Resource>(found: Observation<T>, wanted: &T::Change
     Some(found).filter(|found| found.owner.is_some() || T::compare(found, wanted, provider) == Standing::Settled)
 }
 
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn looped(provider: Provider, spec: &NetworkSpec) -> Option<ProviderError> {
+    let mut outward = spec.subnets.iter().flat_map(|(range, subnet)| subnet.routes.iter().map(move |route| (range, subnet, route)));
+    let looped = outward.find(|(_, subnet, (destination, via))| destination.prefix_len() == 0 && via.as_ref().is_some_and(|machine| subnet.machines.contains(machine)));
+    looped.map(|(range, ..)| provider.refuse(range, Refusal::Invalid("its default route leads to a machine inside it, whose own traffic would come back to it")))
+}
+
+#[cfg(any(feature = "digitalocean", feature = "google"))]
+async fn uncontended<T, Sent>(is_contended: fn(&ProviderError) -> bool, send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
+where Sent: Future<Output = Result<T, ProviderError>> + Send {
+    let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(15)).with_total_delay(Some(Duration::from_mins(4)));
+    send.retry(waits).when(is_contended).await
+}
+
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
 fn each(is_begun: bool, writes: impl IntoIterator<Item = impl Future<Output = Result<(), ProviderError>>>) -> impl Future<Output = Result<bool, ProviderError>> {
     let written = futures::future::join_all(writes);
     async move {
         let (done, refused): (Vec<()>, Vec<_>) = written.await.into_iter().partition_result();
         let has_begun = is_begun || !done.is_empty();
-        refused.into_iter().next().map_or(Ok(has_begun), |error| Err(if has_begun { error.unconfirmed() } else { error }))
+        let refused = refused.into_iter().min_by_key(ProviderError::rejected);
+        refused.map_or(Ok(has_begun), |error| Err(if has_begun { error.unconfirmed() } else { error }))
     }
 }
 

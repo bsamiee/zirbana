@@ -9,12 +9,13 @@ use itertools::Itertools;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Discovery, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
-use super::{Networks, Reach, named, named_owner};
+use super::{Networks, Reach, named, named_owner, uncontended};
 use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
 use crate::topology::{NetworkSpec, Source};
 
@@ -25,8 +26,6 @@ mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CONCURRENT_READS: usize = 16;
-
 const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -34,16 +33,15 @@ const PROVIDER: Provider = Provider::Digitalocean;
 impl Networks for Team {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let is_placed = made(spec).all(|range| private_range(range).is_some()) && (spec.source != Source::Create || default_range(spec).is_some());
-        let range = (!is_placed).then(|| {
+        is_placed.ok_or_else(|| {
             let ranges = made(spec).chain(spec.prefixes.iter().copied()).format(", ");
             PROVIDER.refuse(ranges, Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28"))
-        });
+        })?;
         let mut gateways = spec.subnets.iter().filter_map(|(prefix, subnet)| Some((prefix, subnet.nat.as_ref().filter(|nat| nat.source == Source::Create)?)));
         let gateway = gateways.find(|(_, nat)| nat.size.is_none() || nat.addresses.len() > 1);
-        let gateway = gateway.map(|(prefix, _)| PROVIDER.refuse(format_args!("the NAT gateway of {prefix}"), Refusal::Invalid("a new one needs a size and takes one fixed address")));
+        gateway.map_or(Ok(()), |(prefix, _)| Err(PROVIDER.refuse(format_args!("the NAT gateway of {prefix}"), Refusal::Invalid("a new one needs a size and takes one fixed address"))))?;
         let route = spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|destination| destination.addr().is_ipv6());
-        let route = route.map(|destination| PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range")));
-        range.or(gateway).or(route).map_or(Ok(()), Err)
+        route.map_or(Ok(()), |destination| Err(PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range"))))
     }
 
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
@@ -59,7 +57,8 @@ struct Vpc {
     name: String,
     region: String,
     ip_range: IpNet,
-    default: Option<bool>,
+    #[serde(default)]
+    default: bool,
 }
 
 #[async_trait]
@@ -71,7 +70,7 @@ impl Kind<Team> for Network {
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Vpc { id, name, region, ip_range, default } = PROVIDER.decode(native)?;
-        Ok(observed(&id, name, Some(region.clone()), true, Self { prefixes: [ip_range].into(), region: Some(region), default: default == Some(true), ..Self::default() }))
+        Ok(observed(&id, name, Some(region.clone()), true, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
     }
 
     async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -79,8 +78,15 @@ impl Kind<Team> for Network {
     }
 
     async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        team.erase(<Self as Kind<Team>>::ENDPOINT, found, request).await?;
+        uncontended(is_occupied, || team.erase(<Self as Kind<Team>>::ENDPOINT, found, request)).await?;
         team.client.delete(["tags", &network_tag(&found.identity.id)]).await.map(|()| None).map_err(ProviderError::unconfirmed)
+    }
+}
+
+fn is_occupied(error: &ProviderError) -> bool {
+    match error.status().map(|status| status.as_u16()) {
+        Some(403) => error.to_string().contains("with members"),
+        status => status == Some(409),
     }
 }
 
@@ -111,7 +117,7 @@ impl Supplier<Subnet> for Team {
 
 async fn subnets(team: &Team, network: &str) -> Result<Vec<Observation<Subnet>>, ProviderError> {
     let subnet = |Vpc { id, name, region, ip_range, default }: Vpc| {
-        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), location: Some(region.clone()), default: default == Some(true) };
+        let subnet = Subnet { network: network.to_owned(), prefixes: [ip_range].into(), location: Some(region.clone()), default };
         observed(&id, name, Some(region), true, subnet)
     };
     present(team.client.list(["vpcs", network, "subnets"], []).await).map(|held| held.into_iter().flatten().map(subnet).collect())
@@ -140,11 +146,11 @@ impl Kind<Team> for Peering {
         Ok(Observation { failure, ..observed(&id, name, None, state == State::Active, Self { network, remote, state }) })
     }
 
-    async fn recover(team: &Team, &Connection { network, remote, accepts, .. }: &Connection<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn recover(team: &Team, &Connection { network, remote, .. }: &Connection<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let connects = |found: &Observation<Self>| [(network, remote), (remote, network)].contains(&(&found.observed.network, &found.observed.remote));
         let found = Supplier::<Self>::list(team).try_collect::<Vec<_>>().await?.into_iter().filter(connects);
-        let turned = |held: Self| if accepts { Self { network: held.remote, remote: held.network, state: held.state } } else { held };
-        Ok(PROVIDER.unique(format_args!("the peering of {network} and {remote}"), found)?.map(|found| found.map(turned)))
+        let seen = |held: Self| Self { network: network.to_owned(), remote: remote.to_owned(), ..held };
+        Ok(PROVIDER.unique(format_args!("the peering of {network} and {remote}"), found)?.map(|found| found.map(seen)))
     }
 
     async fn create(team: &Team, Connection { network, remote, .. }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -174,8 +180,11 @@ struct Egresses {
     public_gateways: Option<Vec<PublicGateway>>,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct PublicGateway {
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
     ipv4: Option<Ipv4Addr>,
 }
 
@@ -211,7 +220,7 @@ impl Kind<Team> for NatGateway {
 
 fn settings(name: Option<&str>, region: Option<&str>, NatGateway { size, placements, addresses, timeouts, .. }: &NatGateway) -> Value {
     let vpcs = placements.iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
-    let egresses = (!addresses.is_empty()).then(|| json!({ "public_gateways": addresses.iter().map(|address| json!({ "ipv4": address })).collect_vec() }));
+    let egresses = addresses.first().map(|address| json!({ "public_gateways": [{ "ipv4": address }] }));
     json!({
         "name": name,
         "type": "PUBLIC",
@@ -243,7 +252,7 @@ fn observed<T>(id: &str, name: String, region: Option<String>, ready: bool, reso
 
 fn made(spec: &NetworkSpec) -> impl Iterator<Item = IpNet> { spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| *range) }
 
-fn default_range(spec: &NetworkSpec) -> Option<Ipv4Net> { made(spec).filter_map(private_range).min().or_else(|| spec.prefixes.iter().copied().filter_map(private_range).min()) }
+fn default_range(spec: &NetworkSpec) -> Option<Ipv4Net> { made(spec).chain(spec.prefixes.iter().copied()).find_map(private_range) }
 
 fn private_range(range: IpNet) -> Option<Ipv4Net> {
     match range {

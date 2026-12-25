@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use derive_more::Deref;
 use futures::future::select_ok;
@@ -13,7 +15,7 @@ use crate::topology::{Observed, ResourceKey, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Goal {
     Stated,
     Usable,
@@ -71,16 +73,10 @@ impl<'topology> Group<'topology> {
         enclosed.chain(self.keys.iter().cloned())
     }
 
-    fn pending(&self, key: &ResourceKey, around: &Observed) -> Result<Option<Action>, ProviderError> {
-        match self.goal {
-            Goal::Absent => Ok((!self.topology.is_absent(key, around)).then_some(Action::Remove)),
-            Goal::Stated | Goal::Usable => self.topology.action(key, around),
-        }
-    }
-
     async fn advance(&self, around: &Observed, request: Uuid) -> Result<Submission, ProviderError> {
-        match self.members().find_map(|key| self.pending(&key, around).map(|action| Some((key, action?))).transpose()).transpose()? {
-            Some((key, action)) => self.topology.send(&key, action, around, request).await,
+        let next = self.topology.actions(self.goal, self.members(), around)?.into_iter().next();
+        match next.as_ref().and_then(|(key, action)| Some((key, *action, self.topology.wanted(key, around)?))) {
+            Some((key, action, wanted)) => wanted.send(action, around.get(key), Uuid::new_v5(&request, format!("{action} {key}").as_bytes())).await,
             None => Ok(Submission { id: None, operation: None }),
         }
     }
@@ -104,25 +100,25 @@ impl Supplier<Members> for Group<'_> {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Members>>, ProviderError> {
         let around = self.topology.observe(self.members()).await?;
-        let pending = self.members().map(|key| self.pending(&key, &around).map(|action| (key, action))).collect::<Result<Vec<_>, _>>()?;
-        let is_held = |(key, action): &&(ResourceKey, Option<Action>)| around.contains_key(key) && (self.goal != Goal::Absent || action.is_some());
-        let found = pending.iter().filter(is_held).filter_map(|(key, _)| Some((key.clone(), around.get(key)?.clone()))).collect::<Observed>();
+        let due = self.topology.actions(self.goal, self.members(), &around)?.into_iter().collect::<BTreeMap<_, _>>();
+        let held = self.members().filter(|key| self.goal != Goal::Absent || due.contains_key(key));
+        let found = Observed(held.filter_map(|key| around.get(&key).cloned().map(|found| (key, found))).collect());
         if found.is_empty() && (self.goal == Goal::Absent || matches!(lookup, Lookup::Owner(_))) {
             return Ok(None);
         }
-        let ready = pending.iter().all(|(key, action)| match self.goal {
-            Goal::Stated => action.is_none(),
-            Goal::Usable => around.get(key).is_some_and(|member| member.ready) && matches!(action, None | Some(Action::Update)),
+        let is_usable = |key: &ResourceKey| around.get(key).is_some_and(|member| member.ready) && matches!(due.get(key), None | Some(Action::Update));
+        let ready = match self.goal {
+            Goal::Stated => due.is_empty(),
+            Goal::Usable => self.keys.iter().all(is_usable),
             Goal::Absent => false,
-        });
+        };
         let native = found.iter().filter(|(key, _)| self.keys.contains(key)).exactly_one().ok().map(|(_, member)| member.identity.clone());
         let (identity, owner) = match lookup {
             Lookup::Id(id) if id == self.name() => (named(&id), None),
             Lookup::Id(id) => (native.unwrap_or_else(|| named(&id)), None),
             Lookup::Owner(owner) => (native.unwrap_or_else(|| named(&owner)), Some(Owner::Request(owner))),
         };
-        let failure = found.values().find_map(|member| member.failure.clone());
-        Ok(Some(Observation { failure, ..Observation::new(identity.id, identity.immutable, owner, ready, Members { found, around }) }))
+        Ok(Some(Observation::new(identity.id, identity.immutable, owner, ready, Members { found, around })))
     }
 
     fn replay(&self) -> Replay { Replay::Mark }

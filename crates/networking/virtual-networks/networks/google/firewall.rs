@@ -8,7 +8,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Submission, Supplier, present};
 
 use super::{PROVIDER, by_network, mark, within};
 use crate::networks::part_name;
@@ -24,36 +24,25 @@ const DEFAULT_PRIORITY: i32 = 1_000;
 impl Supplier<Firewall> for Project {
     fn list(&self) -> Discovery<'_, Firewall> { by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None)]) }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        match lookup {
-            Lookup::Id(network) => {
-                let natives = within::<model::Firewall>(self, network).await?;
-                Ok((!natives.is_empty()).then(|| firewall(network, &natives, None)))
-            }
-            Lookup::Owner(_) => lookup.select(PROVIDER, <Self as Supplier<Firewall>>::list(self)).await,
-        }
-    }
-
     async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
         Ok(Some(firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner))))
     }
 
-    async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Ok(Submission::new(wanted.network, write(self, wanted.network, owner, Some(&wanted)).await?)) }
+    async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        Ok(Submission::new(wanted.network, write(self, wanted.network, Some(owner), Some(&wanted)).await?))
+    }
 
     fn marks(&self) -> bool { false }
 
     async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(wanted.network, "its rules need an owner"))?;
-        write(self, wanted.network, owner, Some(wanted)).await
+        write(self, wanted.network, found.owning_request(), Some(wanted)).await
     }
 
-    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let network = &found.identity.id;
-        write(self, network, found.owning_request().ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?, None).await
-    }
+    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> { write(self, &found.identity.id, found.owning_request(), None).await }
 }
 
-async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Perimeter<'_>>) -> Result<Option<Operation>, ProviderError> {
+async fn write(project: &Project, network: &str, owner: Option<Uuid>, wanted: Option<&Perimeter<'_>>) -> Result<Option<Operation>, ProviderError> {
+    let owner = owner.ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?;
     let natives = within::<model::Firewall>(project, network).await?;
     let held = firewall(network, &natives, Some(owner)).observed;
     let stated = parts(network, owner, wanted.map_or_default(|wanted| &(&held.ingress - &held.closes(wanted)) | &held.opens(wanted)));
@@ -64,7 +53,7 @@ async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&Pe
     match (changed, dropped) {
         (Some((name, native)), _) if own.contains_key(name.as_str()) => UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some),
         (Some((name, native)), _) => native.clone().insert(Path { place: "", name }).submit(project).await.map(Some),
-        (None, Some(name)) => model::Firewall::delete(Path { place: "", name }).submit(project).await.map(Some),
+        (None, Some(name)) => present(model::Firewall::delete(Path { place: "", name }).submit(project).await),
         (None, None) => Ok(None),
     }
 }
@@ -90,11 +79,10 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>) -> 
     let priority = |native: &model::Firewall| native.priority.unwrap_or(DEFAULT_PRIORITY);
     let enforced = natives.iter().filter(|native| native.disabled != Some(true) && native.direction != Some(Direction::Egress));
     let denial = enforced.clone().filter(|native| !native.denied.is_empty()).map(priority).min();
-    let rules = enforced.flat_map(|native| {
+    let rules = enforced.map(|native| {
         let mark = mark(native.description.as_deref());
         let is_certain = (mark.is_some() && mark == owner) || denial.is_none_or(|denial| priority(native) < denial);
-        let decoded = admitted(native).filter(|_| is_certain).map(|rules| rules.into_iter().map(Ok).collect_vec());
-        decoded.unwrap_or_else(|| vec![Err(summary(native))]).into_iter().map(move |rule| (mark, rule))
+        (mark, admitted(native).filter(|_| is_certain).ok_or_else(|| summary(native)))
     });
     Observation::new(network, network, owner.map(Owner::Request), true, Firewall::new(owner, None, rules))
 }

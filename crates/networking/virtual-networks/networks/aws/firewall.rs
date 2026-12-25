@@ -12,8 +12,8 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native as _, filter, owner_tags};
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
-use super::routes::{destination, is_associated, is_internet, is_main, route_at, withdraw, write};
-use super::{PROVIDER, missing};
+use super::routes::{destination, is_associated, is_internet, is_main, route_at, write};
+use super::{PROVIDER, held_ranges, missing};
 use crate::networks::each;
 use crate::resources::{Firewall, INTERNET, IngressRule, NextHop, Perimeter, Ports, Protocol};
 
@@ -39,7 +39,7 @@ impl Boundary {
 
     fn leads(&self, table: &RouteTable, internet: IpNet) -> bool {
         let gateway = self.attached().and_then(InternetGateway::internet_gateway_id);
-        gateway.is_some() && route_at(table, internet).is_some_and(|route| route.state() == Some(&RouteState::Active) && route.gateway_id() == gateway)
+        gateway.zip(route_at(table, internet)).is_some_and(|(gateway, route)| route.state() == Some(&RouteState::Active) && route.gateway_id() == Some(gateway))
     }
 
     fn covers(&self, subnet: &Subnet, prefix: IpNet, private: &BTreeSet<IpNet>) -> bool {
@@ -50,25 +50,22 @@ impl Boundary {
     fn observe(&self, asked: Option<Uuid>, private: &BTreeSet<IpNet>) -> Observation<Firewall> {
         let rules = self.group.ip_permissions().iter().flat_map(|permission| rules(permission, &self.id)).collect_vec();
         let gateways = self.gateways.iter().filter(|gateway| asked.is_some() || !gateway.attachments().is_empty()).filter_map(marked);
-        let owner = gateways.chain(rules.iter().filter_map(|(mark, _)| *mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
-        let subnets = self.subnets.iter().filter_map(|subnet| {
-            let ipv6 = || subnet.ipv6_cidr_block_association_set().iter().find_map(|held| held.ipv6_cidr_block());
-            let prefix = subnet.cidr_block().or_else(ipv6)?.parse().ok()?;
-            self.covers(subnet, prefix, private).then_some(prefix)
-        });
+        let owner = gateways.chain(rules.iter().filter(|(_, rule)| rule.is_ok()).filter_map(|(mark, _)| *mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
+        let ranges = self.subnets.iter().flat_map(|subnet| held_ranges(subnet).filter_map(|range| range.parse::<IpNet>().ok()).map(move |range| (subnet, range)));
+        let subnets = ranges.filter(|(subnet, range)| self.covers(subnet, *range, private)).map(|(_, range)| range);
         Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, Firewall::new(owner, Some(subnets.collect()), rules))
     }
 
-    fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<BTreeSet<(&str, IpNet, bool)>, ProviderError> {
+    fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<Vec<(IpNet, &RouteTable)>, ProviderError> {
         let public = wanted.subnets.iter().filter(|(prefix, _)| !wanted.private.contains(*prefix));
         let exits = public.map(|(prefix, subnet)| {
             let internet = internet(*prefix);
             let table = self.exit(subnet, internet).ok_or_else(|| missing(&self.network))?;
-            let held = route_at(table, internet);
-            let is_free = held.is_none_or(|route| is_internet(route) || is_main(table) && route.state() == Some(&RouteState::Blackhole));
-            let is_open = self.leads(table, internet) || is_free && is_managed(table);
+            let is_free = route_at(table, internet).is_none_or(|route| is_internet(route) || is_main(table) && route.state() == Some(&RouteState::Blackhole));
+            let is_led = self.leads(table, internet);
+            let is_open = is_led || is_free && is_managed(table);
             is_open.ok_or_else(|| PROVIDER.refuse(subnet, Refusal::State("its route table belongs to another owner and leads nowhere, or elsewhere than to the internet gateway")))?;
-            Ok((!self.leads(table, internet)).then_some((table.route_table_id().ok_or_else(|| missing(&self.network))?, internet, held.is_some())))
+            Ok((!is_led).then_some((internet, table)))
         });
         exits.filter_map(Result::transpose).collect()
     }
@@ -104,13 +101,11 @@ impl Supplier<Firewall> for Account {
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let client = &self.writer(&found.location);
-        for boundary in boundaries(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await? {
-            let owned = boundary.gateways.iter().filter(|gateway| marked(gateway).is_some_and(|mark| found.is_owned_by(mark))).collect_vec();
-            for gateway in owned {
-                detach(client, &boundary, gateway).await?;
-            }
-        }
-        revoke(client, &found.identity.immutable, &found.observed.ingress).await.map(|()| None)
+        let boundaries = boundaries(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
+        let gateways = boundaries.iter().flat_map(|boundary| boundary.gateways.iter().map(move |gateway| (boundary, gateway)));
+        let owned = gateways.filter(|(_, gateway)| marked(gateway).is_some_and(|mark| found.is_owned_by(mark)));
+        let is_begun = each(false, owned.map(|(boundary, gateway)| detach(client, boundary, gateway))).await?;
+        each(is_begun, [revoke(client, &found.identity.immutable, &found.observed.ingress)]).await.map(|_| None)
     }
 }
 
@@ -154,40 +149,35 @@ async fn admit(account: &Account, location: &Location, wanted: &Perimeter<'_>, o
     });
     let led = (!exits.is_empty()).then(|| lead(client, &boundary, &exits, owner).boxed());
     let is_begun = each(is_begun, changed.chain(led)).await?;
-    let closed = held.closes(wanted);
-    each(is_begun, (!closed.is_empty()).then(|| revoke(client, &boundary.id, &closed))).await.map(drop)
+    each(is_begun, [revoke(client, &boundary.id, &held.closes(wanted))]).await.map(drop)
 }
 
 // --- [INTERNET_GATEWAYS]
 
-async fn lead(client: &Client, boundary: &Boundary, exits: &BTreeSet<(&str, IpNet, bool)>, owner: Uuid) -> Result<(), ProviderError> {
-    let gateway = match boundary.attached() {
-        Some(gateway) => gateway.internet_gateway_id.clone().ok_or_else(|| missing(&boundary.network))?,
-        None => attach(client, boundary, owner).await?,
-    };
-    let hop = &NextHop::InternetGateway(gateway);
-    each(boundary.attached().is_none(), exits.iter().map(|(table, internet, is_held)| write(client, table, *internet, hop, *is_held))).await.map(drop)
-}
-
-async fn attach(client: &Client, boundary: &Boundary, owner: Uuid) -> Result<String, ProviderError> {
-    let made = match PROVIDER.unique(owner, boundary.gateways.iter().filter(|gateway| marked(gateway) == Some(owner)))? {
+async fn lead(client: &Client, boundary: &Boundary, exits: &[(IpNet, &RouteTable)], owner: Uuid) -> Result<(), ProviderError> {
+    let held = boundary.attached().or_else(|| boundary.gateways.iter().find(|gateway| marked(gateway) == Some(owner)));
+    let made = match held {
         Some(gateway) => gateway.internet_gateway_id.clone(),
         None => {
             let creation = client.create_internet_gateway().tag_specifications(owner_tags(ResourceType::InternetGateway, owner));
             ec2::made(creation.send().await.map_err(write_error("create the internet gateway"))?.internet_gateway.and_then(|gateway| gateway.internet_gateway_id), owner)?.id
         }
     };
-    let id = made.ok_or_else(|| missing(owner))?;
-    client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(|_| id).map_err(|error| write_error("attach the internet gateway")(error).unconfirmed())
+    let id = made.ok_or_else(|| missing(&boundary.network))?;
+    let attachment = async { client.attach_internet_gateway().internet_gateway_id(&id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error("attach the internet gateway")) };
+    let is_begun = each(held.is_none(), boundary.attached().is_none().then_some(attachment)).await?;
+    let hop = &NextHop::InternetGateway(id);
+    let distinct = exits.iter().unique_by(|(internet, table)| (*internet, table.route_table_id.clone()));
+    each(is_begun, distinct.map(|(internet, table)| write(client, table, *internet, Some(hop)))).await.map(drop)
 }
 
 async fn detach(client: &Client, boundary: &Boundary, gateway: &InternetGateway) -> Result<(), ProviderError> {
     let id = gateway.internet_gateway_id().ok_or_else(|| missing(&boundary.network))?;
-    let detachment = (!gateway.attachments().is_empty()).then(|| client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send());
-    OptionFuture::from(detachment).await.transpose().map_err(write_error("detach the internet gateway"))?;
+    let detachment = async { client.detach_internet_gateway().internet_gateway_id(id).vpc_id(&boundary.network).send().await.map(drop).map_err(write_error("detach the internet gateway")) };
+    let is_begun = each(false, (!gateway.attachments().is_empty()).then_some(detachment)).await?;
     let routes = boundary.tables.iter().filter(|table| is_managed(table)).flat_map(|table| table.routes().iter().map(move |route| (table, route)));
-    let ended = routes.filter(|(_, route)| route.gateway_id() == Some(id)).filter_map(|(table, route)| Some(withdraw(client, table.route_table_id()?, destination(route)?)));
-    let is_begun = each(!gateway.attachments().is_empty(), ended).await?;
+    let ended = routes.filter(|(_, route)| route.gateway_id() == Some(id)).filter_map(|(table, route)| Some(write(client, table, destination(route)?, None)));
+    let is_begun = each(is_begun, ended).await?;
     let deletion = async { present(client.delete_internet_gateway().internet_gateway_id(id).send().await.map_err(write_error("delete the internet gateway"))).map(drop) };
     each(is_begun, [deletion]).await.map(drop)
 }
@@ -200,12 +190,7 @@ fn has_addresses(subnet: &Subnet) -> bool { subnet.map_public_ip_on_launch() == 
 
 fn is_addressed(prefix: IpNet, private: &BTreeSet<IpNet>) -> bool { matches!(prefix, IpNet::V4(_)) && !private.contains(&prefix) }
 
-const fn internet(prefix: IpNet) -> IpNet {
-    match prefix {
-        IpNet::V4(_) => INTERNET[0],
-        IpNet::V6(_) => INTERNET[1],
-    }
-}
+fn internet(prefix: IpNet) -> IpNet { if prefix.addr().is_ipv4() { INTERNET[0] } else { INTERNET[1] } }
 
 // --- [RULES]
 
@@ -214,7 +199,7 @@ async fn revoke(client: &Client, group: &str, rules: &BTreeSet<IngressRule>) -> 
     OptionFuture::from(closed).await.transpose().map(drop).map_err(write_error("revoke the ingress rules"))
 }
 
-fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<IngressRule, String>)> {
+fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<Option<IngressRule>, String>)> {
     let name = native.ip_protocol().unwrap_or_default();
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
     let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).map(|(first, last)| Ports { first, last }) };
@@ -228,7 +213,7 @@ fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<Ingres
     let ipv6 = native.ipv6_ranges().iter().map(|range| (range.cidr_ipv6(), range.description()));
     let ranges = ipv4.chain(ipv6).map(|(source, description)| {
         let source = source.unwrap_or_default();
-        (description.and_then(|held| held.parse().ok()), rule(source).ok_or_else(|| text(source)))
+        (description.and_then(|held| held.parse().ok()), rule(source).map(Some).ok_or_else(|| text(source)))
     });
     let lists = native.prefix_list_ids().iter().filter_map(|list| list.prefix_list_id());
     let groups = native.user_id_group_pairs().iter().filter_map(|pair| pair.group_id()).filter(|held| *held != group);
@@ -253,9 +238,4 @@ fn permissions(rules: &BTreeSet<IngressRule>, owner: Option<Uuid>) -> Option<Vec
     (!rules.is_empty()).then(|| rules.iter().map(native).collect())
 }
 
-const fn icmp(source: IpNet) -> &'static str {
-    match source {
-        IpNet::V4(_) => "icmp",
-        IpNet::V6(_) => "icmpv6",
-    }
-}
+fn icmp(source: IpNet) -> &'static str { if source.addr().is_ipv4() { "icmp" } else { "icmpv6" } }

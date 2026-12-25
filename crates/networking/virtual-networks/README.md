@@ -54,11 +54,14 @@ pub async fn shop(account: Account, owner: Uuid, office: IpNet) -> Result<Observ
 }
 ```
 
-`reconcile` reads the account once and refuses what cannot be done before it changes anything. It then creates what is missing, opens rules before it closes others, and removes what `previous` declared and the new `Topology` dropped. Resources that do not depend on each other change at the same time. Call it again with the same values after an interruption.
+`reconcile` is the one way to run a `Topology`. It reads the account and refuses what cannot be done before it changes anything. It then creates what is missing, opens rules before it closes others, and removes what `previous` holds and the new `Topology` no longer names. Resources that do not depend on each other change at the same time. Call it again with the same values after an interruption.
+
+Networks can change their name, supplier account or `Source` between `previous` and the new `Topology`. Resources found again under their native ID stay. Drop a subnet in one run and declare another over its range in the next, because removals come last.
 
 ## [02]-[OWNERSHIP]
 
-- `NetworkSpec::owner` identifies the caller. Tags record it on AWS and Azure, descriptions on Google Cloud and names on DigitalOcean
+- `NetworkSpec::owner` identifies one network and everything made in it. Each network of a `Topology` has its own
+- Tags record the owner on AWS and Azure, descriptions on Google Cloud and names on DigitalOcean
 - Names also record it on Azure subnets and on Azure and Google Cloud peerings
 - `Source::Create` makes the resource, `Source::Read` uses one that exists and `Source::Adopt` takes over its management
 - DigitalOcean, Google Cloud and Azure subnets keep no mark on an adopted resource. Record the adoption yourself
@@ -69,7 +72,7 @@ pub async fn shop(account: Account, owner: Uuid, office: IpNet) -> Result<Observ
 
 Callers that record each step run it through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md):
 - `keys` lists the resources of the `Topology`, and `dependencies` names what each one needs first
-- `observe` reads a set of keys with their dependencies, and `changes` returns what remains to do for one network
+- `observe` reads a set of keys with the resources they refer to, and `changes` returns what remains to do for one network
 - `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering
 - `Step::create`, `change` and `remove` of `zirbana-provisioning` take a `Group`
 - `Goal::Stated` brings the keys to their declaration, `Goal::Usable` stops once they serve, and `Goal::Absent` removes them with what they enclose
@@ -94,7 +97,7 @@ Callers that record each step run it through [`zirbana-provisioning`](../../infr
 ## [05]-[ROUTES]
 
 - `SubnetSpec::routes` maps a destination to the machine that forwards it, and `None` removes the route to that destination
-- Pass each forwarding machine to `Topology::new` once it exists. Its routes wait until then
+- Pass each forwarding machine to `Topology::new` once it exists. Until then `reconcile` skips route tables that lead to it
 - NAT gateways and peerings route themselves where the provider needs a route
 - Forwarding of a running machine is turned on at AWS, Azure and Google Cloud. Azure records who did it in the tag `ip-forwarding` of the interface
 - Google Cloud keeps the earlier route for a minute after its replacement was made, until every machine follows the new one
