@@ -203,7 +203,7 @@ fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&
             }
 
             let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
-            let networks = Some(office(beside)).filter(|_| !beside.is_empty()).into_iter().collect::<Vec<_>>();
+            let networks = (!beside.is_empty()).then(|| office(beside)).into_iter().collect::<Vec<_>>();
             trial.document = document(json!({ "networks": networks, "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] }))?;
             let recorded = |state: &mut Snapshot, at| {
                 let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });

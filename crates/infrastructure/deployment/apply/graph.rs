@@ -514,7 +514,7 @@ impl<'plan> Relations<'plan> {
             (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
         });
         let entrances = self.leaving.iter().map(|left| machine(left, Some(Segment::Ingress)).child(Segment::Release));
-        let entrances = entrances.chain(self.entered()).map(|former| Wanted::step(former, Action::Remove));
+        let entrances = entrances.chain(self.entered()).map(|entrance| Wanted::step(entrance, Action::Remove));
         kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(closing).chain(entrances).collect()
     }
 
