@@ -13,6 +13,7 @@ use zirbana::reference::{Address, Segment};
 use zirbana::route::Edge;
 use zirbana_accounts::{Lookup, Recorded};
 use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_docker::containers::health::Probe;
 use zirbana_docker::{Docker, Project, projects};
 use zirbana_edge::Connector;
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
@@ -79,7 +80,7 @@ pub(super) async fn connected(
             env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
             ..ContainerCreateBody::default()
         };
-        gateway.converge(observed, &connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, body).await.map(drop)
+        gateway.converge(observed, &connector_name(&gateway.name, &held.identity.id), ServiceEngine::Cloudflared, Probe::default(), body).await.map(drop)
     };
     let Some(&(_, zone, Edge::Tunnel(tunnel))) = declared.first() else { return Ok(Vec::new()) };
     let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;

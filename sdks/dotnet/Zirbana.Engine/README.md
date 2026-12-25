@@ -31,9 +31,9 @@ internal sealed class Receipts(Engine engine, Mailer mailer) : BackgroundService
 - Token `cancelled` ends an attempt past its `Timeout`, at the end of a drain or after its lease is lost
 - `WorkerOptions` also takes `Retry` limits, the `GracePeriod` of a drain, 8 seconds unless stated, and a worker `Version`
 - `Failed` receives the exception of each attempt. Set it to call your logger in place of writing to standard error
-- An exception `Failed` throws itself ends the worker
+- If `Failed` throws, the worker ends
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry to record a span per attempt, in the trace of the sender
-- `EngineException` reports an engine that ended early, with its status or signal
+- `EngineException` reports an engine that ended early, with its status or signal, or wrote a line the package cannot read, and shows that line
 
 ## [02]-[TEST]
 

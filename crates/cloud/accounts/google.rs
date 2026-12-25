@@ -64,10 +64,7 @@ impl Client {
     pub async fn token(&self) -> Result<String, ProviderError> {
         const AUTHORIZE: &str = "issue an access token";
         let issued = self.credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
-        let bearer = match &issued {
-            CacheableResource::New { data, .. } => data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")),
-            CacheableResource::NotModified => None,
-        };
+        let bearer = if let CacheableResource::New { data, .. } = &issued { data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) } else { None };
         bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
     }
 
@@ -83,24 +80,7 @@ impl Client {
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        self.cache.get(Provider::Google, key, load).await
-    }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let (project, service, name) = operation.receipt::<(String, Service, String)>(Provider::Google)?;
-        match service {
-            #[cfg(feature = "google-compute")]
-            Service::Compute(location) => compute_engine::progress(self, &project, location, &name).await,
-            #[cfg(feature = "google-dns")]
-            Service::Dns { zone } => cloud_dns::progress(self, &project, &zone, &name).await,
-            #[cfg(feature = "google-sql")]
-            Service::Sql => cloud_sql::progress(self, &project, &name).await,
-            #[cfg(not(all(feature = "google-compute", feature = "google-dns", feature = "google-sql")))]
-            Service::Other => {
-                let refused = Provider::Google.refuse(format!("{name} in {project}"), "following it needs the feature of its service");
-                core::future::ready(Err(refused)).await
-            }
-        }
+        self.cache.get(key, load).await
     }
 }
 
@@ -125,9 +105,6 @@ pub(crate) enum Service {
     Dns { zone: String },
     #[cfg(feature = "google-sql")]
     Sql,
-    #[cfg(not(all(feature = "google-compute", feature = "google-dns", feature = "google-sql")))]
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -145,7 +122,16 @@ impl Scope for Project {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        match operation.receipt::<(String, Service, String)>(Provider::Google)? {
+            #[cfg(feature = "google-compute")]
+            (project, Service::Compute(location), name) => compute_engine::progress(&self.client, &project, location, &name).await,
+            #[cfg(feature = "google-dns")]
+            (project, Service::Dns { zone }, name) => cloud_dns::progress(&self.client, &project, &zone, &name).await,
+            #[cfg(feature = "google-sql")]
+            (project, Service::Sql, name) => cloud_sql::progress(&self.client, &project, &name).await,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -176,8 +162,9 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
 }
 
 fn status(failure: &Error) -> Option<StatusCode> {
-    let reasons = failure.status().into_iter().flat_map(|status| &status.details).filter_map(|detail| if let StatusDetails::ErrorInfo(info) = detail { Some(info.reason.as_str()) } else { None });
-    let throttled = reasons.filter(|reason| matches!(*reason, "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED")).map(|_| StatusCode::TOO_MANY_REQUESTS).next();
+    let is_limit = |reason: &str| matches!(reason, "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED");
+    let is_throttled = |detail: &StatusDetails| matches!(detail, StatusDetails::ErrorInfo(info) if is_limit(&info.reason));
+    let throttled = failure.status().filter(|status| status.details.iter().any(is_throttled)).map(|_| StatusCode::TOO_MANY_REQUESTS);
     throttled.or_else(|| failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok())).or_else(|| match failure.status()?.code {
         Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
         Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),

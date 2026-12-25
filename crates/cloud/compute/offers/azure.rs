@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
-use zirbana_accounts::azure::{Client, Subscription, resource_url};
+use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::Product;
 use zirbana_costs::prices::azure::hourly;
@@ -86,8 +86,8 @@ impl Catalog for Subscription {
         let (size, region) = (size.map(|size| size.name(PROVIDER)).transpose()?, self.region()?);
         let machines = async {
             match size {
-                Some(size) => Ok(vec![sku(&self.client, &self.id, region, size).await?]),
-                None => skus(&self.client, &self.id, region).await.map(|skus| skus.to_vec()),
+                Some(size) => Ok(vec![sku(self, region, size).await?]),
+                None => skus(self, region).await.map(|skus| skus.to_vec()),
             }
         };
         let (machines, listing) = future::join(machines, hourly("Virtual Machines", region, size, at)).await;
@@ -110,19 +110,19 @@ fn is_plain_linux(product: &Product) -> bool {
         && ![" Spot", " Low Priority"].into_iter().any(|suffix| meter.ends_with(suffix) || sku.ends_with(suffix))
 }
 
-async fn skus(client: &Client, subscription: &str, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
-    let (subscription, region) = (subscription.to_ascii_lowercase(), region.to_ascii_lowercase());
+async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
+    let region = region.to_ascii_lowercase();
     let read = async || {
-        let mut url = resource_url(&subscription, &["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
+        let mut url = subscription.resource_url(["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
         url.query_pairs_mut().append_pair("$filter", &format!("location eq '{}'", region.replace('\'', "''")));
-        let listed = client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines"))));
+        let listed = subscription.client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.as_deref().is_some_and(|kind| kind.eq_ignore_ascii_case("virtualMachines"))));
         listed.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
     };
-    client.cached(&format!("{subscription}/{region}"), read).await
+    subscription.client.cached(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
 }
 
-pub(crate) async fn sku(client: &Client, subscription: &str, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
-    let catalog = skus(client, subscription, region).await?;
+pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
+    let catalog = skus(subscription, region).await?;
     let matching = catalog.iter().filter(|sku| sku.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(size)));
     let current = matching.clone().find(|sku| sku.is_listed(region));
     current.or_else(|| matching.clone().find(|sku| sku.regions().next().is_none())).cloned().ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such VM size")))

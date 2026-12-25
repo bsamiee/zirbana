@@ -42,7 +42,7 @@ impl Owner {
     }
 
     #[must_use]
-    pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))).or_else(|| text.trim().parse().ok().map(Self::Request)) }
+    pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))) }
 
     #[must_use]
     pub fn inscribe(text: Option<&str>, request: Uuid) -> String {

@@ -79,7 +79,7 @@ impl Account {
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        self.cache.get(Provider::Aws, key, load).await
+        self.cache.get(key, load).await
     }
 }
 
@@ -107,11 +107,12 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
     let config = aws_config::defaults(BehaviorVersion::latest()).region(region).load().await;
     let credentials = match credential {
-        Credential::Key { id, secret, session_token } => Some(SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured"))),
+        Credential::Environment => return config,
+        Credential::Key { id, secret, session_token } => SharedCredentialsProvider::new(Credentials::new(id, secret, session_token.map(str::to_owned), None, "configured")),
         Credential::WebIdentity { role, token_file } => {
             let identity = StaticConfiguration { web_identity_token_file: token_file.to_path_buf(), role_arn: role.to_owned(), session_name: SESSION.to_owned() };
             let settings = ProviderConfig::default().with_region(config.region().cloned());
-            Some(SharedCredentialsProvider::new(web_identity_token::Builder::default().configure(&settings).static_configuration(identity).build()))
+            SharedCredentialsProvider::new(web_identity_token::Builder::default().configure(&settings).static_configuration(identity).build())
         }
         Credential::AssumeRole { role, external_id } => {
             let provider = AssumeRoleProvider::builder(role).session_name(SESSION).configure(&config);
@@ -119,13 +120,10 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
                 Some(id) => provider.external_id(id),
                 None => provider,
             };
-            Some(SharedCredentialsProvider::new(provider.build().await))
+            SharedCredentialsProvider::new(provider.build().await)
         }
-        Credential::Environment => config.credentials_provider(),
     };
-    let mut connected = config.into_builder();
-    connected.set_credentials_provider(credentials);
-    connected.build()
+    config.into_builder().credentials_provider(credentials).build()
 }
 
 fn pooled() -> SharedHttpClient {
@@ -139,10 +137,8 @@ fn pooled() -> SharedHttpClient {
 }
 
 fn within(config: &SdkConfig, location: &Location) -> SdkConfig {
-    match &location.region {
-        Some(region) => config.clone().into_builder().region(Region::new(region.clone())).build(),
-        None => config.clone(),
-    }
+    let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned());
+    config.clone().into_builder().region(region).build()
 }
 
 #[must_use]

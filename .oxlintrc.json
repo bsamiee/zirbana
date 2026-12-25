@@ -26,9 +26,10 @@
   ],
   "overrides": [
     {
-      "files": ["crates/definition/configuration/typescript/reader.ts"],
+      "files": ["crates/definition/configuration/typescript/reading.ts"],
       "rules": {
         "no-array-constructor": "off",
+        "no-unused-vars": "off",
         "typescript/no-explicit-any": "off",
         "typescript/no-unnecessary-type-parameters": "off",
         "typescript/no-unsafe-argument": "off",
