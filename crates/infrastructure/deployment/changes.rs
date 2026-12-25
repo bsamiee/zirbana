@@ -17,6 +17,7 @@ use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::prices::{self, Measure, Period, Price};
+use zirbana_docker::projects::Storage;
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -150,6 +151,11 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
+
+    pub(crate) fn removing(containers: &BTreeMap<&str, Storage<'_>>) -> Result<Self, serde_json::Error> {
+        let data = if containers.values().all(|storage| storage.removed.is_empty()) { DataEffect::Retained } else { DataEffect::Deleted };
+        Ok(Self { standing: Standing::Same, effects: (Interruption::Service, data), shown: serde_json::to_value(containers)? })
+    }
 }
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }

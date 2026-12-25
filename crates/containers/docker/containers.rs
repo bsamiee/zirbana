@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountPoint, MountType, MountVolumeOptions,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, MountVolumeOptions,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
@@ -33,7 +33,7 @@ use self::ports::{PublishedPort, publish};
 use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
-use crate::projects::replacement::{Retention, inherit_storage};
+use crate::projects::replacement::Retention;
 use crate::projects::{Label, Project, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -151,12 +151,12 @@ impl ContainerSpec {
     }
 
     pub(crate) fn storage(&self, target: &str) -> Mount {
-        let labels = self.project.labels().into_iter().chain(self.project.namespace.keyed([(Label::Name, &self.identity)])).collect();
+        let digest = sha256(format!("{}:{target}", self.identity).as_bytes());
         Mount {
             typ: Some(MountType::VOLUME),
-            source: Some(format!("{}.{:.12}", self.name, sha256(target.as_bytes()).digest())),
+            source: Some(self.project.container_name(format_args!("{:.12}", digest.digest()))),
             target: Some(target.to_owned()),
-            volume_options: Some(MountVolumeOptions { labels: Some(labels), ..MountVolumeOptions::default() }),
+            volume_options: Some(MountVolumeOptions { labels: Some(self.project.volume_labels(&self.identity)), ..MountVolumeOptions::default() }),
             ..Mount::default()
         }
     }
@@ -176,11 +176,11 @@ impl Docker {
     pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { found(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
-        let body = self.container_body(spec, &[]).await?;
+        let (body, _) = self.container_body(spec).await?;
         self.create_named(spec, &spec.name, body).await
     }
 
-    pub(crate) async fn container_body(&self, spec: &ContainerSpec, previous: &[MountPoint]) -> Result<ContainerCreateBody, DockerError> {
+    pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
         let (image, probed) = future::join(self.acquire(&spec.image, None), self.acquire_probe(&spec.probe)).await;
         let image = probed.and(image)?;
         let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
@@ -192,9 +192,7 @@ impl Docker {
             None => entry,
         };
         let env = request.env.map(|env| env.into_iter().map(recorded).collect());
-        let mut body = ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request };
-        inherit_storage(spec, &mut body, &volumes, previous)?;
-        Ok(body)
+        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, volumes))
     }
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
@@ -269,7 +267,7 @@ impl Docker {
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let left = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
+        let left = mounted_volumes(&held).filter(|volume| !carried.contains(*volume)).collect::<Vec<_>>();
         self.stop(container).await?;
         if !left.is_empty() {
             tracing::warn!(
@@ -300,8 +298,7 @@ impl Docker {
     }
 
     async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        let mounted = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let volumes = future::join_all(mounted.map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name).collect())
     }
 }
@@ -317,6 +314,10 @@ pub fn labels(held: &ContainerInspectResponse) -> Option<&HashMap<String, String
 pub fn name_of(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
 
 pub fn names(held: &ContainerSummary) -> impl Iterator<Item = &str> { held.names.iter().flatten().map(|name| name.trim_start_matches('/')) }
+
+pub(crate) fn mounted_volumes(held: &ContainerInspectResponse) -> impl Iterator<Item = &str> {
+    held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique()
+}
 
 pub fn id_of(held: &ContainerInspectResponse) -> Result<&str, DockerError> { held.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of container {}", name_of(held).unwrap_or_default()))) }
 

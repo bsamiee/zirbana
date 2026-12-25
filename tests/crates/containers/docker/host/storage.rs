@@ -70,18 +70,19 @@ async fn a_container_starts_after_the_one_that_leaves_released_what_both_store_i
 }
 
 #[tokio::test]
-async fn a_removed_container_leaves_its_volume_and_one_that_ends_by_itself_takes_it() -> Outcome<()> {
+async fn a_removed_container_leaves_its_volume_for_its_return_and_one_that_ends_takes_it() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
-    let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data"]).await?.1.reference();
-    let [dropped, named, ended] = ["dropped", "named", "ended"].map(|name| ContainerSpec { image: image.clone(), started: false, ..echoing(&project, name) });
+    let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data/"]).await?.1.reference();
+    let [dropped, named, ended, single] = ["dropped", "named", "ended", "single"].map(|name| ContainerSpec { image: image.clone(), started: false, ..echoing(&project, name) });
     let labels = Lifetime::new(SignedDuration::from_hours(1), false)?.labels(&project.namespace, Timestamp::now());
     let ended = stated(ended, &json!({ "Labels": labels }))?;
     let mut stored = Vec::new();
-    for spec in [&dropped, &named, &ended] {
-        let id = engine.create(spec).await?;
+    let ids = [engine.converge(&dropped).await.map_err(shown)?, engine.converge(&named).await.map_err(shown)?, engine.converge(&ended).await.map_err(shown)?, engine.create(&single).await?];
+    for id in ids {
         stored.push((volumes(&engine, &id).await?.pop().ok_or("the container stores in no volume")?, id));
     }
     engine.stop_and_remove(&stored[2].1).await?;
+    engine.stop_and_remove(&stored[3].1).await?;
     engine.remove_owned(&project, &stored[1].1).await?;
     let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
     engine.apply_plan(&project, Plan::new(&project, &[], &[], &observed)?, BOUND).await.map_err(shown)?;
@@ -89,9 +90,16 @@ async fn a_removed_container_leaves_its_volume_and_one_that_ends_by_itself_takes
     for (volume, id) in &stored {
         left.push((engine.container(id).await?.is_some(), engine.volume(volume).await?.is_some()));
     }
+    assert_eq!(left, [(false, true), (false, true), (false, false), (false, false)], "whether container and volume stand after a plan without it, a removal by ID, its deadline and its only run");
+    let returned = ContainerSpec { name: project.container_name("returned"), ..dropped };
+    let id = engine.converge(&returned).await.map_err(shown)?;
+    assert_eq!(volumes(&engine, &id).await?, [stored[0].0.as_str()], "the container returns under another name");
+    for covering in [json!({ "Binds": ["/tmp:/data"] }), json!({ "Tmpfs": { "/data": "" } })] {
+        let id = engine.converge(&stated(returned.clone(), &json!({ "HostConfig": covering }))?).await.map_err(shown)?;
+        assert_eq!(volumes(&engine, &id).await?, [""; 0], "a version that mounts {covering} at the path of the volume");
+    }
     for (volume, _) in &stored {
         engine.remove_volume(volume).await?;
     }
-    assert_eq!(left, [(false, true), (false, true), (false, false)], "whether the container and its volume stand after a plan without it, a removal by name and its own end");
     Ok(())
 }

@@ -9,15 +9,16 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, MountType, Network, NetworkCreateRequest, Volume};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
 use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use serde::Serialize;
 use validated::Validated;
 
 use crate::client::Docker;
-use crate::containers::summary_id;
+use crate::containers::{mounted_volumes, summary_id};
 use crate::errors::DockerError;
 use crate::networks::Membership;
 use crate::volumes::Inventory;
@@ -125,6 +126,8 @@ impl Project {
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
 
+    pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
+
     #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
@@ -170,13 +173,19 @@ pub struct Observation {
     pub retain_others: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Storage<'held> {
+    pub kept: BTreeSet<&'held str>,
+    pub removed: BTreeSet<&'held str>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Observation {
     #[must_use]
-    pub fn stored<'held>(&self, container: &'held ContainerInspectResponse) -> (BTreeSet<&'held String>, BTreeSet<&'held String>) {
-        let volumes = container.mounts.iter().flatten().filter(|mount| mount.typ.as_deref().is_some_and(|kind| kind.parse() == Ok(MountType::VOLUME)));
-        volumes.filter_map(|mount| mount.name.as_ref()).partition(|name| self.volumes.iter().any(|volume| volume.name == **name))
+    pub fn storage<'held>(&self, container: &'held ContainerInspectResponse) -> Storage<'held> {
+        let (kept, removed) = mounted_volumes(container).partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
+        Storage { kept, removed }
     }
 }
 

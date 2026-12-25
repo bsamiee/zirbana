@@ -101,7 +101,7 @@ impl<'run> Observing<'run> {
                 Ok(Leaving { owner, stage }) => {
                     let before = owner.as_ref().filter(|_| *stage == Stage::Service).and_then(|owner| frontends.get(owner)).cloned().unwrap_or_default();
                     let status = container.state.as_ref().and_then(|state| state.status);
-                    let volumes = self.runtime.view.stored(container).1.into_iter().cloned().collect();
+                    let volumes = self.runtime.view.storage(container).removed.into_iter().map(str::to_owned).collect();
                     Either::Left((target, Effect::Container { owner: owner.clone(), stage: *stage, status, before, volumes }))
                 }
                 Err(reason) => Either::Right(Outcome { target, settlement: Settlement::Kept(reason.clone()) }),
@@ -202,10 +202,10 @@ impl<'run> Observing<'run> {
     // --- [VOLUMES]
 
     fn volumes(&self, judged: &[Judged<'_>]) -> Vec<Outcome> {
-        let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (&volume.name, labelled(Some(&volume.labels), Label::Name)));
-        let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.stored(held.container).1.into_iter().map(|volume| (volume, Some(held.name))));
+        let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (volume.name.as_str(), labelled(Some(&volume.labels), Label::Name)));
+        let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.storage(held.container).removed.into_iter().map(|volume| (volume, Some(held.name))));
         let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| Outcome {
-            target: Target::Volume { machine: self.machine.clone(), name: name.clone() },
+            target: Target::Volume { machine: self.machine.clone(), name: name.to_owned() },
             settlement: Settlement::Kept(self.stored(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data)),
         });
         kept.collect()

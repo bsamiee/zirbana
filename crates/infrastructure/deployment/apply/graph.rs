@@ -13,6 +13,7 @@ use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::projects::Storage;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -24,7 +25,7 @@ use zirbana_state::Scope;
 use crate::application::application;
 use crate::application::container::process_name;
 use crate::application::task::{data, is_due};
-use crate::changes::{Decisions, Evidence, Goal, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
+use crate::changes::{Decisions, Evidence, Goal, Live, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, retained_backends, routed};
 use crate::inventory::{Inventory, Provision, Reached};
 use crate::machines::servers;
@@ -81,11 +82,13 @@ impl<'plan> Planning<'plan> {
         let wanted = [self.infrastructure()?, self.machines()?, self.workloads()?, relations.traffic()?, relations.releases()?].concat();
         let is_scoped = |root: &Segment| !matches!(root, Segment::Environment(_));
         let unresolved = self.inventory.unresolved().filter_map(|(subject, reason)| Some((subject.filter(|subject| subject.segments().first().is_none_or(is_scoped))?, [reason])));
+        let removing = relations.unclaimed.iter().map(|(name, left)| Ok((machine(name, Some(Segment::Release)), Live::removing(left)?)));
+        let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).collect::<Result<_, serde_json::Error>>()?;
         let decisions = Decisions {
             state: self.state,
             standing: self.standing(),
             works: &self.works,
-            live: &self.inventory.live,
+            live: &live,
             protected: protected(self.operator.document, Some(self.named)),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
@@ -176,7 +179,7 @@ impl<'plan> Planning<'plan> {
         self.machines.contains_key(name) && self.inventory.machines.get(name).is_some_and(|machine| machine.provision.is_none() && machine.host.is_some())
     }
 
-    pub(crate) fn unclaimed(&self, machine: &Name) -> (BTreeSet<&str>, BTreeSet<&String>) {
+    pub(crate) fn unclaimed(&self, machine: &Name) -> BTreeMap<&str, Storage<'_>> {
         let on = |held: &Id<{ Kind::Machine }>| held.name() == machine;
         let instances = self.placement.resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(on)).map(|instance| instance.address().child(Segment::Runtime));
         let containers = self.placement.resources.containers.iter().filter(|container| on(&container.on)).map(|container| Address::from(&container.id));
@@ -186,9 +189,8 @@ impl<'plan> Planning<'plan> {
             self.operator.project.owns(labels) && [Label::Session, Label::Manager].into_iter().all(|label| labelled(labels, label).is_none())
         };
         let observed = self.machines.get(machine).and_then(|reached| reached.engine.as_ref());
-        let left = observed.into_iter().flat_map(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(move |held| Some((name_of(held)?, observed.stored(held).0))));
-        let (removed, kept): (BTreeSet<_>, Vec<_>) = left.filter(|(name, _)| !declared.contains(*name)).unzip();
-        (removed, kept.into_iter().flatten().collect())
+        let ours = observed.into_iter().flat_map(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(move |held| Some((name_of(held)?, observed.storage(held)))));
+        ours.filter(|(name, _)| !declared.contains(*name)).collect()
     }
 
     fn leaves(&self, address: &Address) -> bool {
@@ -345,6 +347,7 @@ struct Relations<'plan> {
     moving: BTreeSet<Address>,
     restoring: BTreeSet<Name>,
     leaving: BTreeSet<Name>,
+    unclaimed: BTreeMap<&'plan Name, BTreeMap<&'plan str, Storage<'plan>>>,
 }
 
 impl<'plan> Relations<'plan> {
@@ -366,6 +369,7 @@ impl<'plan> Relations<'plan> {
             moving: planning.moving(),
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
+            unclaimed: planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, left)| !left.is_empty()).collect(),
         })
     }
 
@@ -416,11 +420,8 @@ impl<'plan> Relations<'plan> {
         };
         let shares = planning.placement.resources.instances.iter().filter(holds_unclaimed).map(|instance| Wanted::step(instance.address().child(Segment::Release), Action::Remove));
         let hosts = planning.hosts().filter_map(|name| {
-            let release = machine(name, Some(Segment::Release));
-            match planning.unclaimed(name) {
-                (removed, _) if removed.is_empty() => (has_routes || retained.contains_key(name)).then(|| Wanted::step(release, Action::Check)),
-                (removed, kept) => Some(Wanted::new(release, Goal::Step(Action::Remove), json!({ "removes": removed, "keeps": kept }))),
-            }
+            let action = if self.unclaimed.contains_key(name) { Action::Remove } else { Action::Check };
+            (action == Action::Remove || has_routes || retained.contains_key(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
         });
         let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
         let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
