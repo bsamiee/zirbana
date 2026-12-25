@@ -3,13 +3,13 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_dns_v1::client::{Changes, ManagedZones, ResourceRecordSets};
-use google_cloud_dns_v1::model::change::Status;
 use google_cloud_dns_v1::model::{Change, ManagedZone, ResourceRecordSet, managed_zone};
 use hickory_resolver::proto::rr::Name;
 use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::cloud_dns::submitted;
 use zirbana_accounts::google::{Project, items, optional, write_error};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, made, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names};
@@ -57,17 +57,6 @@ impl Supplier<Zone> for Project {
         let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.id);
         optional(request.send().await, "delete the Cloud DNS zone").map(|_| None).map_err(ProviderError::mutation)
     }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let (zone, id) = operation.receipt::<(String, String)>(PROVIDER)?;
-        let answer = self.client.open(Changes::builder()).await?.get().set_project(&self.id).set_managed_zone(zone).set_change_id(&id).send().await;
-        match optional(answer, "read the Cloud DNS change")?.map(|change| change.status) {
-            None => Ok(Progress::Expired),
-            Some(Some(Status::Done)) => Ok(Progress::Finished),
-            Some(Some(Status::Pending)) => Ok(Progress::Pending { after: None }),
-            Some(status) => Err(ProviderError::sdk(PROVIDER, "read the Cloud DNS change")(format!("{id} reported {status:?}"))),
-        }
-    }
 }
 
 #[async_trait]
@@ -103,8 +92,7 @@ impl ZoneProvider for Project {
         let id = &zone.identity.id;
         let request = self.client.open(Changes::builder()).await?.create().set_project(&self.id).set_managed_zone(id).set_body(Change::new().set_deletions(deletions).set_additions(additions));
         let change = request.send().await.map_err(write_error("change Cloud DNS record sets"))?;
-        let change = change.id.filter(|change| !change.is_empty()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed())?;
-        Ok(vec![Operation::new(PROVIDER, json!((id, change)))])
+        Ok(vec![submitted(self, id, change)?])
     }
 }
 

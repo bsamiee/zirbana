@@ -30,11 +30,11 @@ path = "../../../tests/crates/networking/dns/suppliers.rs"
 required-features = ["azure", "cloudflare", "digitalocean", "google"]
 
 [features]
-aws = ["dep:aws-sdk-route53", "uuid/v4", "zirbana-accounts/aws"]
+aws = ["dep:aws-sdk-route53", "uuid/v4", "zirbana-accounts/aws-dns"]
 azure = ["dep:azure_core", "uuid/v4", "zirbana-accounts/azure"]
 cloudflare = ["zirbana-accounts/cloudflare"]
 digitalocean = ["zirbana-accounts/digitalocean"]
-google = ["dep:google-cloud-dns-v1", "zirbana-accounts/google"]
+google = ["dep:google-cloud-dns-v1", "zirbana-accounts/google-dns"]
 
 [dependencies]
 aws-sdk-route53 = { workspace = true, optional = true }

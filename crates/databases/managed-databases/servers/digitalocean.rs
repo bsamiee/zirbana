@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Request, Restore, Role, Server, Source};
 
@@ -107,6 +106,8 @@ struct Certificate {
 
 #[async_trait]
 impl Kind<Team> for Server {
+    type Native = Value;
+
     const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collection: |_| "databases", listings: &[("databases", &[])], tagged_as: Some("database") };
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {

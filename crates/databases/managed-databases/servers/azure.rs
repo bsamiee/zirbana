@@ -13,8 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Operation, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Observation, Operation, Provider, ProviderError, Refusal, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Request, Restore, Role, Server, Source, check_engine, is_standby, networks, reachable};
 use crate::offers::azure::{API_VERSION, tier_of};
@@ -82,9 +81,11 @@ struct ServerBackup {
 
 #[async_trait]
 impl Kind<Subscription> for Server {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = SERVERS;
 
-    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+    fn id(_: &Subscription, _: &Request<'_>, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, server) = (native.path()?, native.decode::<FlexibleServer>()?);
