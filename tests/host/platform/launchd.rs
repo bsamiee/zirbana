@@ -14,13 +14,15 @@ use zirbana::names::Name;
 use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
 use zirbana_deployment::ownership::project;
 use zirbana_machine::Machine;
-use zirbana_placement::resources::Os;
+use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_service_manager::plan::{Action, Plan};
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{ProcessState, ServiceManager};
 use zirbana_terminal::process::ExitStatus;
 
-use crate::support::{awaited, daemons, home, settled, unique};
+use crate::support::services::decoded;
+use crate::support::{home, unique};
 
 // --- [FIXTURE] -------------------------------------------------------------------------
 
@@ -58,7 +60,9 @@ impl<'home> Job<'home> {
 
     async fn apply(&self, rows: &serde_json::Value) -> io::Result<Plan> {
         let prefix = service_prefix(&project(&self.backend, &self.environment));
-        let wanted = daemons(Os::Macos, self.backend.as_ref(), rows)?.iter().map(|daemon| service(&prefix, daemon, self.home, self.home)).collect::<Vec<_>>();
+        let document = decoded(&json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": { "daemons": rows } }))?;
+        let resources = resolved(&document, Os::Macos, &NativeNames::default()).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
+        let wanted = resources.daemons.iter().map(|daemon| service(&prefix, daemon, self.home, self.home)).collect::<Vec<_>>();
         let failed = |errors| io::Error::other(format!("{errors:?}"));
         let observed = self.services.observe(&prefix, &wanted).await.map_err(failed)?;
         let plan = self.services.plan(&prefix, &wanted, &observed).map_err(failed)?;
@@ -70,7 +74,18 @@ impl<'home> Job<'home> {
 
     async fn status(&self) -> io::Result<ProcessState> { Ok(self.services.status(Scope::User, &self.label).await.map_err(io::Error::other)?.unwrap_or_default().process) }
 
-    async fn settled(&self, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> { settled(&self.services, Scope::User, &self.label, holds).await }
+    async fn settled(&self, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> {
+        let mut last = self.status().await?;
+        let settling = async {
+            while !holds(&last) {
+                time::sleep(Duration::from_millis(100)).await;
+                last = self.status().await?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let settled = time::timeout(Duration::from_secs(10), settling).await;
+        settled.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{} stays {last:?}", self.label)))?.map(|()| last)
+    }
 
     async fn overridden(&self) -> io::Result<Option<String>> {
         let output = succeeded(launchctl(["print-disabled", &self.domain]).await?)?;
@@ -83,18 +98,13 @@ impl Drop for Job<'_> {
     fn drop(&mut self) {
         let target = self.target();
         let outcome = Command::new("launchctl").args(["bootout", &target]).output().and_then(|output| match output.status.code() {
-            Some(0 | 3 | 36 | 112 | 113) => awaited(
-                10,
-                || {
-                    let printed = Command::new("launchctl").args(["print", &target]).output()?;
-                    match printed.status.code() {
-                        Some(3 | 112 | 113) => Ok(true),
-                        _ => succeeded(printed).map(|_| false),
-                    }
-                },
-                |unloaded| *unloaded,
-            )
-            .map(drop),
+            Some(0 | 3 | 36 | 112 | 113) => {
+                let is_loaded = || Command::new("launchctl").args(["print", &target]).output().map(|printed| printed.status.success());
+                while is_loaded()? {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            }
             _ => succeeded(output).map(drop),
         });
         assert!(outcome.is_ok() || std::thread::panicking(), "cleaning up {target}: {outcome:?}");

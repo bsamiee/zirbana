@@ -46,7 +46,7 @@ impl SourceTree<'_> {
         let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
             let file = match (source.base(), source) {
                 (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
-                (Some(Base::Python(package)), _) => python::locate(&at(package)).await,
+                (Some(Base::Python(package)), _) => python::locate(at(package)).await,
                 (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
                 (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
                 (None, Source::Files(Files { folder, .. })) => Ok(Some(typescript::script(&workspace.root.join(&**folder), true))),
@@ -59,6 +59,8 @@ impl SourceTree<'_> {
         let files = iter::zip(apps, located).filter_map(|(app, located)| {
             let file = located.transpose()?.and_then(|file| match *holders.entry(file.path.clone()).or_insert(app.id.name()) {
                 holder if holder == app.id.name() => Ok(file),
+                holder if matches!(file.target, Target::Rust { .. }) =>
+                    Err(refused(&file.path, format_args!("belongs to app `{holder}` too. Give each binary a folder of its own, as in `src/bin/<name>/main.rs`"))),
                 holder => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
             });
             Some((app, file.map_err(|error| error.within(&workspace.root))))
@@ -143,13 +145,6 @@ pub struct Toolchain<'root> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn present<T>(found: io::Result<T>) -> io::Result<Option<T>> {
-    match found {
-        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-        found => found.map(Some),
-    }
-}
 
 fn real(path: &Path) -> io::Result<PathBuf> {
     match (fs_err::canonicalize(path), path.parent(), path.file_name()) {

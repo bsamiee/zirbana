@@ -18,13 +18,39 @@ fn main() -> Result<(), Unset> {
 
 `zirbana generate` writes these constants for each resource an app declares. Add this crate to share the types between an app and its libraries.
 
-- `Resource::read` takes the process environment and `read_from` any other source, such as a map in a test
+- `Resource::read` takes the process environment and `read_from` any other source
 - `Unset` holds one `Fault` per variable that is missing or malformed, with the name of the variable and the `Reason`
-- `Secret` derefs to `str`, prints as `<hidden>` and is built from text with `Secret::from`, so a test can write a connection out
-- `Option<T>` is `None` when none of the variables of `T` is set. A connection that is set in part is a fault
+- `Unset` advises `zirbana exec` in its message after `read` alone
+- `Secret` derefs to `str`, prints as `<hidden>` and is built from text with `Secret::from`
+- `Option<T>` is `None` when none of the variables of `T` is set. A connection that is set in part is a fault, and an empty variable is set
 - `SOURCE` is the text of the reading types, for a generator writing them into an app without this dependency
 
-## [01]-[RECORDS_OF_YOUR_OWN]
+## [01]-[TESTS]
+
+Functions that accept a connection take one from a literal or from a map of variables, without a change to the process environment.
+
+```rust
+use std::collections::HashMap;
+
+use zirbana_resources::{Process, Resource, Unset};
+
+const SEARCH: Resource<Process> = Resource::new("shop", "ZIRBANA_SEARCH");
+
+fn health(search: &Process) -> String { format!("{}/health", search.url) }
+
+fn main() -> Result<(), Unset> {
+    let values = HashMap::from([
+        ("ZIRBANA_SEARCH_HOST", "localhost"),
+        ("ZIRBANA_SEARCH_PORT", "9200"),
+        ("ZIRBANA_SEARCH_URL", "http://localhost:9200"),
+    ]);
+    let search = SEARCH.read_from(|name| values.get(name))?;
+    assert_eq!(health(&search), "http://localhost:9200/health");
+    Ok(())
+}
+```
+
+## [02]-[RECORDS_OF_YOUR_OWN]
 
 Implement `Value` to read a type from the variables that start with a name. Read every field before the first `?`, so the error names all faults together.
 
@@ -51,7 +77,7 @@ impl Value for Search {
 
 `Resource::<Search>::new("shop", "SEARCH")` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. `property` reads any `Value`, and `at` with `parsed` any other type. The message of a malformed value shows the value, so read a credential as `Secret`.
 
-## [02]-[POSTGRESQL_URLS]
+## [03]-[POSTGRESQL_URLS]
 
 | [INDEX] | [FIELD]    | [USE]                                                            |
 | :-----: | :--------- | :--------------------------------------------------------------- |
