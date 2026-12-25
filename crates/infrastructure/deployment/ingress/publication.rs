@@ -52,14 +52,15 @@ pub(crate) struct Published {
 // --- [FILES]
 
 pub(super) async fn handed_over(serving: &Proxy<ProxyContainer<'_>>, change: &Switch, routes: &Routes, drain_for: Duration) -> Result<(), DeploymentError> {
-    if let Err(error) = serving.switch(change, routes, LOADS_WITHIN).await {
-        return DeploymentError::cleaned(Err(error), serving.restore(change, routes, LOADS_WITHIN).await);
+    match serving.hand_over(change, routes, LOADS_WITHIN, drain_for).await {
+        Ok(drained) => {
+            if drained == Drain::Deadline {
+                tracing::warn!(backends = ?change.retired, "the drain deadline passed and retiring backends can close");
+            }
+            Ok(())
+        }
+        Err((failure, unrestored)) => DeploymentError::cleaned(Err(failure), unrestored.map_or(Ok(()), Err)),
     }
-    match serving.drain(change, drain_for).await {
-        Ok(Drain::Disconnected) => (),
-        unfinished => tracing::warn!(backends = ?change.retired, error = ?unfinished.err(), "the drain deadline passed and retiring backends can close"),
-    }
-    Ok(())
 }
 
 pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {

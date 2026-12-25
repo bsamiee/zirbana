@@ -25,7 +25,8 @@ use zirbana_terminal::process::ExitStatus;
 pub struct Commit {
     pub repository: NonZero<u64>,
     #[serde_as(as = "DisplayFromStr")]
-    pub commit: ObjectId,
+    #[serde(rename = "commit")]
+    pub id: ObjectId,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,13 +135,13 @@ impl GitHub {
     pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { self.read(["pulls", &number.to_string()]).await }
 
     pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> {
-        let commit = ObjectId::from_hex(sha.as_bytes()).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })?;
-        Ok(Commit { repository: self.repository.id, commit })
+        let id = ObjectId::from_hex(sha.as_bytes()).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })?;
+        Ok(Commit { repository: self.repository.id, id })
     }
 
     pub async fn checkout(&self, source: Commit, credential: Option<&SecretString>, scratch: &Path, stop_within: Duration) -> Result<TempDir, GitHubError> {
         (source.repository == self.repository.id).ok_or(GitHubError::WrongOrigin { source_id: source.repository, available: self.repository.id })?;
-        crate::checkout::clone(&self.repository.clone_url, source.commit, credential, scratch, stop_within).await
+        crate::checkout::clone(&self.repository.clone_url, source.id, credential, scratch, stop_within).await
     }
 
     async fn read<'path, T>(&'path self, path: impl IntoIterator<Item = &'path str>) -> Result<T, GitHubError>

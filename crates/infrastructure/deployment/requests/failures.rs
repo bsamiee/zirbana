@@ -20,7 +20,7 @@ use zirbana_terminal::TerminalError;
 
 use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Settle, Unlock};
 use crate::accounts::AccountError;
-use crate::delivery::DeliveryError;
+use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::retirement::RemovalError;
 use crate::{DefinitionError, DeploymentError, Exchange, Recovery};
@@ -162,11 +162,11 @@ fn account(error: &AccountError) -> FailureClass {
     }
 }
 
-const fn delivery(error: &DeliveryError) -> FailureClass {
+const fn delivery(error: &ReconcileError) -> FailureClass {
     match error {
-        DeliveryError::RevisionAdvanced | DeliveryError::Expired(_) | DeliveryError::Changed(_) => FailureClass::Retry,
-        DeliveryError::GitHub(GitHubError::Origin) => FailureClass::Refused,
-        DeliveryError::GitHub(_) => FailureClass::Unavailable,
+        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
+        ReconcileError::GitHub(GitHubError::Origin) => FailureClass::Refused,
+        ReconcileError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     }
 }

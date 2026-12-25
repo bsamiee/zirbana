@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -111,16 +111,13 @@ pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec
 }
 
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {
-    const AUTOMATIC: SignedDuration = SignedDuration::from_mins(5);
     let standing = state.records.iter().filter(|(address, _)| concerns(address)).filter_map(|(_, record)| record.standing.as_ref());
-    let expiries = standing.filter_map(|request| Some((request.ended?, evidence::<Published>(request, PUBLISHED).transpose()?))).map(|(ended, held)| {
-        let Publication { previous, desired, .. } = held?.publication;
-        let replaced = previous.iter().filter(|records| !records.is_proxied() && !desired.contains(records));
-        let lifetime = replaced.map(|records| if let Ttl::Seconds(seconds) = records.ttl() { SignedDuration::from_secs(seconds.into()) } else { AUTOMATIC }).max();
-        Ok::<_, DeploymentError>(lifetime.map(|lifetime| ended + lifetime))
+    let remaining = standing.filter_map(|request| {
+        let since = Duration::try_from(Timestamp::now().duration_since(request.ended?)).unwrap_or_default();
+        let held = evidence::<Published>(request, PUBLISHED).transpose()?;
+        held.map(|held| held.publication.outlived_by()?.checked_sub(since)).transpose()
     });
-    let latest = expiries.filter_map(Result::transpose).process_results(|expiries| expiries.max())?;
-    Ok(latest.and_then(|expiry| Duration::try_from(expiry.duration_since(Timestamp::now())).ok()))
+    remaining.process_results(|remaining| remaining.max())
 }
 
 async fn holds(bound: &ZoneClient, publication: &Publication, resumed: bool) -> Result<bool, DeploymentError> {

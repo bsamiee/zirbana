@@ -10,7 +10,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::postgres::POOLER;
 
-use super::discovery::Desired;
+use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::state::Snapshot;
@@ -33,10 +33,10 @@ impl Runtime {
 }
 
 pub(super) struct Observing<'run> {
-    pub(super) project: &'run Project,
+    pub(super) inputs: &'run Inputs<'run>,
     pub(super) machine: &'run Id<{ Kind::Machine }>,
     pub(super) runtime: &'run Runtime,
-    pub(super) desired: &'run Desired,
+    pub(super) instances: &'run BTreeSet<Name>,
     pub(super) state: &'run Snapshot,
     pub(super) upstreams: &'run BTreeSet<SocketAddr>,
     pub(super) needed: BTreeSet<&'run str>,
@@ -55,10 +55,12 @@ struct Identified<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'run> Observing<'run> {
+    const fn project(&self) -> &'run Project { &self.inputs.operator.project }
+
     pub(super) fn read(&self) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
         let view = &self.runtime.view;
-        let replacing = view.replacing(self.project);
-        let ours = view.containers.iter().filter(|held| self.project.owns(labels(held))).filter_map(|held| Some((held, held.id.clone()?))).collect::<Vec<_>>();
+        let replacing = view.replacing(self.project());
+        let ours = view.containers.iter().filter(|held| self.project().owns(labels(held))).filter_map(|held| Some((held, held.id.clone()?))).collect::<Vec<_>>();
         let (removed, kept): (Vec<_>, Vec<_>) = ours
             .iter()
             .map(|(held, id)| {
@@ -75,7 +77,7 @@ impl<'run> Observing<'run> {
             let status = held.state.as_ref().and_then(|state| state.status);
             (Target::Container { machine: self.machine.clone(), name, id }, Effect::Container { owner, stage, status, before })
         });
-        let networks = view.networks.iter().filter(|network| self.project.owns(network.labels.as_ref())).filter_map(|network| {
+        let networks = view.networks.iter().filter(|network| self.project().owns(network.labels.as_ref())).filter_map(|network| {
             let target = Target::Network { machine: self.machine.clone(), name: network.name.clone().or_else(|| network.id.clone())?, id: network.id.clone()? };
             Some(match self.attached(network, &departing, &protected) {
                 Ok(before) => Ok((target, Effect::Network { before })),
@@ -83,7 +85,7 @@ impl<'run> Observing<'run> {
             })
         });
         let (networks, attached): (Vec<_>, Vec<_>) = networks.partition_result();
-        let claimed = view.volumes.iter().filter(|volume| self.project.owns(Some(&volume.labels))).map(|volume| volume.name.clone());
+        let claimed = view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| volume.name.clone());
         let mounts = ours.iter().flat_map(|(held, _)| held.mounts.iter().flatten()).filter(|mount| mount.typ.as_deref().and_then(|kind| kind.parse::<MountType>().ok()) == Some(MountType::VOLUME));
         let volumes = claimed.chain(mounts.filter_map(|mount| mount.name.clone())).collect::<BTreeSet<_>>();
         let volumes = volumes.into_iter().map(|name| (Target::Volume { machine: self.machine.clone(), name }, Reason::Data));
@@ -100,22 +102,25 @@ impl<'run> Observing<'run> {
             _ if labelled(labels, WorkloadLabel::Ingress).is_some() => self.is_whole.then_some(workload).ok_or(Reason::IngressOwner),
             (Some(process), Some(original)) => {
                 let process = ProcessReference::from_hostname(process).map_err(|_| Reason::Transition)?;
-                let is_declared = is_partial && self.desired.applications.contains(&process);
+                let is_declared = is_partial && self.inputs.placed.iter().flat_map(|placed| &placed.processes).any(|run| run.process == process);
                 Ok(Identified { owner: Some((&process).into()), is_declared, is_replacement: is_partial && original != name, ..workload })
             }
             (None, Some(original)) => {
                 let slot = original.parse::<Id<{ Kind::Container }>>().map_err(|_| Reason::Transition)?;
-                let canonical = self.project.container_name(slot.name());
-                let instances = self.state.services.instances.keys().chain(&self.desired.instances);
+                let canonical = self.project().container_name(slot.name());
+                let instances = self.state.services.instances.keys().chain(self.instances);
                 let named =
-                    instances.flat_map(|instance| [None, Some(POOLER)].map(|part| (instance, part))).find(|(instance, part)| unit(self.project, instance, *part).is_ok_and(|unit| unit == canonical));
+                    instances.flat_map(|instance| [None, Some(POOLER)].map(|part| (instance, part))).find(|(instance, part)| unit(self.project(), instance, *part).is_ok_and(|unit| unit == canonical));
                 let is_service = labelled(labels, WorkloadLabel::ServiceEngine).is_some();
                 let (stage, instance) = match named {
                     Some((instance, None)) if is_service => (Stage::Service, Some(instance)),
                     Some((instance, Some(_))) => (Stage::ServiceFrontend, Some(instance)),
                     _ => (if is_service { Stage::Service } else { Stage::Workload }, None),
                 };
-                let is_desired = instance.map_or_else(|| stage == Stage::Workload && self.desired.containers.contains(&slot), |instance| self.desired.instances.contains(instance));
+                let is_desired = instance.map_or_else(
+                    || stage == Stage::Workload && self.inputs.placed.iter().flat_map(|placed| &placed.resources.containers).any(|container| container.id == slot),
+                    |instance| self.instances.contains(instance),
+                );
                 let owner = instance.map_or_else(|| Address::from(&slot), |instance| self.state.services.address(instance));
                 Ok(Identified { owner: Some(owner), stage, instance, is_declared: is_partial && is_desired, is_replacement: is_partial && canonical != name })
             }
@@ -149,7 +154,7 @@ impl<'run> Observing<'run> {
 
     fn attached(&self, network: &Network, departing: &BTreeSet<String>, protected: &BTreeSet<String>) -> Result<BTreeSet<String>, Reason> {
         let members = network.id.as_ref().and_then(|id| self.runtime.view.network_members.get(id));
-        let is_declared = |name: &String| *name == self.project.network().name || self.desired.instances.iter().any(|instance| *name == self.project.container_name(instance));
+        let is_declared = |name: &String| *name == self.project().network().name || self.instances.iter().any(|instance| *name == self.project().container_name(instance));
         match members {
             _ if labelled(network.labels.as_ref(), Label::Session).is_some() => Err(Reason::Session),
             _ if !self.is_whole && network.name.as_ref().is_some_and(is_declared) => Err(Reason::Declared),

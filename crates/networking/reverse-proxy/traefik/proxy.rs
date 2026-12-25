@@ -108,6 +108,13 @@ impl<H: Host> Proxy<H> {
         Ok(disconnected.map_or(Drain::Deadline, |()| Drain::Disconnected))
     }
 
+    pub async fn hand_over(&self, change: &Switch, routes: &Routes, loads_within: Duration, drains_within: Duration) -> Result<Drain, (H::Error, Option<H::Error>)> {
+        if let Err(failure) = self.switch(change, routes, loads_within).await {
+            return Err((failure, self.restore(change, routes, loads_within).await.err()));
+        }
+        Ok(self.drain(change, drains_within).await.unwrap_or(Drain::Deadline))
+    }
+
     fn path(&self, file: &str) -> String { format!("{}/{file}.toml", self.directory) }
 
     async fn query<T>(&self, url: &str) -> Result<T, H::Error>

@@ -73,7 +73,7 @@ pub(crate) async fn schedule(
     let scheduled = required(named, instances).map(|(store, schedule, databases)| {
         let secret = Secret::from(store);
         let variables = secret.variables().chain(secret.ancillary_variables());
-        let instances = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|name| {
+        let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|name| {
             let stored = record.stored(name)?;
             let source = record::Instance {
                 secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
@@ -83,9 +83,9 @@ pub(crate) async fn schedule(
             };
             Ok::<_, DeploymentError>((name.clone(), source))
         });
-        let record = Record { instances: instances.collect::<Result<_, _>>()? };
+        let sources = Record { instances: sources.collect::<Result<_, _>>()? };
         let credentials = variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect();
-        Ok::<_, DeploymentError>(Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record, credentials })
+        Ok::<_, DeploymentError>(Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials })
     });
     arrange(machine, home, &project(backend, named.id.name()), scheduled.transpose()?).await
 }

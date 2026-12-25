@@ -150,6 +150,5 @@ pub(crate) fn kept(state: &Snapshot) -> Result<Vec<Running>, DeploymentError> {
     let returnable = state.earlier().map_or_default(|committed| committed.apps.into_values().collect::<BTreeSet<_>>());
     let standing = |app: &Address| state.record(&app.child(Segment::Release)).and_then(|record| record.standing.as_ref());
     let replaced = state.released().filter(|(app, request)| standing(app).map_or_else(|| returnable.contains(&request.id), |standing| request.work != standing.work)).unique_by(|(app, _)| *app);
-    let recorded = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.standing.iter().chain(record.open()));
-    recorded.chain(replaced.map(|(_, request)| request)).filter_map(|request| Running::read(request).transpose()).collect()
+    state.releasing().chain(replaced.map(|(_, request)| request)).filter_map(|request| Running::read(request).transpose()).collect()
 }

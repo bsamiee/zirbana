@@ -6,12 +6,11 @@ use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use oci_spec::distribution::Reference;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
@@ -27,7 +26,6 @@ use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::Hosting;
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Failure, Fault, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_registry::PinnedImage;
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
 
@@ -35,8 +33,7 @@ use self::graph::{CONTAINERS, Planning};
 use self::hosts::Host;
 use self::releases::AppRelease;
 use crate::DeploymentError;
-use crate::application::image::Builds;
-use crate::host::{Run, released};
+use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
 use crate::machines::connections::Connections;
@@ -48,7 +45,6 @@ use crate::plan::{Deployment, Opening};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
-use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, covers, environment};
 use crate::suppliers::{Suppliers, change, failed};
 
@@ -58,16 +54,12 @@ use crate::suppliers::{Suppliers, change, failed};
 struct Deploying<'run> {
     #[deref]
     planning: Planning<'run>,
-    operator: &'run Operator<'run>,
+    run: &'run Run,
+    deployment: &'run Deployment<'run>,
     host: &'run crate::host::Host,
-    images: &'run HashMap<Reference, PinnedImage>,
-    captured: &'run SchemaInputs,
-    builds: &'run Builds<'run>,
-    refusals: &'run BTreeMap<Address, String>,
     release: DeploymentIdentity,
     claim: &'run Claim,
     connections: Connections<'run>,
-    bound: NonZero<usize>,
     routed_containers: BTreeSet<Id<{ Kind::Container }>>,
     units: BTreeSet<String>,
     hosts: &'run BTreeMap<&'run Name, Host<'run>>,
@@ -100,22 +92,21 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
     let excluded = networks
         .filter_map(|(name, network)| Some((Address::from(Segment::Network(name.clone())).child(Segment::Ingress), network.internet_access.as_ref().filter(|access| !access.admits_operators())?)));
     let excluded = excluded.collect::<BTreeMap<_, _>>();
-    let claim = operator.claim(run, Scope::write(excluded.keys()).reading([environment()]), format_args!("apply {}", named.id.name())).await?;
-    let admitted = async {
+    let scope = Scope::write(excluded.keys()).reading([environment()]);
+    let admitting = operator.claimed(run, scope, format!("apply {}", named.id.name()), async |claim| {
         claim.require_basis(*basis).await?;
         let state = claim.state();
         let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
         let graph = Graph::new(changes, &state.records).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
-        let (admitted, ended) = execute(graph, BTreeMap::new(), run.parallel, &claim, async { run.ended(run.interrupted().await) }, async |step| {
+        let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
             Box::pin(topology.admit(&access.desired, step, &claim.state())).await
         })
         .await;
         ended.map_or_else(|| failed(admitted), Err)?;
         Ok(claim.state().basis()?)
-    };
-    let admitted = admitted.await;
-    let current = released(claim, admitted).await?;
+    });
+    let current = admitting.await?;
     Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
 }
 
@@ -124,10 +115,9 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let target = deployment.named.id.name();
     let command = format_args!("apply {target}{}", deployment.apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
-    let claim = deployment.operator.claim(run, deployment.scope.clone(), command).await?;
     let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
-    let result = async {
+    let applying = deployment.operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
         }
@@ -136,14 +126,14 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         if is_reviewed && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
         }
-        Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), &claim)).await
-    };
-    let result = result.await;
-    released(claim, result).await.map(|outcome| Applied { plan, outcome })
+        Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
+    });
+    let outcome = applying.await?;
+    Ok(Applied { plan, outcome })
 }
 
 async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Graph<Address, Value>, source: Option<Commit>, claim: &Claim) -> Result<Outcome, DeploymentError> {
-    let Deployment { operator, named, apps, placement, machines, images, builds, schemas, works, contents, refusals, .. } = deployment;
+    let Deployment { operator, named, apps, placement, machines, works, contents, refusals, .. } = deployment;
     let document = operator.document;
     let host = crate::host::Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
     let state = claim.state();
@@ -175,16 +165,12 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_)));
     let deploying = Deploying {
         planning,
-        operator,
+        run,
+        deployment,
         host: &host,
-        images,
-        captured: schemas,
-        builds,
-        refusals,
         release,
         claim,
         connections: operator.connections(named),
-        bound: run.parallel,
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         units: workloads.values().flatten().cloned().collect(),
         hosts: &hosts,
@@ -194,8 +180,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         checksums: OnceCell::new(),
     };
     let limits = BTreeMap::from([(None, NonZero::<usize>::MAX)]);
-    let interrupted = async { run.ended(run.interrupted().await) };
-    let (mut applied, ended) = execute(graph, limits, run.parallel, claim, interrupted, async |step| deploying.perform(step).await).await;
+    let (mut applied, ended) = execute(run, graph, limits, claim, false, pending(), async |step| deploying.perform(step).await).await;
     if ended.is_some() {
         deploying.recover(&mut applied).await;
     }
@@ -205,15 +190,16 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
 }
 
 pub(crate) async fn execute(
+    run: &Run,
     graph: Graph<Address, Value>,
     limits: BTreeMap<Option<String>, NonZero<usize>>,
-    limit: NonZero<usize>,
     claim: &Claim,
-    interrupted: impl Future<Output = DeploymentError>,
+    settles: bool,
+    lost: impl Future<Output = DeploymentError>,
     perform: impl AsyncFn(&mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError>,
 ) -> (Execution<Address, DeploymentError>, Option<DeploymentError>) {
     let stop = CancellationToken::new();
-    let executing = Execute { limit, limits, stop: stop.clone(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), .. };
+    let executing = Execute { limit: run.parallel, limits, stop: stop.clone(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), settles };
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
         let stopped = async {
             stop.cancelled().await;
@@ -224,13 +210,13 @@ pub(crate) async fn execute(
             () = stopped => step.bounded(pending()).await?,
         }
     }));
-    tokio::select! {
-        applied = &mut applying => (applied, None),
-        ended = interrupted => {
-            stop.cancel();
-            (applying.await, Some(ended))
-        }
-    }
+    let ended = tokio::select! {
+        applied = &mut applying => return (applied, None),
+        failure = lost => failure,
+        cancel = run.interrupted() => run.ended(cancel),
+    };
+    stop.cancel();
+    (applying.await, Some(ended))
 }
 
 pub(crate) fn reported(address: &Address, event: &Event<'_, Address, DeploymentError>) {
@@ -252,7 +238,7 @@ pub(crate) const fn is_unfinished(failure: &Failure<Address, DeploymentError>) -
 impl Deploying<'_> {
     async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address.clone();
-        self.refusals.get(address).map_or(Ok(()), |reason| Err(DeploymentError::Reported(reason.clone())))?;
+        self.deployment.refusals.get(address).map_or(Ok(()), |reason| Err(DeploymentError::Reported(reason.clone())))?;
         let performed = match address.segments() {
             [Segment::Route(host)] => return Box::pin(self.announce(host, step)).await,
             [Segment::App(_), Segment::Process(_)] => return Box::pin(self.run_process(&ProcessReference::try_from(address)?, step)).await,
@@ -307,13 +293,13 @@ impl Deploying<'_> {
         let state = self.claim.state();
         let interrupted = self.apps.values().filter(|held| held.app.is_some() && (execution.withheld.contains_key(&held.address) || execution.failed.get(&held.address).is_some_and(is_unfinished)));
         let releasing = interrupted.filter_map(|held| {
-            let concerns = |address: &&Address| **address != held.address && self.concerns(held, address);
+            let concerns = |address: &&Address| **address != held.address && held.concerns(address);
             let needs = execution.withheld.keys().chain(execution.failed.keys()).filter(concerns).cloned().collect::<BTreeSet<_>>();
-            let is_waiting = needs.is_empty() && self.expiry(&state, |address| self.concerns(held, address)).is_ok_and(|remaining| remaining.is_some());
+            let is_waiting = needs.is_empty() && self.expiry(&state, |address| held.concerns(address)).is_ok_and(|remaining| remaining.is_some());
             (!is_waiting).then_some(async move { (held.address.clone(), self.settle_app(held, needs, within).await) })
         });
         for (address, settled) in join_all(releasing).await {
-            (execution.withheld.remove(&address), execution.failed.remove(&address));
+            drop((execution.withheld.remove(&address), execution.failed.remove(&address)));
             match settled {
                 Ok(outputs) => drop(execution.completed.insert(address, outputs)),
                 Err(error) => drop(execution.failed.insert(address, Failure::Effect(error))),

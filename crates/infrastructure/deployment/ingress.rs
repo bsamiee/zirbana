@@ -213,11 +213,11 @@ impl<'deployment> Ingress<'deployment> {
     ) -> Result<Publication, DeploymentError> {
         let upstreams = stream::iter(routes).map(async |route| self.upstream(route, &engines, backends).await).buffered(self.bound.get()).try_collect::<Vec<_>>().await?;
         let configured = configured(&upstreams, self.certificates().filter(|_| self.direct().is_ok_and(|direct| !direct.is_empty())))?;
-        let backends = grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id])));
+        let serves = grouped(upstreams.into_iter().flat_map(|upstream| upstream.containers).map(|(machine, id)| (machine, [id])));
         let ((proxy, loaded), owner) = (self.opened()?, self.gateway.owner);
         let serving = serving(self.gateway.docker, proxy);
         let installed = serving.installed(file).await?.unwrap_or_default();
-        let is_wanted = |held: &Publication| (&held.gateway, &held.proxy, &held.routes, &held.backends) == (owner, proxy, &configured, &backends);
+        let is_wanted = |held: &Publication| (&held.gateway, &held.proxy, &held.routes, &held.backends) == (owner, proxy, &configured, &serves);
         let is_served = open.is_none() && installed == configured && configured.are_loaded(loaded);
         if let Some(held) = standing.filter(|held| is_served && is_wanted(held)) {
             return Ok(held);
@@ -227,7 +227,7 @@ impl<'deployment> Ingress<'deployment> {
             earlier => {
                 let prepared = serving.prepare(file, &configured).await?;
                 let change = Switch { previous: earlier.map_or(prepared.previous, |held| held.change.previous), ..prepared };
-                let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends };
+                let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends: serves };
                 record(&publication).await?;
                 publication
             }

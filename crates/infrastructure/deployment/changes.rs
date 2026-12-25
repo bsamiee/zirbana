@@ -13,12 +13,12 @@ use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::prices::{Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{Instance, ShareKind};
+use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_provisioning::record::Record;
 
@@ -152,8 +152,6 @@ impl Changes<'_> {
         Ok((graph, refusals))
     }
 
-    // --- [WORKLOADS]
-
     pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
         &mut self,
         on: &Name,
@@ -191,7 +189,7 @@ impl Changes<'_> {
             let work = match &share.kind {
                 ShareKind::Database { structure, extensions, settings, limits, queues, streams } => json!({
                     "name": share.native_name, "origin": share.origin, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
-                    "queues": queues, "streams": streams,
+                    "queues": queues, "streams": streams, "login": adopted(share),
                 }),
                 kind => json!({ "name": share.native_name, "origin": share.origin, "settings": kind }),
             };
@@ -287,6 +285,10 @@ pub(crate) fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Valu
         fields.retain(|name, value| !(omitted.contains(&name.as_str()) || value.is_null()));
     }
     Ok(stated)
+}
+
+fn adopted(share: &Share) -> Option<String> {
+    matches!(share.origin, Origin::Adopt(_)).then(|| format!("{} receives a new password, so clients that hold the present one can no longer connect", share.object()))
 }
 
 // --- [EFFECTS]

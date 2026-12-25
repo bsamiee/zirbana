@@ -7,7 +7,6 @@ use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
@@ -242,8 +241,7 @@ pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option
 pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let listed = docker.project_containers(project).await?;
     let ours = listed.iter().filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some()).filter_map(|held| held.id.as_deref());
-    let closing = stream::iter(ours).map(|id| docker.remove_owned(project, id)).buffer_unordered(bound.get()).filter_map(async |closed| closed.err()).collect::<Vec<_>>();
-    DeploymentError::all(closing.await.into_iter().map(DeploymentError::from))?;
+    docker.remove_each(project, ours, bound).await?;
     Ok(docker.remove_volume(&state_volume(&proxy_name(project))).await?)
 }
 

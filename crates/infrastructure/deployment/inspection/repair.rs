@@ -1,11 +1,11 @@
 use core::fmt;
+use core::future::pending;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
 use futures::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::{Capacity, Machine};
@@ -15,15 +15,15 @@ use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_compute::machines::PowerState;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::postgres::POOLER;
-use zirbana_provisioning::execution::{ChangeError, Execution, Outputs, Run as Execute};
+use zirbana_provisioning::execution::{ChangeError, Execution, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
-use crate::apply::{is_unfinished, reported};
-use crate::host::{Host, Run, released};
+use crate::apply::{execute, is_unfinished};
+use crate::host::{Host, Run};
 use crate::machines::connections::{Connections, enrolled};
 use crate::machines::servers;
 use crate::network::Topology;
@@ -149,10 +149,10 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
             Err(error) => drop(resources.insert(runtime, Err(Report::new(error).to_string()))),
         }
     }
-    let claim = operator.claim(run, zirbana_state::Scope::write(touched).reading([crate::state::environment()]), format_args!("state repair {environment}")).await?;
-    let settled = settle(run, &operator, named, &claim, &interrupted).await;
-    let pending = claim.state().pending().cloned();
-    resources.extend(released(claim, settled).await?);
+    let scope = zirbana_state::Scope::write(touched).reading([crate::state::environment()]);
+    let settling = operator.claimed(run, scope, format!("state repair {environment}"), async |claim| Ok((settle(run, &operator, named, claim, &interrupted).await?, claim.state().pending().cloned())));
+    let (settled, pending) = settling.await?;
+    resources.extend(settled);
     Ok(RepairReport { environment: environment.clone(), machine: selected.cloned(), pending, unrecorded, resources })
 }
 
@@ -216,23 +216,15 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
         claim,
         dockers: engines,
     };
-    let stop = CancellationToken::new();
-    let settling = Execute { limit: run.parallel, stop: stop.clone(), records: claim.into(), events: Some(&|address, event| reported(address, &event)), settles: true, .. };
-    let mut applying = Box::pin(graph.execute(&settling, async |step, _| match (units.get(&step.change.address), step.change.address.segments()) {
+    let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match (units.get(&step.change.address), step.change.address.segments()) {
         (Some(units), [Segment::Machine(name), ..]) => {
             let docker = engines.iter().find(|(machine, _)| machine.name() == name).map(|(_, docker)| docker).ok_or_else(|| refused(&step.change.address, "was not reached"))?;
             docker.recover_replacements(&operator.project, |unit| units.contains(unit)).await?;
             Ok(Outputs::default())
         }
         _ => Box::pin(suppliers.perform(step, None)).await,
-    }));
-    let Execution { completed, mut failed, .. } = tokio::select! {
-        settled = &mut applying => settled,
-        _ = run.interrupted() => {
-            stop.cancel();
-            applying.await
-        }
-    };
+    });
+    let (Execution { completed, mut failed, .. }, _) = settling.await;
     for address in open.iter().filter(|(address, request)| request.action == Action::Remove && completed.contains_key(**address)).map(|(address, _)| *address) {
         suppliers.forget(address).await?;
     }
@@ -259,14 +251,12 @@ pub async fn decide(run: &Run, document: &Document, host: &Host, environment: &N
     let address = open.ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: format!("no open request has the ID {request}. `state inspect` lists them") })?;
     (!is_released(&address)).ok_or_else(|| refused(&address, "is between two releases. Run `apply` to continue it"))?;
     let scope = zirbana_state::Scope::write([claimed(&address)]).reading([crate::state::environment()]);
-    let claim = operator.claim(run, scope, format_args!("state settle {environment} {request}")).await?;
-    let settled = async {
+    let settling = operator.claimed(run, scope, format!("state settle {environment} {request}"), async |claim| {
         let decided = claim.record(&address, |record| record.decide(request, object)).await?;
         decided.map_err(|fault| ChangeError { address: address.clone(), request: Some(request), fault })?;
-        settle(run, &operator, named, &claim, &Interrupted { requests: BTreeSet::from([address.clone()]), ..Interrupted::default() }).await
-    };
-    let settled = settled.await;
-    let pending = released(claim, settled).await?.into_values().find_map(Result::err);
+        settle(run, &operator, named, claim, &Interrupted { requests: BTreeSet::from([address.clone()]), ..Interrupted::default() }).await
+    });
+    let pending = settling.await?.into_values().find_map(Result::err);
     Ok(Decision { environment: environment.clone(), address, request, object: object.map(str::to_owned), pending })
 }
 
@@ -280,8 +270,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
     (is_direct || machine.origin != Origin::Create).ok_or_else(|| servers::unsupported(machine, "adoption requires a machine declared with `adopt`"))?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
     let scope = zirbana_state::Scope::write([&address]).reading([crate::state::environment()]);
-    let claim = operator.claim(run, scope, format_args!("state adopt {environment} {name}")).await?;
-    let adopted = async {
+    let adopting = operator.claimed(run, scope, format!("state adopt {environment} {name}"), async |claim| {
         let (connections, state) = (&operator.connections(named), claim.state());
         let is_held = is_direct || state.held(&address)?.is_some();
         if !is_direct {
@@ -290,7 +279,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
                 connections,
                 project: &operator.project,
                 ingress: None,
-                claim: &claim,
+                claim,
                 dockers: &BTreeMap::new(),
             };
             suppliers.settle(change(&state, address.clone(), if is_held { Action::Update } else { Action::Adopt }, servers::work(machine)?)).await?;
@@ -299,13 +288,12 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, &current).await }).await?;
         let ssh_host_key = enrolled(machine, &current, &connection)?;
         if state.hosts.get(name) != Some(&ssh_host_key) {
-            servers::record_host(&claim, name, ssh_host_key.clone()).await?;
+            servers::record_host(claim, name, ssh_host_key.clone()).await?;
         }
         let allocation = claim.state().held(&address)?.map(|held| held.identity.id);
         Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_held && state.hosts.contains_key(name)) })
-    };
-    let adopted = Box::pin(adopted).await;
-    released(claim, adopted).await
+    });
+    adopting.await
 }
 
 fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {

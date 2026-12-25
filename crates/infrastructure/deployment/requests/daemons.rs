@@ -143,10 +143,10 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         match ACTION {
             DaemonAction::Status => run.bounded(async || self.remote(run, (&operator, named), &operator.state().await?, report).await).await,
             DaemonAction::Restart => {
-                let restarted = operator
-                    .claimed(run, (zirbana_state::Scope::everything(), format_args!("daemon restart {}", self.name)), async |claim| self.remote(run, (&operator, named), &claim.state(), report).await)
-                    .await;
-                match restarted {
+                let scope = zirbana_state::Scope::write([zirbana::reference::Address::from(&self.name)]);
+                let restarting =
+                    operator.claimed(run, scope, format!("daemon restart {}", self.name), async |claim| run.bounded(async || self.remote(run, (&operator, named), &claim.state(), report).await).await);
+                match restarting.await {
                     Err(error) if !report.instances.is_empty() => Ok(Some(error)),
                     outcome => outcome,
                 }

@@ -3,23 +3,47 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use jiff::Timestamp;
+use serde_json::Value;
 use zirbana::environment::Environment;
+use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Origin, Segment};
+use zirbana_accounts::Recorded;
+use zirbana_docker::{Docker, Project};
+use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::postgres::POOLER;
+use zirbana_provisioning::graph::Action;
 
-use super::data::Stored;
 use super::discovery::Inputs;
 use super::observation::Runtime;
-use super::report::{Effect, Outcome, Reason, Settlement, Target};
-use super::{protected, unavailable};
+use super::report::{Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
+use super::{RemovalError, in_use, protected, unavailable};
 use crate::DeploymentError;
-use crate::accounts::compute::AssetDetails;
+use crate::accounts::Accounts;
+use crate::accounts::compute::{AssetDetails, deletes_boot_disk, is_ordered, provider};
 use crate::ingress::{dns, edge};
+use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::{ADOPTED, Topology};
+use crate::ownership::unit;
+use crate::release::Running;
+use crate::services::{ServiceTarget, seaweedfs, valkey};
 use crate::state::{ORIGIN, Snapshot};
 use crate::storage::AssetWork;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(super) struct Stored<'state> {
+    instance: &'state Name,
+    engine: ServiceEngine,
+    name: &'state str,
+    machine: Option<&'state Name>,
+    is_alone: bool,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SELECTION]
 
 pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl Fn(&Address) -> bool) -> Vec<Address> {
     let is_protected = |address: &Address| state.record(address).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.protected);
@@ -51,12 +75,12 @@ impl Inputs<'_> {
         data: &BTreeSet<String>,
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
-        let kept = |target: Address, reason: String| Outcome { target: Target::Resource(target), settlement: Settlement::Kept(Reason::Stated(reason)) };
-        let undeclared = undeclared(state, self.named, |address| self.desired.declared.contains(address)).into_iter().filter(|address| !state.is_borrowed(address));
+        let kept = |target: Address, reason: &str| Outcome { target: Target::Resource(target), settlement: Settlement::Kept(Reason::Stated(reason.to_owned())) };
+        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
         let undeclared = undeclared.map(|address| Ok((self.is_default_subnet(state, &address)?, address))).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let (defaults, leaving): (Vec<_>, Vec<_>) = undeclared.into_iter().partition(|(is_default, _)| *is_default);
+        let (defaults, others): (Vec<_>, Vec<_>) = undeclared.into_iter().partition(|(is_default, _)| *is_default);
         let defaults = defaults.into_iter().map(|(_, address)| address).collect::<BTreeSet<_>>();
-        let mut waiting = leaving.into_iter().map(|(_, address)| (address.segments().len(), address)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
+        let mut waiting = others.into_iter().map(|(_, address)| (address.segments().len(), address)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
         let (mut effects, mut outcomes) = (BTreeMap::new(), Vec::new());
         while let Some((_, targets)) = waiting.pop_last() {
             let beside = effects.keys().chain(waiting.values().flatten()).chain(&defaults).cloned().collect();
@@ -66,8 +90,8 @@ impl Inputs<'_> {
             for (target, effect) in read {
                 match DeploymentError::contained(effect)? {
                     Ok(Ok(effect)) => drop(effects.insert(target, effect)),
-                    Ok(Err(reason)) => outcomes.push((target.clone(), kept(target, reason))),
-                    Err(error) => outcomes.push((target.clone(), unavailable(Target::Resource(target), error))),
+                    Ok(Err(reason)) => outcomes.push(kept(target, &reason)),
+                    Err(error) => outcomes.push(unavailable(Target::Resource(target), error)),
                 }
             }
         }
@@ -75,24 +99,23 @@ impl Inputs<'_> {
         outcomes.extend(needed);
         effects.retain(|target, _| leaving.contains(target));
         let retained = defaults.into_iter().filter(|subnet| !leaving.iter().any(|target| target.contains(subnet)));
-        outcomes.extend(retained.map(|subnet| (subnet.clone(), kept(subnet, "the default subnet belongs to its network".to_owned()))));
+        outcomes.extend(retained.map(|subnet| kept(subnet, "the default subnet belongs to its network")));
         let unknown = data.iter().filter(|name| !leaving.iter().any(|target| target.to_string() == **name)).join(", ");
         unknown.is_empty().ok_or_else(|| DeploymentError::Destination {
             name: unknown,
-            reason: format!("only retained data can be selected for deletion. Retained resources include {}", outcomes.iter().map(|(target, _)| target).join(", ")),
+            reason: format!("only retained data can be selected for deletion. Retained resources include {}", outcomes.iter().map(|outcome| &outcome.target).join(", ")),
         })?;
-        Ok((effects.into_iter().map(|(target, effect)| (Target::Resource(target), effect)).collect(), outcomes.into_iter().map(|(_, outcome)| outcome).collect()))
+        Ok((effects.into_iter().map(|(target, effect)| (Target::Resource(target), effect)).collect(), outcomes))
     }
 
-    fn free(&self, state: &Snapshot, mut leaving: Vec<Address>, beside: &BTreeSet<Address>) -> (Vec<Address>, Vec<(Address, Outcome)>) {
+    fn free(&self, state: &Snapshot, mut leaving: Vec<Address>, beside: &BTreeSet<Address>) -> (Vec<Address>, Vec<Outcome>) {
         let (retiring, mut needed) = (self.retiring(), Vec::new());
-        let stranded = |leaving: &[Address]| {
-            let left = leaving.iter().chain(beside).chain(&retiring).collect::<Vec<_>>();
-            leaving.iter().enumerate().find_map(|(position, target)| Some((position, consumer(state, target, &left)?)))
+        let stranded = |targets: &[Address]| {
+            let left = targets.iter().chain(beside).chain(&retiring).collect::<Vec<_>>();
+            targets.iter().enumerate().find_map(|(position, target)| Some((position, consumer(state, target, &left)?)))
         };
         while let Some((position, consumer)) = stranded(&leaving) {
-            let target = leaving.swap_remove(position);
-            needed.push((target.clone(), Outcome { target: Target::Resource(target), settlement: Settlement::Kept(Reason::Stated(format!("{consumer} needs it"))) }));
+            needed.push(Outcome { target: Target::Resource(leaving.swap_remove(position)), settlement: Settlement::Kept(Reason::Stated(format!("{consumer} needs it"))) });
         }
         (leaving, needed)
     }
@@ -108,7 +131,7 @@ impl Inputs<'_> {
         if target.kind() != Kind::Disk && !is_named && is_adopted(state, target)? {
             return Ok(Err(format!("this environment adopted it. Name `{target}` to delete it")));
         }
-        let stored = Stored::find(state, target, &self.desired.declared, data);
+        let stored = Stored::find(state, target, |address| self.declares(address), data);
         let is_data = stored.is_some() || matches!(target.segments(), [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] | [Segment::Instance(_), Segment::Runtime]);
         let (object, attached) = match target.segments() {
             _ if let Some(stored) = &stored => (stored.describe(state, &self.operator.project, machines).await?, None),
@@ -157,3 +180,98 @@ fn consumer(state: &Snapshot, removed: &Address, leaving: &[&Address]) -> Option
 fn is_adopted(state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
     Ok(matches!(state.output(target, ORIGIN)?, Some(Origin::Adopt(_))) || state.output(target, ADOPTED)?.unwrap_or_default())
 }
+
+// --- [DATA]
+
+impl<'state> Stored<'state> {
+    pub(super) fn find(state: &'state Snapshot, owner: &Address, declares: impl Fn(&Address) -> bool, selected: &BTreeSet<String>) -> Option<Self> {
+        let (instance, name) = state.services.home(owner)?;
+        let ownership = state.services.instances.get(instance)?.ownership.as_deref()?;
+        let machine = state.volumes.get(instance);
+        let is_alone = machine.is_some() && !declares(&state.services.address(instance)) && ownership.shares.values().all(|share| selected.contains(&share.to_string()));
+        Some(Self { instance, engine: ownership.engine, name, machine, is_alone })
+    }
+
+    fn docker<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Docker>, RemovalError> {
+        self.machine.map(|name| machines.get(name).map(|runtime| &runtime.docker).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached")))).transpose()
+    }
+
+    pub(super) async fn describe(&self, state: &Snapshot, project: &Project, machines: &BTreeMap<Name, Runtime>) -> Result<Option<String>, DeploymentError> {
+        let volume = project.container_name(self.instance);
+        match self.docker(machines)? {
+            Some(docker) if self.is_alone => Ok(docker.volume(&volume).await?.map(|held| format!("volume {}", held.name))),
+            _ => Ok(Some(format!("{} of {}", self.name, state.services.address(self.instance)))),
+        }
+    }
+
+    pub(super) async fn dispose(&self, state: &Snapshot, (project, accounts): (&Project, &Accounts), machines: &BTreeMap<Name, Runtime>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        let Some(docker) = self.docker(machines)? else { return crate::hosted::dispose(&state.services.address(self.instance), self.name, accounts, state, bound).await };
+        if self.is_alone {
+            for part in [Some(POOLER), None] {
+                docker.stop_and_remove(&unit(project, self.instance, part)?).await?;
+            }
+            return Ok(docker.remove_volume(&project.container_name(self.instance)).await?);
+        }
+        let target = ServiceTarget { docker, project, stored: state.services.stored(self.instance)?, bound };
+        match self.engine {
+            ServiceEngine::Postgres => Ok(target.postgres()?.drop_database(self.name, &crate::services::postgres::role_names(self.name)).await?),
+            ServiceEngine::Seaweedfs => seaweedfs::dispose(target, self.name).await,
+            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::dispose(target, self.name).await,
+            engine => Err(RemovalError::refused(format!("{engine} keeps no data that can be selected")).into()),
+        }
+    }
+
+    pub(super) fn forget(&self, next: &mut Snapshot) {
+        let address = next.services.address(self.instance);
+        if self.is_alone {
+            next.services.instances.remove(self.instance);
+            next.volumes.remove(self.instance);
+            next.records.retain(|held, _| !address.contains(held));
+        } else if let Some(held) = next.services.instances.get_mut(self.instance) {
+            held.ownership.iter_mut().for_each(|ownership| drop(ownership.shares.remove(self.name)));
+            let roles = crate::services::postgres::role_names(self.name);
+            held.shares.retain(|login, _| login != self.name && roles.iter().all(|role| role != login));
+        }
+    }
+}
+
+// --- [MACHINES]
+
+pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: &Snapshot) -> Result<ProviderImpact, DeploymentError> {
+    let Retirement { machine, capacity, storage, .. } = request;
+    state.protection(&machine.into()).map_or(Ok(()), |held| Err(RemovalError::refused(protected(held))))?;
+    let (target, origin) = owned(request, state)?;
+    let provider = provider(capacity).filter(|_| !is_ordered(capacity)).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
+    let volumes = state.volumes.iter().filter(|(_, on)| *on == machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+    let account = accounts.compute(capacity, None).await?;
+    let standing = standing(account.machines(), &target).await?;
+    if let Some(instance) = &standing {
+        (!serves(request, state, origin)? && !crate::ingress::occupied(state, machine)?).ok_or_else(in_use)?;
+        match storage {
+            StorageDisposition::Retain if deletes_boot_disk(capacity) => Err(RemovalError::refused("the provider deletes the root disk when retiring this machine")),
+            StorageDisposition::Delete if !volumes.is_empty() => Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
+            _ => account.machines().owns(instance, target.owner).ok_or_else(unmatched),
+        }?;
+    }
+    Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, power: standing.map(|instance| instance.observed.power) })
+}
+
+pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool {
+    let vacant = state.record(&(&request.machine).into()).filter(|record| record.is_vacant()).and_then(|record| record.latest.as_ref());
+    vacant.is_some_and(|latest| latest.action == Action::Remove && matches!(latest.outcome, Some(Ok(_))))
+}
+
+fn serves(request: &Retirement, state: &Snapshot, origin: Timestamp) -> Result<bool, DeploymentError> {
+    let running = state.releasing().filter(|held| held.ended.unwrap_or(held.at) >= origin).filter_map(|held| Running::read(held).transpose()).collect::<Result<Vec<_>, _>>()?;
+    Ok(running.iter().any(|running| running.on(request.machine.name()).next().is_some()))
+}
+
+fn owned(Retirement { machine, capacity, provider_id, .. }: &Retirement, state: &Snapshot) -> Result<(Recorded, Timestamp), DeploymentError> {
+    let address = Address::from(machine);
+    let acquired = state.record(&address).and_then(|record| record.standing.as_ref()).ok_or_else(unmatched)?.at;
+    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == *provider_id).ok_or_else(unmatched)?;
+    let is_here = state.output::<Value>(&address, SCOPE)? == Some(provider_scope(capacity)?);
+    Ok(is_here.then_some((held, acquired)).ok_or_else(unmatched)?)
+}
+
+fn unmatched() -> RemovalError { RemovalError::refused("the machine has no matching native allocation or adoption record for this account and location") }

@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::fmt;
+use core::future::pending;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
@@ -20,14 +21,14 @@ use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
-use self::data::Stored;
 use self::discovery::{Discovery, Inputs};
 use self::observation::Runtime;
 use self::report::{Effect, Outcome, Settlement, Stage, Target};
+use self::resources::Stored;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::apply::execute;
-use crate::host::{Host, Run, processors, released};
+use crate::host::{Host, Run, processors};
 use crate::machines::connections::Connections;
 use crate::machines::daemons::supervise;
 use crate::ownership::{WorkloadLabel, labelled};
@@ -36,10 +37,8 @@ use crate::suppliers::{Suppliers, change};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod data;
 mod discovery;
 mod observation;
-pub(crate) mod provider;
 pub mod report;
 pub(crate) mod resources;
 
@@ -140,17 +139,15 @@ impl Retirement {
         (document.backend == self.backend).ok_or_else(|| RemovalError::refused(format!("this retirement plan belongs to backend {}, current backend is {}", self.backend, document.backend)))?;
         let inputs = Inputs::read(run, document, &self.environment, host, &self.selection).await?;
         let scope = self.scope(&inputs.state);
-        let claim = inputs.operator.claim(run, scope.clone(), format_args!("destroy {}", self.environment)).await?;
-        let removed = async {
+        let removing = inputs.operator.claimed(run, scope.clone(), format!("destroy {}", self.environment), async |claim| {
             let live = run.bounded(async || {
                 claim.require_parts(&self.basis).await?;
                 self.require_settled(&claim.state(), &scope)?;
                 inputs.discover(&claim.state(), &self.selection, run.parallel).await
             });
-            Box::pin(self.execute(run, &inputs, live.await?, &claim)).await
-        };
-        let removed = removed.await;
-        released(claim, removed).await
+            Box::pin(self.execute(run, &inputs, live.await?, claim)).await
+        });
+        removing.await
     }
 
     async fn execute(&self, run: &Run, inputs: &Inputs<'_>, Discovery { machines, actions, mut outcomes }: Discovery, claim: &Claim) -> Result<Applied, DeploymentError> {
@@ -165,13 +162,12 @@ impl Retirement {
             inputs,
             suppliers: Suppliers { topology: inputs.topology(), connections: &connections, project, ingress: None, claim, dockers: &ids },
             machines: &machines,
-            is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring())),
             found,
+            is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring())),
             settled: Mutex::default(),
         };
         let graph = self.graph(inputs, &state, &machines)?;
-        let interrupted = async { run.ended(run.interrupted().await) };
-        let (Execution { completed, failed, withheld }, ended) = execute(graph, BTreeMap::new(), run.parallel, claim, interrupted, async |step| removing.perform(step).await).await;
+        let (Execution { completed, failed, withheld }, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         claim.require_current().await?;
         for address in completed.keys().filter(|address| self.actions.iter().any(|(target, _)| *target == Target::Resource((*address).clone()))) {
             removing.suppliers.forget(address).await?;
@@ -277,7 +273,7 @@ impl Removing<'_> {
 
     fn stored<'state>(&self, state: &'state Snapshot, owner: &Address) -> Option<Stored<'state>> {
         let Selection::Obsolete { data } = &self.plan.selection else { return None };
-        Stored::find(state, owner, &self.inputs.desired.declared, data)
+        Stored::find(state, owner, |address| self.inputs.declares(address), data)
     }
 
     fn runtime(&self, name: &Name) -> Result<&Runtime, RemovalError> {

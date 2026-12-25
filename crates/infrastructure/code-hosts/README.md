@@ -22,5 +22,5 @@ async fn build(token: &SecretString, build: impl AsyncFn(&std::path::Path)) -> R
 
 - `Commit` names a commit together with the ID of its repository, so a renamed or replaced repository is never mistaken for the original
 - `pull` returns a pull request with its base, head, merge commit and creation time. A head whose repository is gone has no commit
-- `checkout` fetches one commit with its submodules through `git`, without the configuration, hooks or credentials of the caller. Its folder is removed when the value drops
+- `checkout` fetches one commit and its submodules without the configuration, hooks or credentials of the caller. Dropping it removes the folder
 - `origin` reads the owner and name of the repository a checkout was cloned from

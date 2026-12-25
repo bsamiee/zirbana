@@ -57,7 +57,7 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 |  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
 |  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
 |  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, execution and requests     |
-|  [04]   | `infrastructure` | `provisioning`, `state`                    | Change graphs, claims and records      |
+|  [04]   | `infrastructure` | `provisioning`, `state`, `code-hosts`      | Change graphs, records and checkouts   |
 |  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
 |  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
 |  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |

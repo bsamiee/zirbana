@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::future::{BoxFuture, OptionFuture};
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
 use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
@@ -23,12 +22,8 @@ use super::Snapshot;
 use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
-use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ALIASES: &str = "aliases";
+use crate::host::{Host, released};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -106,14 +101,18 @@ impl ClaimStore {
         }
     }
 
-    // --- [RENAMES]
+    pub(crate) async fn claimed<T>(&self, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let claim = self.open(environment, scope, holder).await?;
+        let worked = Box::pin(work(&claim)).await;
+        released(claim, worked).await
+    }
 
     fn renamed(&self, environment: &Name, held: zirbana_state::Snapshot<Address, Snapshot>) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
         let Some(renames) = self.renames.get(environment) else { return Ok((held, BTreeMap::new())) };
         let known = held.iter().map(|(address, _)| address).chain(held.releases().flat_map(|release| &release.addresses)).collect::<BTreeSet<_>>();
         let moving = renames.iter().filter(|(former, _)| known.iter().any(|address| former.contains(address))).map(|(former, _)| (former.clone(), renames.current(former))).collect();
-        let current = |address: &Address| renames.current(address);
-        let state = held.renamed(current, |part| serde_path_to_error::deserialize(readdressed(serde_json::to_value(part)?, &current)).map_err(serde_path_to_error::Error::into_inner))?;
+        let state =
+            held.renamed(|address| renames.current(address), |part| serde_path_to_error::deserialize(renames.rewritten(serde_json::to_value(part)?)).map_err(serde_path_to_error::Error::into_inner))?;
         Ok((state, moving))
     }
 
@@ -229,16 +228,6 @@ fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, 
         held.join(part.clone());
         held
     })
-}
-
-fn readdressed(value: Value, current: &impl Fn(&Address) -> Address) -> Value {
-    let moved = |text: String| text.parse::<Address>().ok().map(|address| (current(&address), address)).filter(|(next, address)| next != address).map_or(text, |(next, _)| next.to_string());
-    match value {
-        Value::String(text) => Value::String(moved(text)),
-        Value::Array(items) => items.into_iter().map(|item| readdressed(item, current)).collect(),
-        Value::Object(fields) => fields.into_iter().map(|(field, held)| (moved(field.clone()), if field == ALIASES { held } else { readdressed(held, current) })).collect(),
-        value => value,
-    }
 }
 
 // --- [ACCESS]

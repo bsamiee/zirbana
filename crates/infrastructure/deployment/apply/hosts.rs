@@ -142,7 +142,7 @@ impl<'run> Deploying<'run> {
             Some(engine) => (connection, engine.clone(), None),
             None => {
                 let (connection, docker, daemon) = crate::machines::engine(connection).await?;
-                let (facts, engine) = ssh::observe(&connection, project, &workloads, self.bound).await?;
+                let (facts, engine) = ssh::observe(&connection, project, &workloads, self.run.parallel).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
                 (connection, (docker, daemon, observed), Some(facts))
@@ -162,7 +162,7 @@ impl<'run> Deploying<'run> {
         if !is_joined {
             docker.ensure_network(&project.namespace, bridge).await?;
         }
-        let observed = if is_replacing || !is_joined { docker.observe_project(project, self.bound).await? } else { observed };
+        let observed = if is_replacing || !is_joined { docker.observe_project(project, self.run.parallel).await? } else { observed };
         let accelerators = facts.as_ref().or(host.facts).and_then(|facts| facts.accelerators.as_ref()?.as_ref().ok());
         let devices = accelerators.map(|held| workloads.claim(name, &held.inventory)).transpose()?.unwrap_or_default();
         let state = self.claim.state();
@@ -176,7 +176,7 @@ impl<'run> Deploying<'run> {
         let installed = installed.await.transpose()?;
         let settled = launching(observed.clone(), retained_backends(&state)?.remove(name).unwrap_or_default());
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
-        drop(host.runtime.set(Runtime { connection, docker, daemon, facts, devices, installed, builds, settled, observed }));
+        drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed }));
         Ok(())
     }
 
@@ -194,7 +194,7 @@ impl<'run> Deploying<'run> {
     // --- [SERVICES]
 
     fn resolved(&self, host: &'run Host<'run>) -> (Services<'run>, Vec<(Address, DeploymentError)>) {
-        Services::resolve(self.project, &host.target.instances, &self.named.postgres, self.bound, self.captured)
+        Services::resolve(self.project, &host.target.instances, &self.named.postgres, self.run.parallel, &self.deployment.schemas)
     }
 
     pub(super) async fn serve(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
@@ -206,7 +206,7 @@ impl<'run> Deploying<'run> {
             let (record, operations) = self.drawn(host, &services, &connectivity, taken, owners).await?;
             Ok((record, operations.without_removals().of(|owner| self.includes(owner))))
         };
-        start((&host.ready()?.docker, self.project), self.bound, services.reserved_ports(), prepare, self.claim, step).await
+        start((&host.ready()?.docker, self.project), self.run.parallel, services.reserved_ports(), prepare, self.claim, step).await
     }
 
     async fn drawn(
@@ -225,7 +225,7 @@ impl<'run> Deploying<'run> {
         let prepared = async {
             let mut observed = match owners {
                 None => observed.clone(),
-                Some(_) => docker.observe_project(self.project, self.bound).await?,
+                Some(_) => docker.observe_project(self.project, self.run.parallel).await?,
             };
             let kept = self.kept_units();
             observed.containers.retain(|held| name_of(held).is_none_or(|name| !kept.contains(name)));
@@ -256,19 +256,19 @@ impl<'run> Deploying<'run> {
                 assigned.insert(allocated);
                 ports.insert(port, allocated);
             }
-            let keeping = self.claim.update(|state| {
-                state.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
-                state.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
+            let keeping = self.claim.update(|next| {
+                next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
+                next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;
             let declared = (host.target.containers.as_slice(), Some(scope), connectivity.publications(id));
-            let image = |image: &_| self.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
+            let image = |image: &_| self.deployment.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
             let operations = services.changes((&record, refused), (self.host, docker, daemon), declared, observed, ServiceLifetime::Durable, image).await?;
             Ok((record, operations))
         }
         .await;
-        let closing = stream::iter(reservations).map(Forward::close).buffered(self.bound.get());
+        let closing = stream::iter(reservations).map(Forward::close).buffered(self.run.parallel.get());
         let unclosed = closing.filter_map(async |answer| answer.err().map(DeploymentError::from)).collect::<Vec<_>>().await;
         DeploymentError::cleaned(prepared, DeploymentError::all(unclosed))
     }
@@ -296,7 +296,7 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, (&|owner| self.includes(owner), self.bound))).await?;
+        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.deployment.operator.accounts, self.claim, (&|owner| self.includes(owner), self.run.parallel))).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         Ok(())
@@ -308,7 +308,7 @@ impl<'run> Deploying<'run> {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
             (Hosting::Provider(_), Some(change)) => {
                 let state = self.claim.state();
-                crate::hosted::release_pools(change, address, &crate::hosted::unclaimed(instance, &state), &self.operator.accounts, &state).await
+                crate::hosted::release_pools(change, address, &crate::hosted::unclaimed(instance, &state), &self.deployment.operator.accounts, &state).await
             }
             (Hosting::Provider(_), None) => Ok(()),
         }
@@ -325,16 +325,16 @@ impl<'run> Deploying<'run> {
             None => &destination(&machine, name).await?,
         };
         let mut relays = worker::routes(&host.target.instances, name)?;
-        relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
+        relays.retain((&runtime.docker, project), &state.services, self.run.parallel).await?;
         let version = runtime.installed.as_ref().and_then(|(_, version)| version.as_deref());
         let relay = version.map(|version| relays.daemon(&host.machine.id, &state.services, version)).transpose()?.flatten();
         let wanted = self.placement.resources.daemons.iter().cloned().chain(relay).filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
         let is_included = |daemon: &Id<{ Kind::Daemon }>| daemon.name().as_ref() == OUTBOX_RELAY || self.includes(&daemon.into()) && !self.keeps(&daemon.into());
         let supervising = async {
-            let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise((machine.clone(), &destination.home), &self.host.root, (project, Some(target)), (&wanted, &is_included), self.bound).await
+            let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.run.parallel).await?;
+            supervise((machine.clone(), &destination.home), &self.host.root, (project, Some(target)), (&wanted, &is_included), self.run.parallel).await
         };
-        let (instances, secrets) = (&host.target.instances, &self.operator.held.names);
+        let (instances, secrets) = (&host.target.instances, &self.deployment.operator.held.names);
         let scheduling = continuity::schedule::schedule(&machine, &destination.home, &self.document.backend, self.named, instances, &state.services, secrets);
         let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
         crate::errors::both(supervised, scheduled).map(drop)
@@ -349,10 +349,10 @@ impl<'run> Deploying<'run> {
         let finishing = async {
             let desired = host.target.containers.iter().map(|container| &container.id).collect();
             let scope = ContainerScope { origin: None, routed: &self.routed_containers, retained: Some(&runtime.settled.serving) };
-            scope.completed((&runtime.docker, self.project), &runtime.docker.observe_project(self.project, self.bound).await?, &desired).await?;
+            scope.completed((&runtime.docker, self.project), &runtime.docker.observe_project(self.project, self.run.parallel).await?, &desired).await?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
-                runtime.docker.apply_plan(self.project, operations.removals(), self.bound).await?;
+                runtime.docker.apply_plan(self.project, operations.removals(), self.run.parallel).await?;
             }
             Ok(Outputs::default())
         };
@@ -362,19 +362,18 @@ impl<'run> Deploying<'run> {
     pub(super) async fn discard(&self, name: &Name) -> Result<(), DeploymentError> {
         let (docker, project, state) = (&self.host(name)?.ready()?.docker, self.project, self.claim.state());
         let kept = kept(&state)?;
-        let needed = kept.iter().flat_map(|running| running.on(name)).collect::<BTreeSet<_>>();
+        let serving = kept.iter().flat_map(|running| running.on(name)).collect::<BTreeSet<_>>();
         let is_ours = |held: &&ContainerSummary| project.retains(held) && application(held).is_some_and(|app| self.includes(&Segment::App(self.current(app)).into()));
         let listed = docker.project_containers(project).await?;
-        let unused = listed.iter().filter(is_ours).filter_map(|held| held.id.as_deref()).filter(|id| !needed.contains(id));
-        let removed = stream::iter(unused).map(|id| docker.remove_owned(project, id)).buffer_unordered(self.bound.get()).filter_map(async |removed| removed.err()).collect::<Vec<_>>().await;
-        DeploymentError::all(removed.into_iter().map(DeploymentError::from))?;
+        let unused = listed.iter().filter(is_ours).filter_map(|held| held.id.as_deref()).filter(|id| !serving.contains(id));
+        docker.remove_each(project, unused, self.run.parallel).await?;
         let earlier = state.released().filter(|(app, _)| self.includes(app)).filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
         let digests = |held: &[Running]| held.iter().filter_map(|running| running.images.get(name)).cloned().collect::<Vec<Digest>>();
         let (known, needed) = (digests(&earlier), digests(&kept));
-        let is_one_of = |held: &Image, digests: &[Digest]| digests.iter().any(|digest| held.has_digest(digest));
+        let is_one_of = |held: &Image, among: &[Digest]| among.iter().any(|digest| held.has_digest(digest));
         let is_candidate = |held: &Image| self.is_whole && is_built_for(self.document.backend.as_ref(), held) || is_one_of(held, &known);
         let is_needed = |held: &Image| !is_candidate(held) || is_one_of(held, &needed) || held.tagged.is_some_and(|tagged| tagged >= self.host.started);
-        let pruned = docker.prune_images(is_needed, self.bound).await?;
+        let pruned = docker.prune_images(is_needed, self.run.parallel).await?;
         tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
         Ok(())
     }

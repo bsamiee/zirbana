@@ -8,13 +8,15 @@ use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::{Domain, Name};
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
 use zirbana_docker::Docker;
+use zirbana_placement::placement::{Candidates, Placement};
 
 use super::observation::{Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Settlement, Target};
-use super::{RemovalError, Selection, provider, unavailable};
+use super::resources::{is_retired, retirable};
+use super::{RemovalError, Selection, unavailable};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::requirements::{Scope, required};
@@ -27,21 +29,12 @@ use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Default)]
-pub(super) struct Desired {
-    pub(super) applications: BTreeSet<ProcessReference>,
-    pub(super) containers: BTreeSet<Id<{ Kind::Container }>>,
-    pub(super) instances: BTreeSet<Name>,
-    pub(super) declared: BTreeSet<Address>,
-    pub(super) public_domains: BTreeSet<Domain>,
-}
-
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
     pub(super) operator: Operator<'definition>,
     pub(super) recorded: Environment,
     pub(super) accounts: Accounts,
-    pub(super) desired: Desired,
+    pub(super) placed: Option<Placement<Candidates, Candidates>>,
     pub(super) state: Snapshot,
 }
 
@@ -64,13 +57,15 @@ impl<'definition> Inputs<'definition> {
             let is_hostless = !is_whole && named.machines.is_empty();
             (!is_hostless || named.routes.is_empty() && named.daemons.is_empty()).ok_or_else(|| RemovalError::refused("the environment still declares routes or supervisor jobs"))?;
             let is_empty = is_hostless && named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty();
-            let desired = if is_empty { Desired::default() } else { Desired::read(document, named, &state, is_whole)? };
+            let placed = (!is_empty).then(|| crate::plan::placement(document, named, &state.native())).transpose()?;
             let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone()));
             let accounts = accounts(document, named, &recorded, &state, host).await?;
-            Ok(Self { named, operator, recorded, accounts, desired, state })
+            Ok(Self { named, operator, recorded, accounts, placed, state })
         })
         .await
     }
+
+    pub(super) fn declares(&self, address: &Address) -> bool { self.placed.as_ref().is_some_and(|placed| placed.dependencies.declares(address)) }
 
     pub(super) fn retiring(&self) -> BTreeSet<Address> { self.named.retire_machines.iter().map(|request| Address::from(&request.machine)).collect() }
 
@@ -78,8 +73,9 @@ impl<'definition> Inputs<'definition> {
         let is_whole = matches!(selection, Selection::Workloads);
         let (machines, mut outcomes) = self.reach(state, is_whole, bound).await;
         let mut actions = Vec::new();
+        let is_served = |host: &Domain| !is_whole && self.placed.iter().flat_map(|placed| &placed.routes).any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host);
         let routes = state.records.iter().filter(|(address, record)| {
-            let is_obsolete = matches!(address.segments(), [Segment::Route(host)] if !self.desired.public_domains.contains(host));
+            let is_obsolete = matches!(address.segments(), [Segment::Route(host)] if !is_served(host));
             is_obsolete && !record.is_vacant() && state.protection(address).is_none()
         });
         let docker = |machine: &Id<{ Kind::Machine }>| machines.get(machine.name()).map(|runtime| &runtime.docker);
@@ -87,11 +83,11 @@ impl<'definition> Inputs<'definition> {
             let records = dns::withdrawn(&self.recorded, &self.operator.project, &self.accounts, docker, address, state, is_whole).await;
             (Target::Resource(address.clone()), records.map(|records| records.map(Effect::Records)))
         });
-        let retiring = stream::iter(self.named.retire_machines.iter().filter(|request| !provider::is_retired(request, state))).map(async |request| {
+        let retiring = stream::iter(self.named.retire_machines.iter().filter(|request| !is_retired(request, state))).map(async |request| {
             let observed = if self.named.machines.iter().any(|machine| machine.id == request.machine) {
                 Err(RemovalError::refused("the environment still assigns capacity to this machine").into())
             } else {
-                provider::observe(request, &self.accounts, state).await
+                retirable(request, &self.accounts, state).await
             };
             (Target::Resource((&request.machine).into()), observed.map(|impact| Some(Effect::Machine(impact))))
         });
@@ -101,21 +97,26 @@ impl<'definition> Inputs<'definition> {
             Err(error) => Some(Either::Right(unavailable(target, error))),
         });
         let (found, failed): (Vec<_>, Vec<_>) = read.partition_map(core::convert::identity);
-        (actions.extend(found), outcomes.extend(failed));
+        actions.extend(found);
+        outcomes.extend(failed);
         let (kept, upstreams) = (crate::release::kept(state)?, machines.values().flat_map(|runtime| runtime.upstreams.iter().copied()).collect());
+        let proxies = state.proxies(|address| self.declares(address) || state.protection(address).is_some());
+        let instances = self.placed.iter().flat_map(|placed| &placed.resources.instances).map(|instance| instance.name().clone()).chain(proxies).collect();
         let mut backends = if is_whole && machines.len() == self.named.machines.len() { BTreeMap::new() } else { crate::ingress::retained_backends(state)? };
         for machine in self.named.machines.iter().map(|machine| &machine.id) {
             let Some(runtime) = machines.get(machine.name()) else { continue };
             let needed = kept.iter().flat_map(|running| running.on(machine.name())).collect();
             let backends = backends.remove(machine.name()).unwrap_or_default();
-            let observing = Observing { project: &self.operator.project, machine, runtime, desired: &self.desired, state, upstreams: &upstreams, needed, backends, is_whole };
+            let observing = Observing { inputs: self, machine, runtime, instances: &instances, state, upstreams: &upstreams, needed, backends, is_whole };
             let (removed, left) = observing.read();
             actions.extend(is_whole.then(|| (Target::Resource(Address::from(machine).child(Segment::Daemons)), Effect::Units)));
-            (actions.extend(removed), outcomes.extend(left));
+            actions.extend(removed);
+            outcomes.extend(left);
         }
         if let Selection::Obsolete { data } = selection {
             let (objects, left) = Box::pin(self.objects(state, &machines, data, bound)).await?;
-            (actions.extend(objects), outcomes.extend(left));
+            actions.extend(objects);
+            outcomes.extend(left);
         } else if !outcomes.iter().any(Outcome::blocks_retirement) {
             let timers = machines.keys().map(|name| Address::from(Segment::Machine(name.clone())).child(Segment::Daemon(zirbana::literal!(Name, crate::continuity::schedule::TIMER))));
             actions.extend(timers.map(|timer| (Target::Resource(timer), Effect::Units)));
@@ -156,21 +157,6 @@ impl<'definition> Inputs<'definition> {
             Ok(runtime) if counts.get(&runtime.engine) == Some(&1) => Either::Left((machine.name().clone(), runtime)),
             Ok(runtime) => Either::Right(unavailable(Target::Resource(machine.into()), RemovalError::refused(format!("several machines resolve to Docker engine {}", runtime.engine)))),
             Err(error) => Either::Right(unavailable(Target::Resource(machine.into()), error)),
-        })
-    }
-}
-
-impl Desired {
-    fn read(document: &Document, named: &Environment, state: &Snapshot, is_whole: bool) -> Result<Self, DeploymentError> {
-        let placed = crate::plan::placement(document, named, &state.native())?;
-        let proxies = state.proxies(|address| placed.dependencies.declares(address) || state.protection(address).is_some());
-        let published = placed.routes.iter().filter(|route| !is_whole && route.route.visibility == Visibility::Public);
-        Ok(Self {
-            public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
-            applications: placed.processes.into_iter().map(|placed| placed.process).collect(),
-            containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
-            instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).chain(proxies).collect(),
-            declared: placed.dependencies.declared().cloned().collect(),
         })
     }
 }

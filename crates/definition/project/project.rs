@@ -8,6 +8,7 @@ use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::generate::SchemaSettings;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use serde_json::Value;
 
 use crate::app::App;
 use crate::app::source::ImageRepository;
@@ -209,6 +210,17 @@ impl Renames {
             held.moved(former, current)
         };
         iter::successors(Some(recorded.clone()), moved).last().unwrap_or_else(|| recorded.clone())
+    }
+
+    #[must_use]
+    pub fn rewritten(&self, recorded: Value) -> Value {
+        let moved = |text: String| text.parse::<Address>().ok().filter(|address| self.current(address) != *address).map_or(text, |address| self.current(&address).to_string());
+        match recorded {
+            Value::String(text) => Value::String(moved(text)),
+            Value::Array(items) => items.into_iter().map(|item| self.rewritten(item)).collect(),
+            Value::Object(fields) => fields.into_iter().map(|(field, held)| (moved(field.clone()), if field == "aliases" { held } else { self.rewritten(held) })).collect(),
+            value => value,
+        }
     }
 }
 

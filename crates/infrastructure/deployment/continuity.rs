@@ -185,14 +185,14 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         .filter(|(database, _)| requested.databases.contains(database))
         .collect::<BTreeMap<_, _>>();
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
-    let scope = zirbana_state::Scope::write(owners.values()).reading(servers.collect::<BTreeSet<_>>());
+    let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
     let storage = run.bounded(async || storage(&operator, named).await).await?;
     let schedule = named.backup.as_ref().and_then(|backups| backups.schedule);
-    let saving = operator.claimed(run, (scope, format!("backup create {environment}")), async |claim| {
+    let saving = operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
         let save = async |database: &Database| Box::pin(recorded(run, &operator, &storage, database, owners.get(database).ok_or_else(|| database.unmanaged())?, claim)).await;
-        Box::pin(saved(requested, &storage, schedule, run.parallel, save)).await
+        run.bounded(async || saved(requested, &storage, schedule, run.parallel, save).await).await
     });
-    Box::pin(saving).await
+    saving.await
 }
 
 async fn saved(

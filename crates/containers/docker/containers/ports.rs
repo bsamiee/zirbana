@@ -72,8 +72,6 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
     binding.split(['/', ' ']).next()?.rsplit_once(':')?.1.parse().ok()
 }
 
-// --- [RESERVATIONS]
-
 pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
     match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|listener| exclusive(port).map(|()| listener).map_err(io::Error::from)) {
         Err(source) if source.kind() == io::ErrorKind::AddrInUse => Ok(None),
@@ -82,18 +80,16 @@ pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
 }
 
 pub fn unused(unavailable: &BTreeSet<NonZero<u16>>) -> impl Iterator<Item = io::Result<(NonZero<u16>, TcpListener)>> {
-    let mut rejected = Vec::new();
-    iter::repeat_with(move || {
-        loop {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
-            match port.map(|port| (port, exclusive(port))) {
-                Some((port, Ok(()))) => break Ok((port, listener)),
-                None | Some((_, Err(Errno::ADDRINUSE))) => rejected.push(listener),
-                Some((_, Err(source))) => break Err(source.into()),
-            }
+    let candidates = iter::repeat_with(|| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
+        match port.map(|port| (port, exclusive(port))) {
+            Some((port, Ok(()))) => Ok(Some((port, listener))),
+            None | Some((_, Err(Errno::ADDRINUSE))) => Ok(None),
+            Some((_, Err(source))) => Err(source.into()),
         }
-    })
+    });
+    candidates.filter_map(Result::transpose)
 }
 
 fn exclusive(port: NonZero<u16>) -> rustix::io::Result<()> {

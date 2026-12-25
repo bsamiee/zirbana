@@ -191,7 +191,7 @@ impl Snapshot {
     pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
         let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
-        let proxies = self.proxies(&is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
+        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
         let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
         let units = instances.flat_map(|name| [None, Some(POOLER)].into_iter().filter_map(|part| unit(project, name, part).ok()));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
@@ -245,6 +245,10 @@ impl Snapshot {
     }
 
     pub(crate) fn released(&self) -> impl Iterator<Item = (&Address, &Request<Address>)> { self.released.iter().flat_map(|(app, released)| released.iter().map(move |request| (app, request))) }
+
+    pub(crate) fn releasing(&self) -> impl Iterator<Item = &Request<Address>> {
+        self.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.standing.iter().chain(record.open()))
+    }
 
     pub(crate) fn running(&self) -> BTreeMap<Name, Uuid> {
         self.records.iter().filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect()
@@ -331,8 +335,6 @@ impl Snapshot {
 }
 
 fn is_protected(record: &Record<Address>) -> bool { record.standing.as_ref().is_some_and(|request| request.protected) }
-
-// --- [ADDRESSES]
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 

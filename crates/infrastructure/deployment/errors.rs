@@ -43,7 +43,7 @@ use crate::accounts::AccountError;
 use crate::continuity::Database;
 use crate::definition::DefinitionError;
 use crate::definition::packages::PackageError;
-use crate::delivery::DeliveryError;
+use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
@@ -168,7 +168,7 @@ pub enum DeploymentError {
     #[error(transparent)]
     Configuration(#[from] ProjectError),
     #[error(transparent)]
-    Delivery(Box<DeliveryError>),
+    Delivery(Box<ReconcileError>),
     #[error(transparent)]
     Telemetry(#[from] zirbana_telemetry::storage::StoreError),
     #[error(transparent)]
@@ -375,14 +375,14 @@ converted! {
     bollard::errors::Error => |value| DockerError::from(value).into(),
     crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
     DefinitionError => |value| Self::Definition(Box::new(value)),
-    DeliveryError => |value| Self::Delivery(Box::new(value)),
+    ReconcileError => |value| Self::Delivery(Box::new(value)),
     DnsError => |value| AccountError::from(value).into(),
     Failure<Address, ProviderError> => |value| match value {
         Failure::Change(error) => error.into(),
         Failure::Effect(error) => error.into(),
     },
     EcosystemError => |value| BuildError::from(value).into(),
-    GitHubError => |value| DeliveryError::from(value).into(),
+    GitHubError => |value| ReconcileError::from(value).into(),
     InvalidValue => |value| Self::from(Refusal::from(value)),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),

@@ -16,7 +16,7 @@ use crate::accounts::requirements::{Scope, required};
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::paths::EngineHome;
-use crate::host::{Host, Run, released};
+use crate::host::{Host, Run};
 use crate::inventory::load_inputs;
 use crate::machines::connections::Connections;
 use crate::machines::servers;
@@ -63,20 +63,8 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn claim(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display) -> Result<Claim, DeploymentError> {
-        let store = run.bounded(async || self.store().await).await?;
-        Ok(store.open(&self.name(), scope, &self.host.claimant(command)).await?)
-    }
-
-    pub(crate) async fn claimed<T>(
-        &self,
-        run: &Run,
-        (scope, command): (zirbana_state::Scope, impl Display),
-        work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let claim = self.claim(run, scope, command).await?;
-        let outcome = run.bounded(async || work(&claim).await).await;
-        released(claim, outcome).await
+    pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await
     }
 
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }

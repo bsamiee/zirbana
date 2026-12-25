@@ -75,7 +75,7 @@ pub enum Action {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum DeliveryError {
+pub enum ReconcileError {
     #[error(transparent)]
     GitHub(#[from] GitHubError),
     #[error("GitHub branch name {0} is invalid")]
@@ -151,9 +151,7 @@ enum Pull {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [SELECTION]
-
-pub async fn deliver(run: &Run, host: &Host, mut settings: Settings, mut action: Option<Action>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<Action>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let loaded = match action {
         Some(Action::Pipeline { no_definition: true, .. }) => None,
         _ => match Definition::load(run, host).await {
@@ -162,32 +160,23 @@ pub async fn deliver(run: &Run, host: &Host, mut settings: Settings, mut action:
         },
     };
     let bounded = run.within(loaded.as_ref().and_then(|definition| definition.document().timeout));
-    let mut declared = None;
-    if let Some(github::Delivery::GitHub(config)) = loaded.and_then(|definition| definition.into_document().delivery) {
-        settings.environment = settings.environment.or_else(|| Some(config.production.name().clone()));
-        settings.branch = settings.branch.or(config.branch.as_ref().map(ToString::to_string));
-        settings.preview = settings.preview.or_else(|| config.preview.as_ref().map(|preview| preview.environment.name().clone()));
-        settings.preview_for = settings.preview_for.or_else(|| config.preview.as_ref().map(|preview| preview.lifetime));
-        if let Some(Action::Pipeline { runner, schedule, .. }) = &mut action {
-            *runner = runner.take().or(config.runner.as_ref().map(ToString::to_string));
-            *schedule = schedule.take().or(config.drift);
-        }
-        declared = config.repository;
-    }
-    let environment = settings.environment.ok_or(DeliveryError::Environment)?;
-    let preview = match (settings.preview, settings.preview_for) {
+    let config = loaded.and_then(|definition| definition.into_document().delivery).map(|github::Delivery::GitHub(config)| config);
+    let policy = config.as_ref().and_then(|config| config.preview.as_ref());
+    let environment = settings.environment.or_else(|| Some(config.as_ref()?.production.name().clone())).ok_or(ReconcileError::Environment)?;
+    let template = settings.preview.or_else(|| policy.map(|policy| policy.environment.name().clone()));
+    let preview = match (template, settings.preview_for.or_else(|| policy.map(|policy| policy.lifetime))) {
         (None, None) => None,
-        (template, lifetime) => Some(template.zip(lifetime).ok_or(DeliveryError::PreviewSettings)?),
+        (template, lifetime) => Some(template.zip(lifetime).ok_or(ReconcileError::PreviewSettings)?),
     };
     let stated = |name| env::var(name).ok().filter(|value| !value.is_empty());
     let credential = stated(TOKEN).map(SecretString::from);
     let connect = async || {
-        let repository = match (settings.repository.as_deref(), declared) {
-            (Some(repository), _) => repository.parse().map_err(|_| DeliveryError::Repository)?,
-            (None, Some(repository)) => repository,
+        let repository = match (settings.repository.as_deref(), config.as_ref().and_then(|config| config.repository.as_ref())) {
+            (Some(repository), _) => repository.parse().map_err(|_| ReconcileError::Repository)?,
+            (None, Some(repository)) => repository.clone(),
             (None, None) => {
                 let (owner, name) = zirbana_code_hosts::origin(&host.root)?;
-                format!("{owner}/{name}").parse::<github::Repository>().map_err(|_| DeliveryError::Repository)?
+                format!("{owner}/{name}").parse::<github::Repository>().map_err(|_| ReconcileError::Repository)?
             }
         };
         let client = Client::hosted(Provider::Github, stated("GITHUB_API_URL").as_deref().unwrap_or("https://api.github.com"))?;
@@ -197,15 +186,16 @@ pub async fn deliver(run: &Run, host: &Host, mut settings: Settings, mut action:
         };
         Ok::<_, DeploymentError>(GitHub::open(client, &repository.owner, &repository.name).await?)
     };
-    let valid = |branch: String| github::valid_branch(&branch).then_some(branch.clone()).ok_or(DeliveryError::Branch(branch));
-    let named = settings.branch.map(valid).transpose()?;
+    let valid = |branch: String| github::valid_branch(&branch).then_some(branch.clone()).ok_or(ReconcileError::Branch(branch));
+    let named = settings.branch.or_else(|| Some(config.as_ref()?.branch.as_ref()?.to_string())).map(valid).transpose()?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         let branch = match named {
             Some(branch) => branch,
             None => valid(bounded.bounded(connect).await?.default_branch().to_owned())?,
         };
-        let preview = preview.as_ref().map(|(template, lifetime)| (template, *lifetime));
-        let workflow = Workflow { runner: runner.as_deref().ok_or(DeliveryError::Runner)?, environment: &environment, branch: &branch, preview, schedule: schedule.as_ref().map(AsRef::as_ref) };
+        let runner = runner.clone().or_else(|| Some(config.as_ref()?.runner.as_ref()?.to_string())).ok_or(ReconcileError::Runner)?;
+        let schedule = schedule.as_ref().or(config.as_ref().and_then(|config| config.drift.as_ref())).map(AsRef::as_ref);
+        let workflow = Workflow { runner: &runner, environment: &environment, branch: &branch, preview: preview.as_ref(), schedule };
         return reply.send(&Pipeline(workflow.document()));
     }
     let github = bounded.bounded(connect).await?;
@@ -230,15 +220,15 @@ async fn triggered(action: Option<Action>, branch: &str) -> Result<Option<Action
             struct Event {
                 number: NonZero<u64>,
             }
-            let path = env::var_os("GITHUB_EVENT_PATH").ok_or_else(|| DeliveryError::Event(event.to_owned()))?;
-            let Event { number } = read(&fs_err::tokio::read(path).await?).map_err(DeliveryError::EventPayload)?;
+            let path = env::var_os("GITHUB_EVENT_PATH").ok_or_else(|| ReconcileError::Event(event.to_owned()))?;
+            let Event { number } = read(&fs_err::tokio::read(path).await?).map_err(ReconcileError::EventPayload)?;
             Ok(Some(Action::Preview { number }))
         }
         (None, Some("push")) => {
-            let reference = env::var("GITHUB_REF").map_err(|_| DeliveryError::Event("push".to_owned()))?;
+            let reference = env::var("GITHUB_REF").map_err(|_| ReconcileError::Event("push".to_owned()))?;
             Ok((reference.strip_prefix("refs/heads/") == Some(branch)).then_some(Action::Promote))
         }
-        (None, Some(event)) => Err(DeliveryError::Event(event.to_owned()).into()),
+        (None, Some(event)) => Err(ReconcileError::Event(event.to_owned()).into()),
     }
 }
 
@@ -252,16 +242,16 @@ impl Delivery<'_> {
             let PullRequest { merged, is_open, merge, created, base, head } = self.github.pull(number).await?;
             if !is_open {
                 let promotion = async {
-                    let commit = (merged && base.branch == self.branch).then(|| merge.ok_or(DeliveryError::MissingMerge(number))).transpose()?;
-                    let merged = commit.map(|commit| self.github.commit(&commit)).transpose()?;
-                    Ok(if merged.is_some() && Some(self.github.head(&self.branch).await?) == merged { merged } else { None })
+                    let commit = (merged && base.branch == self.branch).then(|| merge.ok_or(ReconcileError::MissingMerge(number))).transpose()?;
+                    let promoted = commit.map(|commit| self.github.commit(&commit)).transpose()?;
+                    Ok(if promoted.is_some() && Some(self.github.head(&self.branch).await?) == promoted { promoted } else { None })
                 };
                 return Ok(Pull::Retire(promotion.await));
             }
             match (previews, head.repository) {
                 _ if base.branch != self.branch => Ok(Pull::OtherBranch),
                 (Some(lifetime), Some(origin)) if origin.id == self.github.id() => {
-                    let expires = created.checked_add(*lifetime.as_ref()).map_err(DeliveryError::from)?;
+                    let expires = created.checked_add(*lifetime.as_ref()).map_err(ReconcileError::from)?;
                     if now < expires { Ok(Pull::Stage(Preview { source: self.github.commit(&head.sha)?, pull: number, expires })) } else { Ok(Pull::Retire(Ok(None))) }
                 }
                 _ => Ok(Pull::OpenWithoutPreview),
@@ -299,7 +289,7 @@ impl Delivery<'_> {
     async fn promote(&self, source: Commit, held: Option<Prepared>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let prepared = self.prepare(source, held).await?;
         let state = self.state(&prepared).await?;
-        (self.head(&prepared.run).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
+        (self.head(&prepared.run).await? == source).ok_or(ReconcileError::RevisionAdvanced)?;
         let applied = async {
             let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), (&self.environment, &Apps::new()), &prepared.host).await?;
             deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
@@ -317,7 +307,7 @@ impl Delivery<'_> {
                 let source = trusted.run.bounded(async || Ok::<_, DeploymentError>(self.checkout(preview.source).await?)).await?;
                 let current = self.pull(&trusted.run, number, lifetime, Timestamp::now()).await?;
                 let is_same = matches!(current, Pull::Stage(current) if current == preview) && self.head(&trusted.run).await? == production;
-                is_same.ok_or(DeliveryError::RevisionAdvanced)?;
+                is_same.ok_or(ReconcileError::RevisionAdvanced)?;
                 let host = Host { root: source.path().to_owned(), ..trusted.host };
                 let staged = Active { template: template.clone(), preview, declaration: trusted.document };
                 deployed(Ok(Box::pin(observed.apply(&trusted.run, trusted.definition.into_document(), &self.environment, &host, staged)).await?), reply)
@@ -363,9 +353,9 @@ impl Delivery<'_> {
             failures.extend(expiry.await.err());
         }
         let drift = async {
-            let applied = self.prepare(state.applied.ok_or(DeliveryError::UnrecordedRelease)?, Some(trusted)).await?;
+            let applied = self.prepare(state.applied.ok_or(ReconcileError::UnrecordedRelease)?, Some(trusted)).await?;
             let (document, actual) = (applied.definition.document(), &applied.definition.document().backend);
-            (*actual == state.backend).ok_or_else(|| DeliveryError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
+            (*actual == state.backend).ok_or_else(|| ReconcileError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
             let inspected = crate::plan::inspect(&applied.run, document, (&Target::Named(self.environment.clone()), &Apps::new()), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
             reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
