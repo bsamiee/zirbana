@@ -10,21 +10,17 @@ use crate::server::{ADMINISTRATOR, ValkeyError};
 
 pub async fn copy_dataset(server: impl AsyncRead + AsyncWrite + Unpin, password: &SecretString, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, ValkeyError> {
     let mut server = BufReader::new(server);
-    let refused = |command| ValkeyError::command(ADMINISTRATOR, command);
     let mut opening = pipe();
     opening.cmd("AUTH").arg((ADMINISTRATOR, password.expose_secret())).cmd("REPLCONF").arg(("capa", "eof", "rdb-only", 1, "version", "255.255.255"));
-    answer(&mut server, &opening.get_packed_pipeline()).await.map_err(refused("AUTH"))?;
-    match answer(&mut server, &[]).await {
-        Err(source) if source.detail() != Some("Unrecognized REPLCONF option: version") => Err(refused("REPLCONF")(source)),
-        Ok(_) | Err(_) => Ok(()),
-    }?;
-    let announced = answer(&mut server, &cmd("SYNC").get_packed_command()).await.map_err(refused("SYNC"))?;
+    answer(&mut server, &opening.get_packed_pipeline()).await.map_err(ValkeyError::command(ADMINISTRATOR, "AUTH"))?;
+    drop(answer(&mut server, &[]).await);
+    let announced = answer(&mut server, &cmd("SYNC").get_packed_command()).await.map_err(ValkeyError::command(ADMINISTRATOR, "SYNC"))?;
     let copying = async {
         let (mark, length) = match announced.strip_prefix("$EOF:") {
-            Some(mark) => (mark, None),
-            None => ("", Some(announced.trim_start_matches('$').parse::<u64>().map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?)),
+            Some(mark) => (mark, u64::MAX),
+            None => ("", announced.trim_start_matches('$').parse().map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?),
         };
-        let mut dataset = server.take(length.unwrap_or(u64::MAX));
+        let mut dataset = server.take(length);
         let (mut held, mut copied) = (Vec::with_capacity(1 << 16), 0);
         while dataset.read_buf(&mut held).await? > 0 {
             let ready = held.len().saturating_sub(mark.len());
@@ -32,7 +28,7 @@ pub async fn copy_dataset(server: impl AsyncRead + AsyncWrite + Unpin, password:
             copied += ready as u64;
         }
         output.flush().await?;
-        (held == mark.as_bytes() && length.is_none_or(|length| length == copied)).then_some(copied).ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))
+        (held == mark.as_bytes() && (length == u64::MAX || length == copied)).then_some(copied).ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))
     };
     copying.await.map_err(|source| ValkeyError::Snapshot { source })
 }
