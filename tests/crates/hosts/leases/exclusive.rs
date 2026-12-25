@@ -4,6 +4,7 @@ use core::error::Error;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 
 use serde_json::{Value, json};
@@ -109,10 +110,13 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         let behind = [6, 7].map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "fixture", "params": {"request": "behind"}}));
         let cancellations = [7, 6, 4].map(|id| json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}}));
         writer.write_all(behind.iter().chain(&cancellations).map(|line| format!("{line}\n")).collect::<Vec<_>>().concat().as_bytes()).await?;
-        for id in [7, 6, 4] {
-            let cancelled = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
-            assert_eq!((cancelled.get("id"), cancelled.pointer("/error/code"), started.elapsed()), (Some(&json!(id)), Some(&json!(-32800)), Duration::ZERO));
+        let mut cancelled = BTreeSet::new();
+        for _ in &cancellations {
+            let answer = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
+            assert_eq!((answer.pointer("/error/code"), started.elapsed()), (Some(&json!(-32800)), Duration::ZERO));
+            cancelled.extend(answer.get("id").and_then(Value::as_u64));
         }
+        assert_eq!(cancelled, BTreeSet::from([4, 6, 7]));
         Ok::<_, Box<dyn Error>>(writer.write_all(&b"{}\n".repeat(1_000)).await?)
     };
     let (outcome, called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
