@@ -21,6 +21,7 @@ use crate::host::paths::{EngineHome, Location};
 pub mod bootstrap;
 pub(crate) mod connections;
 pub mod daemons;
+pub mod removal;
 pub(crate) mod servers;
 
 // --- [TYPES] ---------------------------------------------------------------------------

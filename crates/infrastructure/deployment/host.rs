@@ -23,10 +23,10 @@ use zirbana_accounts::look_once;
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_service_manager::supervision::Signal;
+use zirbana_ssh::ConnectionGroup;
 use zirbana_state::Holder;
 use zirbana_terminal::process::wait_for_signal;
 
-use crate::machines::connections::Opened;
 use crate::state::Claim;
 use crate::{Cancel, DeploymentError};
 
@@ -91,7 +91,7 @@ pub struct Run {
     cancellation: CancellationToken,
     signals: Shared<BoxFuture<'static, Signal>>,
     progress: Option<UnboundedSender<String>>,
-    pub(crate) opened: Opened,
+    pub(crate) connections: ConnectionGroup,
 }
 
 impl Run {
@@ -106,7 +106,7 @@ impl Run {
             cancellation: CancellationToken::new(),
             signals: pending().boxed().shared(),
             progress: None,
-            opened: Opened::default(),
+            connections: ConnectionGroup::default(),
         }
     }
 
@@ -142,10 +142,10 @@ impl Run {
     }
 
     pub async fn connected<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
-        let run = Self { opened: Opened::default(), ..self.clone() };
+        let run = Self { connections: ConnectionGroup::default(), ..self.clone() };
         let done = Box::pin(work(&run)).await;
         tokio::select! {
-            () = run.opened.disconnect() => (),
+            () = run.connections.disconnect() => (),
             () = run.signalled() => (),
         }
         done

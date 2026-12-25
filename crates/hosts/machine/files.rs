@@ -23,7 +23,6 @@ use crate::machine::Machine;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATHS: &str = r#"
-    words=$(dd bs="$1" count=1 iflag=fullblock status=none) && eval "$words" || exit
     denied() { printf '%s: Permission denied\n' "$1" >&2; exit 77; }
     absent() {
         test ! -e "$1" || return 1
@@ -48,10 +47,7 @@ fn quoted<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Ve
     try_join(words.into_iter().map(OsStr::as_bytes)).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))
 }
 
-fn supplied<'word>(script: &str, words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<(Vec<OsString>, Vec<u8>)> {
-    let input = [b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat();
-    Ok((shell(&format!("{PATHS}\n{script}"), [input.len().to_string()]), input))
-}
+fn arguments<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> { Ok([b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat()) }
 
 // --- [READING]
 
@@ -101,6 +97,11 @@ impl Machine {
         self.look(if executable { PROGRAMS } else { FILES }, paths, decode, privilege).await
     }
 
+    pub async fn existing(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeSet<PathBuf>, MachineError> {
+        const PRESENT: &str = r#"for path do absent "$path" || printf '%s\0present\0\0' "$path"; done"#;
+        Ok(self.look(PRESENT, paths, |_, _| Ok(()), privilege).await?.into_keys().collect())
+    }
+
     async fn look<Held>(
         &self,
         script: &str,
@@ -110,6 +111,7 @@ impl Machine {
     ) -> Result<BTreeMap<PathBuf, Held>, MachineError> {
         const DENIED: ExitStatus = ExitStatus::Exited(77);
         const EMIT: &str = r#"
+            words=$(cat) && eval "$words" || exit
             set -e
             emit() {
                 test -r "$1" || { absent "$1" || denied "$1"; return 0; }
@@ -117,7 +119,7 @@ impl Machine {
                 "$2" < "$1"
                 printf '\0'
             }"#;
-        let (command, input) = supplied(&format!("{EMIT}\n{script}"), words.into_iter().map(Path::as_os_str))?;
+        let (command, input) = (shell(&format!("{PATHS}\n{EMIT}\n{script}"), [""; 0]), arguments(words.into_iter().map(Path::as_os_str))?);
         let mut output = self.run(&command, &input, Privilege::User).await?;
         if output.status == DENIED && privilege == Privilege::Root {
             output = self.run(&command, &input, privilege).await?;
@@ -171,6 +173,11 @@ impl Machine {
 
     pub async fn remove(&self, path: &Path, privilege: Privilege) -> Result<(), MachineError> { self.place(vec![Placement { path: path.to_owned(), content: Content::Absent }], privilege).await }
 
+    pub async fn remove_empty(&self, folders: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<(), MachineError> {
+        const REMOVE: &str = r#"for folder do rmdir -- "$folder" 2>/dev/null || :; done"#;
+        self.exec(shell(REMOVE, folders), &[], privilege).await.map(drop)
+    }
+
     pub async fn place(&self, placements: Vec<Placement>, privilege: Privilege) -> Result<(), MachineError> {
         if self.is_own(privilege) {
             here(move || replacement::place(placements)).await
@@ -189,6 +196,7 @@ impl Machine {
 
     async fn put(&self, placed: impl IntoIterator<Item = (PathBuf, &'static str, u32, OsString)>, input: impl AsyncRead, privilege: Privilege) -> Result<(), MachineError> {
         const PUT: &str = r#"
+            words=$(dd bs="$1" count=1 iflag=fullblock status=none) && eval "$words" || exit
             batch=$1
             shift
             system=$(uname -s)
@@ -297,8 +305,8 @@ impl Machine {
         match words.collect::<io::Result<Vec<_>>>()?.as_slice() {
             [] => Ok(()),
             words => {
-                let (command, words) = supplied(PUT, iter::chain([OsStr::new(&batch)], words.iter().map(OsString::as_os_str)))?;
-                let output = self.open(command, privilege).await?.output(words.as_slice().chain(input)).await?;
+                let words = arguments(iter::chain([OsStr::new(&batch)], words.iter().map(OsString::as_os_str)))?;
+                let output = self.open(shell(&format!("{PATHS}\n{PUT}"), [words.len().to_string()]), privilege).await?.output(words.as_slice().chain(input)).await?;
                 self.require_success(output, || "place files".to_owned()).map(drop)
             }
         }

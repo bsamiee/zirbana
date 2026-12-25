@@ -15,7 +15,10 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 
 Use `Group::capture` for a program that needs time to clean up. When a program ends by itself, the processes it left behind run on.
 
-`run` and `Group::capture` also end the program when your own process is killed with `SIGKILL`. A shell they start beside it then sends `TERM` to the processes of the table, and `KILL` after `grace`. This needs `sh`, and for `run` also `ps`, without which the processes below the program run on. Nothing stops the programs of `Process` and `Group::spawn` in this case.
+`run` and `Group::capture` also end the program when your own process is killed with `SIGKILL`. A shell they start beside it then sends `TERM` to the processes of the table, and `KILL` after `grace`. This needs `sh`, and for `run` on macOS also `ps`.
+
+- `run` tells that shell the ID of the program once it has started. A kill in the instant before leaves the program running
+- Nothing stops the programs of `Process` and `Group::spawn` after such a kill
 
 ## [02]-[RUN_ON_A_TERMINAL]
 

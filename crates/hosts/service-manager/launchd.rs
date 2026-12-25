@@ -172,14 +172,14 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     const ENTRIES: usize = 1_000;
     const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
     const DATED: &str = r"
-my ($stated, $daily, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
+my ($stated, $moved, $job) = (splice(@ARGV, 0, 2), $ENV{XPC_SERVICE_NAME});
 unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job || /bin/launchctl blame user/$</$job; } 2>/dev/null` =~ /^(?!xpc event)\S/) {
     my ($slept, $woke) = `/usr/sbin/sysctl kern.sleeptime kern.waketime` =~ /\bsec = (\d+)/g;
     for (my $at = int(time / 60) * 60; ; $at -= 60) {
         my ($minute, $hour, $day, $month, $weekday) = (localtime $at)[1 .. 4, 6];
         $_ = join ' ', $month + 1, $day, $weekday, $hour, $minute;
         last if /^(?:$stated)$/;
-        exit if $at < $slept || $at >= $woke && /^(?:$daily)$/;
+        exit if $at < $slept || $at >= $woke && /^(?:$moved)$/;
     }
 }
 ";
@@ -189,24 +189,18 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     let (timing, dates) = match schedule {
         None => (None, None),
         Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
-        Some(Schedule { timing, .. }) => {
-            let stated = timing.rows(manager, &id.name, rows)?;
-            let clock = |row: &BTreeMap<&str, u16>| ["Hour", "Minute"].into_iter().filter_map(|unit| Some((unit, *row.get(unit)?))).collect::<BTreeMap<_, _>>();
-            let is_moved = |row: &&BTreeMap<&str, u16>| {
-                let april = iter::chain([("Month", 4), ("Day", 1)], clock(row)).collect::<BTreeMap<_, _>>();
-                row.get("Month") == Some(&2) && row.get("Day") == Some(&29) && !stated.contains(&april) && !stated.contains(&clock(row))
-            };
-            let (moved, kept) = stated.iter().partition::<Vec<_>, _>(is_moved);
-            let daily = moved.into_iter().map(clock).collect::<BTreeSet<_>>();
-            let entries = iter::chain(kept, &daily).map(|row| Dictionary::from_iter(row.clone()).into()).collect::<Vec<Value>>();
-            let expression = |rows: &BTreeSet<BTreeMap<&str, u16>>| {
-                rows.iter().map(|row| ["Month", "Day", "Weekday", "Hour", "Minute"].into_iter().map(|unit| row.get(unit).map_or_else(|| r"\d+".to_owned(), u16::to_string)).join(" ")).join("|")
-            };
-            match entries.len() {
-                count if count > ENTRIES => return refused(Field::Schedule, format!("{count} calendar entries, more than {ENTRIES}")),
-                _ => (Some(entries.into()), (!daily.is_empty()).then(|| [&stated, &daily].map(expression))),
+        Some(Schedule { timing, .. }) => match timing.rows(manager, &id.name, rows)? {
+            stated if stated.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len())),
+            stated => {
+                let leap = stated.iter().filter(|row| (row.get("Month"), row.get("Day")) == (Some(&2), Some(&29)));
+                let moved = leap.map(|row| iter::chain(row.clone(), [("Month", 4), ("Day", 1)]).collect::<BTreeMap<_, _>>()).collect::<BTreeSet<_>>();
+                let expression = |rows: &BTreeSet<BTreeMap<&str, u16>>| {
+                    rows.iter().map(|row| ["Month", "Day", "Weekday", "Hour", "Minute"].map(|unit| row.get(unit).map_or_else(|| r"\d+".to_owned(), u16::to_string)).join(" ")).join("|")
+                };
+                let dates = (!moved.is_empty()).then(|| [&stated, &moved].map(expression));
+                (Some(stated.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()), dates)
             }
-        }
+        },
     };
     let sessions: &[&str] = match id.scope {
         Scope::User => &["Aqua", "Background"],
@@ -215,8 +209,10 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
     let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
     let within = schedule.as_ref().map(|schedule| whole(schedule.within).to_string());
-    let (check, dates) = dates.as_ref().map(|dates| (["-e", DATED], dates.each_ref().map(String::as_str))).unzip();
-    let limited = within.as_deref().map(|seconds| iter::chain(["/usr/bin/perl"], check.into_iter().flatten()).chain(["-e", LIMITED]).chain(dates.into_iter().flatten()).chain([seconds]));
+    let limited = within.as_deref().map(|seconds| match &dates {
+        None => vec!["/usr/bin/perl", "-e", LIMITED, seconds],
+        Some([stated, moved]) => vec!["/usr/bin/perl", "-e", DATED, "-e", LIMITED, stated, moved, seconds],
+    });
     let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
     if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
         return refused(Field::Text, text.to_owned());

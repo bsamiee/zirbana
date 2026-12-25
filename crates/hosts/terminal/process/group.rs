@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{ExitStatus, Watcher, converse, start};
+use super::{ExitStatus, converse, start, watch};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,7 +23,7 @@ pub struct Group {
     pub(super) child: Child,
     exited: CancellationToken,
     is_elevated: bool,
-    watcher: Option<Watcher>,
+    watcher: Option<Child>,
 }
 
 impl Drop for Group {
@@ -31,13 +31,24 @@ impl Drop for Group {
 }
 
 impl Group {
-    pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let child = start(command.process_group(0))?;
-        Ok(Self { child, exited: CancellationToken::new(), is_elevated: Path::new(command.as_std().get_program()).ends_with("sudo"), watcher: None })
+    pub fn spawn(command: &mut Command) -> io::Result<Self> { Self::watched(command, None) }
+
+    fn watched(command: &mut Command, grace: Option<Duration>) -> io::Result<Self> {
+        const SCRIPT: &str = r#"
+            trap '' HUP INT QUIT TERM
+            read -r end
+            $2 kill -s TERM -- "-$$"
+            $2 kill -s CONT -- "-$$"
+            sleep "$(($1 / 10)).$(($1 % 10))"
+            $2 kill -s KILL -- "-$$""#;
+        let is_elevated = Path::new(command.as_std().get_program()).ends_with("sudo");
+        let watcher = grace.map(|grace| watch(SCRIPT, grace, if is_elevated { "sudo -n" } else { "" })).transpose()?;
+        let leader = watcher.as_ref().and_then(Child::id).unwrap_or_default();
+        Ok(Self { child: start(command.process_group(leader.cast_signed()))?, exited: CancellationToken::new(), is_elevated, watcher })
     }
 
-    pub(super) fn piped(command: &mut Command) -> io::Result<(Self, Pipe<ChildStdout>, Pipe<ChildStderr>)> {
-        let mut group = Self::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    pub(super) fn piped(command: &mut Command, grace: Option<Duration>) -> io::Result<(Self, Pipe<ChildStdout>, Pipe<ChildStderr>)> {
+        let mut group = Self::watched(command.stdout(Stdio::piped()).stderr(Stdio::piped()), grace)?;
         let (stdout, stderr) = group.child.stdout.take().zip(group.child.stderr.take()).ok_or(ErrorKind::NotConnected)?;
         let exited = Some(group.exited.clone());
         Ok((group, Pipe { reader: stdout.take(u64::MAX), exited: exited.clone() }, Pipe { reader: stderr.take(u64::MAX), exited }))
@@ -57,10 +68,7 @@ impl Group {
         grace: Duration,
         interrupted: impl Future<Output = Reason>,
     ) -> io::Result<Result<ExitStatus, Reason>> {
-        let watcher = Watcher::start()?;
-        let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())))?;
-        watcher.follow(group.child.id().map(|leader| -leader.cast_signed()), grace, if group.is_elevated { "sudo -n" } else { "" })?;
-        group.watcher = Some(watcher);
+        let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())), Some(grace))?;
         let (mut stdin, mut group) = (group.child.stdin.take(), group);
         let receiving = async {
             let (printed, reported) = tokio::join!(async move { copy(&mut output, &mut stdout).await }, async move { copy(&mut errors, &mut stderr).await });
@@ -86,7 +94,7 @@ impl Group {
     }
 
     fn signal(&self, signal: Signal) -> io::Result<()> {
-        match self.child.id().and_then(|leader| Pid::from_raw(leader.cast_signed())) {
+        match self.watcher.as_ref().unwrap_or(&self.child).id().and_then(|leader| Pid::from_raw(leader.cast_signed())) {
             None => Ok(()),
             Some(group) if self.is_elevated => {
                 let mut sending = std::process::Command::new("sudo");

@@ -116,19 +116,12 @@ fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>
     serializer.collect_seq(moved.iter().map(|((instance, port), before)| json!({ "instance": instance, "port": port, "from": before })))
 }
 
-#[derive(Debug, Default)]
-struct Told {
-    files: Vec<PathBuf>,
-    processes: Vec<Launch>,
-    ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(transparent)]
 struct Followed<'held> {
     session: &'held Session,
     #[serde(skip)]
-    told: &'held Told,
+    told: &'held Session,
 }
 
 impl fmt::Display for Followed<'_> {
@@ -153,7 +146,7 @@ impl fmt::Display for Followed<'_> {
 }
 
 impl fmt::Display for Session {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Followed { session: self, told: &Told::default() }.fmt(out) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Followed { session: self, told: &Self::default() }.fmt(out) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -192,38 +185,33 @@ impl Session {
     }
 
     async fn followed(mut self, run: &Run, host: &Host, mut edits: Option<Edits>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        let mut told = Told::default();
-        loop {
+        let mut told = Self::default();
+        let ended = loop {
             let waiting = async || {
                 reply.send(&Followed { session: &self, told: &told })?;
-                let edited = async {
-                    match &mut edits {
-                        Some(edits) => edits.next(&self.schemas.0).await,
-                        None => pending().await,
-                    }
-                };
+                let edited = OptionFuture::from(edits.as_mut().map(|edits| edits.next(&self.schemas.0)));
                 tokio::select! {
                     ended = lost(&mut self.held.0) => Err(ended),
-                    () = edited => Ok(()),
+                    Some(()) = edited => Ok(()),
                 }
             };
             let waited = run.unlimited().bounded(waiting).await;
             match waited {
                 Ok(()) => (self, told) = self.renewed(run, host).await,
-                Err(DeploymentError::Ended { .. }) => return self.finish(Ok(())).await,
-                Err(failure) => return self.finish(Err(failure)).await,
+                Err(DeploymentError::Ended { .. }) => break Ok(()),
+                Err(failure) => break Err(failure),
             }
-        }
+        };
+        self.finish(ended).await
     }
 
-    async fn renewed(mut self, run: &Run, host: &Host) -> (Self, Told) {
-        let told = Told { files: self.files.clone(), processes: core::mem::take(&mut self.processes), ports: self.ports.clone() };
+    async fn renewed(mut self, run: &Run, host: &Host) -> (Self, Self) {
+        let told = Self { files: self.files.clone(), processes: core::mem::take(&mut self.processes), ports: self.ports.clone(), ..Self::default() };
         let standing = told.processes.iter().filter(|held| held.is_continuous()).cloned().chain(core::mem::take(&mut self.earlier)).collect::<Vec<_>>();
         let start = async |lifetime: &Run, definition: &Definition| {
-            let document = definition.document();
-            let session = Box::pin(Self::begun(lifetime, document, host)).await?;
+            let session = Box::pin(Self::begun(lifetime, definition.document(), host)).await?;
             let is_left = |held: &&Launch| {
-                let is_declared = document.apps.iter().any(|app| app.id == held.reference.app && app.process(&held.reference.process).is_some());
+                let is_declared = definition.document().app(held.reference.app.name()).is_some_and(|app| app.process(&held.reference.process).is_some());
                 is_declared && session.processes.iter().all(|started| started.reference != held.reference)
             };
             let earlier = standing.iter().filter(is_left).cloned().collect();
@@ -231,17 +219,17 @@ impl Session {
             Ok::<_, DeploymentError>(Self { earlier, outcome: Outcome { failures, ..session.outcome }, ..session })
         };
         let started = Box::pin(defined(&run.renewed(), host, start)).await;
-        match started {
-            Err(failure) => (Self { earlier: standing, moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self }, told),
+        let next = match started {
+            Err(failure) => Self { earlier: standing, moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self },
+            Ok(next) if next.relays.0.is_none() && !next.outcome.failures.is_empty() => Self { relays: self.relays, ..next },
             Ok(next) => {
-                let is_replaced = next.relays.0.is_some() || next.outcome.failures.is_empty();
-                let (left, kept) = if is_replaced { (self.relays.0, next.relays) } else { (None, self.relays) };
-                if let Some(Err(failure)) = OptionFuture::from(left.map(|relays| finish(relays, Ok(())))).await {
+                if let Some(Err(failure)) = OptionFuture::from(self.relays.0.map(|relays| finish(relays, Ok(())))).await {
                     tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit");
                 }
-                (Self { relays: kept, ..next }, told)
+                next
             }
-        }
+        };
+        (next, told)
     }
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -301,7 +289,8 @@ impl<'run> LocalEnvironment<'run> {
         if self.lifetime == Lifetime::Command && !self.needs_docker() {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
-        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
+        let lease =
+            OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
         self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), Reading::default())?, lease)).await).await
     }
 

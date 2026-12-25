@@ -48,7 +48,8 @@ fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> 
         row.get(key).map_or_else(|| row.get(above).is_none() || value == first, |stated| *stated == value)
     };
     let falls = |row: &Value, day: Date| {
-        let is_dated = holds(row, "Month", day.month()) && holds(row, "Day", day.day());
+        let is_moved = (row.get("Month"), row.get("Day")) == (Some(&json!(2)), Some(&json!(29))) && !day.in_leap_year() && (day.month(), day.day()) == (4, 1);
+        let is_dated = is_moved || holds(row, "Month", day.month()) && holds(row, "Day", day.day());
         row.get("Weekday").map_or(is_dated, |weekday| *weekday == day.weekday().to_sunday_zero_offset() || (row.get("Day").is_some() && is_dated))
     };
     let times = |row: &Value, day: Date| {

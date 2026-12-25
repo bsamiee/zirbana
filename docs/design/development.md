@@ -95,7 +95,8 @@ zirbana exec app:api -- pnpm test
 
 - `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
 - When one process of the app serves, the program gets its port as `PORT`, so the server of the app runs under `exec` while no `up` holds that port
-- No `exec` leaves its program running with the secrets of the app. After a `KILL` of `exec`, the program gets `TERM`, and `KILL` 10 seconds later
+- After a `KILL` of `exec`, its program gets `TERM`, and `KILL` 10 seconds later, so that it does not run on with the secrets of the app
+- In a terminal, a `KILL` in the instant in which `exec` starts the program leaves it running
 - It starts no app. A command that calls another app needs `up` beside it, and a declared `port` on the called process
 - `OTEL_EXPORTER_OTLP_` variables come from the definition and not from your shell
 

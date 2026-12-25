@@ -19,7 +19,6 @@ derive_more = { workspace = true, features = ["debug", "display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hmac.workspace = true
-itertools.workspace = true
 nix = { workspace = true, features = ["signal"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "termios"] }

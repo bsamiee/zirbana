@@ -10833,7 +10833,6 @@ dependencies = [
  "fs-err",
  "futures",
  "hmac",
- "itertools 0.16.0",
  "nix 0.32.0",
  "russh",
  "rustix",

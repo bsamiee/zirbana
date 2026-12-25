@@ -1,11 +1,14 @@
+use core::cmp::Reverse;
 use core::future::ready;
+use core::iter;
 use core::num::NonZero;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak, nonpoison};
 
+use futures::future::join_all;
 use russh::client::{self, ChannelOpenHandle, DisconnectReason, Handle, Msg, Session};
 use russh::kex::{EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT, EXTENSION_SUPPORT_AS_CLIENT};
 use russh::keys::{PublicKey, PublicKeyOrCertificate};
@@ -38,6 +41,7 @@ pub struct ClientConfig {
     pub keepalive: Option<(Duration, NonZero<u32>)> = None,
     pub max_sessions: NonZero<usize> = const { NonZero::new(10).unwrap() },
     pub preferred: Preferred = Preferred::DEFAULT,
+    pub group: Option<ConnectionGroup> = None,
 }
 
 impl ClientConfig {
@@ -124,7 +128,13 @@ impl Client {
         }
         let places = Arc::new(Semaphore::new(options.max_sessions.get().min(Semaphore::MAX_PERMITS)));
         drop(initializing.disarm());
-        Ok(Self(Arc::new(Inner { options, key, handle, state, places, spare: Mutex::default(), closing: TaskTracker::new(), route })))
+        let opened = Arc::new(Inner { options, key, handle, state, places, spare: Mutex::default(), closing: TaskTracker::new(), route });
+        if let Some(ConnectionGroup(group)) = &opened.options.group {
+            let mut members = group.lock();
+            members.retain(|earlier| earlier.strong_count() > 0);
+            members.push(Arc::downgrade(&opened));
+        }
+        Ok(Self(opened))
     }
 
     #[must_use]
@@ -161,6 +171,20 @@ impl Client {
     }
 
     pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(operation, source) }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionGroup(Arc<nonpoison::Mutex<Vec<Weak<Inner>>>>);
+
+impl ConnectionGroup {
+    pub async fn disconnect(&self) {
+        let jumps = |client: &Client| iter::successors(client.0.options.jump.as_ref(), |jump| jump.0.options.jump.as_ref()).count();
+        let mut open = self.0.lock().drain(..).filter_map(|member| member.upgrade().map(Client)).collect::<Vec<_>>();
+        open.sort_by_key(|client| Reverse(jumps(client)));
+        for clients in open.chunk_by(|left, right| jumps(left) == jumps(right)) {
+            join_all(clients.iter().map(Client::disconnect)).await;
+        }
+    }
 }
 
 pub(crate) struct Inner {

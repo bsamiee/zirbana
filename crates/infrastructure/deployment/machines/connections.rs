@@ -1,13 +1,13 @@
+use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
-use core::{iter, mem};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, nonpoison};
+use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use russh::Preferred;
 use russh::keys::agent::AgentIdentity;
@@ -24,7 +24,7 @@ use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
 use zirbana_ssh::authentication::{Auth, agent_identities, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
-use zirbana_ssh::{Client, ClientConfig, SshError};
+use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -35,18 +35,6 @@ use crate::suppliers::Identities;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Opened(Arc<nonpoison::Mutex<BTreeMap<usize, Vec<Client>>>>);
-
-impl Opened {
-    pub(crate) async fn disconnect(&self) {
-        let opened = mem::take(&mut *self.0.lock());
-        for clients in opened.into_values().rev() {
-            join_all(clients.iter().map(Client::disconnect)).await;
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Connections<'environment> {
     home: &'environment Path,
@@ -54,7 +42,7 @@ pub(crate) struct Connections<'environment> {
     pub(crate) environment: &'environment Environment,
     pub(crate) accounts: &'environment Accounts,
     names: &'environment BTreeMap<String, SecretString>,
-    opened: Opened,
+    group: ConnectionGroup,
     jumps: BTreeMap<&'environment Id<{ Kind::Machine }>, Jump<'environment>>,
 }
 
@@ -72,22 +60,17 @@ impl<'environment> Connections<'environment> {
         environment: &'environment Environment,
         accounts: &'environment Accounts,
         names: &'environment BTreeMap<String, SecretString>,
-        opened: Opened,
+        group: ConnectionGroup,
     ) -> Self {
         let machines = &environment.machines;
         let jumps = machines.iter().filter_map(|machine| machine.connection.jump.as_ref()).filter_map(|jump| machines.iter().find(|machine| machine.id == *jump));
         let jumps = jumps.map(|machine| (&machine.id, Jump { machine, client: Mutex::default(), attempt: Mutex::default() })).collect();
-        Self { home, project, environment, accounts, names, opened, jumps }
+        Self { home, project, environment, accounts, names, group, jumps }
     }
 
     pub(crate) fn resuming(self, opened: impl Fn(&Name) -> Option<Client>) -> Self {
         let jumps = self.jumps.into_iter().map(|(id, jump)| (id, Jump { client: Mutex::new(opened(id.name())), ..jump })).collect();
         Self { jumps, ..self }
-    }
-
-    pub(crate) fn keep(&self, machine: &Machine, client: &Client) {
-        let jumps = iter::successors(machine.connection.jump.as_ref(), |jump| self.jumps.get(*jump)?.machine.connection.jump.as_ref());
-        self.opened.0.lock().entry(jumps.count()).or_default().push(client.clone());
     }
 
     pub(crate) async fn open(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
@@ -150,7 +133,7 @@ impl<'environment> Connections<'environment> {
             (None, None, None) => (HostKeyPolicy { accepts_new: true, .. }, "`known_hosts` holds, which `connection.host` replaces"),
         };
         let known = self.known(stated.clone(), host.as_ref(), *port).await?;
-        let is_withdrawn = iter::chain(&stated.keys, &stated.authorities).any(|key| is_revoked(&known, key));
+        let is_withdrawn = iter::chain(&stated.keys, &stated.authorities).any(|key| known.revokes(key.key_data()));
         let is_first = stated.accepts_new && !matches!(machine.reach(), Reach::Created(_));
         let basis = if is_withdrawn { "`known_hosts` holds, as it revokes the key trusted until now" } else { basis };
         let trusted = if is_first || is_withdrawn && identity.is_none() { known } else { HostKeyPolicy { revoked: known.revoked, ..stated } };
@@ -160,14 +143,14 @@ impl<'environment> Connections<'environment> {
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
             max_sessions: sessions.map_or(opened.max_sessions, Into::into),
             preferred: preferred(machine, algorithms)?,
+            group: Some(self.group.clone()),
             ..opened
         };
         let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, identities)))).await.transpose().map_err(|cause| match &*cause {
             DeploymentError::Ssh(_) => SshError::Unreached { host: host.to_string(), port: *port, source: io::Error::other(cause) }.into(),
             _ => DeploymentError::foreign(cause.class(), cause),
         })?;
-        let connected = Client::open(ClientConfig { jump, ..options }).await.inspect(|client| self.keep(machine, client));
-        connected.map_err(|error| match error {
+        Client::open(ClientConfig { jump, ..options }).await.map_err(|error| match error {
             SshError::HostKey { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
             error => error.into(),
         })
@@ -183,7 +166,7 @@ impl<'environment> Connections<'environment> {
             None => Ok(presented),
             Some(recorded) => {
                 let known = self.known(HostKeyPolicy::default(), connection.host(), connection.port()).await?;
-                is_revoked(&known, &public_key(machine, recorded)?).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
+                known.revokes(public_key(machine, recorded)?.key_data()).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
             }
         }
     }
@@ -256,8 +239,6 @@ fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<Ip
         None => first(&instance.public).or_else(|| first(&instance.private)),
     }
 }
-
-fn is_revoked(known: &HostKeyPolicy, key: &PublicKey) -> bool { known.revoked.iter().any(|revoked| revoked.key_data() == key.key_data()) }
 
 fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentError> {
     PublicKey::from_openssh(text).map_err(|error| unsupported(machine, format!("`{text}` is no SSH public key: {error}")))

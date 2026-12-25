@@ -106,7 +106,7 @@ impl<Error> Unpin for Process<Error> {}
 
 impl Process<io::Error> {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let (mut group, output, mut errors) = Group::piped(command.stdin(Stdio::piped()))?;
+        let (mut group, output, mut errors) = Group::piped(command.stdin(Stdio::piped()), None)?;
         let input = group.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
         let ending = async move {
             let mut stderr = Capture::default();
@@ -227,41 +227,6 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncWrite for Process<E
     }
 }
 
-// --- [WATCHER]
-
-#[derive(Debug)]
-struct Watcher(Child);
-
-impl Watcher {
-    fn start() -> io::Result<Self> {
-        const SCRIPT: &str = r#"
-            freeze() {
-                $elevation kill -s STOP -- "$1" || return
-                echo "$1"
-                ps -A -o pid= -o ppid= | while read -r process parent; do test "$parent" != "$1" || freeze "$process"; done
-            }
-            is_alive() {
-                for process in $tree; do $elevation kill -s 0 -- "$process" && return; done
-                false
-            }
-            read -r root tenths elevation || exit
-            read -r end
-            tree=$(freeze "$root")
-            $elevation kill -s TERM -- $tree
-            $elevation kill -s CONT -- $tree
-            while test "$tenths" -gt 0 && is_alive; do sleep 0.1; tenths=$((tenths - 1)); done
-            $elevation kill -s KILL -- $(for process in $tree; do freeze "$process"; done)
-        "#;
-        start(Command::new("sh").args(["-c", SCRIPT]).current_dir("/").process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())).map(Self)
-    }
-
-    fn follow(&self, root: Option<i32>, grace: Duration, elevation: &str) -> io::Result<()> {
-        let (root, input) = root.zip(self.0.stdin.as_ref()).ok_or(ErrorKind::NotConnected)?;
-        write(input, format!("{root} {} {elevation}\n", grace.as_millis().div_ceil(100)).as_bytes())?;
-        Ok(())
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [COMMANDS]
@@ -279,6 +244,11 @@ pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
         let within = fmt::from_fn(|out| folder.map_or(Ok(()), |folder| write!(out, " in `{}`", folder.display())));
         io::Error::new(source.kind(), format!("could not start `{program}`{within}: {source}"))
     })
+}
+
+fn watch(script: &str, grace: Duration, elevation: &str) -> io::Result<Child> {
+    let tenths = grace.as_millis().div_ceil(100).to_string();
+    start(Command::new("sh").args(["-c", script, "sh", &tenths, elevation]).current_dir("/").process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()))
 }
 
 #[must_use]
@@ -301,6 +271,35 @@ async fn converse<Received, Error: From<io::Error>>(input: impl AsyncRead, write
 // --- [FOREGROUND]
 
 pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+    const PROCESSES: &str = cfg_select! {
+        target_os = "linux" =>
+            r#"
+            processes() {
+                for process in /proc/[0-9]*/stat; do
+                    read -r process <"$process" || continue
+                    parent=${process##*\) ? }
+                    echo "${process%% *} ${parent%% *}"
+                done
+            }"#,
+        _ => "processes() { ps -A -o pid= -o ppid=; }",
+    };
+    const TREE: &str = r#"
+        freeze() {
+            kill -s STOP -- "$1" || return
+            echo "$1"
+            processes | while read -r process parent; do test "$parent" != "$1" || freeze "$process"; done
+        }
+        is_alive() {
+            for process in $tree; do kill -s 0 -- "$process" && return; done
+            false
+        }
+        read -r root || exit
+        read -r end
+        tree=$(freeze "$root") tenths=$1
+        kill -s TERM -- $tree
+        kill -s CONT -- $tree
+        while test "$tenths" -gt 0 && is_alive; do sleep 0.1; tenths=$((tenths - 1)); done
+        kill -s KILL -- $(for process in $tree; do freeze "$process"; done)"#;
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
     let is_hangup_ignored = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
     let caught = (!is_hangup_ignored).then_some(SignalKind::hangup()).into_iter().chain([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()]);
@@ -309,11 +308,12 @@ pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Futu
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let give_back = if isatty(&stdout) { Terminal::recover } else { Terminal::restore };
     let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
-    let watcher = Watcher::start().map_err(failed)?;
+    let watcher = watch(&[PROCESSES, TREE].concat(), grace, "").map_err(failed)?;
     let mut child = start(&mut command).map_err(failed)?;
     let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|held| give_back(held).unwrap_or_else(unrestored)));
     let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(end));
-    watcher.follow(child.id().map(u32::cast_signed), grace, "").map_err(failed)?;
+    let told = child.id().zip(watcher.stdin.as_ref()).map_or(Err(Errno::PIPE), |(process, input)| write(input, format!("{process}\n").as_bytes()));
+    told.map_err(|refused| failed(refused.into()))?;
     let status = loop {
         tokio::select! {
             biased;

@@ -79,13 +79,10 @@ impl<'definition> Inputs<'definition> {
     fn departed(&self, data: &BTreeSet<String>) -> Result<(BTreeSet<Name>, BTreeSet<Name>), DeploymentError> {
         let (state, holding) = (&self.state, self.holding(&self.state, &BTreeSet::new())?);
         let is_needed = |held: &Address| self.declares(held) || held.kind() != Kind::Instance && self.protection(state, held).is_some();
-        let judged = state.former(self.named).map(|machine| {
-            let address = Address::from(&machine.id);
-            let is_free = !holding.get(&address).is_some_and(|held| held.iter().any(is_needed)) && !crate::ingress::occupied(state, &machine.id)?;
-            let name = machine.id.name().clone();
-            Ok::<_, DeploymentError>(if data.contains(&address.to_string()) { Some(Either::Left(name)) } else { is_free.then_some(Either::Right(name)) })
-        });
-        Ok(judged.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(core::convert::identity))
+        let (forgotten, former): (Vec<_>, Vec<_>) = state.former(self.named).partition(|machine| data.contains(&Address::from(&machine.id).to_string()));
+        let free = former.into_iter().filter(|machine| !holding.get(&Address::from(&machine.id)).is_some_and(|held| held.iter().any(is_needed)));
+        let free = free.map(|machine| Ok::<_, DeploymentError>((!crate::ingress::occupied(state, &machine.id)?).then(|| machine.id.name().clone())));
+        Ok((forgotten.into_iter().map(|machine| machine.id.name().clone()).collect(), free.filter_map(Result::transpose).collect::<Result<_, _>>()?))
     }
 
     // --- [DEFINITION]
@@ -134,7 +131,7 @@ impl<'definition> Inputs<'definition> {
         };
         let ((machines, unread, withdrawn, objects, services, settled), retired) = tokio::join!(reached, self.retired(state, bound));
         let (objects, retained) = objects?;
-        let (found, failed): (Vec<_>, Vec<_>) = withdrawn.into_iter().chain(retired).partition_result();
+        let (found, failed): (Vec<_>, Vec<_>) = withdrawn.into_iter().chain(retired).chain(settled).partition_result();
         let is_unread = unread.iter().any(Outcome::blocks_retirement);
         let (workloads, kept): (Vec<_>, Vec<_>) = self.workloads(state, selection, &machines, is_unread)?.into_iter().unzip();
         let emptied = self.emptied(state, &objects);
@@ -147,8 +144,7 @@ impl<'definition> Inputs<'definition> {
             Selection::Workloads => vec![Segment::Daemons, Segment::Daemon(literal!(Name, BACKUP))],
         };
         let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Target::Resource(changes::machine(machine, Some(unit))), Effect::Units));
-        let judged = self.emptying(state, (&services, &machines), &workloads, &outcomes, &emptied).await;
-        let (emptying, standing): (Vec<_>, Vec<_>) = settled.into_iter().chain(judged).partition_map(core::convert::identity);
+        let (emptying, standing): (Vec<_>, Vec<_>) = self.emptying(state, (&services, &machines), &workloads, &outcomes, &emptied).await.into_iter().partition_result();
         let outcomes = outcomes.into_iter().chain(standing).chain(self.allocations(state, &machines, &emptied)?).collect();
         let actions = found.into_iter().chain(supervised).chain(workloads).chain(emptying).collect();
         Ok(Discovery { machines, actions, outcomes })
@@ -209,15 +205,14 @@ impl<'definition> Inputs<'definition> {
         let enrolled = state.hosts.keys().map(|name| changes::machine(name, None)).collect::<BTreeSet<_>>();
         let known = self.named.machines.iter().map(|machine| Address::from(&machine.id)).chain(self.retiring());
         let known = known.chain(self.former.iter().chain(&self.forgotten).map(|name| changes::machine(name, None))).collect::<BTreeSet<_>>();
-        let entered = state.former(self.named).map(|machine| Ok(crate::ingress::occupied(state, &machine.id)?.then(|| Address::from(&machine.id))));
-        let entered = entered.filter_map(Result::transpose).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
+        let is_entered = |address: &Address| state.former(self.named).find(|held| Address::from(&held.id) == *address).map_or(Ok(false), |held| crate::ingress::occupied(state, &held.id));
         let dropped = allocated.iter().chain(&enrolled).chain(holding.keys()).filter(|machine| !known.contains(*machine)).collect::<BTreeSet<_>>();
         let dropped = dropped.into_iter().map(|machine| {
             let reason = match (state.removable(machine)?, holding.get(machine)) {
                 (Some(Recorded { identity, owner: Some(_), .. }), _) => Reason::Unretired(identity.id),
                 (None, _) if allocated.contains(machine) => Reason::Ordered,
                 (_, Some(holding)) if holding.iter().all(|held| held.kind() != Kind::Instance && self.declares(held)) => Reason::Moving(holding.clone()),
-                _ if entered.contains(machine) => Reason::Stated("the definition dropped it, and routes still lead over it. Run `apply` first, which withdraws them there".to_owned()),
+                _ if is_entered(machine)? => Reason::Stated("the definition dropped it, and routes still lead over it. Run `apply` first, which withdraws them there".to_owned()),
                 (_, Some(holding)) => Reason::Holding(holding.clone()),
                 (_, None) => Reason::Undeclared,
             };

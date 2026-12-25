@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::error::Report;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use backon::{ExponentialBuilder, Retryable};
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::{OptionFuture, join_all};
-use itertools::{Either, Itertools};
+use itertools::Either;
 use semver::Version;
 use sha2::{Digest, Sha256};
 use zirbana::app::process::Ready;
@@ -159,23 +160,16 @@ async fn shared(document: &Document, client: &crate::host::Host) -> Result<zirba
         let is_gone = held.is_gone().await.unwrap_or(false);
         held.guest.filter(|_| !is_gone)
     });
-    Ok(largest(iter::chain([document.local.docker], join_all(asked).await.into_iter().flatten())))
+    Ok(largest(&iter::chain([document.local.docker], join_all(asked).await.into_iter().flatten()).collect::<Vec<_>>()))
 }
 
 #[must_use]
-pub fn largest(asked: impl IntoIterator<Item = zirbana::local::Docker>) -> zirbana::local::Docker {
-    let both = |left: zirbana::local::Docker, right: zirbana::local::Docker| zirbana::local::Docker {
-        cpus: larger(left.cpus, right.cpus, DEFAULT_CPUS),
-        memory: larger(left.memory, right.memory, DEFAULT_MEMORY.map(Size)),
-        start: left.start.or(right.start),
-    };
-    asked.into_iter().reduce(both).unwrap_or_default()
-}
-
-fn larger<T: Copy + Ord>(left: Option<T>, right: Option<T>, default: Option<T>) -> Option<T> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (asked, None) | (None, asked) => asked.filter(|size| Some(*size) > default),
+pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
+    fn most<T: Copy + Ord>(asked: impl Iterator<Item = Option<T>>, default: Option<T>) -> Option<T> { asked.max_by_key(|size| (size.or(default), size.is_none())).flatten() }
+    zirbana::local::Docker {
+        cpus: most(asked.iter().map(|held| held.cpus), DEFAULT_CPUS),
+        memory: most(asked.iter().map(|held| held.memory), DEFAULT_MEMORY.map(Size)),
+        start: asked.iter().find_map(|held| held.start),
     }
 }
 
@@ -281,8 +275,11 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
             Change::Create => provisioned(&settings, None).await?,
             _ => configuration(&settings),
         };
-        let stopped = restarted(home, Some(&change)).await.unwrap_or_default();
-        (!stopped.is_empty()).then(|| tracing::warn!(containers = stopped.iter().join(", "), "the Linux guest restarts, which stops its containers"));
+        match restarted(home, Some(&change)).await {
+            Ok(stopped) if stopped.is_empty() => (),
+            Ok(stopped) => tracing::warn!(containers = stopped.join(", "), "the Linux guest restarts, which stops its containers"),
+            Err(unread) => tracing::warn!(error = %Report::new(unread), "the Linux guest restarts, which stops its containers, and they could not be listed"),
+        }
         lima(client).await?.apply(LIMA_INSTANCE, &configuration, &change).await?;
     }
     Ok(services.apply(&login(&services, settings.start).await?, bound).await?)

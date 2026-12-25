@@ -2,7 +2,6 @@ use core::error::Error;
 use core::fmt;
 use std::collections::BTreeSet;
 use std::error::Report;
-use std::path::PathBuf;
 
 use bollard::models::ContainerStateStatusEnum;
 use itertools::Itertools;
@@ -13,6 +12,8 @@ use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
 use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState};
 use zirbana_dns::records::RecordSet;
+
+use crate::machines::removal::Emptying;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,30 +58,6 @@ pub struct Allocation {
 
 impl Allocation {
     fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DockerRemoval {
-    Absent,
-    Found,
-    Holding(BTreeSet<String>),
-    Removed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Emptying {
-    pub units: BTreeSet<String>,
-    pub paths: BTreeSet<PathBuf>,
-    pub docker: DockerRemoval,
-}
-
-impl Emptying {
-    pub(super) fn is_done(&self) -> bool { self.units.is_empty() && self.paths.is_empty() && self.docker != DockerRemoval::Removed }
-
-    pub(super) fn is_confirmed(&self, found: &Self) -> bool {
-        found.units.is_subset(&self.units) && found.paths.is_subset(&self.paths) && (found.docker != DockerRemoval::Removed || self.docker == DockerRemoval::Removed)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,20 +231,7 @@ impl fmt::Display for Effect {
                     kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
-            Self::Host(Emptying { units, paths, docker }) => {
-                let docker_engine = (*docker == DockerRemoval::Removed).then(|| "Docker".to_owned());
-                let removed = units.iter().map(|unit| format!("unit {unit}")).chain(paths.iter().map(|path| path.display().to_string())).chain(docker_engine).collect::<Vec<_>>();
-                match removed.as_slice() {
-                    [] => out.write_str("forget it, as nothing of the engine is left on it"),
-                    removed => write!(out, "remove {} from it", removed.iter().format(", ")),
-                }?;
-                match docker {
-                    DockerRemoval::Absent => Ok(()),
-                    DockerRemoval::Found => out.write_str(". Docker stays, as the engine did not install it"),
-                    DockerRemoval::Holding(held) => write!(out, ". Docker stays, as the server still needs it for {}", held.iter().format(", ")),
-                    DockerRemoval::Removed => out.write_str(". The images stay in /var/lib/docker and /var/lib/containerd"),
-                }
-            }
+            Self::Host(emptying) => emptying.fmt(out),
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),

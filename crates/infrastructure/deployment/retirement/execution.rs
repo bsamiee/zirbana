@@ -17,7 +17,7 @@ use super::data::Cleared;
 use super::discovery::Inputs;
 use super::observation::Runtime;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
-use super::{Applied, RemovalError, Retirement, Role, Selection, changed, hosts, in_use};
+use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
 use crate::changes::within;
@@ -53,8 +53,8 @@ impl Removing<'_> {
     pub(super) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
         let is_former = matches!(address.segments(), [Segment::Machine(name), ..] if self.inputs.former.contains(name));
-        if is_former && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
-            step.idle(sleep(left)).await?;
+        if is_former {
+            self.expired(step).await?;
         }
         let performed = match Role::of(address, step.change.part_of.is_some()) {
             Role::Gateway => self.close(address).await,
@@ -66,6 +66,13 @@ impl Removing<'_> {
             Role::Route | Role::Zone | Role::Machine | Role::Hosted | Role::Object => return Box::pin(self.supply(step)).await,
         };
         performed.map(|()| Outputs::default())
+    }
+
+    async fn expired(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        match dns::expiry(&self.suppliers.claim.state(), |_| true)? {
+            None => Ok(()),
+            Some(left) => Ok(step.idle(sleep(left)).await?),
+        }
     }
 
     // --- [REVIEW]
@@ -122,13 +129,14 @@ impl Removing<'_> {
             let host = Machine::from(self.suppliers.connections.open(machine, state.into()).await?);
             let services = manager(host.clone(), &host.home().await?);
             claim.admit().await?;
-            let emptying = hosts::empty(&services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), reviewed, within(address) / 2, self.bound);
+            let emptying = reviewed.complete(&services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), within(address) / 2, self.bound);
             step.bounded(Box::pin(emptying)).await??;
         }
         let is_forgotten = matches!(effect, Effect::Abandoned(_));
         let forgetting = claim.update(|draft| {
-            let is_left = is_forgotten || draft.volumes.values().all(|on| on != name);
-            draft.hosts.retain(|held, _| !is_left || held != name);
+            if is_forgotten || draft.volumes.values().all(|on| on != name) {
+                draft.hosts.remove(name);
+            }
             Ok::<_, StateFailure>(())
         });
         Ok(forgetting.await?)
@@ -220,8 +228,8 @@ impl Removing<'_> {
             let unnamed = self.inputs.unnamed(self.suppliers.state, address, data, self.bound).await?;
             unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
-        if is_standing && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
-            step.idle(sleep(left)).await?;
+        if is_standing {
+            self.expired(step).await?;
         }
         Box::pin(self.suppliers.perform(step, None)).await
     }

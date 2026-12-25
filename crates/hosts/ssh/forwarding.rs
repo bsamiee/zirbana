@@ -8,8 +8,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::future::{BoxFuture, select_ok};
-use itertools::Itertools;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use russh::client::{ChannelOpenHandle, Config, Msg};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure};
 use rustix::net::sockopt;
@@ -46,13 +46,17 @@ impl fmt::Display for Target {
 }
 
 impl Target {
+    #[must_use]
+    pub const fn port(&self) -> Option<NonZero<u16>> {
+        match self {
+            Self::Tcp { port, .. } => NonZero::new(*port),
+            Self::Unix(_) => None,
+        }
+    }
+
     pub(crate) async fn connect(&self) -> io::Result<Either<TcpStream, UnixStream>> {
         match self {
-            Self::Tcp { host, port } => {
-                let found = lookup_host((host.as_ref(), *port)).await?.collect::<Vec<_>>();
-                let (preferred, others) = found.iter().partition::<Vec<_>, _>(|address| found.first().is_some_and(|first| first.is_ipv6() == address.is_ipv6()));
-                raced(&preferred.into_iter().interleave(others).copied().collect::<Vec<_>>()).await.map(tuned).map(Either::Left)
-            }
+            Self::Tcp { host, port } => first_to_connect(lookup_host((host.as_ref(), *port)).await?).await.map(tuned).map(Either::Left),
             Self::Unix(path) => UnixStream::connect(path).await.map(Either::Right),
         }
     }
@@ -61,19 +65,15 @@ impl Target {
 #[must_use]
 #[derive(derive_more::Debug)]
 #[debug("Forward({address})")]
-pub struct Forward<Address, Port> {
+pub struct Forward<Address> {
     address: Address,
-    port: Port,
     serving: tokio_util::sync::DropGuard,
     released: JoinHandle<Result<(), SshError>>,
 }
 
-impl<Address, Port: Copy> Forward<Address, Port> {
+impl<Address> Forward<Address> {
     #[must_use]
     pub const fn address(&self) -> &Address { &self.address }
-
-    #[must_use]
-    pub const fn port(&self) -> Port { self.port }
 
     pub async fn ended(&self) { self.serving.token().cancelled().await }
 
@@ -117,19 +117,18 @@ impl Client {
         })
     }
 
-    pub async fn forward_local(&self, bind: SocketAddr, target: Target) -> Result<Forward<SocketAddr, NonZero<u16>>, SshError> {
+    pub async fn forward_local(&self, bind: SocketAddr, target: Target) -> Result<Forward<SocketAddr>, SshError> {
         (!self.is_closed()).ok_or_else(|| self.failure("open a local forward", russh::Error::Disconnect))?;
         let listening = |source| SshError::Listen { host: self.host().to_owned(), address: bind, source };
         let listener = TcpListener::bind(bind).await.map_err(listening)?;
         let address = listener.local_addr().map_err(listening)?;
-        let port = NonZero::new(address.port()).ok_or_else(|| listening(io::ErrorKind::AddrNotAvailable.into()))?;
         let (connection, ended) = (self.clone(), self.0.state.ended.child_token());
         let serving = ended.clone().drop_guard();
         let released = tokio::spawn(async move {
             ended.run_until_cancelled(connection.accept(listener, target, &ended)).await;
             Ok(())
         });
-        Ok(Forward { address, port, serving, released })
+        Ok(Forward { address, serving, released })
     }
 
     async fn accept(&self, listener: TcpListener, target: Target, ended: &CancellationToken) -> ! {
@@ -154,15 +153,11 @@ impl Client {
         }
     }
 
-    pub async fn forward_remote(&self, address: Target, target: Option<Target>) -> Result<Forward<Target, Option<NonZero<u16>>>, SshError> {
+    pub async fn forward_remote(&self, address: Target, target: Option<Target>) -> Result<Forward<Target>, SshError> {
         let serving = self.0.state.ended.child_token().drop_guard();
         let binding = tokio::spawn(bind(self.clone(), address, target, serving.token().clone()));
         let (bound, released) = binding.await.map_err(io::Error::from)??;
-        let port = match bound {
-            Target::Tcp { port, .. } => NonZero::new(port),
-            Target::Unix(_) => None,
-        };
-        Ok(Forward { address: bound, port, serving, released })
+        Ok(Forward { address: bound, serving, released })
     }
 
     async fn release(&self, routes: &mut Vec<Route>) -> Result<(), SshError> {
@@ -186,14 +181,13 @@ async fn bind(connection: Client, address: Target, target: Option<Target>, ended
     routes.iter().all(|route| route.address != address).ok_or_else(refused)?;
     let handle = &connection.0.handle;
     let answered = match &address {
-        Target::Tcp { host, port: 0 } =>
-            handle.tcpip_forward(host.as_ref(), 0).await.map(|chosen| u16::try_from(chosen).ok().filter(|port| *port > 0).map(|port| Target::Tcp { host: host.clone(), port })),
-        Target::Tcp { host, port } => handle.tcpip_forward(host.as_ref(), u32::from(*port)).await.map(|_| Some(address.clone())),
-        Target::Unix(path) => handle.streamlocal_forward(path.display().to_string()).await.map(|()| Some(address.clone())),
+        Target::Tcp { host, port } =>
+            handle.tcpip_forward(host.as_ref(), u32::from(*port)).await.map(|chosen| Target::Tcp { host: host.clone(), port: u16::try_from(chosen).unwrap_or_default().max(*port) }),
+        Target::Unix(path) => handle.streamlocal_forward(path.display().to_string()).await.map(|()| address.clone()),
     };
     let bound = match answered {
-        Ok(bound) => bound.ok_or_else(refused),
-        Err(russh::Error::RequestDenied) => Err(refused()),
+        Ok(Target::Tcp { port: 0, .. }) | Err(russh::Error::RequestDenied) => Err(refused()),
+        Ok(bound) => Ok(bound),
         Err(source) => Err(connection.failure("bind the remote forward", source)),
     }?;
     routes.push(Route { address: bound.clone(), target, ended: ended.clone() });
@@ -231,21 +225,19 @@ pub(crate) async fn incoming(state: Arc<SessionState>, connected: Target, channe
     ended.run_until_cancelled(relaying).await;
 }
 
-fn raced(addresses: &[SocketAddr]) -> BoxFuture<'_, io::Result<TcpStream>> {
+async fn first_to_connect(addresses: impl IntoIterator<Item = SocketAddr>) -> io::Result<TcpStream> {
     const STAGGER: Duration = Duration::from_millis(250);
-    Box::pin(async move {
-        match addresses {
-            [first, later @ ..] if !later.is_empty() => {
-                let mut attempt: BoxFuture<'_, _> = Box::pin(TcpStream::connect(*first));
-                match timeout(STAGGER, &mut attempt).await {
-                    Ok(Ok(socket)) => Ok(socket),
-                    Ok(Err(_)) => raced(later).await,
-                    Err(_) => select_ok([attempt, raced(later)]).await.map(|(socket, _)| socket),
-                }
-            }
-            _ => TcpStream::connect(addresses).await,
+    let (mut addresses, mut attempts) = (addresses.into_iter(), FuturesUnordered::new());
+    let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    loop {
+        attempts.extend(addresses.next().map(TcpStream::connect));
+        match timeout(STAGGER, attempts.next()).await {
+            Ok(Some(Ok(socket))) => break Ok(socket),
+            Ok(Some(Err(error))) => failure = error,
+            Ok(None) => break Err(failure),
+            Err(_) => (),
         }
-    })
+    }
 }
 
 fn tcp_host(address: SocketAddr) -> String {

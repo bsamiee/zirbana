@@ -77,7 +77,7 @@ async fn an_installed_docker_goes_with_its_repository_and_receipt_and_leaves_wha
         let left = machine.existing([receipt, Path::new("/etc/apt/sources.list.d/docker.list"), Path::new("/var/lib/docker/volumes")], Privilege::Root).await?;
         assert_eq!((packages.stdout.as_slice(), left), (b"".as_slice(), ["/var/lib/docker/volumes".into()].into()), "the {attempt} removal");
     }
-    let folders = ["/var/lib/engine/empty", "/var/lib/docker", "/var/lib/absent"];
+    let folders = ["/var/lib/engine/empty", "/var/lib/docker", "/var/lib/absent"].map(Path::new);
     machine.remove_empty(folders, Privilege::Root).await?;
     assert_eq!(machine.existing(folders, Privilege::Root).await?, ["/var/lib/docker".into()].into(), "a folder that holds something stays");
     Ok(())

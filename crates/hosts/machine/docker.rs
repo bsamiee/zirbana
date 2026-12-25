@@ -94,13 +94,12 @@ impl Installation {
 
     #[must_use]
     pub fn changes(&self, minimum: &Version) -> Vec<Change> {
-        let is_absent = self.release.is_none();
-        let is_unfit = !self.cli || self.release.as_ref().is_none_or(|release| release.cmp_precedence(minimum).is_lt());
+        let is_current = self.release.as_ref().map(|release| self.cli && release.cmp_precedence(minimum).is_ge());
         let refused = self.daemon != Daemon::Answering;
         let steps = [
-            (Change::Install, is_absent),
-            (Change::Update, is_unfit && !is_absent),
-            (Change::Start, is_unfit || self.daemon == Daemon::Stopped),
+            (Change::Install, is_current.is_none()),
+            (Change::Update, is_current == Some(false)),
+            (Change::Start, is_current != Some(true) || self.daemon == Daemon::Stopped),
             (Change::AddToGroup, refused && self.membership == Membership::Absent),
             (Change::Reconnect, refused && self.membership != Membership::Effective),
         ];

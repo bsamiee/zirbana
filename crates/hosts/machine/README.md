@@ -68,7 +68,7 @@ Dropping the future or the `Process` ends the command. This computer kills it wi
 - `Content::Copy` shares content through hard links where it can, so replace such a file and do not write into it
 - Over SSH, a replaced folder is missing for a moment
 
-`place`, `read_all`, `read_folders` and `digests` take any number of paths in one round trip. Paths can hold every byte but NUL. The reads leave out missing files. `existing` tells which paths are there, and `remove_empty` removes those of your folders that hold nothing.
+`place`, `read_all`, `read_folders`, `digests` and `existing` take any number of paths in one round trip. Paths can hold every byte but NUL. The reads leave out missing files, and `existing` returns the paths that are there. `remove_empty` removes those of your folders that hold nothing.
 
 ## [05]-[LOST_CONNECTION]
 

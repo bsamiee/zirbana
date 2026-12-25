@@ -25,7 +25,7 @@ use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh::forwarding::Target;
-use zirbana_ssh::{Client, ClientConfig, SshError};
+use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, is_closed};
@@ -150,6 +150,25 @@ async fn an_attached_command_ends_when_the_reader_of_its_output_leaves() -> Resu
     assert_eq!((ended?, printed?), (ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"));
     client.disconnect().await;
     assert!(container.exec(&["pgrep", "--exact", "yes"]).is_err(), "nothing of the command runs");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_ends_the_command_of_a_connection_its_client_opened_itself() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    let group = ConnectionGroup::default();
+    let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, group: Some(group.clone()), ..container.options.clone() }).await?;
+    let held = client.hold(["sleep", "60"]).await?;
+    let is_running = || container.exec(&["pgrep", "--exact", "--full", "sleep 60"]).is_ok();
+    timeout(DEADLINE, async {
+        while !is_running() {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    drop((held, client));
+    group.disconnect().await;
+    assert!(!is_running(), "the command outlived its group");
     Ok(())
 }
 

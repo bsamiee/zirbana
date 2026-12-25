@@ -221,41 +221,43 @@ pub(crate) async fn rebind(host: &Host, folder: &Path, former: &str, bound: NonZ
     let home = host.home.as_path();
     let (id, docker) = identified(guest::connect(EngineHome::User(home)).await?).await?;
     let current = CheckoutDocker::reached(&docker, Some(&id)).ok_or_else(|| CheckoutError::Identity { root: folder.to_owned() })?;
-    let answering = engines(home, None).await?.remove(former).or_else(|| (id == former).then_some(docker));
+    let answering = engines(home, Some(docker)).await?.remove(former);
     let projects = recorded(home).await?.into_iter().filter(|(_, held)| held.folder == *folder).map(|(project, _)| project);
     let rebinding = projects.map(async |project| {
-        let Some((_holding, claim)) = reclaimed(home, &project, &host.claimant("rebind")).await? else { return Ok(None) };
+        let Some((_holding, claim)) = reclaimed(home, &project, &host.claimant("rebind")).await? else { return Ok(false) };
         let binding = async {
-            let checkout = claim.state().checkout.clone();
-            let Some(former) = checkout.and_then(|held| held.docker).filter(|held| held.daemon == former) else { return Ok(None) };
+            let held = claim.state().checkout.as_ref().and_then(|held| held.docker.clone());
+            let Some(held) = held.filter(|held| held.daemon == former) else { return Ok(false) };
             let records = EngineHome::User(home).path(Location::Checkout { project: &project });
-            given_up(answering.as_ref(), former, &Project::new(NAMESPACE, &project), (folder, records), bound).await?;
+            give_up(answering.as_ref(), held, &Project::new(NAMESPACE, &project), folder, records, bound).await?;
             let recording = claim.update(|state| {
                 state.checkout.iter_mut().for_each(|held| held.docker = Some(current.clone()));
                 Ok::<_, DeploymentError>(())
             });
-            recording.await.map(Some)
+            recording.await.map(|()| true)
         };
         let outcome = binding.await;
         released(claim, outcome).await
     });
-    let rebound = join_all(rebinding).await.into_iter().collect::<Result<Vec<Option<()>>, DeploymentError>>()?;
-    rebound.contains(&Some(())).ok_or_else(|| CheckoutError::Unbound { root: folder.to_owned(), engine: former.to_owned() })?;
+    let rebound = join_all(rebinding).await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
+    rebound.contains(&true).ok_or_else(|| CheckoutError::Unbound { root: folder.to_owned(), engine: former.to_owned() })?;
     Ok(Rebound { folder: folder.to_owned(), former: former.to_owned(), docker: current })
 }
 
-async fn given_up(answering: Option<&Docker>, former: CheckoutDocker, project: &Project, (root, records): (&Path, PathBuf), bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let Some(engine) = answering else {
-        let asked = ready(Docker::connect(Endpoint::socket(&former.socket))).and_then(identified).await;
-        let unread = asked.err().filter(|failure| !failure.is_stopped());
-        let asking = || format!("learn whether Docker engine `{}` still answers at `{}`", former.daemon, former.socket.display());
-        return unread.map_or(Ok(()), |failure| Err(DeploymentError::from(failure).during(asking())));
-    };
-    let observed = engine.observe_project(project, bound).await?;
-    let objects = observed.containers.iter().filter_map(name_of).chain(observed.volumes.iter().map(|volume| volume.name.as_str())).join(", ");
-    let docker = CheckoutDocker::reached(engine, Some(&former.daemon)).unwrap_or(former);
-    objects.is_empty().ok_or_else(|| CheckoutError::Held { root: root.to_owned(), docker, objects })?;
-    Ok(observed.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records })?)
+async fn give_up(answering: Option<&Docker>, former: CheckoutDocker, project: &Project, root: &Path, records: PathBuf, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    match answering {
+        None => match ready(Docker::connect(Endpoint::socket(&former.socket))).and_then(identified).await {
+            Err(unread) if !unread.is_stopped() => Err(DeploymentError::from(unread).during(format!("learn whether Docker engine `{}` still answers at `{}`", former.daemon, former.socket.display()))),
+            Ok(_) | Err(_) => Ok(()),
+        },
+        Some(engine) => {
+            let observed = engine.observe_project(project, bound).await?;
+            let objects = observed.containers.iter().filter_map(name_of).chain(observed.volumes.iter().map(|volume| volume.name.as_str())).join(", ");
+            let docker = CheckoutDocker::reached(engine, Some(&former.daemon)).unwrap_or(former);
+            objects.is_empty().ok_or_else(|| CheckoutError::Held { root: root.to_owned(), docker, objects })?;
+            Ok(observed.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records })?)
+        }
+    }
 }
 
 // --- [REMOVAL]

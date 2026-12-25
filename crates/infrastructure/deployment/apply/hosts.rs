@@ -164,7 +164,6 @@ impl<'run> Deploying<'run> {
             Some(engine) => (connection, engine.clone(), None),
             None => {
                 let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
-                self.connections.keep(host.machine, &connection);
                 let (facts, engine) = Box::pin(ssh::observe(&connection, project, &workloads, self.bound)).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
@@ -268,7 +267,7 @@ impl<'run> Deploying<'run> {
         };
         let reserve = async |port: Option<NonZero<u16>>| match connection.forward_remote(SocketAddr::from((Ipv4Addr::LOCALHOST, port.map_or(0, NonZero::get))).into(), None).await {
             Err(SshError::Forward { .. }) if port.is_some() => Ok(None),
-            reserved => reserved.map(|reserved| Some((reserved.port()?, reserved))),
+            reserved => reserved.map(|reserved| Some((reserved.address().port()?, reserved))),
         };
         let wanted = services.ports().filter(|(part, _)| is_drawn(part));
         let (record, _, reserved) = assign_ports(record, wanted, &published(&observed.containers), taken, reserve).await?;

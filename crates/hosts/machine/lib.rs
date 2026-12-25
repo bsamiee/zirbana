@@ -10,7 +10,6 @@ pub mod files;
 mod locks;
 mod machine;
 mod packages;
-mod paths;
 #[cfg(feature = "opentelemetry")]
 mod statistics;
 pub mod sysctl;
