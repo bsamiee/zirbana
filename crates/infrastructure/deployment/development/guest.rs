@@ -3,7 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
 use backon::{ExponentialBuilder, Retryable};
@@ -118,7 +118,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
         let installation = installation.ok_or(refused)?;
         let (release, changes) = steps(&installation);
         prepare(&mut Machine::Local, &changes, &release, GROUP, Duration::from_mins(2)).await?;
-        reached(home).await?.map_err(|(refused, _)| refused.into())
+        reached(home).await?.map_err(|(failure, _)| failure.into())
     };
     match reached(home).await? {
         Ok(docker) => Ok(docker),
@@ -271,7 +271,7 @@ async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<
     let (home, name) = (EngineHome::User(&canonical), service_name("lima"));
     let folders = home.path(Location::Directory(Directory::Lima));
     let lima = Lima::new(home.path(Location::Limactl), folders.clone(), OsStr::new(Manager::Launchd.default_path()))?;
-    let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename)));
+    let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(io::Error::from(ErrorKind::InvalidFilename)));
     let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
     let agent = Service {
         id: ServiceId::new(name.clone(), Scope::User),
