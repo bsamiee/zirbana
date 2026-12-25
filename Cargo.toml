@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members  = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/code-hosts", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
+members  = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/code-hosts", "tests/crates/infrastructure/placement", "tests/crates/infrastructure/provisioning", "tests/crates/infrastructure/state", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
 
 [workspace.package]
 version    = "0.0.0"
@@ -57,6 +57,7 @@ zirbana-service-manager   = { path = "crates/hosts/service-manager", version = "
 zirbana-ssh               = { path = "crates/hosts/ssh", version = "=0.0.0" }
 zirbana-ssh-tests         = { path = "tests/crates/hosts/ssh" }
 zirbana-state             = { path = "crates/infrastructure/state", version = "=0.0.0" }
+zirbana-state-tests       = { path = "tests/crates/infrastructure/state" }
 zirbana-telemetry         = { path = "crates/observability/telemetry", version = "=0.0.0" }
 zirbana-terminal          = { path = "crates/hosts/terminal", version = "=0.0.0" }
 zirbana-valkey            = { path = "crates/databases/valkey", version = "=0.0.0" }
@@ -64,9 +65,8 @@ zirbana-virtual-networks  = { path = "crates/networking/virtual-networks", versi
 
 # --- [ARCHIVES]
 
-flate2   = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
-smol-tar = { version = "0.2.0", default-features = false }
-tar      = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+tar    = { version = "0.4.47", default-features = false }
 
 # --- [ASYNC]
 

@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import type { Readable } from 'node:stream';
-import type { Child, Engine } from '#/engine';
+import type { Child, Engine } from '#engine';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

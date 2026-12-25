@@ -21,7 +21,7 @@ required-features = ["netbird", "tailscale"]
 
 [features]
 netbird = ["dep:serde_with"]
-tailscale = ["dep:serde_with", "dep:tokio"]
+tailscale = ["dep:serde_with"]
 
 [dependencies]
 async-trait.workspace = true
@@ -33,7 +33,6 @@ secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["sync", "time"], optional = true }
 uuid.workspace = true
 zirbana-accounts.workspace = true
 

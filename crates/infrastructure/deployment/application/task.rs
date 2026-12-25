@@ -14,7 +14,7 @@ use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::exec::Exit;
+use zirbana_docker::containers::exec::{Exit, Limits};
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -118,7 +118,7 @@ impl Task<'_> {
         step.submit(&attempt).await?;
         let missing = || DockerError::Missing { subject: unique.clone() };
         let (id, state) = match docker.container(attempt.container.as_deref().unwrap_or(&unique)).await? {
-            Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.differences(&found)?.is_empty() =>
+            Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.compare(&found)?.differences.is_empty() =>
                 (found.id.ok_or_else(missing)?, found.state.ok_or_else(missing)?),
             Some(found) => return Err(DockerError::from(Conflict { name: unique, owner: ConflictOwner::Container(found.id) }).into()),
             None if attempt.container.is_some() => return Err(lost(address)),
@@ -129,7 +129,7 @@ impl Task<'_> {
         let exit = match state.status {
             Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
             Some(ContainerStateStatusEnum::CREATED) => {
-                docker.api().start_container(&id, None).await.map_err(DockerError::from)?;
+                docker.launch(&id).await?;
                 docker.wait_exit(&id, None).await?
             }
             Some(ContainerStateStatusEnum::RUNNING) => docker.wait_exit(&id, None).await?,
@@ -232,7 +232,7 @@ async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, exit: Exit
         return Ok(Outputs::default().with(ATTEMPT, &Attempt { exit: Some(0), ..attempt.clone() })?);
     }
     let cause = exit.cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
-    let logs = docker.tail_logs(id, 10, 4096, Duration::from(Ready::within()) / 16).await.unwrap_or_default();
+    let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
     let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
     Err(DockerError::Exited { container: attempt.name.as_deref().unwrap_or(id).to_owned(), command: address.to_string(), status: exit.status, stderr }.into())
 }
