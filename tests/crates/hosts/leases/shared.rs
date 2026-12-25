@@ -40,7 +40,7 @@ enum Step {
     Cancel,
     Leave,
     Settle(bool),
-    FailAccept,
+    FailAccept(ErrorKind),
 }
 
 fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
@@ -55,7 +55,7 @@ fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
         2 => Just(Step::Cancel),
         2 => Just(Step::Leave),
         4 => any::<bool>().prop_map(Step::Settle),
-        1 => Just(Step::FailAccept),
+        1 => select(vec![ErrorKind::NetworkUnreachable, ErrorKind::OutOfMemory]).prop_map(Step::FailAccept),
     ];
     vec((0..PEERS, step, 1_u64..4), 1..40)
 }
@@ -211,6 +211,7 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> 
         let mut peers = iter::repeat_with(connect).take(PEERS).collect::<Result<Vec<_>, _>>()?;
         for (id, (who, step, ticks)) in (0..).zip(steps) {
             let peer = peers.get_mut(who).ok_or("a drawn peer")?;
+            let ticks = if matches!(step, Step::FailAccept(_)) { ticks + 10 } else { ticks };
             match step {
                 Step::Ask(key, call) => {
                     peer.get_mut().write_all(request(id, &key, call).as_bytes()).await?;
@@ -229,7 +230,7 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> 
                         let finish = cleanups.borrow_mut().get_mut(&start).and_then(Option::take).ok_or("no such cleanup runs")?;
                         finish.send(passes).map_err(|_| "the server gave the cleanup up")?;
                     },
-                Step::FailAccept => dial.send(Err(ErrorKind::NetworkUnreachable.into()))?,
+                Step::FailAccept(kind) => dial.send(Err(kind.into()))?,
             }
             sleep(Duration::from_millis(TICK * ticks)).await;
             model.pass(TICK * ticks, concurrency.get());
