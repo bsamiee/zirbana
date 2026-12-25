@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::error::Report;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,14 +97,13 @@ impl Reply for First {
 struct Output {
     value: Value,
     omitted_bytes: usize,
-    error: Option<String>,
 }
 
-impl Output {
-    fn text(capture: Capture, error: Option<String>) -> Self {
+impl From<Capture> for Output {
+    fn from(capture: Capture) -> Self {
         match capture.finish() {
-            Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0, error },
-            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error },
+            Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0 },
+            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted },
         }
     }
 }
@@ -117,8 +115,6 @@ struct Execution {
     signal: Option<i32>,
     stdout: Output,
     stderr: Output,
-    input_error: Option<String>,
-    wait_error: Option<String>,
     interruption: Option<Interruption>,
 }
 
@@ -141,33 +137,19 @@ impl From<Cancel> for Interruption {
 }
 
 impl Execution {
-    fn captured(output: Result<zirbana_terminal::process::Output<Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> Result<Answer, DeploymentError> {
-        let (output, failure) = match output {
-            Ok(output) => (output, None),
-            Err(error) => (zirbana_terminal::process::Output::new(None, None), Some(error)),
+    fn captured(output: Result<Result<ExitStatus, Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> Result<Answer, DeploymentError> {
+        let (exit_code, signal, interruption, failure) = match output {
+            Ok(Ok(ExitStatus::Exited(code))) => (Some(code), None, None, None),
+            Ok(Ok(ExitStatus::Signalled(signal))) => (None, Some(signal), None, None),
+            Ok(Err(cancel)) => (None, None, Some(cancel.into()), None),
+            Err(error) => (None, None, None, Some(error)),
         };
-        let error = |source: io::Error| source.to_string();
-        let (exit_code, signal) = match output.status {
-            Some(ExitStatus::Exited(code)) => (Some(code), None),
-            Some(ExitStatus::Signalled(signal)) => (None, Some(signal)),
-            None => (None, None),
-        };
-        let execution = Self {
-            exit_code,
-            signal,
-            stdout: Output::text(stdout, output.stdout_error.map(error)),
-            stderr: Output::text(stderr, output.stderr_error.map(error)),
-            input_error: output.input_error.map(error),
-            wait_error: output.wait_error.map(error),
-            interruption: output.interruption.map(Into::into),
-        };
+        let execution = Self { exit_code, signal, stdout: stdout.into(), stderr: stderr.into(), interruption };
         let is_written = [&execution.stdout, &execution.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
-        let failed = [&execution.input_error, &execution.wait_error, &execution.stdout.error, &execution.stderr.error].into_iter().any(Option::is_some);
-        let is_complete = execution.exit_code == Some(0) && execution.interruption.is_none() && !failed;
         let value = serde_json::to_value(&execution)?;
         Ok(match failure {
             Some(ended) => Answer::failed(&ended, is_written.then_some(value)),
-            None if is_complete => Answer::Complete(CallToolResult::structured(value)),
+            None if exit_code == Some(0) => Answer::Complete(CallToolResult::structured(value)),
             None => Answer::Complete(CallToolResult::structured_error(value)),
         })
     }

@@ -188,7 +188,7 @@ impl Docker {
     async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
-        let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await?;
+        let forward = client.forward_remote(loopback, Some(listener.local_addr()?.into())).await?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
         let serving = async { layout.serve(listener).await.and(Err(io::ErrorKind::ConnectionAborted.into())).map_err(DockerError::from) };
         let pulled = tokio::select! {
