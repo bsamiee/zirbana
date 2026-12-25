@@ -59,7 +59,6 @@ Missing:
 - Secrets shared by apps, under the name their store uses. Each app needs its own copy
 - Secrets and connection fields in containers and daemons, which start after what they refer to
 - References to a public URL, bucket address or machine address, and text that joins them and stays secret if a part is
-- Build variables that take a plain setting. `deployment/application/image.rs` passes the key as text
 - Plain settings with another value on the developer's computer
 
 Done when an unmodified third-party image runs against a declared database under the variable names of its own documentation, and a plan shows where each value comes from without printing a secret.

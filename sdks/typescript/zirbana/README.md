@@ -33,7 +33,7 @@ zirbana up
 
 Providers have a module each, such as `import { aws } from 'zirbana/aws'`.
 
-Use strings for plain settings and `secret()` for runtime secrets. A build variable refers to a plain setting by its key.
+Use strings for plain settings and `secret()` for runtime secrets. Values in the `env` of a source are text in the image of every environment, so state secrets and values that differ as settings.
 
 Editors complete the options of each builder, and in an `override` the keys of its app. Zirbana reports a mistake the type checker cannot see with the file and line of its declaration.
 

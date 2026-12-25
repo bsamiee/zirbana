@@ -21,9 +21,9 @@ project = backend(
     "studio",
     app(
         "portfolio",
-        node("./apps/portfolio", env={"BUILD_PROFILE": "profile"}),
+        node("./apps/portfolio", env={"BUILD_PROFILE": "release"}),
         resources={"db": postgres(extensions=["pg_trgm"])},
-        settings={"profile": "release"},
+        settings={"log_level": "info"},
         processes={"web": {"entry": ["node", "server.ts"], "port": 8080}},
     ),
 )
@@ -37,7 +37,7 @@ Each builder returns a value of its own class, which other builders take: `app()
 
 - Pass an app where it is referred to, or one of its processes as `portfolio.processes["web"]`
 - Use text, numbers and booleans for plain settings and `secret()` for settings supplied by the environment's secret store
-- Build environment variables refer to plain settings by key
+- Values in `env` are text in the image of every environment. State secrets and values that differ as settings
 - A mistake in the definition names the line of the argument or key at fault
 
 ## [02]-[APP_ACCESS]
