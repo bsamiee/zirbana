@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
+use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
@@ -16,8 +17,28 @@ use zirbana::reference::{Address, Segment};
 use zirbana::route::{Edge, Visibility};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, hosted_service};
+use zirbana_registry::AuthConfig;
+use zirbana_secret_stores::doppler;
 
-use crate::accounts::credentials::{CLOUDFLARE, ROOT_KEY, Secret, app_variable, machine_variable};
+use super::AccountError;
+use super::credentials::{CLOUDFLARE, DOPPLER_TOKEN, ROOT_KEY, Secret, app_variable, machine_variable};
+use crate::host::Host;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct Secrets {
+    pub docker_auth_config: Option<SecretString>,
+    pub names: BTreeMap<String, SecretString>,
+}
+
+impl Secrets {
+    pub(crate) async fn read(token: &SecretString, project: &Name, config: &Name) -> Result<Self, AccountError> {
+        let absent = || AccountError::Unavailable { target: format!("Doppler config `{config}` of project `{project}`"), missing: "secrets the token reads" };
+        let mut names = doppler::Client::connect(token)?.download(project.as_ref(), config.as_ref()).await?.ok_or_else(absent)?;
+        Ok(Self { docker_auth_config: names.remove(AuthConfig::VARIABLE), names })
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -101,6 +122,31 @@ pub fn input_variables(wanted: &BTreeSet<(Secret, Subject)>) -> BTreeSet<Cow<'_,
 pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool) -> Result<(), NEVec<Refusal>> {
     let refused = wanted.into_iter().filter(|(secret, _)| !(secret.satisfied_by(&held) || allow_ambient && secret.ambient_capable() && !secret.variables().any(|key| held(&key))));
     NEVec::try_from_vec(refused.map(|(secret, reader)| unset(&secret, reader)).collect()).map_or(Ok(()), Err)
+}
+
+pub(crate) async fn load_inputs(document: &Document, named: &Environment, wanted: BTreeSet<(Secret, Subject)>, host: &Host) -> (Secrets, Vec<Refusal>, bool) {
+    let is_managed = matches!(hosted_service(document, named, ServiceKind::SecretStore), Some(HostedService::DopplerProject {}));
+    let (project, config) = (&document.backend, named.secret_configuration());
+    let held = match (is_managed, &host.doppler_token) {
+        (true, _) if wanted.is_empty() => Ok(Secrets::default()),
+        (true, Some(token)) => Secrets::read(token, project, config).await.map_err(|error| error.to_string()),
+        (true, None) => Err(format!("needs {DOPPLER_TOKEN} for Doppler project {project}, config {config}")),
+        (false, _) => {
+            let values = input_variables(&wanted).into_iter().filter_map(|name| Some((name.to_string(), std::env::var(name.as_ref()).ok()?.into())));
+            Ok(Secrets { docker_auth_config: host.auth_config.clone(), names: values.collect() })
+        }
+    };
+    match held {
+        Ok(inputs) => {
+            let values = inputs.names.into_iter().filter(|(_, value)| !value.expose_secret().is_empty()).collect::<BTreeMap<_, _>>();
+            let missing = unheld(wanted, |name| values.contains_key(name), !is_managed).err().into_iter().flatten().collect();
+            (Secrets { names: values, ..inputs }, missing, !is_managed)
+        }
+        Err(reason) => {
+            let unread = wanted.into_iter().map(|(name, subject)| Site::from(subject).refuse(format!("{name} could not be read")));
+            (Secrets::default(), iter::once(Site::from(Subject::Backend).refuse(reason)).chain(unread).collect(), false)
+        }
+    }
 }
 
 pub(crate) fn unset(secret: &Secret, reader: Subject) -> Refusal { Site::from(reader).refuse(format!("needs {secret}, which is not set")) }

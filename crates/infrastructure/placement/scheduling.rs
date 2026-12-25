@@ -70,7 +70,7 @@ impl Schedule {
     pub fn solve(&self, mut options: SolveOptions) -> Result<Placement, PlanError> {
         match self.placement(&self.change, &mut options) {
             Err(PlanError::Conflicts(conflicts)) => {
-                let (_, placed, refused) = self.separately(self.candidates.dependencies.units(&self.change), (BTreeSet::new(), None), &mut options)?;
+                let (_, placed, refused) = self.separately(self.candidates.dependencies.units(&self.change), BTreeSet::new(), None, &mut options)?;
                 placed.map(|placed| Placement { refused, ..placed }).ok_or(PlanError::Conflicts(conflicts))
             }
             placed => placed,
@@ -80,7 +80,8 @@ impl Schedule {
     fn separately(
         &self,
         units: BTreeSet<Address>,
-        (accepted, placed): (BTreeSet<Address>, Option<Placement>),
+        accepted: BTreeSet<Address>,
+        placed: Option<Placement>,
         options: &mut SolveOptions,
     ) -> Result<(BTreeSet<Address>, Option<Placement>, BTreeMap<Address, NEVec<PlacementConflict>>), PlanError> {
         let before = accepted.len();
@@ -94,7 +95,7 @@ impl Schedule {
                 solved => solved.map(|solved| (together, Some(solved), refused)),
             }
         })?;
-        if refused.is_empty() || accepted.len() == before { Ok((accepted, placed, refused)) } else { self.separately(refused.into_keys().collect(), (accepted, placed), options) }
+        if refused.is_empty() || accepted.len() == before { Ok((accepted, placed, refused)) } else { self.separately(refused.into_keys().collect(), accepted, placed, options) }
     }
 
     const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }

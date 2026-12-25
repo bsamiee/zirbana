@@ -70,10 +70,11 @@ impl Machine {
         output.success(command).map_err(|source| MachineError::Command { host: self.host().into_owned(), source })
     }
 
+    pub(crate) fn is_own(&self, privilege: Privilege) -> bool { matches!(self, Self::Local) && (privilege == Privilege::User || rustix::process::geteuid().is_root()) }
+
     fn elevation(&self, privilege: Privilege) -> &'static [&'static str] {
         match self {
-            _ if privilege == Privilege::User => &[],
-            Self::Local if rustix::process::geteuid().is_root() => &[],
+            _ if privilege == Privilege::User || self.is_own(privilege) => &[],
             Self::Local if std::io::stdin().is_terminal() => &["sudo"],
             Self::Local => &["sudo", "-n"],
             #[cfg(feature = "ssh")]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use zirbana::daemon::OUTBOX_RELAY;
@@ -8,13 +8,12 @@ use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana_docker::Label;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::services::Instance;
-use zirbana_provisioning::graph::{Action, Graph, Reason};
+use zirbana_provisioning::graph::{Action, Graph};
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
 use crate::application::fingerprint;
-use crate::changes::{Changes, app, machine};
+use crate::changes::{self, Decisions, Goal, Order, Wanted, machine};
 use crate::containers::pinned;
 use crate::errors::both;
 use crate::host::paths::{EngineHome, LIMA_INSTANCE};
@@ -30,42 +29,40 @@ use crate::worker::exchanges;
 
 fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
 
+fn order(of: &Wanted, on: &Wanted) -> Option<Order> {
+    match (of.address.segments(), on.address.segments()) {
+        ([Segment::Machine(_), Segment::Daemons], [Segment::Machine(_)]) | ([Segment::App(_), Segment::Artifacts], [Segment::Machine(_), Segment::Runtime]) => Some(Order::Needs),
+        ([Segment::App(app), Segment::Release], [Segment::App(held), Segment::Process(_)]) if app == held => Some(Order::Needs),
+        ([Segment::Machine(_), Segment::Release], [Segment::Machine(_), Segment::Runtime]) if of.is_leaving() => Some(Order::Needs),
+        ([Segment::Machine(_), Segment::Release], [Segment::App(_), Segment::Release]) => Some(Order::After),
+        _ => None,
+    }
+}
+
 impl LocalEnvironment<'_> {
     // --- [CHANGES]
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, effects: &BTreeMap<Address, Vec<Effect>>) -> Result<Graph<Address, Value>, DeploymentError> {
-        let (name, resources, works) = (&literal!(Name, LOCAL), &self.resources, self.works()?);
-        let is_standing = |address: &&Address| effects.get(*address).is_none_or(|held| !held.iter().any(Effect::is_changing));
-        let protected = crate::changes::protected(self.document, None);
-        let mut changes =
-            Changes { ordered: BTreeMap::new(), standing: state.standing().filter(is_standing).cloned().collect(), state, works: &works, refusals: BTreeMap::new(), protected: &protected };
-        if self.lifetime != Lifetime::Command {
-            let engine = (!self.scopes().is_empty()).then(|| here(None));
-            engine.iter().for_each(|engine| _ = changes.add(engine.clone(), Action::Check, []));
-            changes.daemons(name, engine, &resources.daemons)?;
-        }
-        if self.lifetime == Lifetime::Kept {
-            changes.add(here(Some(Segment::Release)), Action::Check, []);
-        }
-        if is_docker_used {
-            let instances = resources.instances.iter().collect::<Vec<_>>();
-            changes.add(here(Some(Segment::Runtime)), Action::Check, []);
-            changes.services(name, &instances, &resources.containers, |_| true)?;
-            let relayed = instances.into_iter().filter(|instance| self.lifetime != Lifetime::Kept && exchanges(instance, &state.contents.record)).map(Instance::address).collect::<Vec<_>>();
-            if !relayed.is_empty() {
-                changes.add(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run, relayed);
-            }
-        }
-        if self.lifetime == Lifetime::Session && is_docker_used {
-            self.apps(&mut changes)?;
-        }
-        let whole = |address: &Address| changes.ordered.get(address).and_then(|change| change.part_of.clone()).unwrap_or_else(|| address.clone());
-        for (address, held) in grouped::<_, _, Vec<_>>(effects.iter().map(|(address, held)| (whole(address), held.iter().filter(|effect| effect.is_changing())))) {
-            if let Some(change) = changes.ordered.get_mut(&address).filter(|_| !held.is_empty()) {
-                (change.action, change.reason, change.work) = (Action::Update, Reason::Requested, local::work(held));
-            }
-        }
-        Ok(changes.graph(name, |_| true, |_| None)?.0)
+        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.contents.record);
+        let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
+        let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
+        let supervised = if self.lifetime == Lifetime::Command { Vec::new() } else { engine.into_iter().chain(changes::daemons(name, &resources.daemons)?).collect() };
+        let kept = (self.lifetime == Lifetime::Kept).then(|| Wanted::step(here(Some(Segment::Release)), Action::Check));
+        let served = if is_docker_used { changes::services(name, &instances, &resources.containers, record, &|_: &Address| true)? } else { Vec::new() };
+        let runtime = is_docker_used.then(|| Wanted::step(here(Some(Segment::Runtime)), Action::Check));
+        let relayed = instances.iter().filter(|instance| self.lifetime != Lifetime::Kept && exchanges(instance, record)).map(|instance| instance.address()).collect::<BTreeSet<_>>();
+        let relay = (!relayed.is_empty()).then(|| Wanted::step(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run).needing(relayed));
+        let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps()? } else { Vec::new() };
+        let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps).collect::<Vec<_>>();
+        let whole = |address: &Address| wanted.iter().find(|wanted| wanted.address == *address).and_then(|wanted| wanted.part_of.clone()).unwrap_or_else(|| address.clone());
+        let effects = grouped::<_, _, Vec<_>>(effects.iter().map(|(address, held)| (whole(address), held.iter().filter(|effect| effect.is_changing()))));
+        let observed = |stated: Wanted| match effects.get(&stated.address).filter(|held| !held.is_empty()) {
+            Some(held) => Wanted { goal: Goal::Step(Action::Update), work: local::work(held.iter().copied()), ..stated },
+            None => stated,
+        };
+        let is_standing = |address: &&Address| effects.get(*address).is_none_or(Vec::is_empty);
+        let decisions = Decisions { state, standing: state.standing().filter(is_standing).cloned().collect(), works: &works, protected: changes::protected(self.document, None), .. };
+        decisions.graph(name, wanted.clone().into_iter().map(observed), order, |_| false, |_| None)
     }
 
     fn works(&self) -> Result<BTreeMap<Address, Value>, DeploymentError> {
@@ -79,17 +76,10 @@ impl LocalEnvironment<'_> {
         runtimes.chain(containers).chain(daemons).collect()
     }
 
-    fn apps(&self, changes: &mut Changes<'_>) -> Result<(), DeploymentError> {
-        let runtime = here(Some(Segment::Runtime));
-        changes.apps(&self.resources.dependencies(self.document), &self.document.apps, &local::runs(self.document)?, |()| vec![runtime.clone()], |_, _| Ok(true))?;
-        for declared in &self.document.apps {
-            let processes = declared.processes().map(|(name, _)| app(declared, Segment::Process(name.clone())));
-            changes.add(app(declared, Segment::Release), Action::Remove, processes);
-        }
-        changes.add(here(Some(Segment::Release)), Action::Remove, [runtime]);
-        let released = changes.all(|segments| matches!(segments, [Segment::App(_), Segment::Release]));
-        changes.follow(&here(Some(Segment::Release)), released);
-        Ok(())
+    fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &local::runs(self.document)?, |_| Ok(true))?;
+        let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
+        Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
 
     // --- [REPORTS]

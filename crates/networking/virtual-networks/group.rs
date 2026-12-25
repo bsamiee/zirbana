@@ -4,39 +4,41 @@ use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use serde::Serialize;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Replay, Resource, Scope, Standing, Submission, Supplier};
-use zirbana_virtual_networks::resources::Resource as Native;
-use zirbana_virtual_networks::topology::{Action, Observed, ResourceKey, Topology};
+use zirbana_accounts::{Discovery, Identity, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Replay, Resource, Scope, Standing, Submission, Supplier};
+
+use crate::resources;
+use crate::topology::{Action, Observed, ResourceKey, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Goal {
+pub enum Goal {
     Stated,
     Usable,
     Absent,
 }
 
 #[derive(Debug)]
-pub(super) struct Group<'topology> {
-    pub topology: &'topology Topology,
-    pub provider: Provider,
-    pub keys: Vec<ResourceKey>,
-    pub identity: Identity,
-    pub owner: Option<Uuid>,
-    pub goal: Goal,
+pub struct Group<'topology> {
+    topology: &'topology Topology,
+    provider: Provider,
+    keys: Vec<ResourceKey>,
+    identity: Identity,
+    owner: Option<Uuid>,
+    goal: Goal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub(super) struct Members {
+pub struct Members {
     pub found: Observed,
     #[serde(skip)]
     pub is_reached: bool,
 }
 
 impl Members {
-    pub(super) fn is_default(&self) -> bool { self.found.values().any(|found| matches!(&found.observed, Native::Subnet(subnet) if subnet.default)) }
+    #[must_use]
+    pub fn is_default(&self) -> bool { self.found.values().any(|found| matches!(&found.observed, resources::Resource::Subnet(subnet) if subnet.default)) }
 }
 
 impl Resource for Members {
@@ -48,7 +50,13 @@ impl Resource for Members {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Group<'_> {
+impl<'topology> Group<'topology> {
+    #[must_use]
+    pub fn new(topology: &'topology Topology, keys: Vec<ResourceKey>, held: &Recorded, goal: Goal) -> Option<Self> {
+        let provider = topology.provider(&keys.first()?.network)?;
+        Some(Self { topology, provider, keys, identity: held.identity.clone(), owner: held.owner, goal })
+    }
+
     fn is_met(&self, around: &Observed, key: &ResourceKey) -> Result<bool, ProviderError> {
         let found = around.get(key);
         let action = self.topology.action(key, around, found)?;
@@ -120,7 +128,7 @@ impl Supplier<Members> for Group<'_> {
         for key in &self.keys {
             answer = self.topology.status(key, operation).await;
             if answer.is_ok() {
-                break;
+                return answer;
             }
         }
         answer
