@@ -86,7 +86,7 @@ serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
 tar.workspace = true
 temp-env.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
 url.workspace = true

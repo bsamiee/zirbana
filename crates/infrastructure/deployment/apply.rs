@@ -46,7 +46,7 @@ use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
-use crate::state::{Claim, DeploymentIdentity, Snapshot, covers, environment};
+use crate::state::{Claim, DeploymentIdentity, Progress, Snapshot, covered, covers, environment};
 use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -111,8 +111,10 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
-        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
-            return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
+        if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())
+            && (state.pending().is_none() || matches!(state.progress(reviewed), Progress::Applied(_)))
+        {
+            return Ok(Outcome { release: state.release(reviewed).or_else(|| state.applied()).cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion, claim)).await
     });
@@ -127,7 +129,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
-    let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
+    let covered = covered(apps);
     let release = begin(&planning, deployment, &graph, promotion, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
@@ -418,7 +420,8 @@ async fn begin(
             state.begin_release(&identity, covered)?;
         }
         state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
-        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| claim.writes(&instance.address()))).0;
+        let is_taken = |address: &Address| claim.writes(address) && !deployment.refusals.contains_key(address);
+        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| is_taken(&instance.address()))).0;
         Ok(identity)
     });
     beginning.await

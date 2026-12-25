@@ -3,6 +3,7 @@ use core::net::IpAddr;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use azure_core::base64;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, Url};
 use futures::future::{OptionFuture, join, join_all, join3};
@@ -243,6 +244,7 @@ impl Kind<Subscription> for Machine {
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
         let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
+        let is_removed_running = machine.storage_profile.os_disk.diff_disk_settings.is_some();
         let VirtualMachine { vm_id, provisioning_state, hardware_profile, instance_view, addresses: listed, .. } = machine;
         let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
         let reached = async {
@@ -266,7 +268,7 @@ impl Kind<Subscription> for Machine {
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
         let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
-        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private };
+        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, is_removed_running };
         let found = native.observe(vm_id, provisioning_state.as_ref(), observed)?;
         let failure = found.failure.map(|ended| view.failure().map_or(ended, str::to_owned));
         Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })
@@ -298,6 +300,7 @@ impl Kind<Subscription> for Machine {
                 "osProfile": {
                     "computerName": Owner::name("vm", owner),
                     "adminUsername": launch.user,
+                    "customData": request.listens().map(|script| base64::encode(format!("#!/bin/sh\n{script}\n"))),
                     "linuxConfiguration": {
                         "disablePasswordAuthentication": true,
                         "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", launch.user), "keyData": request.public_key }] }
@@ -312,8 +315,8 @@ impl Kind<Subscription> for Machine {
         let id = &found.identity.id;
         match change {
             Change::Power(power) => {
-                let keeps_boot = *power == Power::On || found.observed.disks.iter().all(|disk| disk.id.is_some());
-                keeps_boot.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
+                let is_possible = *power == Power::On || !found.observed.is_removed_running;
+                is_possible.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
                 let (step, is_cut) = match (power, found.observed.power) {
                     (Power::On, _) => ("start", false),
                     (_, PowerState::Halted | PowerState::Suspended) => ("deallocate", false),

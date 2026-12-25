@@ -36,11 +36,6 @@ pub(super) struct Cleared {
     pub(super) unnamed: BTreeSet<String>,
 }
 
-enum Extent {
-    Volume,
-    Shares(Cleared),
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OWNERSHIP]
@@ -54,16 +49,17 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     }
 }
 
+fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name)) }
+
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
     pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
-        let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name));
-        name.and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
+        server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
     }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
-        let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name))?;
+        let name = server_of(state, owner)?;
         let (address, machine) = (state.services.address(name), state.volumes.get(name));
         let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
         let is_abandoned = machine.is_some_and(|on| self.has_left(on));
@@ -88,7 +84,7 @@ impl Server<'_> {
         }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
-        let is_missing = leaving.is_some_and(|runtime| runtime.view.volumes_complete && runtime.view.volumes.iter().all(|held| held.name != volume));
+        let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume));
         let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
         Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
@@ -126,22 +122,22 @@ impl Server<'_> {
         let conflict = volume.as_ref().and_then(|volume| self.stored.volume_conflict(&name, Some(volume)));
         conflict.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
-        let extent = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {
-            None => Extent::Volume,
+        let kept = match volume.filter(|_| !(is_last && named.contains(&self.whole()))) {
+            None => None,
             Some(_) => {
                 let clearing = target.reached(&occupants, async |reached| {
                     let unnamed = OptionFuture::from(is_last.then(|| reached.unrecorded())).await.transpose()?;
                     Ok(match unnamed {
-                        Some(unnamed) if unnamed.is_empty() => Extent::Volume,
-                        unnamed => Extent::Shares(Cleared { unnamed: unnamed.unwrap_or_default(), ..self.disposed(named, target.bound, async |share| reached.dispose(share).await).await }),
+                        Some(unnamed) if unnamed.is_empty() => None,
+                        unnamed => Some(Cleared { unnamed: unnamed.unwrap_or_default(), ..self.disposed(named, target.bound, async |share| reached.dispose(share).await).await }),
                     })
                 });
                 Box::pin(clearing).await?
             }
         };
-        match extent {
-            Extent::Shares(cleared) => Ok(cleared),
-            Extent::Volume => {
+        match kept {
+            Some(cleared) => Ok(cleared),
+            None => {
                 target.erase(&occupants).await?;
                 let gone = Outputs::default().with(VOLUME, self.name)?;
                 Ok(Cleared { settled: named.iter().map(|&owner| (owner.clone(), Ok(gone.clone()))).collect(), ..Cleared::default() })

@@ -25,6 +25,7 @@ use validated::Validated;
 
 pub(crate) use self::occupancy::Occupancy;
 use self::occupancy::is_same_storage;
+pub use self::occupancy::stops_first;
 use self::transactions::{Former, Stage, retained_address, staged_address, transaction_id};
 pub(crate) use self::transactions::{Named, Phase, Record, Transaction};
 use crate::client::Docker;
@@ -146,9 +147,8 @@ impl Docker {
     async fn predecessor(&self, spec: &ContainerSpec, stated: Option<&str>) -> Result<Option<ContainerInspectResponse>, DockerError> {
         let (current, stated) = future::join(self.container(&spec.name), OptionFuture::from(stated.map(|id| self.container(id)))).await;
         let (current, stated) = (current?, stated.transpose()?.flatten());
-        if let Some(foreign) = [&current, &stated].into_iter().flatten().find(|held| !spec.project.shares(labels(held))) {
-            return Err(Conflict { name: spec.name.clone(), owner: ConflictOwner::Container(foreign.id.clone()) }.into());
-        }
+        let owner = [&current, &stated].into_iter().flatten().find_map(|held| spec.project.conflict(labels(held), ConflictOwner::Container(held.id.clone())));
+        owner.map_or(Ok(()), |owner| Err(Conflict { name: spec.name.clone(), owner }))?;
         let is_expected = current.is_none_or(|current| stated.as_ref().is_some_and(|stated| stated.id == current.id));
         is_expected.then_some(stated).ok_or_else(|| DockerError::InputChanged { resource: Resource::Container(spec.name.clone()) })
     }

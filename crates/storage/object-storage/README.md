@@ -65,6 +65,7 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - Read such a bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity
 - R2 and B2 have their object operations in the field `storage`
 - Every store but Amazon S3 opens with an `aws_sdk::AccessKey` of `zirbana-accounts`
+- `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `ObjectStorage::cloudflare` moves objects alone, as the S3 API cannot tell who reads a bucket
 
 ## [03]-[SETTINGS]
 
@@ -76,7 +77,7 @@ Settings are written one after another. If one fails, the earlier ones stay, and
 - `public` is refused when another policy statement names everybody. A private bucket is refused when such a statement still opens it
 - Custom domains keep an R2 bucket public. Disable them first, as a private bucket is refused until then
 - `versioned: None` leaves versions as they are. `Some(false)` stops new ones, and is refused once Object Lock is on
-- `Bucket::unresolved` lists settings the login could not read. Only a change that needs one of them is refused
+- `Bucket::unresolved` lists settings the login could not read. Only a change that needs one of them is refused, and any setting of a bucket whose readers are unknown
 - `remove` deletes an empty bucket alone. Versions count as content
 - `delete_bucket` deletes an empty bucket by its name and asks nobody whose it is
 

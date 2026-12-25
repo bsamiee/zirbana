@@ -67,6 +67,7 @@ zirbana apply --plan release.json
 |  [06]   | `daemon restart daemon:sync production`   | Restarts the installed daemon, and does not update it             |
 
 - `connect <address> production -- <command>` runs one command there. It gets no database login
+- After Ctrl+C such a command can keep running in its container, as Docker cannot end it. Give it its own limit, as in `-- timeout 60 <command>`
 - Databases and buckets at a provider are out of reach of `connect`
 
 ### [01.4]-[STATE]
@@ -150,10 +151,10 @@ To run a failed `seed` task again, use the same command. [Tasks](../docs/design/
 
 ```text
 error: app:shop in `production` is claimed since 2026-12-24T10:12:07Z by 1000 on runner-7, running `apply production app:shop` in zirbana-deployment 0.0.0
-next: zirbana state unlock production app:shop
+next: zirbana state inspect production
 ```
 
-Another run works on that address. Your command changed nothing and does not wait. `next:` appears also when that run is healthy, so look at the named host first.
+Another run works on that address. Your command changed nothing and does not wait. The error names no address when both runs need the whole environment. `state inspect` lists each holder and ends nothing.
 
 - It works -> wait for its end and repeat your command
 - It was killed, and state lies in a store -> its claim ends within a minute. Repeat your command then

@@ -11,7 +11,7 @@ use proptest::option;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::subsequence;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Supervision, Trigger};
+use zirbana::app::process::{Lifecycle, Process, Supervision, Trigger};
 use zirbana::app::source::{Base, Package, Source};
 use zirbana::container::Container;
 use zirbana::daemon::{CommandLine, Daemon};
@@ -184,7 +184,7 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
     });
     let zone = Zone { id: "zone:example.com".parse()?, at: cloudflare::Zone { account: None }, credential: None, origin: Origin::Create, options: ResourceOptions::default() };
     let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.clone(), origin: Origin::Create, options: ResourceOptions::default(), .. };
-    let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Supervision::default(), logs: Logs::default(), on: (), .. };
+    let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Lifecycle::default(), logs: Logs::default(), on: (), .. };
     let agent = Daemon { id: Id::parse_name("agent")?, command: CommandLine { program: "agent".parse()?, arguments: Vec::new() }, scope: None, keep: Supervision::default(), on: (), .. };
     Ok(Environment {
         id: Id::parse_name("production")?,

@@ -4,7 +4,7 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Probe, Process, Ready, Supervision, Trigger};
+use zirbana::app::process::{Cpus, Process, Lifecycle, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
@@ -18,7 +18,7 @@ use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
 use crate::services::{Instance, NativeNames, collisions, local_instances, reverse_proxy};
-use crate::supervision::{addressed, container, daemon};
+use crate::supervision::{container, daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,7 +30,7 @@ pub enum Os {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources<M = (), P = ServiceEngine> {
-    pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, M>>,
+    pub containers: Vec<Container<Lifecycle<NonZero<u16>>, M>>,
     pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
 }
@@ -47,7 +47,7 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
     #[serde(rename = "run")]
     pub trigger: Trigger,
     pub on: Assignment,
-    pub keep: Supervision<Start, Restart, NonZero<u16>>,
+    pub keep: Lifecycle<NonZero<u16>>,
 }
 
 impl Resources {
@@ -67,11 +67,8 @@ impl<Assignment> Run<Assignment> {
 
 impl Run<()> {
     #[must_use]
-    pub fn of(app: &App, reference: ProcessReference, process: &Process, start: Start) -> Self {
+    pub fn of(app: &App, reference: ProcessReference, process: &Process) -> Self {
         let port = app.serving_port(process);
-        let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
-        let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), .. });
-        let ready = process.keep.ready.clone().or_else(listening);
         Self {
             process: reference,
             entry: process.entry.clone(),
@@ -82,24 +79,24 @@ impl Run<()> {
             gpus: process.gpus,
             trigger: process.run.clone(),
             on: (),
-            keep: addressed(Supervision { start, restart, ready, stop: process.keep.stop, .. }, port),
+            keep: process.keep.clone().at(port),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>, start: Start) -> impl Iterator<Item = Run<()>> {
-    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process, start)))
+pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<Item = Run<()>> {
+    apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)))
 }
 
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
     let local = &document.local;
     let supervised = local.daemons.iter().map(|stated| daemon(stated, system, Scope::User));
-    let ports = runs(&document.apps, Start::Manual).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
+    let ports = runs(&document.apps).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
-    let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
+    let fronted = instances.iter().any(|instance| instance.placed.is_runnable() && interface(instance.category).routing == Routing::Proxied);
     instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
     let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();

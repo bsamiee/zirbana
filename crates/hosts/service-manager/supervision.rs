@@ -106,7 +106,7 @@ impl From<Period> for Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon or container starts."))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon starts."))]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Start {
@@ -119,7 +119,7 @@ pub enum Start {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon or container exits."))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon exits."))]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Restart {

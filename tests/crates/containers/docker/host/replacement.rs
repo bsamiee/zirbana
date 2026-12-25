@@ -66,7 +66,7 @@ impl Trial {
                     "RestartPolicy": { "Name": if self.removes_itself { "no" } else { "unless-stopped" } }
                 }
             });
-            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING };
+            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING, .. };
             let uploads = self.removes_itself.then(|| Upload { path: REVISION.to_owned(), bytes: revision.as_bytes().to_vec().into(), .. }).into_iter().collect();
             Outcome::Ok(ContainerSpec { probe, uploads, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
         };
@@ -198,7 +198,7 @@ async fn a_container_that_removes_itself_comes_back_with_the_file_it_mounts_wher
         spec.body.host_config.get_or_insert_default().mounts.get_or_insert_default().push(mount);
     }
     for spec in &mut second {
-        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+        spec.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     }
     trial.apply(&trial.engine, &first, BTreeSet::new()).await.map_err(shown)?;
     assert_matches!(refusal(trial.apply(&trial.engine, &second, BTreeSet::new()).await)?, DockerError::NotReady { .. });
@@ -288,7 +288,7 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[c
     trial.converge(&trial.engine, "first").await?;
     let mut specs = trial.specs("second")?;
     let last = specs.last_mut().ok_or("a trial has a container")?;
-    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     let unready = last.name.clone();
     if removes_itself {
         trial.engine.upload(&unready, &[Upload { path: SCRATCH.to_owned(), ..orders() }]).await?;

@@ -17,6 +17,8 @@ use opentelemetry_semantic_conventions::SCHEMA_URL;
 use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_INSTANCE_ID, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 use prost::Message;
+use serde::de::DeserializeOwned;
+use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Protocol;
@@ -56,7 +58,7 @@ macro_rules! signals {
             pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> {
                 match (self, protocol) {
                     $((Self::$signal(request), Protocol::Grpc | Protocol::HttpProtobuf) => Ok(request.encode_to_vec()),
-                    (Self::$signal(request), Protocol::HttpJson) => serde_json::to_vec(request),)+
+                    (Self::$signal(request), Protocol::HttpJson) => encode_json(request),)+
                 }
             }
 
@@ -200,9 +202,56 @@ pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: St
 
 fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
 
-pub(crate) fn decode_json<'text, T: Deserialize<'text>>(text: &'text [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+pub(crate) fn decode_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    let has_spelled = str::from_utf8(text).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
+    let numbered = has_spelled.then(|| read_json(text).ok().and_then(|message| from_proto_json(message, "").deserialized().ok())).flatten();
+    numbered.map_or_else(|| read_json(text), Ok)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
+}
+
+fn encode_json(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    let message = ciborium::Value::serialized(message).map_err(serde_json::Error::custom)?;
+    serde_json::to_vec(&proto_json(message))
+}
+
+fn proto_json(message: ciborium::Value) -> serde_json::Value {
+    match message {
+        ciborium::Value::Map(members) => members.into_iter().filter(|(_, member)| !member.is_null()).filter_map(|(name, member)| Some((name.into_text().ok()?, proto_json(member)))).collect(),
+        ciborium::Value::Array(items) => items.into_iter().map(proto_json).collect(),
+        ciborium::Value::Text(text) => text.into(),
+        ciborium::Value::Bool(flag) => flag.into(),
+        ciborium::Value::Integer(number) => serde_json::Number::from_i128(number.into()).into(),
+        ciborium::Value::Float(number) => serde_json::Number::from_f64(number).map_or_else(|| spelled(number).into(), Into::into),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn from_proto_json(message: ciborium::Value, name: &str) -> ciborium::Value {
+    match message {
+        ciborium::Value::Map(members) => members.into_iter().map(|(key, member)| (key.clone(), from_proto_json(member, key.as_text().unwrap_or_default()))).collect::<Vec<_>>().into(),
+        ciborium::Value::Array(items) => items.into_iter().map(|item| from_proto_json(item, name)).collect::<Vec<_>>().into(),
+        scalar if matches!(name, "asDouble" | "doubleValue" | "explicitBounds" | "max" | "min" | "quantile" | "sum" | "value" | "zeroThreshold") => {
+            let number = match &scalar {
+                ciborium::Value::Text(text) => [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().find(|number| spelled(*number) == text),
+                ciborium::Value::Integer(whole) => i128::from(*whole).to_string().parse().ok(),
+                _ => None,
+            };
+            number.map_or(scalar, Into::into)
+        }
+        other => other,
+    }
+}
+
+const fn spelled(number: f64) -> &'static str {
+    match number {
+        f64::INFINITY => "Infinity",
+        f64::NEG_INFINITY => "-Infinity",
+        _ => "NaN",
+    }
 }
 
 #[cfg(any(feature = "export", feature = "storage"))]

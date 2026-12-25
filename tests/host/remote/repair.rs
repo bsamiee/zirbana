@@ -18,7 +18,7 @@ use zirbana_faults::{Fault, Line};
 use zirbana_state::Holder;
 
 use crate::support::BUSYBOX;
-use crate::support::machine::{Machine, WITHIN, answering, app, routed, with};
+use crate::support::machine::{Machine, WITHIN, answering, app, with};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -83,7 +83,7 @@ async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(bool, T)
 
 fn release(machine: &Machine, word: &str) -> io::Result<()> {
     let beside = json!({ "id": "container:beside", "image": BUSYBOX, "command": ["sleep", "infinity"], "env": { "VERSION": word }, "keep": { "stop": { "signal": "KILL" } } });
-    let environment = with(routed("app:web/process:serve"), &json!({ "containers": [beside], "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] }));
+    let environment = with(machine.routed("app:web/process:serve"), &json!({ "containers": [beside], "place": [{ "workload": "app:web/process:serve", "on": "machine:web" }] }));
     machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &environment)
 }
 

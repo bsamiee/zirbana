@@ -30,7 +30,9 @@ use tonic_types::StatusExt;
 
 use crate::http::{EncodedMessage, read_body};
 use crate::protocol::Protocol;
-use crate::signals::{Batch, Signal, decode_json, read};
+use crate::signals::{Batch, Signal, decode_json, read, read_json};
+#[cfg(feature = "storage")]
+use crate::storage::StoreError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -143,6 +145,9 @@ pub enum DeliveryError {
     Deadline(#[from] tokio::time::error::Elapsed),
     #[error("OTLP receiver answered outside the protocol")]
     Response(#[source] Box<dyn Error + Send + Sync>),
+    #[cfg(feature = "storage")]
+    #[error("read or settle a delivery")]
+    Store(#[from] StoreError),
 }
 
 impl DeliveryError {
@@ -152,6 +157,8 @@ impl DeliveryError {
             Self::RequestSize { .. } | Self::ResponseSize { .. } | Self::Encode(_) => Disposition::Refused,
             Self::Transport(source) if !source.is_builder() => Disposition::Retryable { after: Duration::ZERO },
             Self::Setting { .. } | Self::Transport(_) | Self::Deadline(_) | Self::Response(_) => Disposition::Waiting,
+            #[cfg(feature = "storage")]
+            Self::Store(_) => Disposition::Waiting,
             Self::Status { status, retry_after, .. } => match *status {
                 StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::INTERNAL_SERVER_ERROR => Disposition::Refused,
                 StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT =>
@@ -174,8 +181,8 @@ impl DeliveryError {
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
-        let stated = destinations.variables().map(|(name, value)| (name.into(), value.into()));
-        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(stated).collect::<HashMap<_, _>>();
+        let declared = destinations.variables().map(|(name, value)| (name.into(), value.into()));
+        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(declared).collect::<HashMap<_, _>>();
         let mut clients = HashMap::<_, Client>::new();
         let mut route = |signal| -> Result<Route, DeliveryError> {
             let settings = Settings { signal, variables: &variables };
@@ -394,7 +401,7 @@ fn retry_delay(value: &HeaderValue) -> Option<Duration> {
 }
 
 fn refusal(body: &[u8]) -> Option<String> {
-    let json = || excerpt(decode_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
+    let json = || excerpt(read_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);
     let protobuf = || excerpt(&tonic_types::Status::decode(body).ok()?.message);
     json().or_else(protobuf).or_else(|| excerpt(str::from_utf8(body).ok()?))
 }

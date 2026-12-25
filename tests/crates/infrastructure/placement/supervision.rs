@@ -4,7 +4,7 @@ use core::num::NonZero;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use http::uri::PathAndQuery;
-use zirbana::app::process::{Http, Probe, Ready, Supervision};
+use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Supervision};
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, Resources, resolved, runs};
@@ -29,9 +29,7 @@ fn computer(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>
     Ok(document.and_then(|document| resolved(&document, system, &NativeNames::default())))
 }
 
-fn kept(start: Start, restart: Restart, probe: Option<Probe<NonZero<u16>>>) -> Supervision<Start, Restart, NonZero<u16>> {
-    Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. }
-}
+fn asked(probe: Option<Probe<NonZero<u16>>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. } }
 
 const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 
@@ -63,36 +61,32 @@ fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] f
     let here = computer(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
     let there = realized(&production(&[], &format!(",{daemons}")))?.resources.daemons;
     let got = iter::chain(here.into_iter().map(|daemon| (daemon.scope, daemon.keep)), there.into_iter().map(|daemon| (daemon.scope, daemon.keep)));
-    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, kept(start, Restart::OnFailure, None))), "{fields}");
+    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, Supervision { start, restart: Restart::OnFailure, stop: Stop::default(), .. })), "{fields}");
     Ok(())
 }
 
 #[rstest]
-#[case::stable("", kept(Start::Boot, Restart::Always, None))]
-#[case::ephemeral(r#","lifetime":"ephemeral""#, kept(Start::Manual, Restart::Never, None))]
-#[case::stated_policy(r#","port":8743,"keep":{"start":"manual","restart":"on-failure","ready":{"http":"/health"}}"#, kept(Start::Manual, Restart::OnFailure, NonZero::new(8743).map(health)))]
-#[case::expiring_and_a_stated_probe_port(
-    r#","lifetime":{"expiring":{"time":"2d"}},"port":8743,"keep":{"ready":{"http":":8744/health"}}"#,
-    kept(Start::Boot, Restart::Always, NonZero::new(8744).map(health))
-)]
-fn a_container_is_kept_by_its_lifetime_and_port_where_it_states_nothing(#[case] fields: &str, #[case] want: Supervision<Start, Restart, NonZero<u16>>) -> Result<(), Failure> {
+#[case::unstated("", None)]
+#[case::on_the_port_it_states(r#","port":8743,"keep":{"ready":{"http":"/health"}}"#, NonZero::new(8743).map(health))]
+#[case::on_the_port_of_its_probe(r#","lifetime":{"expiring":{"time":"2d"}},"port":8743,"keep":{"ready":{"http":":8744/health"}}"#, NonZero::new(8744).map(health))]
+fn a_container_is_asked_on_its_own_port_unless_its_probe_states_one(#[case] fields: &str, #[case] want: Option<Probe<NonZero<u16>>>) -> Result<(), Failure> {
     let containers = realized(&production(&[], &format!(r#","containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]"#)))?.resources.containers;
-    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), [want], "{fields}");
+    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), [asked(want)], "{fields}");
     Ok(())
 }
 
 #[rstest]
-#[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, kept(Start::Manual, Restart::Never, None))]
-#[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), kept(Start::Boot, Restart::Always, NonZero::new(3000).map(health)))]
-#[case::file_server(FILES, "{}", None, kept(Start::Boot, Restart::Always, NonZero::new(8787).map(Probe::Tcp)))]
-fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
+#[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, None)]
+#[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), NonZero::new(3000).map(health))]
+#[case::file_server(FILES, "{}", None, None)]
+fn a_process_publishes_the_port_it_states_and_is_asked_there(
     #[case] source: &str,
     #[case] processes: &str,
     #[case] published: Option<NonZero<u16>>,
-    #[case] want: Supervision<Start, Restart, NonZero<u16>>,
+    #[case] want: Option<Probe<NonZero<u16>>>,
 ) -> Result<(), Failure> {
     let runs = realized(&production(&[program("shop", source, processes)], ""))?.processes;
-    assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, want)], "{source} {processes}");
+    assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, asked(want))], "{source} {processes}");
     Ok(())
 }
 
@@ -116,7 +110,7 @@ fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] sh
 fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
     let document = decode(&production(&[program("shop", source, processes)], ""))?;
     let app = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let command = runs([app], Start::Manual).next().ok_or(Failure::Missing("process"))?.command(&app.source);
+    let command = runs([app]).next().ok_or(Failure::Missing("process"))?.command(&app.source);
     let got = command.map_err(|error| if let PlanError::Unconnected { subject, .. } = error { subject.to_string() } else { error.to_string() });
     assert_eq!(got, want, "{source} {processes}");
     Ok(())

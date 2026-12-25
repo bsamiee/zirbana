@@ -13,10 +13,8 @@ use zirbana_docker::containers::{is_running, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Change;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::resources::Resources;
-use zirbana_placement::resources::runs;
+use zirbana_placement::resources::{Resources, runs};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_service_manager::supervision::Start;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
@@ -76,7 +74,7 @@ impl LocalEnvironment<'_> {
         let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps()? } else { Vec::new() };
         let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps);
         let standing = state.standing().filter(|address| !effects.contains_key(*address)).cloned().collect();
-        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals };
+        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals, .. };
         let graph = decisions.graph(name, wanted, order, |_| false, |_| None)?;
         let wholes = graph.iter().filter_map(|change| Some((change.address.clone(), change.part_of.clone()?))).collect::<BTreeMap<_, _>>();
         let effects = grouped::<_, _, Vec<_>>(effects.into_iter().map(|(address, held)| (wholes.get(&address).cloned().unwrap_or(address), held)));
@@ -99,7 +97,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| true)?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps).collect::<Vec<_>>(), |_| true)?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
@@ -112,6 +110,12 @@ impl LocalEnvironment<'_> {
             let (runtime, engine) = tokio::join!(self.runtime(), guest::observe(EngineHome::User(&host.home)));
             let (runtime, engine) = both(runtime, engine)?;
             let (engine, missing) = engine.either(|reached| (Some(reached), Vec::new()), |missing| (None, missing));
+            let foreign = engine.as_ref().zip(state.checkout.as_ref()).and_then(|((_, daemon), checkout)| checkout.require(daemon.info.id.as_deref()).err());
+            let engine = match foreign {
+                None => Ok(engine),
+                Some(_) if !self.needs_docker() => Ok(None),
+                Some(foreign) => Err(foreign),
+            }?;
             let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe_project(project, *bound))).await.transpose()?;
             Ok::<_, DeploymentError>((runtime, engine.zip(observed), missing))
         };
@@ -127,7 +131,8 @@ impl LocalEnvironment<'_> {
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {
-                let (record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
+                let (mut record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
+                record.forget_lost(project, observed);
                 let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
                 let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;
                 let effects = operations.plan.steps.iter().flat_map(|step| {
@@ -180,7 +185,7 @@ impl LocalEnvironment<'_> {
                 (_, None) => Reached::New,
                 (None, Some(_)) => Reached::Silent("Docker does not answer"),
                 (Some((docker, observed, _)), Some(stored)) if is_serving(observed) => Reached::Serving(ServiceTarget { docker, project, stored, bound: *bound }),
-                (Some((_, observed, _)), _) if observed.volumes.iter().all(|volume| volume.name != unit) => Reached::New,
+                (Some((_, observed, _)), _) if observed.lacks_volume(&unit) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
             let reviewed = Review::of(instance, (inputs, state), is_compatible, |_| true, server).await;

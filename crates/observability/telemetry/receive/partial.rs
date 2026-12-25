@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::excerpt;
 use crate::protocol::Protocol;
-use crate::signals::{Batch, Signal, decode_json};
+use crate::signals::{Batch, Signal, read_json};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,7 +48,7 @@ pub(super) fn received(signal: Signal, protocol: Protocol, payload: Bytes) -> Re
             let (sent, readable, reason) = match protocol {
                 Protocol::HttpJson => {
                     let text = without_lone_surrogates(&String::from_utf8_lossy(&payload))?;
-                    let mut held = decode_json::<Value>(text.as_bytes())?;
+                    let mut held = read_json::<Value>(text.as_bytes())?;
                     let sent = members_named(members.last().copied().unwrap_or_default(), &held);
                     retain_readable(&mut held, members, &|part| decode(part.to_string().as_bytes()).is_ok());
                     (sent, held.to_string().into_bytes(), decode(text.as_bytes()).err().unwrap_or(refusal))

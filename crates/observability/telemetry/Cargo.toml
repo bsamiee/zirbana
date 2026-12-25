@@ -23,6 +23,12 @@ name = "telemetry"
 path = "../../../tests/crates/observability/telemetry/main.rs"
 required-features = ["export", "prometheus", "receive"]
 
+[[test]]
+name = "host"
+path = "../../../tests/crates/observability/telemetry/host/servers.rs"
+test = false
+required-features = ["export", "prometheus", "receive"]
+
 # --- [FEATURES] -------------------------------------------------------------------------
 
 [features]
@@ -78,6 +84,7 @@ viewer = ["receive"]
 [dependencies]
 axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio"], optional = true }
 backon = { workspace = true, optional = true }
+ciborium.workspace = true
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
@@ -123,6 +130,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
 tonic-prost.workspace = true
+zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------

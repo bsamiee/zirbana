@@ -1,8 +1,4 @@
 use core::error::Error;
-#[cfg(target_os = "linux")]
-use std::fs::Permissions;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
@@ -29,9 +25,7 @@ use crate::support::{ENGINE, Report, succeeded};
 
 fn containers(stated: &[Value]) -> Value { json!({ "local": { "containers": stated } }) }
 
-fn idle(name: &str, start: &str, restart: &str) -> Value {
-    json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "start": start, "restart": restart, "stop": { "signal": "KILL" } } })
-}
+fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "stop": { "signal": "KILL" } } }) }
 
 fn web(word: &str, ready: &Value) -> Value {
     let command = ["sh", "-c", &format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
@@ -64,9 +58,12 @@ async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, H
 }
 
 #[cfg(target_os = "linux")]
-fn without_groups(trial: &Checkout, (user, group): (u32, u32), arguments: &[&str]) -> io::Result<Output> {
+fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&str]) -> io::Result<Output> {
+    const PRIVATELY: &str = r#"cp --preserve=mode "$1" "$2" && sed --in-place "$3" "$2" && mount --bind "$2" "$1" && shift 3 && exec "$@""#;
+    let (user, group) = (getuid().as_raw(), getgid().as_raw());
     let mut command = Command::new("sudo");
-    command.args(["--non-interactive", "setpriv", "--clear-groups", &format!("--reuid={user}"), &format!("--regid={group}"), "env", "--ignore-environment"]);
+    command.args(["--non-interactive", "unshare", "--mount", "sh", "-c", PRIVATELY, "sh", file]).arg(trial.home.path().join("private")).arg(edit);
+    command.args(["setpriv", "--clear-groups", &format!("--reuid={user}"), &format!("--regid={group}"), "env", "--ignore-environment"]);
     command.arg(format!("PATH={}", env::var("PATH").map_err(io::Error::other)?)).arg(format!("HOME={}", trial.home.path().display()));
     command.arg(ENGINE).args(arguments).current_dir(trial.root.path()).stdin(Stdio::null()).output()
 }
@@ -76,18 +73,17 @@ fn without_groups(trial: &Checkout, (user, group): (u32, u32), arguments: &[&str
 #[tokio::test]
 async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_leaves_nothing() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "local")?;
-    let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor", "boot", "always"));
-    trial.define(&containers(&[web("amber", &ready), neighbor.clone(), idle("batch", "manual", "always"), idle("old", "boot", "always")]))?;
+    let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor"));
+    trial.define(&containers(&[web("amber", &ready), neighbor.clone(), idle("old")]))?;
     trial.converge().await?;
-    trial.docker.api().start_container(&trial.project.container_name("batch"), None).await?;
     let before = trial.running().await?;
 
-    trial.define(&containers(&[web("indigo", &ready), neighbor, idle("batch", "manual", "never"), idle("new", "boot", "always")]))?;
+    trial.define(&containers(&[web("indigo", &ready), neighbor, idle("new")]))?;
     let ((), changes) = trial.changes(trial.converge()).await?;
     assert_eq!(answer_to_neighbor(&trial).await?, "indigo", "the neighbor reaches the new version under the same name");
-    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["batch", "neighbor", "new", "web"]);
-    let events = |name: &str| before.get(name).map(|id| changes.iter().filter(|event| event.contains(id.as_str())).filter_map(|event| event.split(' ').next()).collect::<Vec<_>>());
-    assert_eq!([events("neighbor"), events("batch")], [Some(vec![]), Some(vec!["update"])], "an unchanged container, and one running by hand whose restart policy changed");
+    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["neighbor", "new", "web"]);
+    let kept = before.get("neighbor").ok_or("the neighbor never ran")?;
+    assert!(changes.iter().all(|event| !event.contains(kept.as_str())), "an unchanged container is left alone: {changes:?}");
 
     trial.define(&json!({}))?;
     trial.converge().await?;
@@ -104,7 +100,7 @@ async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbo
     let serving = trial.running().await?;
 
     let prints_who_serves = json!({ "exec": ["sh", "-c", "wget -qO- http://web:8080/; exit 37"], "within": "10s" });
-    trial.define(&containers(&[web("indigo", &prints_who_serves), idle("neighbor", "boot", "always")]))?;
+    trial.define(&containers(&[web("indigo", &prints_who_serves), idle("neighbor")]))?;
     let failures = trial.apply().await?.failures;
     assert!(matches!(failures.as_slice(), [failure] if failure.contains("container:web") && failure.contains("amber")), "the refusal names the container and what its probe printed: {failures:?}");
     assert_eq!(answer_to_neighbor(&trial).await?, "amber");
@@ -121,7 +117,7 @@ async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbo
 #[tokio::test]
 async fn a_container_remade_by_hand_under_the_labels_of_the_engine_is_put_right(#[case] change: fn(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig)) -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "remade")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     trial.converge().await?;
     let settings = async || {
         let ContainerInspectResponse { config, host_config, .. } = held(&trial).await?;
@@ -138,7 +134,7 @@ async fn a_container_remade_by_hand_under_the_labels_of_the_engine_is_put_right(
 #[tokio::test]
 async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_definition_says() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "foreign")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     trial.converge().await?;
     remade_by_hand(&trial, |config, host| (ContainerConfig { labels: None, ..config }, host)).await?;
     let left = async || Ok::<_, Box<dyn Error>>((held(&trial).await?, trial.docker.network(&trial.project.network().name).await?));
@@ -159,11 +155,11 @@ async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_de
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Box<dyn Error>> {
+    const LOCKED: (&str, &str) = ("/etc/shadow", r"s/^\([^:]*\)::/\1:*:/");
     let trial = Checkout::new(&local_docker().await?, "regroup")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
-    let user = (getuid().as_raw(), getgid().as_raw());
-    Report::read(&without_groups(&trial, user, &["apply", "--json"])?)?.whole()?;
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, user, &["plan", "--json"])?)?.as_bytes())?;
+    trial.define(&containers(&[idle("web")]))?;
+    Report::read(&without_groups(&trial, LOCKED, &["apply", "--json"])?)?.whole()?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, LOCKED, &["plan", "--json"])?)?.as_bytes())?;
     assert_eq!((trial.running().await?.len(), planned.get("observed").is_some_and(Value::is_object)), (1, true), "{planned}");
     Ok(())
 }
@@ -171,11 +167,10 @@ async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Bo
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
-    const NOBODY: (u32, u32) = (65534, 65534);
+    const EMPTIED: (&str, &str) = ("/etc/group", r"s/^\(docker:[^:]*:[^:]*:\).*/\1/");
     let trial = Checkout::new(&local_docker().await?, "outsider")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
-    [&trial.root, &trial.home].into_iter().try_for_each(|folder| fs_err::set_permissions(folder.path(), Permissions::from_mode(0o755)))?;
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, NOBODY, &["plan", "--json"])?)?.as_bytes())?;
+    trial.define(&containers(&[idle("web")]))?;
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, EMPTIED, &["plan", "--json"])?)?.as_bytes())?;
     let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
     let runtime = changes.filter(|change| change.get("address") == Some(&json!("machine:local/runtime"))).filter_map(|change| change.get("work")).collect::<Vec<_>>();
     assert_eq!(runtime, [&json!({ "add": ["this user to the group `docker`"] })], "{planned}");

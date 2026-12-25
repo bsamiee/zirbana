@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ServerSideEncryption};
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::{Method, RequestBuilder};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use reqwest::{Method, RequestBuilder, Url};
+use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -23,6 +23,8 @@ use crate::client::{ObjectStorage, settled};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
+
+const HOST: &str = ".r2.cloudflarestorage.com";
 
 const RULE: &str = "retention";
 
@@ -61,8 +63,18 @@ impl Buckets {
             Jurisdiction::Default => id.clone(),
             restricted => format!("{id}.{restricted}"),
         };
-        let (storage, account) = (ObjectStorage::cloudflare(&format!("https://{host}.r2.cloudflarestorage.com"), key), Account { id: Some(id), ..account });
+        let (storage, account) = (ObjectStorage::cloudflare(&format!("https://{host}{HOST}"), key), Account { id: Some(id), ..account });
         Ok(Self { storage, api: account.at(["r2", "buckets"]).await?, account, jurisdiction })
+    }
+
+    pub async fn at(client: Client, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+        let host = Url::parse(endpoint).ok().and_then(|url| url.host_str()?.strip_suffix(HOST).map(str::to_owned));
+        let named = host.and_then(|host| match host.split_once('.') {
+            None => Some((host, Jurisdiction::Default)),
+            Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(IntoDeserializer::<value::Error>::into_deserializer(restricted)).ok()?)),
+        });
+        let (account, jurisdiction) = named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
+        Self::open(Account { client, id: Some(account) }, jurisdiction, key).await
     }
 }
 
