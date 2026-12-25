@@ -266,7 +266,7 @@ fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_c
         let begun = changes.iter().take(stop.index(changes.len() + 1)).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
         let (part, _) = changes.select(|change| begun.contains(&change.address));
         let revision = read::<Revision>(serde_json::to_value(&saved)?.get("revision").cloned().unwrap_or_default().to_string().as_bytes())?;
-        let identity = DeploymentIdentity { revision, fingerprint: Fingerprint::of(&begun)?, source: None };
+        let identity = DeploymentIdentity { revision, fingerprint: Fingerprint::of(&begun)?, source: None, restores: None };
         checkout.update(|state| state.begin_release(&identity, &BTreeSet::from([Segment::Release.into()]))).await??;
         let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
         let partial = part
