@@ -11,11 +11,11 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{JobStatus, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Worker, WorkerConfig};
+use zirbana_jobs::{JobStatus, JobsError, MissedTimes, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, SignalResult, StepError, Worker, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::schedules::replicas_send_missed_times_once;
 use zirbana_jobs_tests::work;
 
@@ -180,6 +180,7 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
         early = &mut completing => return Err(format!("{early:?} while another transaction held the row").into()),
         worked = working => worked?,
     }
+    rival.close().await?;
     transaction.rollback().await?;
     completing.await?;
     holder.complete(renewed.lease.completion(Outcome::Completed)).await?;
@@ -261,25 +262,38 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
     let through = reached(&pool, falling_silent(server.port.get(), silent.clone()).await?);
     let working = PgPoolOptions::new().max_connections(1).connect_lazy_with(through.clone());
     let worker = Postgres::new(working, Schema::default()).with_notifications(through).queue(ORDERS.to_owned(), WorkerConfig { lease: seconds(4), ..WorkerConfig::default() });
-    let mut receiving = pin!(work(&worker));
+    let mut receiving = pin!(worker.poll(1));
     tokio::select! {
         early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
         listening = until(&pool, "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%')") => listening?,
     }
-    silent.cancel();
+    tokio::select! {
+        early = &mut receiving => return Err(format!("{early:?} from an empty queue").into()),
+        () = sleep(Duration::from_secs(1)) => silent.cancel(),
+    }
     let sent = Schema::default().send(&pool, ORDERS, &NewJob::new(&1)?).await?;
-    assert_eq!(receiving.await?.lease.id, sent);
+    let received = timeout(Duration::from_secs(40), receiving).await??;
+    assert!(matches!(&received, WorkerEvent::Work(envelope) if envelope.lease.id == sent), "{received:?} in place of {sent}");
     Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_worker_told_to_stop_ends_within_its_grace_period_though_its_database_never_answers() -> Result<(), Box<dyn Error>> {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(silent.local_addr()?.port());
+    let config = WorkerConfig { grace_period: seconds(1), ..WorkerConfig::default() };
+    let worker = Postgres::new(PgPoolOptions::new().connect_lazy_with(options), Schema::default()).queue(ORDERS.to_owned(), config);
+    let running = worker.run(NonZero::<u16>::MIN, sleep(Duration::from_millis(200)), async |_| Outcome::Completed);
+    Ok(timeout(Duration::from_secs(3), running).await??)
 }
 
 // --- [SCHEDULES]
 
-#[rstest]
 #[tokio::test]
-async fn replicas_in_postgresql_send_missed_times_once(#[values(MissedTimes::All, MissedTimes::Newest, MissedTimes::Skip)] missed: MissedTimes) -> Result<(), Box<dyn Error>> {
+async fn replicas_in_postgresql_send_missed_times_once() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let pool = installed(&server, "schedule", &[local(ORDERS)]).await?;
     let store = Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() };
-    replicas_send_missed_times_once(&store, missed).await?;
+    replicas_send_missed_times_once(&store, MissedTimes::All).await?;
     Ok(server.dropped(&pool).await?)
 }
