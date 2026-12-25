@@ -53,6 +53,7 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
 bollard.workspace = true
 bollard-stubs.workspace = true
 derive_more.workspace = true
@@ -60,11 +61,10 @@ flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
-jsonrpsee-types.workspace = true
+hyper.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
-oci-client.workspace = true
+object_store = { workspace = true, features = ["aws", "azure"] }
 oci-spec.workspace = true
 plist.workspace = true
 proptest.workspace = true
@@ -82,7 +82,7 @@ tar.workspace = true
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
 toml.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["std"] }

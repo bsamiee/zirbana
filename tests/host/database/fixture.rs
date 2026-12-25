@@ -24,7 +24,8 @@ use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, labelled};
 use zirbana_docker::{Docker, Label};
 use zirbana_leases::Client;
-use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
+use zirbana_postgres::pgbouncer;
 
 use super::server::sqlstate;
 use crate::support::endpoint::{docker_host, local_docker};
@@ -375,7 +376,7 @@ async fn a_shared_fixture_replaces_its_missing_pooler_while_the_database_stays_l
     let live = "SELECT pg_backend_pid(), oid::bigint, (SELECT value FROM marker) FROM pg_database WHERE datname = current_database()";
     let original = sqlx::query_as::<_, (i32, i64, i32)>(live).fetch_one(&mut previous).await?;
     let before = listed(&docker, &scope, label.as_ref()).await?;
-    let suffix = format!("-{POOLER}");
+    let suffix = format!("-{}", pgbouncer::NAME);
     let (pooler, removed_id) = before.iter().find(|(name, _)| name.ends_with(&suffix)).ok_or_else(|| io::Error::other("no pooler to remove"))?;
     docker.api().remove_container(removed_id, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
     let database = listed(&docker, &scope, label.as_ref()).await?;

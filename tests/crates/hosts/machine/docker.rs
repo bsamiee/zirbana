@@ -20,10 +20,11 @@ use zirbana_machine::docker::{Change, GROUP, Installation, Membership, with_grou
 #[case::newer_daemon_without_a_cli(Some("40.0.0"), [false, false, true], Membership::Effective, &[Change::Install, Change::Start])]
 fn docker_preparation_orders_the_missing_prerequisites(
     #[case] release: Option<&str>,
-    #[case] [reachable, cli, service_active]: [bool; 3],
+    #[case] found: [bool; 3],
     #[case] membership: Membership,
     #[case] want: &[Change],
 ) -> Result<(), semver::Error> {
+    let [reachable, cli, service_active] = found;
     let state = Installation { release: release.map(Version::parse).transpose()?, reachable, cli, service_active, membership };
     assert_eq!(state.changes(&Version::new(39, 7, 1)), want, "{state:?}");
     Ok(())

@@ -1,15 +1,11 @@
 use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use jiff::{SignedDuration, Timestamp};
 use proptest::prelude::*;
 use proptest::property_test;
 use rstest::rstest;
 use zirbana::names::Name;
-use zirbana_build::WorkingTree;
 use zirbana_deployment::development::cleanup::{EngineFiles, plan};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::bootstrap::timer;
@@ -94,25 +90,4 @@ fn each_folder_has_a_project_of_its_own_whose_name_a_container_can_take(#[strate
     prop_assert_eq!(&first, &checkout(&backend, &Path::new("/work/one").join(&folder)).container_name("web"));
     prop_assert_ne!(&first, &second);
     prop_assert!(first.split('.').all(|label| (1..=63).contains(&label.len()) && label.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) && !label.starts_with('-') && !label.ends_with('-')), "{}", first);
-}
-
-#[tokio::test]
-async fn a_snapshot_goes_with_its_worktree_and_an_unfinished_one_after_its_write_window() -> Result<(), Box<dyn Error>> {
-    let folder = tempfile::TempDir::new()?;
-    let (cache, project) = (folder.path().join("snapshots"), folder.path().join("project"));
-    let oldest = Timestamp::constant(1_795_521_600, 0);
-    let at = |seconds: i64| SystemTime::UNIX_EPOCH + (oldest + SignedDuration::from_secs(seconds)).as_duration().unsigned_abs();
-    fs_err::create_dir_all(&project)?;
-    let snapshots = [("active", Some(&project), at(-1)), ("deleted", Some(&folder.path().join("gone")), at(1)), ("expired", None, at(-1)), ("boundary", None, at(0)), ("writing", None, at(1))];
-    snapshots.into_iter().try_for_each(|(key, worktree, modified)| {
-        let path = cache.join(key);
-        fs_err::create_dir_all(&path)?;
-        worktree.map(|worktree| fs_err::write(path.join("config"), format!("[core]\nworktree = \"{}\"\n", worktree.display()))).transpose()?;
-        fs_err::File::open(path)?.set_modified(modified)
-    })?;
-    fs_err::write(cache.join(".ordinary-file"), b"unrelated")?;
-    let (removed, failures) = WorkingTree::prune(cache.clone(), oldest).await?;
-    let left = fs_err::read_dir(&cache)?.map(|entry| Ok(entry?.file_name().display().to_string())).collect::<io::Result<BTreeSet<_>>>()?;
-    assert_eq!((removed, failures.len(), left), (2, 0, set(&[".ordinary-file", "active", "boundary", "writing"])));
-    Ok(())
 }

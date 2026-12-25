@@ -8,9 +8,9 @@ use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use hmac_sha256::Hash;
 use reqwest::StatusCode;
 use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -87,7 +87,7 @@ impl Form {
             Self::Executable => Artifact::Executable(&path),
             Self::Archive => Artifact::Archive { root: &path, executable: Path::new("bin/tool") },
         };
-        Download { url, sha256: Hash::hash(body) }.install(artifact).await
+        Download { url, sha256: Sha256::digest(body).into() }.install(artifact).await
     }
 
     async fn fetch(self, folder: &Path, body: &[u8]) -> Result<(), DownloadError> { served(&[Answer::new("200 OK", body)], async |url| self.install(folder, url, body).await).await? }
@@ -119,7 +119,7 @@ async fn an_installation_stays_as_it_was_until_a_server_sent_the_new_one_whole(#
     for (length, then_silent) in (0..whole.bytes.len()).flat_map(|length| [(length, false), (length, true)]) {
         assert_matches!(refused(whole.cut(length, then_silent)).await?, (Some(DownloadError::Request { .. }), true), "after {length} bytes, silent: {then_silent}");
     }
-    assert_matches!(refused(Answer::new("200 OK", b"other")).await?, (Some(DownloadError::Digest { found, .. }), true) if found == Hash::hash(b"other"));
+    assert_matches!(refused(Answer::new("200 OK", b"other")).await?, (Some(DownloadError::Digest { found, .. }), true) if found == *Sha256::digest(b"other"));
     assert_matches!(refused(Answer::new("404 Not Found", b"withdrawn")).await?, (Some(DownloadError::Status { status: StatusCode::NOT_FOUND, body, .. }), true) if body == "withdrawn");
     let recovering = [whole.cut(9, false), whole.cut(40, true), Answer::new("503 Service Unavailable", b""), whole];
     served(&recovering, async |url| form.install(folder.path(), url, &new).await).await??;

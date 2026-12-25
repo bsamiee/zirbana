@@ -4,8 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, Resource, ResourceType, Subscription};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Submission};
 
 use super::Image;
 use crate::disks::bytes;
@@ -37,6 +36,8 @@ struct BootDisk {
 
 #[async_trait]
 impl Kind<Subscription> for Image {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
