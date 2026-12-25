@@ -12,8 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceId, ResourceType, Revision, Subscription, is_pending};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Lookup, Observation, Operation, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, Provider, ProviderError, Submission};
 
 use super::{Networks, named, named_owner};
 use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
@@ -85,9 +84,11 @@ impl Networks for Subscription {
 
 #[async_trait]
 impl Kind<Subscription> for Network {
+    type Native = Native<Value>;
+
     const ENDPOINT: ResourceType = NETWORKS;
 
-    fn id(account: &Subscription, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, NETWORKS, owner).map(Some) }
+    fn id(account: &Subscription, _: &&NetworkSpec, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, NETWORKS, owner).map(Some) }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let VirtualNetwork { provisioning_state, resource_guid, address_space, .. } = native.decode()?;
@@ -106,14 +107,14 @@ impl Kind<Subscription> for Network {
 
 #[async_trait]
 impl Kind<Subscription> for Subnet {
+    type Native = Native<Value>;
+
     const ENDPOINT: ResourceType = SUBNETS;
     const MARKS: bool = false;
 
-    fn rows(account: &Subscription) -> BoxStream<'_, Result<Native<Value>, ProviderError>> { children(account, |network| network.subnets) }
+    fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Native<Value>, ProviderError>> { children(account, |network| network.subnets) }
 
-    async fn recover(account: &Subscription, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        account.find(Lookup::Id(&child(wanted.network, SUBNETS, owner))).await
-    }
+    fn id(_: &Subscription, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(child(wanted.network, SUBNETS, owner))) }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let held = native.decode::<NativeSubnet>()?;
@@ -128,14 +129,14 @@ impl Kind<Subscription> for Subnet {
 
 #[async_trait]
 impl Kind<Subscription> for Peering {
+    type Native = Native<Value>;
+
     const ENDPOINT: ResourceType = PEERINGS;
     const MARKS: bool = false;
 
-    fn rows(account: &Subscription) -> BoxStream<'_, Result<Native<Value>, ProviderError>> { children(account, |network| network.peerings) }
+    fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Native<Value>, ProviderError>> { children(account, |network| network.peerings) }
 
-    async fn recover(account: &Subscription, wanted: &Connection<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        account.find(Lookup::Id(&child(wanted.network, PEERINGS, owner))).await
-    }
+    fn id(_: &Subscription, wanted: &Connection<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(child(wanted.network, PEERINGS, owner))) }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let held = native.decode::<NativePeering>()?;

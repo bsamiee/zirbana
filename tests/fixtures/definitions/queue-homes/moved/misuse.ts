@@ -1,7 +1,7 @@
-import { app, backend, container, daemon, environment, instance, node, override, postgres, queue, receive, route } from 'zirbana';
+import { app, backend, container, daemon, environment, instance, node, override, postgres, queue, receive, route, secret } from 'zirbana';
 import { bills, host, store } from './parts.ts';
 
-const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3, beta: false } });
+const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3, beta: false, token: secret() } });
 
 export const accepted = [
     environment('staging', { label: 'staging' }, host, route(crm.processes.web)),
@@ -35,6 +35,8 @@ export const refused = [
     override(crm, { settings: { reigon: 'us' } }),
     // @ts-expect-error text for a setting of whole numbers
     override(crm, { settings: { limit: 'three' } }),
+    // @ts-expect-error a value for a setting its app keeps secret
+    override(crm, { settings: { token: 'plain' } }),
     // @ts-expect-error a request its app lacks
     override(crm, { resources: { database: { existing: 'crm' } } }),
     // @ts-expect-error a record no builder returned

@@ -1,3 +1,4 @@
+use core::fmt::Display;
 use core::iter;
 use std::collections::BTreeMap;
 
@@ -26,7 +27,7 @@ impl Language {
         }
     }
 
-    fn unchecked(self, value: &Value) -> String {
+    fn unchecked(self, value: impl Display) -> String {
         match self {
             Self::TypeScript => format!("({value} as any)"),
             Self::Python => format!("typing.cast(typing.Any, {value})"),
@@ -46,12 +47,13 @@ pub(crate) struct Program<'schema> {
     schema: &'schema Value,
     pub(crate) text: String,
     pub(crate) document: Value,
+    calls: usize,
     pub(crate) lines: BTreeMap<String, usize>,
 }
 
 impl<'schema> Program<'schema> {
     pub(crate) fn new(language: Language, schema: &'schema Value, document: &Value) -> Self {
-        let mut program = Self { language, schema, text: String::new(), document: document.clone(), lines: BTreeMap::new() };
+        let mut program = Self { language, schema, text: String::new(), document: document.clone(), calls: 0, lines: BTreeMap::new() };
         let backend = program.written(schema, document, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
         let text = match language {
             Language::TypeScript => format!("export default {backend};\n"),
@@ -60,31 +62,46 @@ impl<'schema> Program<'schema> {
         Self { text, ..program }
     }
 
+    fn stands(&mut self, place: &str) -> Option<usize> { matches!(self.language, Language::Python).then(|| self.lines.insert(place.to_owned(), self.calls + 1)).flatten() }
+
     fn written(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
             _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
-            _ if let Some(tag) = role(node, "copied").and_then(Value::as_str) => self.language.unchecked(&json!({ tag: value })),
+            _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.tagged(tag)?))) => {
+                let (calls, lines) = (self.calls, self.lines.clone());
+                let copied = self.called(builder, &json!({ tag: value }), place, name);
+                (self.calls, self.lines) = (calls, lines);
+                self.language.unchecked(copied.trim_start())
+            }
             _ if let Some(form) = forms(target).and_then(|forms| forms.iter().find(|form| self.admits(form, value))) => self.written(form, value, place, name),
             _ if role(target, "builder").is_some() => self.called(target, value, place, name),
             Value::Object(fields) => {
                 let row = target.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next()).or_else(|| target.get("additionalProperties"));
                 let rows = fields.iter().map(|(key, field)| {
                     let held = target.get("properties").and_then(|known| known.get(key)).or(row).unwrap_or(target);
-                    format!("{}: {}", Value::from(key.as_str()), self.written(held, field, &format!("{place}/{key}"), name))
+                    let place = format!("{place}/{key}");
+                    self.stands(&place);
+                    format!("{}: {}", Value::from(key.as_str()), self.written(held, field, &place, name))
                 });
                 format!("{{{}}}", rows.collect_vec().join(", "))
             }
             Value::Array(items) => {
                 let item = target.get("items").unwrap_or(target);
-                format!("[{}]", items.iter().enumerate().map(|(index, held)| self.written(item, held, &format!("{place}/{index}"), name)).collect_vec().join(", "))
+                let rows = items.iter().enumerate().map(|(index, held)| {
+                    let place = format!("{place}/{index}");
+                    self.stands(&place);
+                    self.written(item, held, &place, name)
+                });
+                format!("[{}]", rows.collect_vec().join(", "))
             }
             _ => value.to_string(),
         }
     }
 
     fn called(&mut self, builder: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
-        self.lines.insert(place.to_owned(), self.lines.len() + 2);
+        self.calls += 1;
+        self.lines.insert(place.to_owned(), self.calls + 1);
         let (language, schema) = (self.language, self.schema);
         let tagged = properties(builder).exactly_one().ok().and_then(|(tag, payload)| {
             let record = definition(schema, payload).map_or(payload, |(_, target)| target);
@@ -103,7 +120,9 @@ impl<'schema> Program<'schema> {
         };
         let stated = fields.iter().filter(|(_, node)| node.get(EXTENSION).is_none_or(|word| word != "version")).filter_map(|(&key, &node)| Some((order(key, node), key, node, given.get(key)?)));
         let (arguments, options): (Vec<_>, Vec<_>) = stated.sorted_by_key(|(rank, ..)| *rank).partition_map(|(rank, key, node, held)| {
-            let text = self.written(node, held, &format!("{place}/{key}"), name);
+            let place = format!("{place}/{key}");
+            (rank != Order::Part).then(|| self.stands(&place));
+            let text = self.written(node, held, &place, name);
             match (rank, language) {
                 (Order::Argument(_), _) if key == "id" => Either::Left(Value::from(held.as_str().and_then(|id| id.split_once(':')).map(|(_, local)| local)).to_string()),
                 (Order::Part, Language::TypeScript) if held.is_array() => Either::Left(format!("...{text}")),
@@ -123,6 +142,11 @@ impl<'schema> Program<'schema> {
             copied.into_iter().for_each(|source| source.retain(|held, _| !fields.contains_key(held.as_str())));
         }
         format!("\n{}({})", language.function(name), [arguments, options].concat().join(", "))
+    }
+
+    fn tagged(&self, tag: &str) -> Option<&'schema Value> {
+        let definitions = self.schema.get("$defs")?.as_object()?.values();
+        definitions.filter_map(forms).flatten().find(|form| properties(form).any(|(key, _)| key == tag))
     }
 
     fn admits(&self, form: &Value, value: &Value) -> bool {

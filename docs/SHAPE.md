@@ -36,10 +36,10 @@ Pass machines, instances, containers and daemons to a named environment. It runs
 
 Local development uses app requests by default. To group local databases, pass `local(instance('postgres', 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
-- Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
+- Sources include Node projects locked by pnpm, npm, Yarn or Bun, Python projects locked by uv, .NET project files, Rust crates, files and existing images
 - Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
 - Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
-- Select one process by name with `route(api.processes.web)` in TypeScript or `route(api["processes"]["web"])` in Python
+- Select one process by name with `route(api.processes.web)` in TypeScript or `route(api.processes["web"])` in Python
 - Use `hosted` to select a supplier and `selfHosted: ['redis']` or Python's `self_hosted=("redis",)` to select a service implementation on a machine
 - Rename a declaration with `aliases`, and keep recorded data after its declaration is gone with `protect`
 - State a native ID as `existing` to read an object, or as `adopt` to manage it. `override` states one for an app request, by the key the app gave it
@@ -92,7 +92,7 @@ Work with each resource through its own interface.
 
 - Open a Redis client with the generated URL and apply its prefix to keys and channels
 - Pass the bucket endpoint, credentials, region, addressing and checksum options to an S3 client
-- Publish inside an app transaction with [`send`](design/jobs-and-streams.md). Run `work` in a process with receiver access
+- Publish inside an app transaction with [`send`](design/jobs-and-streams.md), or `SendAsync` in C#. Run `work` or `WorkAsync` in a process with receiver access
 - Manage installed daemons through [host services](../crates/hosts/service-manager/README.md). Apps use the protocol their daemon serves
 
 `zirbana/testing` in TypeScript and `zirbana.testing` in Python start an isolated PostgreSQL database for one scope. A generated fixture includes the declared schema, settings and extensions.
@@ -104,7 +104,7 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
-In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app.
+In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app. In C#, `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md#02-test) takes the generated resource itself.
 
 ```python
 import psycopg

@@ -28,7 +28,7 @@ production = environment(
     primary,
     instance("postgres", "accounts", serves=[billing, letters], hosted=azure.flexible_server(subscription="data-team", region="westus2", tier="GeneralPurpose", size="Standard_D2s_v3")),
     place(billing, on=primary),
-    route(shop["processes"]["web"]),
+    route(shop.processes["web"]),
     zone=cloudflare.zone("example.com"),
     apps=[billing, shop, mail],
 )

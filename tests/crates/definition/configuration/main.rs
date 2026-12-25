@@ -1,5 +1,6 @@
 #![feature(default_field_values)]
 
+mod crates;
 mod placement;
 mod reading;
 
@@ -117,9 +118,9 @@ read: tuple[str, int, bool, int, str, Literal["sender"], Literal["receiver"], in
 api: Identity = found.api
 db.port = 1  # ty: ignore[invalid-assignment]
 received: Queue = get_inbox()  # ty: ignore[invalid-assignment]
-found.api.client_id  # ty: ignore[unresolved-attribute]
-guide.resources({}).login.client_secret  # ty: ignore[unresolved-attribute]
-guide.resources({}).db.password  # ty: ignore[unresolved-attribute]
+found.api.client_id  # ty: ignore[missing-attribute]
+guide.resources({}).login.client_secret  # ty: ignore[missing-attribute]
+guide.resources({}).db.password  # ty: ignore[missing-attribute]
 "#
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {

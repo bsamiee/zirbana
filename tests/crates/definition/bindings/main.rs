@@ -35,10 +35,18 @@ impl Language {
 
     fn assert_typed(self, project: &Path, stems: &[impl AsRef<str>]) -> io::Result<()> {
         let (checker, options): (_, &[&str]) = match self {
-            Self::TypeScript => (
-                concat!(env!("CARGO_MANIFEST_DIR"), "/../../../node_modules/.bin/tsc"),
-                &["--noEmit", "--strict", "--exactOptionalPropertyTypes", "--module", "nodenext", "--allowImportingTsExtensions", "--types", "node", "--pretty", "false"],
-            ),
+            Self::TypeScript => (concat!(env!("CARGO_MANIFEST_DIR"), "/../../../node_modules/.bin/tsc"), &[
+                "--noEmit",
+                "--strict",
+                "--exactOptionalPropertyTypes",
+                "--module",
+                "nodenext",
+                "--allowImportingTsExtensions",
+                "--types",
+                "node",
+                "--pretty",
+                "false",
+            ]),
             Self::Python => ("ty", &["check", "--project", ROOT, "--extra-search-path", PYTHON_PACKAGES]),
         };
         let output = Command::new(checker).args(options).args(stems.iter().map(|stem| project.join(self.file(stem.as_ref())))).output()?;
@@ -99,7 +107,7 @@ fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Languag
         let line = |place: &str| iter::successors(Some(place), |held| Some(held.rsplit_once('/')?.0)).find_map(|held| program.lines.get(held)).copied();
         let places = iter::chain(program.lines.keys(), sites.keys());
         let wanted = places.filter_map(|place| Some((place.clone(), (language.file(&stem), line(place)?)))).collect::<BTreeMap<_, _>>();
-        assert_eq!(sites, wanted, "each record stands at the line of its call: {}", program.text);
+        assert_eq!(sites, wanted, "each value stands at the line that writes it, in TypeScript at the line of its call: {}", program.text);
         Ok(stem)
     });
     let stems = programs.collect::<Result<Vec<_>, Failure>>()?;
@@ -164,12 +172,12 @@ export default backend('studio', api, environment('live', route(api)));",
 project = backend('studio', api, environment('live', route(api)))"
 )]
 #[case::request_under_no_key(
-    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares under no key",
+    "<file>:2: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares under no key",
     "export default backend('studio', app('api', node('api'), { resources: { jobs: queue({ database: postgres() }) } }));",
     "project = backend('studio', app('api', node('api'), resources={'jobs': queue(database=postgres())}))"
 )]
 #[case::request_under_two_keys(
-    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy",
+    "<file>:3: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares as db and copy",
     "const db = postgres();
 export default backend('studio', app('api', node('api'), { resources: { db, copy: db, jobs: queue({ database: db }) } }));",
     "db = postgres()
@@ -182,7 +190,7 @@ project = backend('studio', app('api', node('api'), resources={'db': db, 'copy':
 )]
 #[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
 #[case::record_holding_itself(
-    "`['apps'][0]['settings']['loop']` holds itself",
+    "<file>:4: the value at `apps[0].settings.loop` holds itself",
     "const settings = {};
 settings.loop = settings;
 export default backend('studio', app('api', node('api'), { settings }));",
@@ -190,18 +198,22 @@ export default backend('studio', app('api', node('api'), { settings }));",
 settings['loop'] = settings
 project = backend('studio', app('api', node('api'), settings=settings))"
 )]
-#[case::option_stated_as_undefined("`['apps'][0]['resources']` holds undefined", "export default backend('studio', app('api', node('api'), { resources: undefined }));")]
-#[case::map_json_writes_as_nothing("`['apps'][0]['settings']['regions']` holds", "export default backend('studio', app('api', node('api'), { settings: { regions: new Map([['eu', 1]]) } }));")]
-#[case::promise_nobody_awaited("`['apps'][0]['settings']['region']` holds", "export default backend('studio', app('api', node('api'), { settings: { region: Promise.resolve('eu') } }));")]
-#[case::name_of_a_variable_that_is_not_set("`['apps'][0]['id']` holds undefined", "export default backend('studio', app(process.env.UNSET_NAME, node('api')));")]
+#[case::option_stated_as_undefined("<file>:2: the value at `apps[0].resources` holds undefined", "export default backend('studio', app('api', node('api'), { resources: undefined }));")]
+#[case::map_json_writes_as_nothing(
+    "<file>:2: the value at `apps[0].settings.regions` holds",
+    "export default backend('studio', app('api', node('api'), { settings: { regions: new Map([['eu', 1]]) } }));"
+)]
+#[case::promise_nobody_awaited("<file>:2: the value at `apps[0].settings.region` holds", "export default backend('studio', app('api', node('api'), { settings: { region: Promise.resolve('eu') } }));")]
+#[case::name_of_a_variable_that_is_not_set("app() takes its name as text, and was given undefined", "export default backend('studio', app(process.env.UNSET_NAME, node('api')));")]
 #[case::app_exported_in_place_of_the_backend("`backend.ts` declares no backend", "export default app('api', node('api'));")]
 #[case::whole_number_javascript_rounds(
-    "`['apps'][0]['settings']['limit']` holds 9007199254740992",
+    "<file>:2: the value at `apps[0].settings.limit` holds 9007199254740992",
     "export default backend('studio', app('api', node('api'), { settings: { limit: 9007199254740993 } }));"
 )]
 fn what_no_document_can_say_is_refused_in_each_language_that_states_it(#[case] refusal: &str, #[case] typescript: &str, #[case(opt)] python: Option<&str>) {
     for (language, statements) in iter::chain([(Language::TypeScript, typescript)], python.map(|statements| (Language::Python, statements))) {
+        let refusal = refusal.replace("<file>", &language.file("backend"));
         let printed = language.stated(statements).map_err(|error| error.to_string().replace('"', "'"));
-        assert!(printed.as_ref().is_err_and(|found| found.contains(refusal)), "{language:?} printed {printed:?}");
+        assert!(printed.as_ref().is_err_and(|found| found.contains(&refusal)), "{language:?} printed {printed:?}");
     }
 }
