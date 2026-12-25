@@ -272,7 +272,7 @@ fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothi
 
 #[test]
 fn a_preview_whose_machine_cannot_be_read_fails_with_its_plan() -> Result<(), Box<dyn Error>> {
-    delivering("previews-partial", async |delivery| {
+    delivering("previews-partial", None, &json!({}), async |delivery| {
         delivery.states(7, [(&delivery.push("seven", "seven")?, Some(REPOSITORY), json!({}))]);
         let mut staging = delivery.command(PULL, Some(7))?;
         staging.env_remove("ZIRBANA_MACHINE_EDGE_KEY");

@@ -206,11 +206,12 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
 fn is_tunnel(address: &Address) -> bool { matches!(address.segments(), [Segment::Zone(_), Segment::Tunnel]) }
 
 async fn performed(run: &Run, suppliers: &Suppliers<'_>, claim: &Claim, changes: Vec<Change<Address, Value>>) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
-    let addresses = changes.iter().map(|change| change.address.clone()).collect::<Vec<_>>();
+    let mut results = changes.iter().map(|change| (change.address.clone(), Ok(()))).collect::<BTreeMap<_, _>>();
     let performing = execute(run, Graph::new(changes, [])?, BTreeMap::new(), claim, false, pending(), async |step| Box::pin(suppliers.perform(step, None)).await);
-    let (Execution { mut failed, .. }, ended) = performing.await;
+    let (Execution { failed, .. }, ended) = performing.await;
     ended.map_or(Ok(()), Err)?;
-    Ok(addresses.into_iter().map(|address| (address.clone(), failed.remove(&address).map_or(Ok(()), Err))).collect())
+    results.extend(failed.into_iter().map(|(address, failure)| (address, Err(failure))));
+    Ok(results)
 }
 
 async fn empty(connections: &Connections<'_>, machine: &Machine, claim: &Claim, bound: NonZero<usize>) -> Result<Vec<Outcome>, DeploymentError> {

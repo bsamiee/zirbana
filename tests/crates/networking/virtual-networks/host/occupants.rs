@@ -36,7 +36,7 @@ async fn a_subnet_names_the_machines_and_the_interfaces_of_others_in_it() -> Res
     let share = client.create_network_interface().subnet_id(&used).description("a share of files").send().await?;
     let interface = share.network_interface().and_then(|interface| interface.network_interface_id()).ok_or("no interface was made")?;
 
-    let inside = async |subnet: &str| Ok::<_, Box<dyn Error>>(networks.occupants(&network, subnet).await?.into_iter().map(|found| found.to_string()).sorted().collect::<Vec<_>>());
+    let inside = async |held: &str| Ok::<_, Box<dyn Error>>(networks.occupants(&network, held).await?.into_iter().map(|found| found.to_string()).sorted().collect::<Vec<_>>());
     assert_eq!(inside(&used).await?, [format!("{interface} (a share of files)"), format!("machine {machine}")]);
     assert_eq!(inside(&free).await?, [""; 0], "the subnet beside it");
     Ok(())

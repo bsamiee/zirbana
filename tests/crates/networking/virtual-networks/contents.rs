@@ -127,7 +127,7 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
             ("subnets", format!("{group}/Microsoft.Network/virtualNetworks/shop/subnets/shop-apps"), "shop-apps", json!({ "addressPrefix": "10.20.1.0/24", "ipConfigurations": used })),
             ("networkInterfaces", interface("web"), "web", json!({ "virtualMachine": { "id": machine } })),
             ("networkInterfaces", interface("spare"), "spare", json!({})),
-            ("virtualMachines", machine.clone(), "web", json!({ "vmId": "5f0c" })),
+            ("virtualMachines", machine, "web", json!({ "vmId": "5f0c" })),
         ] {
             objects.stock(kind, &id.trim_start_matches('/').to_ascii_lowercase(), &json!({ "id": id, "name": name, "etag": "1", "properties": properties }));
         }
