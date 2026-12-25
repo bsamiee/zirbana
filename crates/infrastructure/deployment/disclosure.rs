@@ -154,8 +154,7 @@ disclosing! {
     Retirement => capacity;
     Scrape => endpoint;
     Telemetry => endpoint, metrics, logs, traces;
-    incus::Launch => remote;
-    incus::Machine => endpoint, launch;
+    incus::Machine => endpoint;
 }
 
 impl Disclose for Record<Address> {
