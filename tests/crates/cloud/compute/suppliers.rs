@@ -5,13 +5,13 @@ use core::num::NonZero;
 use reqwest::Url;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Location, Observation, Provider, Supplier, azure, digitalocean, google, hostinger, incus};
+use zirbana_accounts::{Location, Lookup, Observation, Progress, Provider, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
 use zirbana_accounts_tests::{Outcome, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::machines::incus::{InstanceSnapshot, SnapshotRequest};
-use zirbana_compute::machines::{self, BootDisk, Launch, Machine, NetworkAttachment, Size};
+use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Size};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -148,5 +148,39 @@ fn incus_keeps_the_contract() -> Outcome {
         keeps_the_contract::<Snapshot, _>(internet, project, async || volume(project).await, |held| held).await?;
         keeps_the_contract::<Image, _>(internet, project, async || machine(project, server).await, |held| held).await?;
         keeps_the_contract::<InstanceSnapshot, _>(internet, project, async || machine(project, server).await, |machine| SnapshotRequest { machine, stateful: false, expires_at: None }).await
+    })
+}
+
+#[test]
+fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() -> Outcome {
+    let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "error" })));
+    online(shelf, async |_| {
+        let account = &machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
+        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: None };
+        let (server, owner) = (Server::new("hostingercom-vps-kvm2", launch), Uuid::new_v4());
+        let machines: &dyn Supplier<Machine> = account;
+        let operation = machines.create(server.request(), owner).await?.operation.ok_or("the purchase names no order")?;
+        let progress = machines.status(&operation).await?;
+        assert!(matches!(progress, Progress::Awaiting(_)), "{progress:?}");
+        let bought = machines.read(Lookup::Owner(owner)).await?.ok_or("the purchase left nothing")?;
+        assert_eq!((bought.failure.is_some(), Machine::removal(&bought)), (true, Standing::Differs));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_hibernated_machine_is_suspended_and_resumes() -> Outcome {
+    const PLACE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
+    let shelf = Shelf::azure(|objects| {
+        objects.publish("instanceView", &json!({ "statuses": [{ "code": "PowerState/deallocated" }, { "code": "HibernationState/Hibernated" }] }));
+        objects.stock("virtualMachines", PLACE, &json!({ "id": format!("/{PLACE}"), "name": "web", "location": "westus", "properties": { "vmId": "web", "storageProfile": { "osDisk": {} } } }));
+    });
+    online(shelf, async |_| {
+        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
+        let machines: &dyn Supplier<Machine> = subscription;
+        let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        assert_eq!((found.observed.power, Machine::compare(&found, &Change::Power(Power::On), Provider::Azure)), (PowerState::Suspended, Standing::Differs));
+        Ok(())
     })
 }

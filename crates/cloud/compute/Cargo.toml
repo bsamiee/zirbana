@@ -15,6 +15,10 @@ doctest = false
 bench = false
 
 [[test]]
+name = "changes"
+path = "../../../tests/crates/cloud/compute/changes.rs"
+
+[[test]]
 name = "google"
 path = "../../../tests/crates/cloud/compute/google.rs"
 required-features = ["google"]
