@@ -140,7 +140,7 @@ pub(super) async fn collect_sessions(engines: &[Docker], home: EngineHome<'_>, b
     let ending = versions.map(async |version| match sessions::endpoint(home, version).try_reclaim() {
         Ok(Some(_locks)) => {
             let scope = Scope { namespace: &NAMESPACE, home: &identity, engine: version, session: None };
-            let emptied = join_all(held.iter().filter(|(_, versions)| versions.contains(version)).map(|(docker, _)| docker.remove_scope(scope, bound))).await;
+            let emptied = join_all(held.iter().filter(|(_, running)| running.contains(version)).map(|(docker, _)| docker.remove_scope(scope, bound))).await;
             DeploymentError::all(emptied.into_iter().filter_map(Result::err).map(DeploymentError::from))
         }
         Ok(None) => Ok(()),

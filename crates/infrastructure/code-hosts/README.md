@@ -23,24 +23,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Tokens need to read contents and, for `pull`, pull requests. Public repositories work without `authorized` and with `None` in `checkout`, within GitHub's low limit for anonymous requests. Once a limit is spent, `Limited` says until when. For GitHub Enterprise Server, give the client `https://<host>/api/v3`.
+Tokens need to read contents and, for `pull`, pull requests. Public repositories work without `authorized` and with `None` in `checkout`, within GitHub's low limit for anonymous requests. For GitHub Enterprise Server, give the client `https://<host>/api/v3`.
 
 ## [01]-[COMMITS]
 
-`Commit` holds an object ID with the ID of its repository. `open` follows a repository to its new name, where a `Commit` you stored stays valid. Later reads go by ID, so a new repository under the old name is never read in its place.
+Each `Commit` holds the ID of its repository and stays valid when the repository is renamed. A new repository under the old name is never read in its place.
 
-`pull` returns a pull request with its base, head, merge commit and creation time. Turn `head.sha` into a `Commit` with `GitHub::commit`. That gives it the ID of the open repository, and GitHub serves the commits of a pull request from a fork there as well. To keep the code of strangers away from your credentials, go on only when `head.repository.map(|held| held.id)` is `Some(github.id())`. A deleted fork is `None`.
+`pull` returns a pull request, and `GitHub::commit` turns its `head.sha` into a `Commit` you can check out, also when it comes from a fork. A fork holds the code of strangers, and building it runs that code with whatever your process can reach. Go on only when `head.repository.map(|held| held.id)` is `Some(github.id())`.
 
-`origin(folder)` reads owner and name from the remote `origin` of a clone, and refuses a remote that is not on `github.com`.
+`origin(folder)` reads owner and name of the repository from a clone of `github.com`.
 
 ## [02]-[CHECKOUTS]
 
-`checkout` returns a temporary folder in the one you pass, with the files of the commit and of its submodules. Dropping it deletes the folder. A failed checkout leaves nothing behind. Dropping the future stops Git and deletes the folder too, so set a limit with `tokio::time::timeout`, as `checkout` has none. Only a killed process leaves its folder.
+`checkout` returns a temporary folder with the files of the commit and of its submodules. Dropping it deletes the folder, so copy out what you built first. A killed process leaves its folder behind.
 
-- Folders hold one commit without history or tags, so `git describe` finds nothing in them
-- Settings, attributes, hooks and logins of your user have no effect
-- Files in Git LFS need `git-lfs` in `PATH`. Without it, a commit that holds some cannot be checked out
-- Your token goes to the host of the repository alone, and stands in no file, argument or error
-- Submodules on that host use the token, also those stated with an SSH or `git://` address. The token needs access to them
-- Submodules elsewhere are fetched without a login over `https`, `http` or `git`. A private one makes the checkout fail
-- With a token, a redirect of that host is refused. State the present address of a renamed submodule
+- Nothing limits the time of a checkout. Set a limit with `tokio::time::timeout`, which stops Git and deletes the folder
+- Checkouts have no history or tags, so `git describe` finds nothing
+- Git settings, hooks and logins of your user have no effect
+- Your token goes to the host of the repository alone. It is used for submodules there too, and needs access to them
+- Private submodules on another host make the checkout fail
+- Files in Git LFS need `git-lfs` in `PATH`, or the checkout fails

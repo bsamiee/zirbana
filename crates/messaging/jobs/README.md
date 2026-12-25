@@ -61,7 +61,6 @@ Jobs run at least once, as an attempt can take effect and end before that is rec
 After a lost reply to a commit in 01 or 02, the delivery asks the database what it stored. `JobsError::CommitUnknown` is left for a database that refuses to answer.
 
 - Handlers return an `Outcome`, or a `Result<(), E>` with an error that asks for a retry. Panics are retried
-- `Outcome::Retry` can state its delay, zero included. `Outcome::Failed` makes the job a dead letter
 - Handlers are dropped when their attempt times out or loses its job. Those that await `Delivery::cancelled` get `grace_period` to finish
 - Handlers of one `run` share its task. Use `spawn_blocking` for long computation, and `tokio::join!` for workers of other queues
 
@@ -71,9 +70,7 @@ After a lost reply to a commit in 01 or 02, the delivery asks the database what 
 
 `Schema::send` and `send_batch` take a pool, a connection or an open transaction. After a lost reply to your commit, pass the returned ID to `Schema::status`. `None` means that the job was not stored.
 
-- `NewJob::with_key` takes up to 1,024 bytes. While a job with this key waits or runs, a send returns its ID and adds nothing
-- `NewJob::with_delay` takes up to 1,000 years. Streams refuse a delay
-- `NewJob::new` adds the current OpenTelemetry context, and the handler's span continues this trace
+While a job with the key of `NewJob::with_key` waits or runs, a send returns its ID and adds nothing. Streams refuse a delay.
 
 Workers send the jobs of [schedules](../../../docs/design/jobs-and-streams.md#06-schedules) in `WorkerConfig::schedules`. State a `Schedule` with a `Cron`, parsed from text such as `0 4 * * * [Europe/Vienna]`.
 
@@ -83,7 +80,6 @@ Workers send the jobs of [schedules](../../../docs/design/jobs-and-streams.md#06
 
 - When `stop` resolves, handlers have `grace_period` to finish. Jobs that did not finish are then free for another worker
 - `JobsError::IncompleteShutdown` lists jobs with an outcome the database did not confirm. They can run again
-- `Worker::poll` and `Worker::complete` serve a loop of your own. Dropping a `Worker` gives its jobs back, and `close` waits for that
 - Stop workers before you close their pool, which ends them with an error
 
 Each `Postgres` opens up to 4 connections beside your pool. Transactions of handlers use the pool, so give it one connection for each slot. Workers ask for jobs every second (`poll_interval`). `with_notifications` wakes them through one more connection, which must not pass a transaction pooler.
@@ -131,7 +127,7 @@ Queues defined with `StreamStorage` are streams. `Postgres::stream` opens a work
 
 - `Schema::define` creates a queue, or changes its retention and senders. It refuses another kind or database while the queue holds records
 - `Schema::retire` refuses new sends while workers finish the rest. `define` opens the queue again
-- `has_worker_work` and `relay_work` tell what is left before you remove workers, a relay or the schema
+- Before you remove workers, a relay or the schema, ask `has_worker_work` and `relay_work` what is left
 
 Logins of workers and relays need `Schema::WORKER`. Logins that only send need `Schema::PRODUCER` and a place in `senders` of the queue. `grant_schema` in [`zirbana-postgres`](../../databases/postgres/README.md) grants both.
 
@@ -150,11 +146,9 @@ Call these on `Schema`, or run the SQL with a login of a worker. The last two ro
 |  [07]   | `route_to_version`              | `UPDATE` of `jobs.job`                 | Assigns all started runs to a version           |
 |  [08]   | `seek`                          | `jobs.move_group(stream, group, 1200)` | Moves a group to a position                     |
 |  [09]   | `delete_group`                  | `jobs.move_group(stream, group, NULL)` | Deletes a group and its dead letters            |
-|  [10]   | `conflicts`, `resolve_conflict` | Below                                  | Lists, sends again or discards refused messages |
+|  [10]   | `conflicts`, `resolve_conflict` | In the design                          | Lists, sends again or discards refused messages |
 |  [11]   | `forget_destination`            | `jobs.forget_destination(queue)`       | Lets `define` replace a lost destination        |
 
-- Handlers of a canceled job hear of it within half a `lease`
-- `replay` answers `KeyInUse` while a newer job has the same key
 - `seek` deletes waiting records of its group, and dead letters from the target on. Records read again start without their earlier steps
 - `seek` and `delete_group` answer `Busy` while a worker holds a record. Pause the stream, wait for its handlers and repeat the call
 
@@ -165,16 +159,7 @@ UPDATE jobs.queue SET paused = true WHERE name = 'receipts';
 UPDATE jobs.queue SET paused = false WHERE name = 'receipts' RETURNING jobs.notify_workers(name);
 ```
 
-Relays set a message aside when its destination refuses it, or received its ID with other content. The ones behind it go on, and it stays until you resolve it. Read `refusal`, correct the cause, and send it again under a new ID:
-
-```sql
-SELECT id, queue, conflicted_at, refusal, message FROM jobs.outbox WHERE conflicted_at IS NOT NULL;
-
-UPDATE jobs.outbox o
-SET id = n.id, digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers), conflicted_at = NULL, accepted_position = NULL, refusal = NULL
-FROM (SELECT uuidv7() AS id) n
-WHERE o.id = '019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77' AND o.conflicted_at IS NOT NULL RETURNING jobs.notify_relay(o.queue);
-```
+Relays set a message aside when its destination refuses it, or received its ID with other content. The ones behind it go on, and it stays until you resolve it. [Messages set aside](../../../docs/design/jobs-and-streams.md#021-messages_set_aside) has the SQL for that.
 
 ### [04.2]-[RELAYS]
 
@@ -201,7 +186,6 @@ async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Fu
 Relays need direct connections. They can stop at any time, as a receipt in the destination prevents a second job when a message is sent again.
 
 - `RelayGroup::failures` holds the current failure of each database. After a refused login, waits grow to an hour, and `start` retries at once
-- Messages wait while their destination does not know the queue
 - A second relay of one source takes over when the first one ends
 
 ### [04.3]-[ERRORS]
@@ -271,9 +255,7 @@ async fn main() -> Result<(), ServeError> {
 
 The crate needs a nightly toolchain. Without features it has `MemoryQueue` and its worker.
 
-| [INDEX] | [FEATURE]    | [ADDS]                                                                                                |
-| :-----: | :----------- | :---------------------------------------------------------------------------------------------------- |
-|  [01]   | `postgres`   | Durable queues, transactions, streams and relays                                                      |
-|  [02]   | `bindings`   | `postgres` and the worker protocol                                                                    |
-|  [03]   | `resources`  | `Sender`, `Receiver` and `Subscriber` for [`zirbana-resources`](../../definition/resources/README.md) |
-|  [04]   | `time-zones` | Time zone database inside the program, for an image without one                                       |
+- `postgres`: durable queues, transactions, streams and relays
+- `bindings`: `postgres` and the worker protocol
+- `resources`: `Sender`, `Receiver` and `Subscriber` for [`zirbana-resources`](../../definition/resources/README.md)
+- `time-zones`: time zone database inside the program, for an image without one

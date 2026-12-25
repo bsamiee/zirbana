@@ -26,10 +26,11 @@ struct Evaluation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
 struct Properties {
-    target_framework: String,
-    target_frameworks: String,
+    #[serde(rename = "TargetFramework")]
+    framework: String,
+    #[serde(rename = "TargetFrameworks")]
+    frameworks: String,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +84,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<
     let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
 
     let evaluated = evaluate(workspace, folder, project, None).await?;
-    let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
+    let frameworks = evaluated.properties.frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.framework.trim().is_empty());
     let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name)))).await;
     let mut libraries = Vec::new();
     for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
@@ -91,7 +92,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<
         compiles(&evaluation, folder, &path, actual.as_deref())
             .await
             .then_some(())
-            .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.target_framework)))?;
+            .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.framework)))?;
         libraries.push(evaluation.items.library());
     }
     let library = if libraries.iter().all(|library| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };

@@ -128,7 +128,7 @@ impl<'project> Proposal<'project> {
     }
 
     pub async fn apply(self, run: &Run, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
-        let (Self { plan, deployment, .. }, promotion) = self.admitted(run, promotion).await?;
+        let (Self { plan, deployment, .. }, promotion) = Box::pin(self.admitted(run, promotion)).await?;
         match deployment {
             Some(deployment) => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),

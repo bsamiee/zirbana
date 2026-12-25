@@ -1,10 +1,10 @@
 # [DNS]
 
-`zirbana-dns` changes records of a public DNS zone at Route 53, Azure DNS, Cloudflare, DigitalOcean or Cloud DNS. It then asks every name server of the zone until all of them serve the change. Records of others stay as they are, and an interrupted change can be continued.
+`zirbana-dns` changes records of a public DNS zone at Route 53, Azure DNS, Cloudflare, DigitalOcean or Cloud DNS, and waits until every name server of the zone serves the change. It leaves records of others alone and continues an interrupted change.
 
-[Routes](../../../docs/design/routes.md#03-dns_records) of a Zirbana project publish their hostnames through it.
+What a Zirbana deployment does with records is in [routes](../../../docs/design/routes.md#03-dns_records).
 
-## [01]-[USE]
+## [01]-[PUBLISH_A_RECORD]
 
 ```toml
 [dependencies]
@@ -14,7 +14,7 @@ zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-dns = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
-Point `www.example.com` at an address, and move it with a later call.
+This function points `www.example.com` at an address, and a later call moves it.
 
 ```rust
 use core::error::Error;
@@ -50,91 +50,73 @@ pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publicatio
 }
 ```
 
-`Publication` holds the records you published last as `previous`, and those you want as `desired`. Store it before you send anything. `settle` returns it with both equal once all name servers agree, and until then they differ. If the program dies or a call fails, call `point` again. It finishes the stored change, and only the call after that brings a new address.
+Create `owner` once and keep it. `Publication` holds the records you published last as `previous` and those you want as `desired`. Store it before you send anything, as the function does. Without it, the package no longer knows which records are yours.
 
-`owner` is a UUID you create once and keep. An empty `desired` deletes the records. Call `next` on a finished publication alone, as it forgets which records an unfinished one replaces.
+If the program dies or a call fails, call `point` again. It finishes the stored change, and the call after that takes a new address. Call `next` on a finished publication alone, or you lose track of records. An empty `desired` deletes them.
 
-If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` the plan first, and call `next` on what it returns.
+The program needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml), a Tokio runtime and outgoing port 53 over UDP and TCP.
 
-## [02]-[OWN_RECORDS]
+## [02]-[PROVIDERS]
 
-`plan` reads the zone and accepts a record as yours if `previous` states its value and TTL. Cloudflare holds your `owner` in the comment of a record, and Azure in its metadata. A record that names another owner there is refused, whatever `previous` says.
+Each provider is a feature, and none is on by default.
 
-Cloudflare and DigitalOcean can hold values of one name and type with different TTLs. State a set for each TTL in `previous`, as `changes` of a plan does. `desired` takes one set for a name and type.
+| [INDEX] | [FEATURE]      | [ACCOUNT]             | [ZONE_ID]                     | [PERMISSION]                | [CANNOT]               |
+| :-----: | :------------- | :-------------------- | :---------------------------- | :-------------------------- | :--------------------- |
+|  [01]   | `aws`          | `aws::Account`        | Hosted zone ID                | Route 53 actions below      |                        |
+|  [02]   | `azure`        | `azure::Subscription` | Resource ID, or name in group | Role `DNS Zone Contributor` | `HTTPS`, `SVCB`        |
+|  [03]   | `cloudflare`   | `cloudflare::Account` | Zone ID                       | `Zone Read`, `DNS Edit`     |                        |
+|  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           | `HTTPS`, `SVCB`, `PTR` |
+|  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |                        |
 
-- Records at other names or of other types are never changed
-- Foreign values at your name and type end `plan` with `DnsError::Refused`, even if they are what you want
-- To take such a record over, state it in `previous`. Otherwise delete it
-- If somebody edited your record, `plan` refuses it until the value is back or the record is gone. Deleted ones are created again
+The accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`.
 
-Pass `resumed` as `true` only if a request for this publication may have been sent. `plan` then accepts a desired value as written by you. Only Cloudflare can tell that your owner wrote it. Elsewhere you take over an equal record that names no other owner, and delete it later as your own.
+`ZoneClient::open` takes the domain of the zone, not a hostname in it, and the ID if the account has more than one.
 
-## [03]-[WRITES]
+`RecordSet::parse` reads `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` values as a zone file writes them. DNSSEC records are not supported.
 
-One plan can take more than one request. What a request holds is written whole or not at all.
+## [03]-[OTHER_RECORDS]
 
-| [INDEX] | [PROVIDER]          | [ONE_REQUEST]                            | [CHANGED_SINCE_PLAN]  |
-| :-----: | :------------------ | :--------------------------------------- | :-------------------- |
-|  [01]   | Route 53, Cloud DNS | Up to 1,000 values, a name never divided | Refused               |
-|  [02]   | Cloudflare          | Up to 200 records, a name never divided  | Not noticed, replaced |
-|  [03]   | Azure DNS           | One name and type                        | Refused               |
-|  [04]   | DigitalOcean        | One value                                | Not noticed, replaced |
+Records at other names or of other types are never changed. At Cloudflare and DigitalOcean, values of one name and type can have different TTLs, so state a set for each TTL in `previous`.
 
-If the program is cut between requests, the earlier ones stay in place. New records are written before old ones are deleted, unless a `CNAME` needs the name. At Azure and DigitalOcean, changing between `CNAME` and another type therefore leaves the name empty for a moment, and after a cut until you resume.
+If your name and type hold a value that `previous` does not state, `plan` refuses, even when it is the value you want. The same happens when somebody edited your record.
 
-`settle` sends the plan as it is, so call it right after `plan`. If somebody approves the plan first, store it as JSON and send it with `apply`. That reads the records again and refuses the plan with `DnsError::Stale` if one of them changed. Follow it with `confirm`, which looks once. Repeat it until it returns the publication.
+Delete such a record at the provider, or state its value and TTL in `previous` to take it over. At Cloudflare and Azure, a record that names another `owner` cannot be taken over.
 
-After an error the library reads the records again, so a change whose reply was lost still succeeds.
+Pass `resumed` as `true` only if a request for this publication may have been sent. `plan` then takes a record with the value you want as your own. Except at Cloudflare, that can be an equal record of somebody else, which you would later delete.
 
-- `DnsError::Partial`: some changes are in place, and `standing` names those it knows of. Plan again with `resumed`
-- `DnsError::Unconfirmed`: the time ended before all name servers agreed, and the records stay. Plan again with `resumed`, or repeat `confirm`
-- `DnsError::Stale`: somebody else wrote at the same time. Plan again with `resumed`, and read the changes before you send them
-- Any other error: `rejected` is true if nothing was written. Otherwise plan again with `resumed`
+## [04]-[OLD_ANSWERS]
 
-## [04]-[PROOF]
+Cloudflare can answer a `CNAME` with addresses. `settle` then takes any address as proof, also the one of an earlier record.
 
-Route 53 and Cloud DNS report when a change is done, and `settle` waits for that. It then asks the parent zone for the name servers and puts the question to each address of each server, past every cache. Values and TTL have to match, and deleted records have to be gone. Behind Cloudflare's proxy, addresses other than your own prove the record. Cloudflare can also answer a `CNAME` with addresses, and then any address proves it, also the one of an earlier record.
+After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response.
 
-- Your program needs a Tokio runtime and outgoing port 53 over UDP and TCP
-- Servers that do not answer hold the proof back. `Unconfirmed` names each server that is not right and what it said
-- Zones their parent does not delegate to cannot prove a new record. Send it with `apply`, and confirm it after the delegation
+If you lower the TTL before a move, wait until the old, longer one has passed. A new name can stay unknown for a while to a resolver that asked for it before.
 
-Then every name server is right, but resolvers can keep the old answer until its TTL has passed. `cached_until` of the returned publication says when the last one forgets it. Keep the old address serving until then. A TTL you lower helps only after the old, longer one has passed. A resolver that asked for a name before it existed can also keep that answer, which `cached_until` does not know.
+## [05]-[FAILURES]
 
-`ZoneClient::external` proves records you write by hand at another provider. `settle` changes nothing there and waits for them.
+If `rejected()` is true, nothing was written. After any other error, some records can be written, so plan again with `resumed`:
+- `Unconfirmed` names the servers that do not serve the change yet. The records stay
+- `Partial` names in `standing` the records that are written
+- `Stale` means that a record changed after `plan`. Read the new plan before you send it
 
-## [05]-[ZONES]
+Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
-`ZoneClient::open` finds the public zone of a domain. State the domain of the zone, not a hostname in it. If the account has more than one for it, the error names their IDs, and you pass one.
+Call `settle` right after `plan`, as it overwrites edits made in between at Cloudflare and DigitalOcean. When a person approves the plan first, store it as JSON and send it with `apply`, which fails with `Stale` if a record changed. Then repeat `confirm` until it succeeds.
 
-| [INDEX] | [FEATURE]      | [ACCOUNT]             | [ZONE_ID]                     | [PERMISSION]                |
-| :-----: | :------------- | :-------------------- | :---------------------------- | :-------------------------- |
-|  [01]   | `aws`          | `aws::Account`        | Hosted zone ID                | Route 53 actions below      |
-|  [02]   | `azure`        | `azure::Subscription` | Resource ID, or name in group | Role `DNS Zone Contributor` |
-|  [03]   | `cloudflare`   | `cloudflare::Account` | Zone ID                       | `Zone Read`, `DNS Edit`     |
-|  [04]   | `digitalocean` | `digitalocean::Team`  | Domain                        | Scopes `domain:*`           |
-|  [05]   | `google`       | `google::Project`     | Name of the managed zone      | Role `roles/dns.admin`      |
+If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` first, and call `next` on what it returns.
 
-No feature is on by default. The accounts are in [`zirbana-accounts`](../../cloud/accounts/README.md). Without an ID, `cloudflare::Account` covers every zone the token reads. With one, it refuses a zone of another account. Records at Route 53 need `ListHostedZonesByName`, `GetHostedZone`, `ListTagsForResources`, `ListResourceRecordSets`, `ChangeResourceRecordSets` and `GetChange`. For another provider, implement `ZoneProvider`.
+## [06]-[ZONES]
 
 To create a zone:
 1. Call `create` of the account with the domain and your owner. Cloudflare needs `Zone Edit`, and the ID in `Account` unless the token lists one alone
-2. Open the zone with the returned ID. `Zone::delegation` states the `NS` records its parent needs
-3. Enter those name servers at your registrar, or publish the records in the parent zone if it is yours
-4. Wait until `Zone::is_delegated` returns true
+2. Open the zone with the returned ID, and read its name servers with `Zone::delegation`
+3. Enter them at your registrar, or publish them in the parent zone if it is yours
+4. Wait until `Zone::is_delegated` returns true. Before that, `settle` cannot confirm a record
 
-If the reply to `create` is lost, repeat it with the same owner at AWS, Azure and Google, and it returns the zone it made. A domain that has another public zone is refused there. Cloudflare and DigitalOcean record no owner, so open the domain to see whether the zone exists, and store its ID yourself.
+If the reply to `create` is lost, call it again with the same owner at AWS, Azure and Google, and it returns the zone it made. Cloudflare and DigitalOcean record no owner, so look for the domain yourself and store its ID.
 
-`remove` deletes an empty zone that nobody asks any more. It refuses one its parent still delegates to, or with records other than its own `NS` and `SOA`. Take the delegation away and let its TTL pass before you remove the zone, as resolvers keep asking its servers until then.
+`remove` refuses a zone that holds other records than its own `NS` and `SOA`, or that its parent still delegates to. After you end the delegation, wait until its TTL has passed.
 
-Private zones open by their ID. `apply` writes them, and `private_resolution` asks a resolver you name, since no public server can prove them.
-
-## [06]-[RECORDS]
-
-`RecordSet::parse` reads values as a zone file writes them, and holds all values of one name and type. Names accept Unicode.
-
-- `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` are supported. DNSSEC records are not
-- Azure DNS has no `HTTPS` and `SVCB`. DigitalOcean has neither them nor `PTR`, and no `TXT` value that needs a backslash
-- `Ttl::Automatic` and `proxied` are for Cloudflare. Proxied records take no TTL in seconds
-
-`present_challenge` and `clean_up_challenge` plan the `TXT` value a certificate authority asks for. Values of others at that name stay, whoever owns them. Send each plan with `settle`.
+- `settle` cannot confirm a private zone. Open it by its ID, write with `apply`, and check with `private_resolution`
+- `ZoneClient::external` waits for records you write by hand at another provider
+- `present_challenge` and `clean_up_challenge` plan the `TXT` record a certificate authority asks for
