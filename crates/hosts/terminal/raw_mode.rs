@@ -1,7 +1,7 @@
 use core::mem::DropGuard;
 use std::error::Report;
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::panic::update_hook;
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, Once, Weak};
@@ -12,9 +12,7 @@ use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::SignalKind;
 
-use crate::errors::{Operation, TerminalError};
 use crate::process::listen;
-use crate::standard_streams::descriptor_error;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,6 +32,13 @@ const MODES_ENDED: &str = concat!(
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not {operation}")]
+pub struct TerminalError {
+    pub operation: &'static str,
+    pub source: io::Error,
+}
+
 #[derive(Debug)]
 pub struct Terminal {
     fd: Arc<OwnedFd>,
@@ -42,12 +47,12 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn open(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> Result<Option<Self>, TerminalError> {
-        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(descriptor_error).and_then(|fd| Self::read(Arc::new(fd)))).transpose()
+        (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::read(Arc::new(fd)))).transpose()
     }
 
-    fn read(fd: Arc<OwnedFd>) -> Result<Self, TerminalError> { attributes(&fd).map(|settings| Self { fd, settings }) }
+    fn read(fd: Arc<OwnedFd>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
 
-    pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(|source| Operation::Control("read terminal size").failure(source)) }
+    pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(during("read terminal size")) }
 
     #[must_use]
     pub const fn settings(&self) -> &Termios { &self.settings }
@@ -70,10 +75,8 @@ impl Terminal {
             });
         };
         cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
-        self.is_foreground().ok_or_else(|| {
-            let source = io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
-            Operation::Control("set terminal mode").failure(source)
-        })?;
+        let refused = || io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
+        self.is_foreground().ok_or_else(refused).map_err(during("set terminal mode"))?;
         let held = Arc::new(Self::read(self.fd.clone())?);
         let mut table = HELD.lock();
         table.retain(|earlier| earlier.strong_count() > 0);
@@ -101,7 +104,10 @@ impl Terminal {
         self.set(&settings)
     }
 
-    fn set(&self, settings: &Termios) -> Result<(), TerminalError> { if self.is_foreground() { set(&self.fd, settings) } else { Ok(()) } }
+    fn set(&self, settings: &Termios) -> Result<(), TerminalError> {
+        let set = || if self.is_foreground() { tcsetattr(&self.fd, OptionalActions::Now, settings) } else { Ok(()) };
+        retry_on_intr(set).map_err(during("set terminal mode"))
+    }
 
     fn is_foreground(&self) -> bool { tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp()) }
 }
@@ -138,8 +144,4 @@ pub(crate) fn unrestored(error: TerminalError) {
     tracing::warn!(error = %Report::new(error), "could not restore terminal settings");
 }
 
-pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::Control("read terminal settings").failure(source)) }
-
-pub(crate) fn set(fd: impl AsFd, settings: &Termios) -> Result<(), TerminalError> {
-    retry_on_intr(|| tcsetattr(&fd, OptionalActions::Now, settings)).map_err(|source| Operation::Control("set terminal mode").failure(source))
-}
+pub(crate) fn during<Source: Into<io::Error>>(operation: &'static str) -> impl Fn(Source) -> TerminalError + Copy { move |source| TerminalError { operation, source: source.into() } }

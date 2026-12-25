@@ -24,8 +24,7 @@ use tokio_util::sync::ReusableBoxFuture;
 
 use crate::capture::Capture;
 use crate::console::send_input;
-use crate::errors::{Operation, TerminalError};
-use crate::raw_mode::{Terminal, unrestored};
+use crate::raw_mode::{Terminal, TerminalError, during, unrestored};
 
 mod group;
 
@@ -300,7 +299,7 @@ pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Futu
         kill -s CONT -- $tree
         while test "$tenths" -gt 0 && is_alive; do sleep 0.1; tenths=$((tenths - 1)); done
         kill -s KILL -- $(for process in $tree; do freeze "$process"; done)"#;
-    let failed = |source: io::Error| Operation::Control("run the command").failure(source);
+    let running = during("run the command");
     let is_hangup_ignored = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
     let caught = (!is_hangup_ignored).then_some(SignalKind::hangup()).into_iter().chain([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()]);
     let (mut received, mut stopped) = (pin!(wait_for_signal(caught)?), pin!(stopped));
@@ -308,16 +307,16 @@ pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Futu
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let give_back = if isatty(&stdout) { Terminal::recover } else { Terminal::restore };
     let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
-    let watcher = watch(&[PROCESSES, TREE].concat(), grace, "").map_err(failed)?;
-    let mut child = start(&mut command).map_err(failed)?;
+    let watcher = watch(&[PROCESSES, TREE].concat(), grace, "").map_err(running)?;
+    let mut child = start(&mut command).map_err(running)?;
     let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|held| give_back(held).unwrap_or_else(unrestored)));
     let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(end));
     let told = child.id().zip(watcher.stdin.as_ref()).map_or(Err(Errno::PIPE), |(process, input)| write(input, format!("{process}\n").as_bytes()));
-    told.map_err(|refused| failed(refused.into()))?;
+    told.map_err(|refused| running(refused.into()))?;
     let status = loop {
         tokio::select! {
             biased;
-            ended = child.wait() => break ExitStatus::from(ended.map_err(failed)?),
+            ended = child.wait() => break ExitStatus::from(ended.map_err(running)?),
             reason = &mut stopped => {
                 drop(tree);
                 drop(child.kill().await);
@@ -370,10 +369,10 @@ pub fn wait_for_signal(kinds: impl IntoIterator<Item = SignalKind>) -> Result<im
     Ok(poll_fn(move |cx| listeners.iter_mut().find_map(|(kind, listener)| listener.poll_recv(cx).is_ready().then_some(*kind)).map_or(Poll::Pending, Poll::Ready)))
 }
 
-pub(crate) fn listen(kind: SignalKind) -> Result<unix::Signal, TerminalError> { unix::signal(kind).map_err(|source| Operation::Control("listen for signals").failure(source)) }
+pub(crate) fn listen(kind: SignalKind) -> Result<unix::Signal, TerminalError> { unix::signal(kind).map_err(during("listen for signals")) }
 
 // --- [DAEMONS]
 
-pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(|source| Operation::Control("detach the process from its terminal").failure(source)) }
+pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(during("detach the process from its terminal")) }
 
-pub fn raise_file_limit() -> Result<(), TerminalError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(|source| Operation::Control("raise the open-file limit").failure(source)) }
+pub fn raise_file_limit() -> Result<(), TerminalError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(during("raise the open-file limit")) }
