@@ -223,7 +223,7 @@ fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existi
 fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
     let vps = json!({ "id": "machine:vps", "capacity": { "hostinger.vps": { "plan": "kvm-2", "dataCenter": 9, "order": { "price": "kvm-2-usd-1m", "template": 1 } } } });
     planned(&json!({ "id": "environment:production", "machines": [vps] }), Answers(hostinger), |plan, _| {
-        let orders = plan.changes.iter().flat_map(Graph::changes).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
+        let orders = plan.changes.iter().flat_map(|graph| graph.changes()).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
         assert_eq!((plan.partial(), orders), (false, vec![Action::Create]), "{plan}");
         assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
         Ok(())
