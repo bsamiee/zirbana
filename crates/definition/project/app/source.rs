@@ -16,8 +16,6 @@ use crate::schema::{builder, record};
 
 const IMAGE_DIGEST: &str = "an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits";
 
-pub const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

@@ -11,7 +11,7 @@
         },
         {
             "id": "app:shop",
-            "source": { "related": { "node": { "path": "./shop", "env": { "SOURCE_DATE": "0" } } } },
+            "source": { "related": { "node": { "path": "./shop" } } },
             "resources": {
                 "db": { "related": { "postgres": { "queries": "./queries" } } },
                 "ledger": { "postgres": {} },
@@ -32,7 +32,7 @@
         },
         {
             "id": "app:tiler",
-            "source": { "refused": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": "0" } } } },
+            "source": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": "0" } } },
             "resources": {
                 "db": { "postgres": { "queries": { "refused": "./queries" } } },
                 "images": { "refused": { "bucket": { "name": "images" } } },

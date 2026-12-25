@@ -99,29 +99,27 @@ impl<'read> Project<'read> {
             let image = releases::<Version>(&IMAGES.node).rev().find(|(held, _)| engine.as_ref().is_none_or(|(_, range)| range.satisfies(held)));
             image.map(|(_, image)| [image, image]).ok_or_else(|| {
                 let (path, range) = engine.unwrap_or_else(|| (PathBuf::from(MANIFEST), Range::any()));
-                EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) }
+                EcosystemError::Unsatisfied { path, range: Box::new(range), offered: releases(&IMAGES.node).map(|(version, _)| version).collect() }
             })
         })?;
         Ok(Self { workspace, images, members, named })
     }
 
     fn release(&self, manager: &'static str, recorded: Option<&str>) -> Result<Version, EcosystemError> {
-        let path = || PathBuf::from(join(&self.workspace.root, MANIFEST));
         let exact = |version: &str| version.split('+').next()?.parse::<Version>().ok();
-        let unmanaged = |field| EcosystemError::Unmanaged { path: path(), field };
         let root = self.members.get(&self.workspace.root);
-        match root.map_or(&[][..], |root| root.dev_engines.package_manager.as_slice()) {
+        let (field, release) = match root.map_or(&[][..], |root| root.dev_engines.package_manager.as_slice()) {
             [] => {
                 let stated = root.and_then(|root| root.package_manager.as_deref()?.split_once('@'));
-                stated.filter(|(name, _)| *name == manager).and_then(|(_, version)| exact(version)).ok_or_else(|| unmanaged("packageManager"))
+                ("packageManager", stated.filter(|(name, _)| *name == manager).and_then(|(_, version)| exact(version)))
             }
             engines => {
                 let version = engines.iter().find(|engine| engine.name == manager).and_then(|engine| engine.version.as_deref());
-                let (version, range) = version.and_then(|version| Some((version, Range::parse(version).ok()?))).ok_or_else(|| unmanaged("devEngines.packageManager"))?;
-                let held = recorded.and_then(exact).filter(|locked| range.satisfies(locked)).or_else(|| exact(version));
-                held.ok_or_else(|| EcosystemError::Unsatisfied { path: path(), tool: manager, range: Box::new(range) })
+                let locked = |range: Range| recorded.and_then(exact).filter(|held| range.satisfies(held));
+                ("devEngines.packageManager", version.and_then(|version| locked(Range::parse(version).ok()?).or_else(|| exact(version))))
             }
-        }
+        };
+        release.ok_or_else(|| EcosystemError::Unmanaged { path: PathBuf::from(join(&self.workspace.root, MANIFEST)), manager, field })
     }
 
     fn linked(&self, at: &str, released: bool) -> Result<Vec<String>, EcosystemError> {

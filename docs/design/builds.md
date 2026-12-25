@@ -58,7 +58,7 @@ Builds read a capture, a copy of the files taken once per command. Edits made wh
 
 Captures hold the project, the workspace packages it depends on, and the manifests and configuration at the workspace root. Another file, such as one in a shared `assets` folder at the root, is missing during the build. State `build` to capture the whole checkout, after which every change in the repository builds the app again.
 
-Each capture has a digest that names its build, and `plan` prints it. It covers the files with their paths and modes, `env`, `build`, `cache` and `bin`, the steps and base images of the engine, and the platforms of its machines. Another commit with the same files builds nothing. These changes build again:
+Each capture has a digest that names its build, and `plan` prints it. It covers the files with their paths and modes, `env`, `build`, `cache` and `bin`, the steps and base images of the engine, and the platforms of its machines. For Rust apps and apps with `cache`, it also covers the name of the backend. Another commit with the same files builds nothing. These changes build again:
 - Edits in the project or in a package it uses, and new keys in `resources` or `settings`. New values of settings build nothing
 - Machines that add a platform to the app
 - Engine releases with other base images or steps
@@ -71,11 +71,11 @@ Without `packages.lock.json`, repeated builds of one .NET capture can restore di
 
 Each platform is built on a machine that runs the app and has that platform, the first one by name. Nothing is emulated, and no other builder can be selected. Builds use the BuildKit inside the machine's Docker, as many at once as it has processors, and take processor time and memory from the apps running there. To keep that load away, build the image elsewhere and declare it with `image(...)`.
 
-`env` gives variables to the build command, and not to the installation of dependencies before it. Its values are literal text, the same in every environment, and absent when the app runs. Put no secret there, as the capture in the registry shows each value to its readers. Values that differ between environments belong in `settings`.
+`env` gives variables to the build command, and not to the installation of dependencies before it. Its values are literal text, the same in every environment, and absent when the app runs. Put no secret there, as the capture in the registry shows each value to its readers. Values that differ between environments belong in `settings`. `BUILDPLATFORM`, `TARGETARCH` and `TARGETPLATFORM` are refused, as BuildKit sets them.
 
 Dependencies install without credentials. Definitions have no field for the token of a private package registry, and variables of your shell do not reach the build. Packages from folders and archives in the checkout work. Tokens committed in `.npmrc` or `NuGet.Config` work as well, but they are part of the capture, which a `registry` publishes.
 
-Repeated builds reuse the steps whose files did not change, and share downloaded packages. `cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. Their content is not part of the image, so never name the output folder. Docker holds all of this in its build cache and removes old entries by its own rules. Zirbana does not clear it.
+Repeated builds reuse the steps whose files did not change, and share downloaded packages. `cache` keeps folders between builds of the app, such as `apps/web/.next/cache`, with one build at a time writing to them. On one Docker, all environments and checkouts of a backend share these folders, and the compiled crates of a Rust app too. Their content is not part of the image, so never name the output folder. Docker holds all of this in its build cache and removes old entries by its own rules. Zirbana does not clear it.
 
 ## [04]-[DELIVERY]
 
@@ -103,7 +103,7 @@ Each `up` removes the earlier images of the apps it built and those of apps that
 
 Failed builds stop the release of their app. The version that runs keeps running, and other apps continue. Schema changes of the app's databases do not wait for the build and can be applied although it failed. The error names the step and shows the last 64 KiB of its output. Add `-v` to follow the output of every step.
 
-Builds are not retried. Run the same command again, also after a runner died and [its claim](releases.md#04-claims_and_state) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time [end with one image](../../crates/containers/registry/README.md#02-write).
+Builds are not retried. Run the same command again, also after a runner died and [its claim](releases.md#04-claims_and_state) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time end with one image, as far as [a registry can promise it](../../crates/containers/registry/README.md#02-write).
 
 - No lockfile found -> Create it with the package manager, and remove it from the ignore rules
 - Version refused -> State a version that the engine pins, or build elsewhere and use `image(...)`
