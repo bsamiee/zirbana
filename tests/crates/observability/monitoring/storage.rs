@@ -61,7 +61,7 @@ async fn owed(store: &MonitoringStore, destination: Option<&str>) -> Result<Vec<
 struct Arrived {
     answer: StatusCode,
     reason: String,
-    agents: Vec<String>,
+    keys: Vec<String>,
     notifications: Vec<Notification>,
 }
 
@@ -75,7 +75,7 @@ impl Receiver {
         let receiver = self.clone();
         let answer = async move |headers: HeaderMap, body: Bytes| {
             let mut held = receiver.held();
-            held.agents.extend(headers.get("user-agent").and_then(|agent| agent.to_str().ok()).map(str::to_owned));
+            held.keys.extend(headers.get("idempotency-key").and_then(|key| key.to_str().ok()).map(str::to_owned));
             held.notifications.extend(Notification::deserialize(&mut Deserializer::from_slice(&body)));
             (held.answer, held.reason.clone())
         };
@@ -185,7 +185,7 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_series_that_left_the_window_is_absent_until_it_returns() -> Result<(), Failure> {
+async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() -> Result<(), Failure> {
     let (_folder, store) = checks()?;
     let stated = Definition { name: "shop", rules: &["silent"], destinations: &["oncall"] };
     let rule = ThresholdRule { name: "silent".to_owned(), bound: Bound::Absent, held: Duration::from_hours(6) };
@@ -194,7 +194,7 @@ async fn a_series_that_left_the_window_is_absent_until_it_returns() -> Result<()
         name: "jobs".to_owned(),
         unit: "{job}".to_owned(),
         instrument: Instrument::Gauge,
-        resource: BTreeMap::from([("service.name".to_owned(), "mail".into())]),
+        resource: BTreeMap::from([("service.name".to_owned(), "mail".into()), ("deployment.id".to_owned(), sampled.into())]),
         attributes: BTreeMap::new(),
         samples: vec![Sample { at: hour(sampled), value: Some(3.0), rate: None }],
     };
@@ -236,16 +236,38 @@ async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_de
 }
 
 #[tokio::test]
-async fn a_refusal_is_reported_with_the_first_4_kib_of_its_reason() -> Result<(), Failure> {
-    let ((_folder, store), receiver) = (checks()?, Receiver::default());
-    store.record_alerts(&SHOP, [alert(true)], at(24)).await?;
+async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() -> Result<(), Failure> {
+    let ((folder, store), receiver) = (checks()?, Receiver::default());
     let (webhook, _serving) = receiver.served().await?;
     receiver.held().answer = StatusCode::BAD_REQUEST;
-    receiver.held().reason = "evidence is too deep. ".repeat(1_000);
-    let refused = store.deliver("oncall", &webhook).await?.refused;
-    let expected = receiver.held().reason.chars().take(4_096).collect::<String>();
-    assert_matches!(refused.as_slice(), [(cart, WebhookError::Status { status: StatusCode::BAD_REQUEST, reason: Some(reason) })] if cart.rule == "availability" && reason == expected.trim());
-    assert_matches!(receiver.held().agents.as_slice(), [agent] if agent.starts_with("zirbana-monitoring/"));
+    receiver.held().reason = "evidence is too deep. ".repeat(1_000_000);
+    store.record_alerts(&SHOP, [alert(true)], at(24)).await?;
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("checks.sqlite"))).await?;
+    sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
+    let deliveries = store.deliver("oncall", &webhook).await?;
+    assert_matches!(&*deliveries.refused, [(cart, WebhookError::Status { reason: Some(reason), .. })] if cart.rule == "availability" && reason.starts_with("evidence is too deep.") && reason.len() < 65_536);
+    assert_matches!(&*deliveries.failures, [(_, WebhookError::Store(_))]);
+    assert_eq!(owed(&store, None).await?.len(), 1, "the next delivery asks again");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_notification_carries_the_key_of_the_first() -> Result<(), Failure> {
+    let ((_folder, store), receiver) = (checks()?, Receiver::default());
+    let (webhook, _serving) = receiver.served().await?;
+    for (firing, second) in [(true, 24), (false, 25)] {
+        store.record_alerts(&SHOP, [alert(firing)], at(second)).await?;
+    }
+    let owed = store.pending(None).await?.into_iter().map(|held| held.item.delivery).collect::<Vec<_>>();
+    receiver.held().answer = StatusCode::SERVICE_UNAVAILABLE;
+    store.deliver("oncall", &webhook).await?;
+    receiver.held().answer = StatusCode::OK;
+    let (one, other) = tokio::join!(store.deliver("oncall", &webhook), store.deliver("oncall", &webhook));
+    assert!(one?.failures.is_empty() && other?.failures.is_empty());
+    let Arrived { keys, notifications, .. } = mem::take(&mut *receiver.held());
+    assert_eq!(keys, notifications.iter().map(|held| held.delivery.clone()).collect::<Vec<_>>(), "the header names the notification");
+    assert_eq!((keys.first(), keys.iter().unique().collect::<Vec<_>>()), (owed.first(), owed.iter().collect()), "the one whose answer was lost comes first and again");
+    assert!(notifications.last().is_some_and(|held| !held.firing) && store.pending(None).await?.is_empty(), "the end is told last");
     Ok(())
 }
 

@@ -1,4 +1,3 @@
-use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
@@ -53,6 +52,8 @@ pub enum WebhookError {
     Transport(#[from] reqwest::Error),
     #[error("the alert receiver returned HTTP {status}{}", reason.as_ref().map_or_default(|text| format!(": {text}")))]
     Status { status: StatusCode, reason: Option<String> },
+    #[error("record that a notification arrived")]
+    Store(#[from] StoreError),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -76,10 +77,8 @@ impl MonitoringStore {
         );
         let seen = seen.bind(definition.name).bind(&rule.name).bind(UnixNanos::from(through)).bind(rule.bound == Bound::Absent).fetch_all(&self.database.reader().await?).await?;
         let mut subjects = seen.into_iter().map(|(Json(subject), Json((at, value)))| (subject, vec![(at, value.unwrap_or(f64::INFINITY))])).collect::<BTreeMap<_, Vec<_>>>();
-        for StoredSeries { name, resource, attributes, samples, .. } in series {
-            let labels = resource.iter().chain(attributes).map(|(key, value)| (key.clone(), value.as_str().map_or_else(|| value.to_string(), str::to_owned)));
-            let subject = iter::once(("metric".to_owned(), name.clone())).chain(labels).collect();
-            subjects.entry(subject).or_default().extend(samples.iter().filter_map(|sample| Some((sample.at, read(sample)?))));
+        for held in series {
+            subjects.entry(held.subject()).or_default().extend(held.samples.iter().filter_map(|sample| Some((sample.at, read(sample)?))));
         }
         let alerts = subjects.into_iter().map(|(subject, samples)| rule.evaluate(subject, samples, through));
         Ok(alerts.filter(|alert| alert.evidence.latest.is_some()).collect())
@@ -144,19 +143,22 @@ impl MonitoringStore {
                 continue;
             }
             match webhook.send(&notification.item).await {
-                Ok(()) => {
-                    self.acknowledge(&notification).await?;
-                    deliveries.accepted += 1;
-                }
+                Ok(()) => deliveries.accepted += 1,
                 Err(error @ WebhookError::Status { status: StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY, .. }) => {
-                    self.acknowledge(&notification).await?;
-                    deliveries.refused.push((notification.item.alert, error));
+                    deliveries.refused.push((notification.item.alert.clone(), error));
                 }
-                Err(error @ WebhookError::Status { status: StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR, .. }) => deliveries.failures.push((notification.item.alert, error)),
+                Err(error @ WebhookError::Status { status: StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR, .. }) => {
+                    deliveries.failures.push((notification.item.alert, error));
+                    continue;
+                }
                 Err(error) => {
                     deliveries.failures.push((notification.item.alert, error));
                     break;
                 }
+            }
+            if let Err(error) = self.acknowledge(&notification).await {
+                deliveries.failures.push((notification.item.alert, error.into()));
+                break;
             }
         }
         Ok(deliveries)
