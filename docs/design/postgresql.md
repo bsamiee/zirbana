@@ -18,6 +18,8 @@ On named machines, `shared_buffers`, `effective_cache_size` and `maintenance_wor
 |  [02]   | `ZIRBANA_DB_POOL_URL` | Short transactions under declared pooler semantics        |
 |  [03]   | `ZIRBANA_DB_READ_URL` | Read-only requests accepting the declared replica lag     |
 
+Apps verify the managed server they reach. The container of an app holds the authority of the server's certificate as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. libpq, sqlx, pgx, asyncpg, `pg`, Postgres.js, Bun and the generated C# reader take both from the URL. A driver that reads neither, such as `tokio-postgres`, needs the file in its own TLS settings.
+
 Poolers can be self-hosted or supplied by the provider. Use a compatible pool where supported and report any difference in prepared statements, session features, authentication or connection budgets. The read endpoint can resolve to the primary when the policy allows it. Role budgets include direct sessions, pooled backends, administrative slots, pooler file descriptors, waiters and workload replicas. Connections and queueing capacity are separate.
 
 Observe cluster identity alongside volume identity and server configuration before changing startup settings. Reuse initialized storage after failed first boot. Refuse a foreign or missing cluster under an existing address. PostgreSQL catalog context determines reload or restart. Compare the accepted settings and reconnect affected pooled sessions where database defaults change. Reconciliation waits up to 30 seconds for pooled connections to drain. Remaining connections close when their transactions end, and the next reconciliation confirms the drain. An invalid change retains the previous working configuration.

@@ -106,3 +106,4 @@ Instances with `serves` select requests from listed apps and stand-alone named q
 - `shared_preload_libraries` and `output_plugin_libraries` settings list plain names, and extensions add their own
 - AWS bucket name reservations apply to the Amazon S3 global namespace
 - `connection::Bindings` resolves each app request to its connection values
+- `Bindings::authorities` lists the certificate files that the URLs of managed databases name

@@ -240,7 +240,8 @@ pub(crate) async fn share(
     }
     let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter();
     let failed = failed.map(|(database, failure)| (postgres::owner(&requests, &database).cloned().unwrap_or_else(|| instance.address()), failure)).collect();
-    Ok((HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls: Tls::Require }, failed))
+    let tls = access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority });
+    Ok((HostedEndpoint { host, port, pool: Some(PostgresPool::Named(named)), reader: None, region: cluster.location.region.clone(), tls }, failed))
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
