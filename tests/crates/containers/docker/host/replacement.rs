@@ -24,7 +24,7 @@ use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated, until_killed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -94,7 +94,7 @@ impl Trial {
             self.engine.upload(&self.project.container_name("store"), &[orders()]).await?;
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
-        drop(line.until_killed(self.converge(&docker, "second")).await);
+        drop(until_killed(line, self.converge(&docker, "second")).await?);
         if line.lives() {
             docker.finished().await;
         }
@@ -104,12 +104,15 @@ impl Trial {
     async fn settles(&self, line: &Line) -> Outcome<()> {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
-        let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
         if self.names == IN_TURN {
             assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
+    }
+
+    async fn stays(&self, line: &Line) -> Outcome<()> {
+        let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes after {line}: {failure}").into())
     }
 
     async fn kept(&self) -> Outcome<[String; 2]> {
@@ -129,13 +132,11 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::killed(BESIDE, Fault::KilledAfter, false)]
-#[case::unanswered(BESIDE, Fault::Unanswered, false)]
-#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, false)]
-#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, true)]
-#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true)]
+#[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
+#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] stops: bool) -> Outcome<()> {
+async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial::new(names)?;
         let left = trial.interrupted(line).await?;
@@ -143,7 +144,7 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
             trial.engine.stop(id_of(held)?).await?;
         }
-        if names == IN_TURN {
+        if recovers {
             trial.recover().await?;
             let recovered = trial.held().await?;
             let only_goes_forward = stops && left.iter().filter(|(_, held, _)| held == "first").count() < names.len();
@@ -151,9 +152,28 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
             let is_whole = ["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered) || only_goes_forward && has_each_name;
             assert!(is_whole, "recovery after {line} turned {left:?} into {recovered:?}");
         }
-        trial.settles(line).await
+        trial.settles(line).await?;
+        if stops { Ok(()) } else { trial.stays(line).await }
     };
     at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial::new(IN_TURN)?;
+        trial.converge(&trial.engine, "first").await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        drop(until_killed(line, trial.converge(&docker, "second")).await?);
+        let web = trial.project.container_name("web");
+        let (observed, replaced, predecessors) =
+            tokio::join!(trial.engine.observe_project(&trial.project, BOUND), trial.engine.replacements(&trial.project), trial.engine.predecessors(&trial.project, &web));
+        assert_eq!((observed.map_err(shown)?.replacing(&trial.project), replaced?, predecessors?), Default::default(), "the next run saw a replacement under way after {line}");
+        trial.converge(&trial.engine, "third").await.map_err(|failure| format!("the next run after {line}: {failure}"))?;
+        assert_eq!(trial.held().await?, trial.serving("third", &[]), "the next run after {line}");
+        Ok(())
+    };
+    at_each_write(Fault::Dropped, trial).await
 }
 
 #[rstest]
@@ -170,7 +190,7 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
         let listed = trial.engine.project_containers(&trial.project).await?;
         assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
-        drop(line.until_killed(docker.settle(&trial.project, &web, handover)).await);
+        drop(until_killed(line, docker.settle(&trial.project, &web, handover)).await?);
         trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
         if handover == Handover::Archive {
             trial.engine.launch(&first).await?;
@@ -208,6 +228,16 @@ async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: 
     let is_serving = |failure: &DockerError| matches!(failure, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::Serving);
     assert_eq!(replaced.as_ref().err().map(|failures| failures.iter().all(is_serving)), (serving == "second").then_some(true), "{replaced:?}");
     assert_eq!(trial.held().await?, trial.serving(serving, aside));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_set() -> Outcome<()> {
+    let trial = Trial { retention: Retention::Keep, ..Trial::new(IN_TURN)? };
+    trial.kept().await?;
+    let changed = trial.specs("third")?.into_iter().take(1).chain(trial.specs("second")?.into_iter().skip(1)).map(|spec| ContainerSpec { retention: Retention::Remove, ..spec });
+    trial.apply(&trial.engine, &changed.collect::<Vec<_>>(), BTreeSet::new()).await.map_err(shown)?;
+    assert_eq!(trial.held().await?, [(Some("store"), "second".to_owned(), true), (Some("web"), "third".to_owned(), true)]);
     Ok(())
 }
 

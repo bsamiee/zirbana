@@ -1,7 +1,6 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures::future::OptionFuture;
@@ -22,9 +21,9 @@ use zirbana_state::StateFailure;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
 use crate::inventory::Provision;
-use crate::machines::connections::{Connections, address, login_key};
+use crate::machines::connections::{Connections, login_key};
 use crate::state::{Claim, Snapshot, object};
-use crate::suppliers::{obtain, unsupported_by};
+use crate::suppliers::{Identities, obtain, unsupported_by};
 use crate::{DeploymentError, changes};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -52,7 +51,7 @@ impl Access {
 pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, state: &Snapshot) -> Result<Access, DeploymentError> {
     let held = allocated(machine, state)?;
     match (&machine.capacity, held.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id())) {
-        (Capacity::Ssh(_), _) => Ok(Access { connection: connections.open(machine, state).await.map(Some), .. }),
+        (Capacity::Ssh(_), _) => Ok(Access { connection: connections.open(machine, state.into()).await.map(Some), .. }),
         (_, None) => {
             let is_sent = state.record(&(&machine.id).into()).and_then(|record| record.open()).is_some_and(|request| request.receipt.is_some());
             Ok(Access { connection: Ok(None), provision: Some(if is_sent { Provision::Initialize } else { Provision::Allocate }), .. })
@@ -61,7 +60,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
             let instance = located(connections.accounts, capacity, id, held.as_ref()).await?;
             let provision = outstanding(machine, held.as_ref(), &instance, state)?;
             let is_open = matches!(machine.origin, Origin::Existing(_)) || instance.observed.power == PowerState::Running && !awaits_first_login(machine, state);
-            let connection = OptionFuture::from(is_open.then(|| connections.open_instance(machine, &instance, state))).await.transpose();
+            let connection = OptionFuture::from(is_open.then(|| connections.open_instance(machine, &instance, state.into()))).await.transpose();
             Ok(Access { instance: Some(instance), connection, provision })
         }
     }
@@ -139,6 +138,8 @@ pub(crate) async fn converge(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
+    let ordered = step.request.work.get("capacity").map(serde_path_to_error::deserialize).transpose()?;
+    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), ..machine.clone() };
     let (held, address) = (allocated(machine, state)?, step.change.address.clone());
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
@@ -203,23 +204,15 @@ pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) ->
 
 // --- [FIRST_LOGIN]
 
-pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-    let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
-    let held = allocated(machine, state)?.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?;
-    let (id, is_booting) = (&held.identity.id, awaits_first_login(machine, state));
+pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine, identities: Identities<'_>) -> Result<zirbana_ssh::Client, DeploymentError> {
+    let is_booting = awaits_first_login(machine, identities.state);
     let end = Instant::now() + changes::within(&changes::machine(machine.id.name(), Some(Segment::Runtime)));
-    let opening = async || {
-        let instance = located(connections.accounts, &machine.capacity, id, Some(&held)).await?;
-        let unaddressed = || SshError::Unreached { host: id.clone(), port: policy.port, source: io::Error::new(io::ErrorKind::AddrNotAvailable, "its provider lists no address for it") };
-        address(&policy, &instance.observed).ok_or_else(unaddressed)?;
-        connections.open_instance(machine, &instance, state).await
-    };
     let is_early = |error: &DeploymentError| match error {
         DeploymentError::Ssh(SshError::Login { partial: false, .. }) => is_booting,
         DeploymentError::Ssh(error) => error.is_retryable(),
         _ => false,
     };
-    let opened = opening
+    let opened = (|| connections.open(machine, identities))
         .retry(ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times())
         .when(is_early)
         .adjust(|_, wait| Some(wait?.min(end.saturating_duration_since(Instant::now()))).filter(|left| !left.is_zero()))

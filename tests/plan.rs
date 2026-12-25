@@ -20,7 +20,6 @@ use zirbana_placement::selection;
 use zirbana_placement_tests::{changed, deployed, observed};
 use zirbana_project_tests::decode;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
-use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -52,7 +51,7 @@ const PRODUCTION: &str = r#"{
 
 fn signed() -> Result<PinnedImage, Box<dyn Error>> {
     let credential = Credential::Password("registry-reader".to_owned(), "pull-only-fixture".into());
-    Ok(PinnedImage::new(&"ghcr.io/acme/search:2".parse()?, format!("sha256:{}", "9".repeat(64)).parse()?, Some(HostCredential { host: "ghcr.io".parse()?, credential })))
+    Ok(PinnedImage::new(&"ghcr.io/acme/search:2".parse()?, format!("sha256:{}", "9".repeat(64)).parse()?, Some(credential)))
 }
 
 fn reviewed(inventory: Inventory) -> Result<Plan, Box<dyn Error>> {
@@ -97,7 +96,7 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         Change { dependencies: [database.address].into(), ..task },
         Change { cost: Some(vec![charge]), ..server },
     ];
-    let plan = Plan { changes: Some(Graph::new(changes, [])?), ..reviewed(Inventory::default())? };
+    let plan = Plan { changes: Some(Graph::new(changes, [])?.into()), ..reviewed(Inventory::default())? };
     let shown = plan.to_string();
     let blocks = shown.lines().fold(Vec::<String>::new(), |mut blocks, line| {
         match blocks.last_mut().filter(|_| line.starts_with(' ')) {
@@ -112,8 +111,8 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         &["run app:shop/process:migrate", "app:shop", "unknown", "after: app:shop/database:db"],
         &["remove app:old/release", "service", "after: app:shop/process:migrate"],
         &["total", "30 USD"],
-        &["affected app:blog/database:db", "instance:main"],
-        &["affected app:blog", "app:blog/database:db"],
+        &["affected app:blog/database:db: ", "instance:main"],
+        &["affected app:blog: ", "app:blog/database:db"],
         &["app shop", "ZIRBANA_BANNER from environment", "ZIRBANA_TITLE from declaration", "ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE"],
         &["image ghcr.io/acme/search:2", "credential of ghcr.io"],
     ];
@@ -127,7 +126,7 @@ fn a_plan_shows_neither_a_credential_nor_the_value_of_a_setting() -> Result<(), 
     let (plan, pull) = (reviewed(Inventory::default())?, Effect::of(&plan::Change::Pull(signed()?)));
     let shown = format!("{plan}{plan:?}{}{pull:?}", serde_json::to_string(&plan)?);
     let exposed = ["registry-reader", "pull-only-fixture", "value withheld"].into_iter().filter(|value| shown.contains(value)).collect::<Vec<_>>();
-    assert_eq!((pull.is_some(), exposed), (true, Vec::new()), "{shown}");
+    assert_eq!((pull.is_empty(), exposed), (false, Vec::new()), "{shown}");
     Ok(())
 }
 
@@ -152,7 +151,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
         plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
         plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
         plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
-    ].iter().filter_map(Effect::of).collect(),
+    ].iter().flat_map(Effect::of).collect(),
     Reason::Requested,
     Interruption::Service
 )]

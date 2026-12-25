@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stop = CancellationToken::new();
     let interrupted = stop.clone();
     tokio::spawn(async move { tokio::signal::ctrl_c().await.map(|()| interrupted.cancel()) });
-    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: (&claim).into(), .. };
+    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let made = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
@@ -168,6 +168,8 @@ State does not show what somebody changed at the supplier. When you make the pla
 
 Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` returns the completed changes with their outputs, the failed ones with their errors, and the withheld ones with what they waited for. An empty list there means that the run stopped before their turn.
 
+A change can also follow another one through `after` without needing it. `Step::earlier` returns an output of that one, or nothing if it did not complete. The record does not keep the value, so a resumed change reads it again.
+
 ### [03.1]-[RECORDS]
 
 Supplier calls record the request before it is sent, and the reply after it. If the claim ended, the first of these writes fails and nothing is sent.
@@ -224,7 +226,7 @@ What the supplier itself refuses arrives as `Failure::Effect` with its `Provider
 
 If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
 
-`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
+`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
 ```rust
 use std::error::Error;

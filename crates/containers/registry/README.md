@@ -5,6 +5,7 @@
 This example copies a tested image into the repository of releases, after a check that it runs on ARM servers:
 
 ```rust
+use core::cmp::Ordering;
 use std::error::Error;
 use std::path::Path;
 
@@ -14,9 +15,10 @@ use zirbana_registry::{AuthConfig, Client, platforms};
 
 async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
     let client = Client::new(AuthConfig::user(home));
-    let tested = client.inspect(&"ghcr.io/acme/staging:1.4.0".parse::<Reference>()?).await?;
-    tested.variant(&platforms::new(Os::Linux, Arch::ARM64, None))?;
-    let released = client.copy(&tested.image, &"ghcr.io/acme/shop:1.4.0".parse::<Reference>()?).await?;
+    let (tested, offered) = client.resolve(&"ghcr.io/acme/staging:1.4.0".parse::<Reference>()?).await?;
+    let server = platforms::new(Os::Linux, Arch::ARM64, None);
+    offered.iter().any(|image| platforms::compare(&server, image).is_some_and(Ordering::is_ge)).ok_or("no image for ARM servers")?;
+    let released = client.copy(&tested, &"ghcr.io/acme/shop:1.4.0".parse::<Reference>()?).await?;
     Ok(released.reference)
 }
 ```
@@ -26,9 +28,10 @@ async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
 ## [01]-[READ]
 
 - `find` returns the digest a tag names, or `None` where the registry answers that it does not exist
-- `resolve` also returns the platforms, and `inspect` the manifest and configuration digest of each
-- `InspectedImage::variant` picks the best image for a machine: `linux/amd64/v3` takes `v2` before `v1`, and never `v4`
-- `attestations` returns the statements about one platform, such as its build provenance
+- `resolve` also returns the platforms, and `resolve_all` does so for many images, each with its own answer
+- `platforms::compare` tells which machine runs which image: `linux/amd64/v3` runs `v2` and `v1`, and never `v4`
+- `referrers` lists what refers to an image, such as signatures
+- `unpack` reads configuration and files of an image with one layer, as `Layout::pack` makes it. It refuses layers compressed with zstd
 
 Registries answer 404 for a repository they hide as well, so `None` does not prove that a private image is absent.
 
@@ -43,17 +46,17 @@ Registries answer 404 for a repository they hide as well, so `None` does not pro
 
 Every write sends what the repository lacks and sets the tag last, so a tag never names an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived. Without a repetition, the content stays there without a tag.
 
-Registries have no conditional write, so `claim` is a convention among its callers. It writes the tag, waits 2 seconds and returns what the tag names then. All callers get one image, unless one of them needs longer than that between its last look and its write. Then the later write moves the tag.
+Registries have no conditional write, so `claim` is a convention among its callers. It writes the tag if it is free, waits 2 seconds in either case and returns what the tag names then. All callers get one image, unless one of them needs longer than that between its last look and its write. Then the later write moves the tag.
 
 Where a registry has no referrers API, a list under a tag replaces it. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
 
 ## [03]-[SIGN_IN]
 
-Reads ask without a credential first, and sign in when the registry refuses, limits requests or shows no such image. Writes sign in at once. Reading needs the right to pull, writing to push and pull.
+Reads ask without a credential first, and sign in when the registry refuses or limits requests. Writes sign in at once. Reading needs the right to pull, writing to push and pull.
 
-`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
+`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
 
-`RegistryError::Unauthorized` means that no credential was found. If one was refused, `is_unauthorized` is true for the error of the request.
+`RegistryError::Unauthorized` means that no credential was found. If one was refused, the `status` of the error is 401 or 403.
 
 ## [04]-[LAYOUTS]
 
@@ -76,9 +79,8 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 }
 ```
 
-- `Client::unpack` reads configuration and files of one image, without what later layers deleted. It refuses layers compressed with zstd
-- `Layout::open` reads an archive in place, so leave the file unchanged while you use it. `variants` lists the platforms it holds whole
-- `Layout::join` puts layouts of different platforms under one index, and `save` writes a layout to a file
+- `Layout::read` takes an archive in a temporary file. `variants` lists the platforms it holds, and `variant` picks the best one for a machine
+- `Layout::join` puts layouts of different platforms under one index. `archive` streams a layout as a tar archive, and ends with an error at content that does not match its digest
 - `Client::publish` refuses a layout that lacks content of one of its platforms
 - `Layout::serve` lets a Docker Engine pull from a layout over HTTP. It asks for no sign-in, so bind the listener to a loopback address
 
@@ -89,7 +91,7 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request. A proxy in front of the registry has to accept its whole size
 - When Docker Hub limits requests, `Client::new` reads an image named by digest from Google's mirror
-- Registries on a loopback address are reached over HTTP. `Client::with_config` allows it for others, and sets mirrors, certificates and timeouts
+- Registries on a loopback address are reached over HTTP, and all others over HTTPS
 
 | [INDEX] | [FEATURE] | [ADDS]                                            |
 | :-----: | :-------- | :------------------------------------------------ |

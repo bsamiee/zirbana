@@ -43,10 +43,12 @@ __all__ = [
 class BackupSchedule(TypedDict):
     """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
 
-    every: zirbana.Duration
+    every: zirbana.Interval
     """Time between scheduled backup attempts for one database."""
     keep: int
     """Number of completed recovery copies kept for each database."""
+    within: NotRequired[zirbana.Duration]
+    """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
 
 class DiskPlacementResourceGroup(TypedDict):
@@ -242,7 +244,7 @@ class Structure(TypedDict):
     folder: str
     """SQL directory relative to the application source."""
     lockTimeout: NotRequired[zirbana.Duration]
-    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
+    """Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds."""
 
 
 class Supervision(TypedDict):

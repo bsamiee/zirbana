@@ -63,18 +63,16 @@ impl Pyproject {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(folder: PathBuf) -> Result<Option<GeneratedFile>, ProjectError> {
+pub(super) async fn locate(folder: PathBuf) -> Result<GeneratedFile, ProjectError> {
     let project = folder.clone();
     spawn_blocking(move || place(&project)).await.map_err(|stopped| unread(&folder)(stopped.into()))?
 }
 
-fn place(folder: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
+fn place(folder: &Path) -> Result<GeneratedFile, ProjectError> {
     let file = folder.join("pyproject.toml");
     let text = existing(fs_err::read_to_string(&file)).map_err(unread(&file))?;
-    if text.is_none() && !holds(folder, Metadata::is_dir)? {
-        return Ok(None);
-    }
-    let settings = toml::from_str(&text.unwrap_or_default()).map_err(|error| refused(&file, format_args!("holds no TOML: {error}")))?;
+    let text = text.map_or_else(|| fs_err::read_dir(folder).map(|_| String::new()), Ok).map_err(unread(folder))?;
+    let settings = toml::from_str(&text).map_err(|error| refused(&file, format_args!("holds no TOML: {error}")))?;
     let project = Pyproject { file, settings };
     let parent = project.parent(folder)?;
     let listed = project.read::<Value>("tool.setuptools.packages")?.and_then(|held| held.try_into::<Vec<String>>().ok()).unwrap_or_default();
@@ -88,7 +86,7 @@ fn place(folder: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
     if holds(&module, Metadata::is_file)? {
         return Err(ProjectError::Taken { target: resources, holder: format!("the Python module `{}`", module.display()) });
     }
-    Ok(Some(GeneratedFile { path: resources.join(MARKER), target: Target::Python }))
+    Ok(GeneratedFile { path: resources.join(MARKER), target: Target::Python })
 }
 
 fn holds(path: &Path, is: fn(&Metadata) -> bool) -> Result<bool, ProjectError> { Ok(existing(fs_err::metadata(path)).map_err(unread(path))?.is_some_and(|held| is(&held))) }

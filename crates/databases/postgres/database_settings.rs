@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
@@ -19,20 +20,29 @@ END $body$";
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn pending(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
-    if settings.keys().any(|name| name.contains('.')) {
-        sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;
+    match changes(connection, database, settings).await? {
+        Some(_) if load_libraries(connection, settings).await? => changes(connection, database, settings).await,
+        settled => Ok(settled),
     }
-    let mut transaction = connection.begin().await?;
-    let (unusable, changes) = sqlx::query_as::<_, (Option<String>, Option<String>)>(include_str!("database_settings.sql")).bind(Json(settings)).fetch_one(&mut *transaction).await?;
-    transaction.rollback().await?;
-    unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
 }
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<(), PostgresError> {
-    if let Some(changes) = pending(connection, database, settings).await? {
-        execute(connection, changes).await?;
-    }
-    Ok(())
+    load_libraries(connection, settings).await?;
+    let mut savepoint = connection.begin().await?;
+    let changes = changes(&mut savepoint, database, settings).await?;
+    savepoint.rollback().await?;
+    Ok(execute(connection, changes.unwrap_or_default()).await?)
+}
+
+async fn load_libraries(connection: &mut PgConnection, settings: &BTreeMap<String, String>) -> Result<bool, sqlx::Error> {
+    let loading = settings.keys().any(|name| name.contains('.')).then(|| sqlx::raw_sql(LOAD_LIBRARIES).execute(connection));
+    Ok(OptionFuture::from(loading).await.transpose()?.is_some())
+}
+
+async fn changes(connection: &mut PgConnection, database: &str, settings: &BTreeMap<String, String>) -> Result<Option<String>, PostgresError> {
+    let query = sqlx::query_as::<_, (Option<String>, Option<String>)>(include_str!("database_settings.sql")).bind(Json(settings));
+    let (unusable, changes) = query.fetch_one(connection).await?;
+    unusable.map_or(Ok(changes), |names| Err(PostgresError::refused(format_args!("database `{database}`"), format_args!("cannot hold settings {names}"))))
 }
 
 pub(crate) async fn limit_temp_files(connection: &mut PgConnection, database: &str, roles: &[String], kibibytes: Option<i32>) -> Result<(), sqlx::Error> {
