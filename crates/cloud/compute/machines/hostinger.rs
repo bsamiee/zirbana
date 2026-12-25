@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::hostinger::{Client, Subscription, cents};
 use zirbana_accounts::http::{Response, pages, stated};
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
 use super::{BootDisk, Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Removal, Request};
 use crate::hardware::Hardware;
@@ -420,6 +420,13 @@ impl Scope for Account {
 #[async_trait]
 impl Supplier<Machine> for Account {
     fn list(&self) -> Discovery<'_, Machine> { stream::once(self.servers()).map_ok(|servers| stream::iter(servers).map(Ok)).try_flatten().and_then(|server| self.observe(server)).boxed() }
+
+    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Machine>>, ProviderError> {
+        match lookup {
+            Lookup::Id(id) => OptionFuture::from(self.server(id).await?.map(|server| self.observe(server))).await.transpose(),
+            Lookup::Owner(_) => lookup.select(PROVIDER, self.list()).await,
+        }
+    }
 
     fn replay(&self) -> Replay { Replay::Mark }
 

@@ -55,8 +55,3 @@ pub fn linux_architectures(platforms: &[Platform]) -> Vec<Arch> {
     let architectures = platforms.iter().filter(|platform| platform.os() == &Os::Linux).map(|platform| platform.architecture().clone());
     architectures.sorted_by_cached_key(Arch::to_string).dedup().collect()
 }
-
-pub(crate) fn is_runnable(platform: &Platform) -> bool {
-    let unknown = |text: &str| matches!(text, "" | "unknown");
-    !matches!(platform.os(), Os::Other(os) if unknown(os)) && !matches!(platform.architecture(), Arch::Other(architecture) if unknown(architecture))
-}

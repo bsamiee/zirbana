@@ -105,7 +105,7 @@ $$;
 
 create or replace function jobs.lease(name text, deliveries uuid[], attempts int, lease interval, version text, group_name text default '', from_start boolean default null,
                                       at_position bigint default null)
-    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json, stream_position bigint)
+    returns table (id uuid, delivery uuid, attempt int, enqueued timestamptz, headers jsonb, payload json, "position" bigint)
     language plpgsql set lock_timeout = '1s' set plan_cache_mode = force_generic_plan set enable_seqscan = off set enable_hashjoin = off set enable_mergejoin = off as $$
 #variable_conflict use_column
 declare
@@ -145,7 +145,7 @@ begin
 end $$;
 
 create or replace function jobs.recover_lease(name text, deliveries uuid[], lease interval, group_name text default '')
-    returns table (id uuid, delivery uuid, attempt int, enqueued_at timestamptz, headers jsonb, message json, stream_position bigint)
+    returns table (id uuid, delivery uuid, attempt int, enqueued timestamptz, headers jsonb, payload json, "position" bigint)
     language sql set lock_timeout = '1s' set plan_cache_mode = force_generic_plan set enable_seqscan = off set enable_hashjoin = off set enable_mergejoin = off as $$
     select pg_advisory_xact_lock(uuid_hash_extended(recover_lease.deliveries[1], 0));
     with taken as (
@@ -231,6 +231,7 @@ create or replace function jobs.cancel(queue text, id uuid) returns boolean lang
         where j.queue = cancel.queue and j.id = cancel.id and j.finished_at is null and j.ordering_key is not null and j.visible_at = 'infinity';
     select coalesce((select jobs.finish(array[held.id], '{cancelled}', null, true) > 0
                      from (select j.id from jobs.job j where j.queue = cancel.queue and j.id = cancel.id and j.finished_at is null for update) held), false)
+        from jobs.require_local_queue(cancel.queue, null)
 $$;
 
 create or replace function jobs.replay(id uuid) returns text language plpgsql as $$
@@ -252,3 +253,33 @@ begin
 exception when unique_violation then
     return 'key_in_use';
 end $$;
+
+create or replace function jobs.status(queue text, id uuid) returns json language sql stable as $$
+    select (select case when j.finished_at is null then json_build_object('pending', json_build_object('leased', j.delivery is not null and j.visible_at > jobs.now()))
+                        else json_build_object(case j.outcome when 'done' then 'completed' when 'cancelled' then 'cancelled' else 'failed' end,
+                                               json_build_object('at', j.finished_at, 'cause', j.outcome, 'failure', j.failure)) end
+            from jobs.job j where j.queue = status.queue and j.id = status.id)
+    from jobs.require_local_queue(status.queue, null)
+$$;
+
+create or replace function jobs.dead_letters(queue text, most int, cause text default null, after_at timestamptz default null, after_id uuid default null) returns setof json language sql stable as $$
+    select json_build_object('id', d.id, 'attempt', d.attempt, 'cause', d.outcome, 'failure', d.failure, 'enqueued', d.enqueued_at, 'finished', d.finished_at, 'headers', d.headers, 'payload', d.message,
+                             'stream', case when d.stream_position is not null then json_build_object('group', d.stream_group, 'position', d.stream_position) end)
+    from jobs.require_local_queue(dead_letters.queue, null) q cross join lateral (
+        select j.* from jobs.job j
+        where j.queue = q.name and j.outcome >= 'failed' and j.finished_at > statement_timestamp() - q.retention
+          and (j.finished_at, j.id) > (coalesce(dead_letters.after_at, '-infinity'), dead_letters.after_id) and (dead_letters.cause is null or j.outcome::text = dead_letters.cause)
+        order by j.finished_at, j.id limit dead_letters.most
+    ) d order by d.finished_at, d.id
+$$;
+
+create or replace function jobs.discard_dead(queue text, id uuid) returns boolean language sql as $$
+    with discarded as (delete from jobs.job j where j.queue = discard_dead.queue and j.id = discard_dead.id and j.outcome >= 'failed' returning j.id)
+    select exists (select from discarded) from jobs.require_local_queue(discard_dead.queue, null)
+$$;
+
+create or replace function jobs.route_to_version(queue text, version text) returns void language sql as $$
+    with routed as (update jobs.job j set run_version = route_to_version.version
+                    where j.queue = route_to_version.queue and j.finished_at is null and j.run_version <> route_to_version.version)
+    select jobs.notify_workers(q.name) from jobs.require_local_queue(route_to_version.queue, null) q
+$$;

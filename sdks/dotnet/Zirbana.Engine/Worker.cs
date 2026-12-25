@@ -357,11 +357,15 @@ public sealed partial class Engine
     public Task WorkAsync(IJobReceiver queue, Func<Job<JsonElement>, CancellationToken, Task<Outcome>> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
         ServeAsync((queue.Store, queue.Name, queue.Url, queue.PoolUrl), null, handler, options ?? new(), stopping);
 
-    public Task WorkAsync<TMessage>(IJobReceiver<TMessage> queue, Func<Job<TMessage>, CancellationToken, Task> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
+    public Task WorkAsync<TConnection, TMessage>(
+        MessageConnection<TConnection, TMessage> queue, Func<Job<TMessage>, CancellationToken, Task> handler, WorkOptions? options = null, CancellationToken stopping = default)
+        where TConnection : IJobReceiver =>
         WorkAsync(queue, Completing(handler), options, stopping);
 
-    public Task WorkAsync<TMessage>(IJobReceiver<TMessage> queue, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, WorkOptions? options = null, CancellationToken stopping = default) =>
-        ServeAsync((queue.Store, queue.Name, queue.Url, queue.PoolUrl), null, handler, options ?? new(), stopping);
+    public Task WorkAsync<TConnection, TMessage>(
+        MessageConnection<TConnection, TMessage> queue, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, WorkOptions? options = null, CancellationToken stopping = default)
+        where TConnection : IJobReceiver =>
+        ServeAsync((queue.Store, queue.Name, queue.Connection.Url, queue.Connection.PoolUrl), null, handler, options ?? new(), stopping);
 
     public Task SubscribeAsync(StreamConnection stream, string name, Func<Job<JsonElement>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
         SubscribeAsync<JsonElement>(new(stream), name, Completing(handler), options, stopping);
@@ -369,11 +373,11 @@ public sealed partial class Engine
     public Task SubscribeAsync(StreamConnection stream, string name, Func<Job<JsonElement>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
         SubscribeAsync<JsonElement>(new(stream), name, handler, options, stopping);
 
-    public Task SubscribeAsync<TMessage>(StreamConnection<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
+    public Task SubscribeAsync<TMessage>(MessageConnection<StreamConnection, TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task> handler, SubscribeOptions? options = null, CancellationToken stopping = default) =>
         SubscribeAsync(stream, name, Completing(handler), options, stopping);
 
     public Task SubscribeAsync<TMessage>(
-        StreamConnection<TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default)
+        MessageConnection<StreamConnection, TMessage> stream, string name, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler, SubscribeOptions? options = null, CancellationToken stopping = default)
     {
         (StreamConnection source, SubscribeOptions stated) = (stream.Connection, options ?? new());
         return ServeAsync((source.Store, source.Name, source.Url, source.PoolUrl), Line.Stated(("name", $"{source.App}/{name}"), ("from", stated.From.Json)), handler, stated, stopping);

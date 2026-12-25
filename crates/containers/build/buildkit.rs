@@ -1,6 +1,7 @@
 mod file_sync;
 mod session;
 
+use core::cmp::Ordering;
 use core::future::ready;
 use core::pin::pin;
 use std::collections::{BTreeMap, HashMap};
@@ -60,7 +61,6 @@ impl Progress<'_> {
 
     fn finish(mut self, answer: Result<Response<SolveResponse>, Status>) -> Result<SolveResponse, BuildError> {
         const SHOWN: usize = 64 * 1024;
-        const EXIT: &str = "exit code: ";
         match answer {
             Ok(answer) => {
                 self.failed.iter().for_each(|step| tracing::warn!(build = self.name, step = %step.name, error = %step.error, "BuildKit finished the build without this step"));
@@ -70,9 +70,8 @@ impl Progress<'_> {
                 let failed = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
                 let printed = failed.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
                 let (name, output) = (self.name.to_owned(), String::from_utf8_lossy(printed.get(printed.len().saturating_sub(SHOWN)..).unwrap_or_default()).trim().into());
-                let exited = |step: &Vertex| step.error.rsplit_once(EXIT)?.1.trim().parse().ok();
                 Err(match failed {
-                    Some(step) if let Some(code) = exited(&step) => BuildError::Command { name, step: step.name, code, output },
+                    Some(step) if let Some(code) = step.error.rsplit_once("exit code: ").and_then(|(_, code)| code.trim().parse().ok()) => BuildError::Command { name, step: step.name, code, output },
                     failed => BuildError::Solve { name, step: failed.map(|step| step.name), output, status: Box::new(status) },
                 })
             }
@@ -103,27 +102,31 @@ impl Builder {
     #[must_use]
     pub fn platforms(&self) -> &[Platform] { &self.platforms }
 
+    pub(crate) fn nearest<'held, T>(builders: impl Iterator<Item = (T, &'held Self)>, definition: &ImageDefinition) -> Result<(T, &'held Self), BuildError> {
+        let platform = definition.platforms.first();
+        let rank = |builder: &Self| builder.platforms.iter().position(|offered| platforms::compare(offered, platform).is_some_and(Ordering::is_ge));
+        let ranked = builders.filter_map(|(owner, builder)| Some((rank(builder).or(definition.cross.then_some(usize::MAX))?, (owner, builder))));
+        ranked.min_by_key(|(position, _)| *position).map(|(_, nearest)| nearest).ok_or_else(|| BuildError::Unoffered { platform: platforms::display(platform).to_string() })
+    }
+
     pub async fn solve(&self, name: &str, request: SolveRequest, observer: Option<&Observer>) -> Result<SolveResponse, BuildError> {
         let request = if request.r#ref.is_empty() { SolveRequest { r#ref: identifier(), ..request } } else { request };
         let status = StatusRequest { r#ref: request.r#ref.clone() };
         let (mut watching, mut client, mut progress) = (self.client.clone(), self.client.clone(), Progress { name, observer, .. });
-        let answer = {
-            let reports = watching.status(status).map_ok(Response::into_inner).try_flatten_stream();
-            let recording = pin!(reports.try_for_each(|report| {
-                progress.record(report);
-                ready(Ok(()))
-            }));
-            match future::select(recording, pin!(client.solve(request))).await {
-                Either::Left((_, solving)) => solving.await,
-                Either::Right((answer, _)) => answer,
-            }
-        };
+        let recording = watching.status(status).map_ok(Response::into_inner).try_flatten_stream().try_for_each(|report| {
+            progress.record(report);
+            ready(Ok(()))
+        });
+        let answer = beside(recording, client.solve(request)).await;
         progress.finish(answer)
     }
 
     pub(crate) async fn image(&self, name: &str, exported: &str, definition: &ImageDefinition, files: FileTree, build: &Build<'_>) -> Result<Digest, BuildError> {
-        let missing = definition.secrets.iter().find(|&secret| !build.secrets.contains_key(secret));
-        missing.map_or(Ok(()), |secret| Err(BuildError::Secret { name: secret.clone() }))?;
+        let stated = definition.secrets.iter().map(|secret| {
+            let value = build.secrets.get::<str>(secret.as_ref()).ok_or_else(|| BuildError::Secret { name: secret.clone() })?;
+            Ok((secret.to_string(), value.clone()))
+        });
+        let secrets = Arc::new(stated.collect::<Result<_, BuildError>>()?);
         let (session, platform) = (identifier(), definition.platforms.iter().map(platforms::display).join(","));
         let received = tagged(build.repository, sha256(definition.dockerfile.as_bytes()).digest()).whole();
         let output =
@@ -133,7 +136,7 @@ impl Builder {
             Destination::Engines(_) => (output("moby", &[("compression", "zstd")]), None),
         };
         let cache = build.cache.map(|cache| part(cache, &platform).to_string());
-        let kept = |located: &String| CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs([("ref", &**located), ("mode", "max"), ("ignore-error", "true")]) };
+        let kept = cache.iter().map(|located| CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs([("ref", &**located), ("mode", "max"), ("ignore-error", "true")]) });
         let arguments = definition.arguments.iter().map(|(argument, value)| (format!("build-arg:{argument}"), value.clone()));
         let labels = definition.labels.iter().map(|(label, value)| (format!("label:{label}"), value.clone()));
         let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform)];
@@ -143,17 +146,23 @@ impl Builder {
         let request = SolveRequest {
             session: session.clone(),
             frontend: "dockerfile.v0".to_owned(),
-            cache: Some(CacheOptions { exports: cache.iter().map(kept).collect(), ..CacheOptions::default() }),
+            cache: Some(CacheOptions { exports: kept.collect(), ..CacheOptions::default() }),
             frontend_attrs: frontend.into_iter().chain(provenance).chain(cache.map(|located| ("cache-from".to_owned(), located))).chain(arguments).chain(labels).collect(),
             frontend_inputs: HashMap::from([("dockerfile".to_owned(), input(dockerfile)), (CONTEXT.to_owned(), input(context))]),
             exporters: vec![exporting],
             ..SolveRequest::default()
         };
-        let served = Session { credentials: build.registry.credentials().clone(), secrets: Arc::new(build.secrets.clone()) };
-        let solve = self.solve(name, request, build.observer.as_ref());
-        let answer = Box::pin(session::serve(self.client.clone(), &session, files, served, solve)).await?;
+        let serving = Session { credentials: build.registry.credentials().clone(), secrets }.serve(&session, files, self.client.clone()).await?;
+        let answer = Box::pin(beside(serving, self.solve(name, request, build.observer.as_ref()))).await?;
         let digest = answer.exporter_response.get("containerimage.digest").and_then(|digest| digest.parse().ok());
         digest.ok_or_else(|| BuildError::Solve { name: name.to_owned(), step: None, output: "".into(), status: Box::new(Status::internal("BuildKit reported no image digest")) })
+    }
+}
+
+async fn beside<T>(service: impl Future, work: impl Future<Output = T>) -> T {
+    match future::select(pin!(service), pin!(work)).await {
+        Either::Left((_, working)) => working.await,
+        Either::Right((answer, _)) => answer,
     }
 }
 

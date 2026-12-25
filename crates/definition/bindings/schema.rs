@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -22,11 +21,12 @@ pub(crate) struct SchemaNode<'description> {
     pub(crate) doc: Option<&'description str>,
     pub(crate) role: Option<Annotation<'description>>,
     pub(crate) name: Option<String>,
+    pub(crate) required: bool,
     pub(crate) shape: SchemaType<'description>,
 }
 
 impl<'description> SchemaNode<'description> {
-    pub(crate) const fn bare(shape: SchemaType<'description>) -> Self { Self { doc: None, role: None, name: None, shape } }
+    pub(crate) const fn bare(shape: SchemaType<'description>) -> Self { Self { doc: None, role: None, name: None, required: false, shape } }
 
     pub(crate) fn union(members: impl IntoIterator<Item = Self>) -> Self { members.into_iter().unique().exactly_one().unwrap_or_else(|members| Self::bare(SchemaType::Union(members.collect()))) }
 
@@ -35,24 +35,18 @@ impl<'description> SchemaNode<'description> {
     pub(crate) fn children(&self) -> Vec<&Self> {
         match &self.shape {
             SchemaType::List { item, .. } | SchemaType::Map(item) => vec![item],
-            SchemaType::Record(fields) => fields.values().map(|field| &field.node).collect(),
+            SchemaType::Record(fields) => fields.values().collect(),
             SchemaType::Union(members) => members.iter().collect(),
             SchemaType::String | SchemaType::Integer | SchemaType::Number | SchemaType::Boolean | SchemaType::Word(_) | SchemaType::Named(_) | SchemaType::Handle(_) | SchemaType::Identifier(_) =>
                 Vec::new(),
         }
     }
 
-    pub(crate) fn nested(&self) -> impl Iterator<Item = &Self> {
-        let mut pending = vec![self];
-        iter::from_fn(move || pending.pop().inspect(|node| pending.extend(node.children().into_iter().rev())))
-    }
-
     pub(crate) fn positional(&self) -> Option<&[&'description str]> { if let Some(Annotation::Builder(positional)) = &self.role { Some(positional) } else { None } }
 
     pub(crate) fn tagged(&self) -> Option<(&'description str, &Self)> {
-        self.positional()?;
-        let (tag, field) = self.shape.record().filter(|fields| fields.len() == 1)?.first_key_value()?;
-        Some((*tag, &field.node))
+        let only = self.shape.record().filter(|_| self.positional().is_some())?.iter().exactly_one().ok();
+        only.map(|(&tag, held)| (tag, held))
     }
 }
 
@@ -61,7 +55,7 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
 
     fn try_from(keywords: Keywords<'description>) -> Result<Self, Self::Error> {
         let Keywords { description: doc, role, r#type, reference, r#const, r#enum, any_of, all_of, items, min_items, properties, pattern_properties, additional_properties, required } = keywords;
-        let field = |(name, node)| (name, Field { required: required.contains(name), node });
+        let field = |(name, node)| (name, Self { required: required.contains(name), ..node });
         let stated = [
             reference.map(|target| SchemaType::Named(target.strip_prefix("#/$defs/").unwrap_or(target))),
             properties.map(|fields| SchemaType::Record(fields.into_iter().map(field).collect())),
@@ -80,7 +74,7 @@ impl<'description> TryFrom<Keywords<'description>> for SchemaNode<'description> 
             _ => None,
         };
         let shape = stated.into_iter().flatten().chain(maps).at_most_one().ok().filter(|_| all_of.is_none()).and_then(|shape| shape.or(plain));
-        Ok(Self { doc, role, name: None, shape: shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")? })
+        Ok(Self { doc, role, ..Self::bare(shape.ok_or("states no type or more than one. A flattened enum or map needs a field of its own")?) })
     }
 }
 
@@ -93,7 +87,7 @@ pub(crate) enum SchemaType<'description> {
     Word(&'description str),
     List { item: Box<SchemaNode<'description>>, non_empty: bool },
     Map(Box<SchemaNode<'description>>),
-    Record(BTreeMap<&'description str, Field<'description>>),
+    Record(BTreeMap<&'description str, SchemaNode<'description>>),
     Union(Vec<SchemaNode<'description>>),
     Named(&'description str),
     Handle(String),
@@ -103,13 +97,7 @@ pub(crate) enum SchemaType<'description> {
 impl<'description> SchemaType<'description> {
     pub(crate) const fn named(&self) -> Option<&'description str> { if let Self::Named(name) = self { Some(name) } else { None } }
 
-    pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, Field<'description>>> { if let Self::Record(fields) = self { Some(fields) } else { None } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Field<'description> {
-    pub(crate) required: bool,
-    pub(crate) node: SchemaNode<'description>,
+    pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, SchemaNode<'description>>> { if let Self::Record(fields) = self { Some(fields) } else { None } }
 }
 
 #[derive(Default, Deserialize)]

@@ -25,8 +25,8 @@ use zirbana_filesystem::replacement::{Content, Placement, place};
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::{entries, services, vacant};
-use crate::DeploymentError;
 use super::guest;
+use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};

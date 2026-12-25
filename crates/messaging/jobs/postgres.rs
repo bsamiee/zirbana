@@ -2,7 +2,6 @@ mod operations;
 mod queue;
 mod relay;
 pub mod schema;
-pub mod statistics;
 mod transactions;
 
 use core::mem::DropGuard;
@@ -20,8 +19,9 @@ use tokio::sync::{SetOnce, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 
+pub use self::operations::{ConflictResolution, ConflictingMessage, GroupStatistics, OutboxStatistics, QueueStatistics, Statistics};
 use self::queue::QueueConsumer;
-pub use self::relay::{ConflictResolution, ConflictingMessage, OutboxRelay, RelayGroup};
+pub use self::relay::{OutboxRelay, RunningRelay};
 use self::schema::Schema;
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::InitialPosition;
@@ -50,13 +50,7 @@ struct Database {
 #[derive(Debug, Default)]
 struct Subscriptions {
     direct: SetOnce<PgConnectOptions>,
-    queues: watch::Sender<BTreeMap<String, Subscription>>,
-}
-
-#[derive(Debug, Default)]
-struct Subscription {
-    workers: watch::Sender<()>,
-    is_heard: bool,
+    queues: watch::Sender<BTreeMap<String, watch::Sender<bool>>>,
 }
 
 impl From<sqlx::Error> for JobsError {
@@ -115,8 +109,8 @@ impl Postgres {
                 closing.await;
             }))
         });
-        let changed = self.0.subscriptions.subscribe(&name);
-        let mut worker = Worker::spawn(QueueConsumer { postgres: self.clone(), name, group, from }, changed, config);
+        let heard = self.0.subscriptions.subscribe(&name);
+        let mut worker = Worker::spawn(QueueConsumer { postgres: self.clone(), name, group, from, heard: heard.clone() }, heard, config);
         worker.postgres = Some(self.clone());
         worker
     }
@@ -125,8 +119,6 @@ impl Postgres {
         self.0.leases.set_connect_options(named(&self.0.pool.connect_options()));
         &self.0.leases
     }
-
-    fn hears(&self, queue: &str) -> bool { self.0.subscriptions.queues.borrow().get(queue).is_some_and(|subscription| subscription.is_heard) }
 }
 
 // --- [REQUESTS]
@@ -162,26 +154,17 @@ async fn within<T, E: From<sqlx::Error>>(limit: Duration, request: impl Future<O
 // --- [NOTIFICATIONS]
 
 impl Subscriptions {
-    fn subscribe(&self, queue: &str) -> watch::Receiver<()> {
-        let mut changed = watch::Sender::default().subscribe();
+    fn subscribe(&self, queue: &str) -> watch::Receiver<bool> {
+        let mut heard = watch::Sender::default().subscribe();
         self.queues.send_if_modified(|queues| {
-            queues.retain(|_, subscription| !subscription.workers.is_closed());
-            let subscription = queues.entry(queue.to_owned()).or_default();
-            changed = subscription.workers.subscribe();
-            !subscription.is_heard
+            queues.retain(|_, workers| !workers.is_closed());
+            heard = queues.entry(queue.to_owned()).or_default().subscribe();
+            !*heard.borrow()
         });
-        changed
+        heard
     }
 
-    fn wake(&self, is_heard: bool, selects: impl Fn(&str) -> bool) {
-        self.queues.send_if_modified(|queues| {
-            queues.iter_mut().filter(|(queue, _)| selects(queue)).for_each(|(_, subscription)| {
-                subscription.is_heard = is_heard;
-                subscription.workers.send_replace(());
-            });
-            false
-        });
-    }
+    fn wake(&self, is_heard: bool, selects: impl Fn(&str) -> bool) { self.queues.borrow().iter().filter(|(queue, _)| selects(queue)).for_each(|(_, workers)| _ = workers.send_replace(is_heard)); }
 
     async fn follow(&self, schema: &Schema) -> ! {
         let direct = self.direct.wait().await;
@@ -198,7 +181,7 @@ impl Subscriptions {
         let mut listener = listener(direct).await?;
         let mut subscribed = self.queues.subscribe();
         loop {
-            let unheard = subscribed.borrow_and_update().iter().filter(|(_, subscription)| !subscription.is_heard).map(|(queue, _)| Some(queue.clone())).collect::<Vec<_>>();
+            let unheard = subscribed.borrow_and_update().iter().filter(|(_, workers)| !*workers.borrow()).map(|(queue, _)| Some(queue.clone())).collect::<Vec<_>>();
             schema.listen(&mut listener, &unheard).await?;
             self.wake(true, |queue| unheard.iter().flatten().any(|added| added == queue));
             loop {

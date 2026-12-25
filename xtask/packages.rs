@@ -21,8 +21,8 @@ pub(crate) fn generate(root: &Path) -> Result<(), Box<dyn Error>> {
     let database: App = serde_path_to_error::deserialize(json!({ "id": "app:fixture", "source": { "node": { "path": "." } }, "resources": { "database": { "postgres": {} } } }))?;
     let packages = [(Language::TYPESCRIPT, "sdks/typescript/zirbana", Target::TypeScript, "database.ts"), (Language::PYTHON, "sdks/python/zirbana", Target::Python, "python/zirbana/database.py")];
     packages.into_iter().try_for_each(|(language, folder, target, reader)| {
-        let rendered = bindings.render(language, "zirbana", &shared).into_iter().map(|file| (file.path, file.source));
-        let artifacts = rendered.chain([(reader.into(), target.render(&database))]).map(|(path, source)| (root.join(folder).join(path), source)).collect::<Vec<_>>();
+        let files = bindings.render(language, "zirbana", &shared).into_iter().chain([(reader.into(), target.render(&database))]);
+        let artifacts = files.map(|(path, source)| (root.join(folder).join(path), source)).collect::<Vec<_>>();
         artifacts.iter().try_for_each(|(path, source)| refresh(path, source))?;
         remove_obsolete(language, &artifacts.iter().map(|(path, _)| path.as_path()).collect())
     })?;

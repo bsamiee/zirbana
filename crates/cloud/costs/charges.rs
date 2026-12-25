@@ -10,9 +10,12 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "hostinger")]
-use zirbana_accounts::hostinger::{Client, Subscription};
 use zirbana_accounts::{Owner, Provider, ProviderError};
+#[cfg(feature = "hostinger")]
+use zirbana_accounts::{
+    Refusal,
+    hostinger::{Client, Subscription},
+};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -148,7 +151,7 @@ pub struct ProjectBilling {
 #[async_trait]
 impl Billing for Client {
     async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
-        let unlisted = Provider::Hostinger.refuse("the charges of the period", "Hostinger reports what each subscription costs, not what was charged");
+        let unlisted = Provider::Hostinger.refuse("the charges of the period", Refusal::Unsupported("Hostinger reports what each subscription costs, not what was charged"));
         Ok(Statement { subscriptions: self.subscriptions().await?, ..Statement::new(Provider::Hostinger, None, period, [Err(unlisted)]) })
     }
 }

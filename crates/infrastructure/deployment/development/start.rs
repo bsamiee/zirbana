@@ -247,8 +247,7 @@ impl<'run> Starting<'run> {
         let runtime = (&self.engine()?.docker, project);
         let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
         relay.retain(runtime, &state.services, expecting, *bound).await?;
-        let started = relay.start(&state.services).await?;
-        self.session.lock().relays = Kept(Some(started));
+        self.session.lock().relays = Kept(relay.start(&state.services)?);
         Ok(())
     }
 
@@ -269,7 +268,7 @@ impl<'run> Starting<'run> {
                 }
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
-            let image = image((docker, daemon), &host.registry(document, None)?, (&self.project, app), capture, *bound).await?;
+            let image = image((docker, &daemon.platform), &host.registry(document, None)?, (&self.project, app), capture).await?;
             let source = source.unwrap_or_else(|| image.reference.digest.clone());
             Ok(Acquired { image, source })
         };

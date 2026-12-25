@@ -4,9 +4,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing};
+use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
 
-use crate::disks::{Attachment, Placement, settling, within};
+use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -66,6 +66,12 @@ pub enum Change<'input> {
 impl Address {
     #[must_use]
     pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean | Provider::Other(Company { moves_addresses: true, .. })) }
+
+    #[must_use]
+    pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
+        let is_within = |held: &Attachment| interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| within(provider, wanted, held)));
+        self.assigned.iter().any(|held| held.is_at(provider, machine, None) && is_within(held))
+    }
 }
 
 impl Resource for Address {
@@ -76,7 +82,7 @@ impl Resource for Address {
 
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
-        let is_at = |interface| found.observed.assigned.iter().any(|held| held.is_at(provider, &place.machine.identity.id, interface));
+        let is_at = |interface| found.observed.is_at(provider, &place.machine.identity.id, interface);
         let standing = match (change, found.observed.assigned.as_slice(), interface(place, provider)) {
             (Change::Unassign(_), ..) if !is_at(None) => Standing::Settled,
             (_, _, Err(refusal)) => Standing::Refused(refusal),
@@ -97,6 +103,11 @@ impl Resource for Address {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn within(provider: Provider, interface: &str, held: &str) -> bool {
+    let mut parts = held.split('/');
+    interface.split('/').all(|wanted| parts.next().is_some_and(|part| is_same(provider, wanted, part)))
+}
 
 fn interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Option<&'input str>, Refusal> {
     match (place.interface, place.machine.observed.interfaces.as_slice()) {

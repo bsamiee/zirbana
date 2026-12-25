@@ -157,10 +157,10 @@ fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target
 #[case::typescript(
     Target::TypeScript,
     r#"import { send, work, type Transaction } from "zirbana/jobs";
-import { getInbox, getReceipts, type Receipts } from "./orders.ts";
+import { getInbox, getReceipts, type ReceiptsMessage } from "./orders.ts";
 
 declare const transaction: Transaction;
-const receipt: Receipts = { id: 7, lines: [{ name: "pen" }], state: "open" };
+const receipt: ReceiptsMessage = { id: 7, lines: [{ name: "pen" }], state: "open" };
 await send(transaction, getReceipts(), receipt);
 await work(getInbox(), (job) => {
     const first: string | undefined = job.payload.lines[0]?.name;
@@ -174,18 +174,18 @@ await work(getInbox(), (job) => void job.payload.total);
 )]
 #[case::python(
     Target::Python,
-    r#"from orders import Receipts, get_inbox, get_receipts, resources
+    r#"from orders import ReceiptsMessage, get_inbox, get_receipts, resources
 from psycopg import AsyncConnection
 from zirbana.jobs import Job, send, work
 
 
-async def handle(job: Job[Receipts]) -> None:
+async def handle(job: Job[ReceiptsMessage]) -> None:
     first: str = job.payload["lines"][0]["name"]
     job.payload["total"]  # ty: ignore[invalid-typed-dict-key]
 
 
 async def main(connection: AsyncConnection) -> None:
-    receipt: Receipts = {"id": 7, "lines": [{"name": "pen"}], "state": "open"}
+    receipt: ReceiptsMessage = {"id": 7, "lines": [{"name": "pen"}], "state": "open"}
     await send(connection, get_receipts(), receipt)
     await send(connection, get_receipts(), "pen")  # ty: ignore[no-matching-overload]
     await work(get_inbox(), handle)
@@ -202,10 +202,10 @@ print(found.inbox.name, found.receipts.name)
 using Zirbana;
 using Zirbana.OrdersApp;
 
-Receipts receipt = new() { Id = 7, Lines = [new() { Name = "pen" }], State = "open" };
+ReceiptsMessage receipt = new() { Id = 7, Lines = [new() { Name = "pen" }], State = "open" };
 ResourceValues found = Resources.Load(static name => name.EndsWith("_TLS", StringComparison.Ordinal) ? "false" : name.Split('_')[1]);
-QueueReceiverConnection<Receipts> inbox = found.Inbox;
-QueueConnection<string?> notes = found.Notes;
+MessageConnection<QueueReceiverConnection, ReceiptsMessage> inbox = found.Inbox;
+MessageConnection<QueueConnection, string?> notes = found.Notes;
 if (JsonSerializer.Serialize(receipt) is not """{"id":7,"lines":[{"name":"pen"}],"state":"open"}""") throw new InvalidOperationException(notes.Name);
 Console.WriteLine($"{inbox.Name} {found.Receipts.Name}");
 "#

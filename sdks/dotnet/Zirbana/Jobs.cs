@@ -11,52 +11,12 @@ namespace Zirbana;
 
 // --- [CONNECTIONS]
 
-public interface IJobSender<TMessage> : IJobQueue;
-
-public interface IJobReceiver<TMessage> : IJobReceiver;
-
-public sealed record QueueConnection<TMessage>(QueueConnection Connection) : IJobSender<TMessage>, IJobReceiver<TMessage>
+public sealed record MessageConnection<TConnection, TMessage>(TConnection Connection) : IJobQueue
+    where TConnection : IJobQueue
 {
     public string Store => Connection.Store;
 
     public string Name => Connection.Name;
-
-    public Secret Url => Connection.Url;
-
-    public Secret PoolUrl => Connection.PoolUrl;
-
-    public static QueueConnection<TMessage> Read(Variables variables, string name) => new(QueueConnection.Read(variables, name));
-}
-
-public sealed record QueueSenderConnection<TMessage>(QueueSenderConnection Connection) : IJobSender<TMessage>
-{
-    public string Store => Connection.Store;
-
-    public string Name => Connection.Name;
-
-    public static QueueSenderConnection<TMessage> Read(Variables variables, string name) => new(QueueSenderConnection.Read(variables, name));
-}
-
-public sealed record QueueReceiverConnection<TMessage>(QueueReceiverConnection Connection) : IJobReceiver<TMessage>
-{
-    public string Store => Connection.Store;
-
-    public string Name => Connection.Name;
-
-    public Secret Url => Connection.Url;
-
-    public Secret PoolUrl => Connection.PoolUrl;
-
-    public static QueueReceiverConnection<TMessage> Read(Variables variables, string name) => new(QueueReceiverConnection.Read(variables, name));
-}
-
-public sealed record StreamConnection<TMessage>(StreamConnection Connection) : IJobSender<TMessage>
-{
-    public string Store => Connection.Store;
-
-    public string Name => Connection.Name;
-
-    public static StreamConnection<TMessage> Read(Variables variables, string name) => new(StreamConnection.Read(variables, name));
 }
 
 // --- [OPTIONS]
@@ -80,7 +40,8 @@ public static class Jobs
             EnqueueAsync(queue, connection, Text(payload, json), options, cancellationToken);
     }
 
-    extension<TMessage>(IJobSender<TMessage> queue)
+    extension<TConnection, TMessage>(MessageConnection<TConnection, TMessage> queue)
+        where TConnection : IJobSender
     {
         public Task<string> SendAsync(DbConnection connection, TMessage payload, SendOptions? options = null, JsonSerializerOptions? json = null, CancellationToken cancellationToken = default) =>
             EnqueueAsync(queue, connection, Text(payload, json), options, cancellationToken);

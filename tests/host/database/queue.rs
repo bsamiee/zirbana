@@ -12,8 +12,8 @@ use sqlx::{PgConnection, PgPool};
 use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_jobs::postgres::schema::{Destination, QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
-use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
+use zirbana_jobs::postgres::{OutboxRelay, RunningRelay};
 use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, OperationKind, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
 use zirbana_jobs_tests::{Command, Counts, Leased, Store, commands, follows};
 
@@ -30,10 +30,7 @@ pub(super) fn local(name: &str) -> QueueDefinition {
     QueueDefinition { name: name.to_owned(), senders: Vec::new(), location: QueueLocation::Local { retention: PositiveDuration::week(), stream: None } }
 }
 
-pub(super) fn remote(name: &str) -> QueueDefinition {
-    let destination = RemoteQueue { app: "mail".to_owned(), database: None };
-    QueueDefinition { location: QueueLocation::Remote { destination, is_stream: false }, ..local(name) }
-}
+pub(super) fn remote(name: &str) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { app: "mail".to_owned(), database: None, is_stream: false }, ..local(name) } }
 
 pub(super) fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
     QueueDefinition { location: QueueLocation::Local { retention: PositiveDuration::week(), stream: Some(storage) }, ..local(name) }
@@ -175,7 +172,7 @@ impl Store for Streamed {
 struct Relayed {
     source: PgPool,
     target: Held,
-    _relays: RelayGroup<&'static str>,
+    _relaying: RunningRelay,
 }
 
 impl Relayed {
@@ -268,8 +265,7 @@ fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
         schema.define(&held.pool, &local(&held.name)).await?;
         schema.define(&source, &remote(&held.name)).await?;
         let [from, to] = [&source, &held.pool].map(|pool| PgConnectOptions::clone(&pool.connect_options()));
-        let mut relays = RelayGroup::default();
-        relays.start("source", OutboxRelay::new(from, Schema::default()).with_destination(Destination::App("mail".to_owned()), to, Schema::default())).await;
-        Ok(Relayed { source, target: held, _relays: relays })
+        let relaying = OutboxRelay::new(from, Schema::default()).with_destination("mail".to_owned(), to, Schema::default()).spawn();
+        Ok(Relayed { source, target: held, _relaying: relaying })
     })
 }

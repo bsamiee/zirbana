@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::fmt::Display;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,15 +26,6 @@ pub(crate) const CONTEXT: &str = "build-input";
 pub enum Content {
     Application(Application),
     Files { folder: PathBuf, from: Option<Application> },
-}
-
-impl Content {
-    pub(crate) const fn application(&self) -> Option<&Application> {
-        match self {
-            Self::Application(application) | Self::Files { from: Some(application), .. } => Some(application),
-            Self::Files { from: None, .. } => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,15 +63,19 @@ impl ImageDefinition {
         Self { platforms, ..self }
     }
 
+    pub(crate) fn each(&self) -> impl Iterator<Item = Self> { self.platforms.iter().map(|platform| self.clone().on(NEVec::new(platform.clone()))) }
+
     #[must_use]
     pub fn published_in(&self, repository: &Reference) -> Reference { tagged(repository, self.digest().digest()) }
 }
 
 pub(crate) struct Recipe {
     pub(crate) dockerfile: String,
+    pub(crate) arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
+    pub(crate) secrets: BTreeSet<VariableName> = BTreeSet::new(),
     pub(crate) cross: bool,
     pub(crate) paths: BTreeSet<PathBuf>,
-    pub(crate) written: BTreeMap<String, Vec<u8>>,
+    pub(crate) placeholders: BTreeSet<String> = BTreeSet::new(),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,68 +89,71 @@ pub(crate) struct Steps {
     pub(crate) outputs: &'static [&'static str] = &[],
     pub(crate) build: String,
     pub(crate) package: Option<String> = None,
-    pub(crate) output: String,
+    pub(crate) output: Option<&'static str> = None,
     pub(crate) runtime: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Recipe {
-    pub(crate) fn files(folder: &Path, generated: &BTreeMap<String, String>) -> Result<Self, EcosystemError> {
+    pub(crate) fn files(folder: &Path) -> Result<Self, EcosystemError> {
         let folder = join_within("", folder)?;
-        Ok(Self { dockerfile: format!("{}\n", served(CONTEXT, &format!("/{folder}"))), cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), written: written(generated)? })
+        Ok(Self { dockerfile: format!("{}\n", served(CONTEXT, &format!("/{folder}"))), cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), .. })
     }
 
-    pub(crate) fn application(application: &Application, inputs: BuildInputs, folder: Option<&Path>, generated: &BTreeMap<String, String>) -> Result<Self, EcosystemError> {
+    pub(crate) fn application(application: &Application, inputs: BuildInputs, folder: Option<&Path>) -> Result<Self, EcosystemError> {
         let BuildInputs { root, files, manifests, sources, placeholders, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
+        let Application { project, ecosystem, command, cache, arguments, secrets, .. } = application;
         let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string));
         let stores = steps.stores.iter().map(|target| cache_mount(target, &identity(&(&toolchain, target)), false));
-        let secrets = application.secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"));
-        let mounts = stores.chain(secrets).collect::<Vec<_>>();
-        let run = |step: &str, kept: &[String]| iter::once("RUN").chain(mounts.iter().chain(kept).map(String::as_str)).chain([step]).join(" ");
+        let mounts = stores.chain(secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"))).collect::<Vec<_>>();
+        let run = |step: &str, kept: &[String]| format!("RUN {}", mounts.iter().chain(kept).map(String::as_str).chain([step]).format(" "));
 
-        let stated = application.cache.iter().map(|path| Ok(in_repository(&join_within("", path)?)));
+        let stated = cache.iter().map(|path| Ok(in_repository(&join_within("", path)?)));
         let kept = stated.chain(steps.outputs.iter().map(|&target| Ok(target.to_owned()))).collect::<Result<BTreeSet<_>, EcosystemError>>()?;
-        let scope = |target: &String| identity(&(&application.project, &root, &toolchain, &steps.build, &application.arguments, target));
-        let targets = kept.iter().enumerate().map(|(index, target)| format!("ARG {index}={}", escaped(target)));
-        let outputs = kept.iter().enumerate().map(|(index, target)| cache_mount(&format!("${index}"), &scope(target), true)).collect::<Vec<_>>();
+        let numbered = kept.iter().enumerate().map(|(index, target)| {
+            let scope = identity(&(project, &root, &toolchain, &steps.build, arguments, target));
+            (format!("ARG {index}={}", escaped(target)), cache_mount(&format!("${index}"), &scope, true))
+        });
+        let (targets, outputs): (Vec<_>, Vec<_>) = numbered.unzip();
 
         let early = files.iter().chain(manifests.iter().filter(|_| !steps.lockfile_only)).collect::<BTreeSet<_>>();
         let (package, last) = match folder {
-            Some(folder) => (None, served("build", &join(&steps.output, &join_within("", folder)?))),
+            Some(folder) => {
+                let output = match steps.output {
+                    Some(built) => built.to_owned(),
+                    None => in_repository(&join_within("", ecosystem.folder())?),
+                };
+                (None, served("build", &join(&output, &join_within("", folder)?)))
+            }
             None => (steps.package, format!("FROM {}\n{}", runtime.reference, steps.runtime)),
         };
-        let instructions = iter::once(format!("FROM {}{} AS build", if steps.native { "--platform=$BUILDPLATFORM " } else { "" }, builder.reference))
-            .chain(["ARG TARGETPLATFORM TARGETARCH\nENV SOURCE_DATE_EPOCH=315532800".to_owned()])
+        let native = if steps.native { "--platform=$BUILDPLATFORM " } else { "" };
+        let instructions = iter::once(format!("FROM {native}{} AS build\nARG TARGETPLATFORM TARGETARCH\nENV SOURCE_DATE_EPOCH=315532800", builder.reference))
             .chain(steps.prelude)
             .chain([format!("WORKDIR {}", escaped(&in_repository(&root)))])
-            .chain(steps.install.map(|step| [gather(CONTEXT, "", early, &in_repository("")), run(&step, &[])]).into_iter().flatten())
+            .chain(steps.install.map(|step| format!("{}\n{}", gather(CONTEXT, "", early, &in_repository("")), run(&step, &[]))))
             .chain([copy(CONTEXT, "/", &in_repository(""))])
             .chain(steps.prepare.map(|step| run(&step, &[])))
-            .chain(application.arguments.keys().map(|name| format!("ARG {name}")))
+            .chain(arguments.keys().map(|name| format!("ARG {name}")))
             .chain(targets)
             .chain([run(&steps.build, &outputs)])
             .chain(package.map(|step| run(&step, &[])))
             .chain([last]);
         let dockerfile = format!("{}\n", instructions.format("\n"));
 
-        let (paths, placeholders) = match &application.command {
+        let (paths, placeholders) = match command {
             Some(_) => (BTreeSet::from([PathBuf::new()]), BTreeSet::new()),
             None => ([files, manifests, sources].into_iter().flatten().map(PathBuf::from).collect(), placeholders),
         };
-        let written = placeholders.into_iter().map(|path| (path, vec![0xFF])).chain(written(generated)?).collect();
-        Ok(Self { dockerfile, cross: steps.native, paths, written })
+        Ok(Self { dockerfile, arguments: arguments.clone(), secrets: secrets.clone(), cross: steps.native, paths, placeholders })
     }
-}
-
-fn written(generated: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<u8>>, EcosystemError> {
-    generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect()
 }
 
 #[expect(clippy::expect_used, reason = "Definitions, scopes and evaluations hold text, lists and maps of text, flags and platforms alone")]
 pub(crate) fn identity(value: &impl Serialize) -> Digest { canonical_digest(value).expect("canonical JSON of text") }
 
-pub(crate) fn part(whole: &Reference, part: &str) -> Reference { tagged(whole, &[whole.tag().unwrap_or("cache"), part].join("-").replace(['/', ','], "-")) }
+pub(crate) fn part(whole: &Reference, part: impl Display) -> Reference { tagged(whole, &format!("{}-{part}", whole.tag().unwrap_or("cache")).replace(['/', ','], "-")) }
 
 pub(crate) fn gather<'path>(stage: &str, from: &str, paths: impl IntoIterator<Item = &'path String>, to: &str) -> String {
     let words = paths.into_iter().map(|path| pattern(&format!("{from}/./{path}"))).chain([escaped(&format!("{to}/"))]).map(Value::from);

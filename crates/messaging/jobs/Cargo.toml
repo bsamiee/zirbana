@@ -23,7 +23,7 @@ time-zones = ["jiff/tzdb-bundle-always"]
 [dependencies]
 backon = { workspace = true, optional = true }
 croner.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["display", "from", "from_str"] }
 futures = { workspace = true, features = ["std"] }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }

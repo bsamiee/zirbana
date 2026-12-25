@@ -56,7 +56,7 @@ pub struct Attachment {
 impl Attachment {
     #[must_use]
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
-        is_same(provider, &self.machine, machine) && interface.is_none_or(|wanted| self.interface.as_deref().is_some_and(|held| within(provider, wanted, held)))
+        is_same(provider, &self.machine, machine) && interface.is_none_or(|wanted| self.interface.as_deref().is_some_and(|held| is_same(provider, wanted, held)))
     }
 }
 
@@ -94,7 +94,7 @@ impl Resource for Disk {
         let attached = found.observed.attached.as_slice();
         let is_at = |place: &Placement<'_>, interface: Option<&str>| attached.iter().any(|held| held.is_at(provider, &place.machine.identity.id, interface));
         let is_this = |held: &MachineDisk| held.id.as_deref().is_some_and(|id| is_same(provider, id, &found.identity.id));
-        let is_rival = |held: &MachineDisk, interface: Option<&str>| !is_this(held) && interface.zip(held.interface.as_deref()).is_some_and(|(wanted, held)| is_same(provider, held, wanted));
+        let is_rival = |held: &MachineDisk, interface: Option<&str>| !is_this(held) && interface.zip(held.interface.as_deref()).is_some_and(|(wanted, held)| is_same(provider, wanted, held));
         let standing = match change {
             Change::Grow(bytes) => match found.observed.bytes {
                 Some(held) if held.div_ceil(GIB) > bytes.get().div_ceil(GIB) => Standing::Refused(Refusal::Unsupported("a disk cannot shrink")),
@@ -151,11 +151,6 @@ impl Resource for Image {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn within(provider: Provider, interface: &str, held: &str) -> bool {
-    let mut parts = held.split('/');
-    interface.split('/').all(|wanted| parts.next().is_some_and(|part| is_same(provider, wanted, part)))
-}
 
 pub(crate) const fn is_busy<T>(found: &Observation<T>) -> bool { !found.ready && found.failure.is_none() }
 

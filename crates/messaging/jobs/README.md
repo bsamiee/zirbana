@@ -137,7 +137,7 @@ Queues defined with `StreamStorage` are streams. `Postgres::stream` opens a work
 
 - `Schema::define` creates a queue, or changes its retention and senders. It refuses another kind or database while the queue holds records
 - `Schema::retire` refuses new sends while workers finish the rest. `define` opens the queue again
-- Before you remove workers, a relay or the schema, ask `has_worker_work` and `relay_work` what is left
+- Before you remove workers, a relay or the schema, ask `queues` what is left
 
 Logins of workers and relays need `Schema::WORKER`. Logins that only send need `Schema::PRODUCER` and a place in `senders` of the queue. `grant_schema` in [`zirbana-postgres`](../../databases/postgres/README.md) grants both.
 
@@ -147,13 +147,13 @@ Call these on `Schema`, or run the SQL with a login of a worker. Run `conflicts`
 
 | [INDEX] | [RUST]                          | [SQL]                                  | [EFFECT]                                        |
 | :-----: | :------------------------------ | :------------------------------------- | :---------------------------------------------- |
-|  [01]   | `statistics`                    | Tables of `jobs`                       | Counts jobs, lag, losses and outbox messages    |
-|  [02]   | `status`, `dead_letters`        | Table `jobs.job`                       | Shows state, cause and last error               |
+|  [01]   | `statistics`                    | `jobs.statistics()`                    | Counts jobs, lag, losses and outbox messages    |
+|  [02]   | `status`, `dead_letters`        | `jobs.status(queue, id)`, …            | Shows state, cause and last error               |
 |  [03]   | `pause`                         | `jobs.pause(queue, false)`             | Stops or resumes leases, running jobs finish    |
 |  [04]   | `cancel`                        | `jobs.cancel(queue, id)`               | Ends an unfinished job                          |
 |  [05]   | `replay`                        | `jobs.replay(id)`                      | Gives a dead letter all its attempts again      |
-|  [06]   | `discard_dead`                  | `DELETE` from `jobs.job`               | Deletes a dead letter early                     |
-|  [07]   | `route_to_version`              | `UPDATE` of `jobs.job`                 | Assigns all started runs to a version           |
+|  [06]   | `discard_dead`                  | `jobs.discard_dead(queue, id)`         | Deletes a dead letter early                     |
+|  [07]   | `route_to_version`              | `jobs.route_to_version(queue, 'v1')`   | Assigns all started runs to a version           |
 |  [08]   | `seek`                          | `jobs.move_group(stream, group, 1200)` | Moves a group to a position                     |
 |  [09]   | `delete_group`                  | `jobs.move_group(stream, group, NULL)` | Deletes a group and its dead letters            |
 |  [10]   | `conflicts`, `resolve_conflict` | `jobs.resolve_conflict(queue, id, …)`  | Lists, sends again or discards refused messages |
@@ -171,30 +171,27 @@ Delivered messages stay in the outbox for the `retention` of their queue in the 
 To send to a queue in another database, define it as `QueueLocation::Remote` where you send and as `Local` where it is stored. Sends commit to an outbox, and `OutboxRelay` delivers them.
 
 ```rust
+use std::collections::BTreeMap;
+
 use sqlx::postgres::PgConnectOptions;
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::schema::{Destination, Schema};
-use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
+use zirbana_jobs::postgres::OutboxRelay;
+use zirbana_jobs::postgres::schema::Schema;
 
-async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Future<Output = ()>) -> Result<(), JobsError> {
-    let relay = OutboxRelay::new(shop, Schema::default()).with_destination(Destination::App("mail".to_owned()), mail, Schema::default());
-    let mut relays = RelayGroup::default();
-    relays.start("shop", relay).await;
+async fn relay(shop: PgConnectOptions, mail: PgConnectOptions, shutdown: impl Future<Output = ()>) -> BTreeMap<String, JobsError> {
+    let relay = OutboxRelay::new(shop, Schema::default()).with_destination("mail".to_owned(), mail, Schema::default()).spawn();
     shutdown.await;
-    for ((source, database), failure) in relays.close().await {
-        tracing::warn!(source, database, %failure, "Relay stopped while messages could not be delivered");
-    }
-    Ok(())
+    relay.close().await
 }
 ```
 
-Relays read their routes from the queues of their source and need one login for each database that may receive. `Destination` is the `database` of the queue's `RemoteQueue`, or its `app` when it states none. When `define` changes the destination of a queue, a running relay follows.
+`close` returns the failures that were left, by database. Relays read their routes from the queues of their source and need one login for each database that may receive. `with_destination` takes the `database` that `QueueLocation::Remote` names, or its `app` when it names none. When `define` changes the destination of a queue, a running relay follows.
 
 Each login needs a direct connection. Relays can stop at any time, as a receipt in the destination prevents a second job when a message is sent again.
 
-- Without a login, or a queue in the receiving database, messages wait in the outbox and `RelayGroup::failures` names them
-- `RelayGroup::failures` holds the current failure of each database. After a refused login, waits grow to an hour, and `start` retries at once
-- Relays of one source work one at a time, and another takes over when the first one ends
+- Without a login, or a queue in the receiving database, messages wait in the outbox and `RunningRelay::failures` names them
+- `RunningRelay::failures` holds the current failure of each database. After a refused login, waits grow to an hour, and a new relay retries at once
+- Relays of one source work one at a time, and another takes over within a second after the first one ended
 
 ### [04.3]-[ERRORS]
 

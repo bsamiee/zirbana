@@ -4,15 +4,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, check_source, check_stopped};
 use crate::hardware::architecture;
@@ -30,7 +30,7 @@ impl Instances {
     pub(crate) fn joined<'scope, N: Native, T: Send + 'scope, Read>(rows: BoxStream<'scope, Result<N, ProviderError>>, observe: impl Fn(N, Self) -> Read + Send + 'scope) -> Discovery<'scope, T>
     where Read: Future<Output = Result<Observation<T>, ProviderError>> + Send + 'scope {
         let instances = Self::default();
-        rows.map_ok(move |native| observe(native, instances.clone())).try_buffered(CONCURRENT_READS).boxed()
+        zirbana_accounts::observed(rows, move |native| observe(native, instances.clone()))
     }
 
     pub(crate) async fn attached(&self, project: &Project, users: &[String], holds: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {

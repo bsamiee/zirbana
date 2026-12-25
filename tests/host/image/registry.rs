@@ -106,10 +106,11 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
     };
     let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;
     let (repository, registry, builders) = (named(&host, "apps"), client(), [Builder::docker(&docker).await?]);
+    let (unset, supplied) = (BTreeMap::new(), BTreeMap::from([("TOKEN".to_owned(), secret.clone().into())]));
     let build = |secrets| Build { registry: &registry, repository: &repository, destination: Destination::Registry(&builders), secrets, .. };
-    let refused = capture.build(&build(BTreeMap::new())).await;
+    let refused = capture.build(&build(&unset)).await;
     assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name.to_string() == "TOKEN"), "{refused:?}");
-    capture.build(&build(BTreeMap::from([("TOKEN".parse()?, secret.clone().into())]))).await.map_err(shown)?;
+    capture.build(&build(&supplied)).await.map_err(shown)?;
     let server = command(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
     let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
     let mut found = BTreeSet::new();

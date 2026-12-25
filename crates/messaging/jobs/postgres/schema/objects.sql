@@ -17,7 +17,7 @@ create table jobs.queue (
     name                    text primary key,
     stream                  boolean not null default false,
     remote_app              text,
-    remote_database         jsonb,
+    remote_database         text,
     retention               interval,
     visible_from            timestamptz not null default '-infinity',
     senders                 text[] not null default '{}',

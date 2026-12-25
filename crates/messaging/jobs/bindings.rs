@@ -23,10 +23,10 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::duration::{FixedLength, PositiveDuration};
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, Completion, InitialPosition, Outcome};
 use crate::postgres::Postgres;
+use crate::schedule::{FixedLength, PositiveDuration};
 use crate::worker::{Worker, WorkerConfig, WorkerEvent};
 use crate::workflow::Delivery;
 

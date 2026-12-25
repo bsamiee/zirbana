@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::resources::is_name;
-use super::{Client, PROVIDER, Report, Resource, Revision, is_pending};
+use super::{Client, PROVIDER, Report, Resource, Revision, is_pending, provisioning};
 use crate::errors::{ProviderError, Refusal, present};
 use crate::http::stated;
 use crate::provider::{Operation, Progress, Provider, Submission};
@@ -120,7 +120,7 @@ impl Scope for Subscription {
         let report = Report::of(&response)?;
         Ok(match report.state() {
             Some(state @ (PollerStatus::Failed | PollerStatus::Canceled)) => Progress::Failed { reason: format!("it ended as {state:?}: {}", report.error) },
-            state if state.map_or(response.status == StatusCode::ACCEPTED, is_pending) => Progress::Pending { after: response.retry_after() },
+            state if state.as_ref().map_or(response.status == StatusCode::ACCEPTED, is_pending) => Progress::Pending { after: response.retry_after() },
             _ => Progress::Finished,
         })
     }
@@ -129,11 +129,15 @@ impl Scope for Subscription {
 impl Resource<Value> {
     pub fn decode<P: DeserializeOwned>(&self) -> Result<P, ProviderError> { PROVIDER.decode(self.properties.as_ref().ok_or_else(|| self.incomplete())?) }
 
-    pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Observation<T>, ProviderError> {
+    #[must_use]
+    pub fn provisioning(&self) -> Option<PollerStatus> { provisioning(self.properties.as_ref()?) }
+
+    pub fn observe<T>(self, immutable: Option<String>, observed: T) -> Result<Observation<T>, ProviderError> {
+        let state = self.provisioning();
         let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
         let owner = self.owner();
         let location = Location { region: self.location, zone: self.zones.into_iter().flatten().exactly_one().ok() };
-        Ok(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
+        Ok(Observation { name: self.name, location, revision: self.etag, failure: failure(state.as_ref()), ..Observation::new(id, immutable, owner, state == Some(PollerStatus::Succeeded), observed) })
     }
 }
 

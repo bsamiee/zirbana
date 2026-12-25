@@ -8,6 +8,7 @@ use futures::future;
 use http::header::WWW_AUTHENTICATE;
 use http_auth::parse_challenges;
 use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
+use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, Platform};
 use reqwest::Url;
@@ -16,6 +17,7 @@ use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::sleep;
 #[cfg(feature = "layout")]
 use {
+    crate::index::decode_document,
     crate::layout::{self, Layout},
     serde::de::DeserializeOwned,
     std::io,
@@ -88,37 +90,31 @@ enum Access {
     Writing,
 }
 
-struct Transport {
-    host: Host,
-    access: Access,
-    credential: Option<Credential>,
+#[derive(derive_more::Debug, Default)]
+struct Registry {
+    #[debug(skip)]
+    answer: Arc<OnceCell<Result<Option<Credential>, CredentialError>>>,
     token_service: Option<Url>,
-    client: oci_client::Client,
+    #[debug(skip)]
+    transports: Vec<((Access, Option<Credential>, Option<Url>), oci_client::Client)>,
 }
 
-#[derive(derive_more::Debug, Clone)]
+#[derive(Debug)]
 pub struct Client {
     credentials: AuthConfig,
-    connections: Arc<BTreeMap<Host, Connection>>,
-    #[debug(skip)]
-    answers: Arc<Mutex<HashMap<Host, Arc<OnceCell<Result<Option<Credential>, CredentialError>>>>>>,
-    token_services: Arc<Mutex<HashMap<Host, Url>>>,
-    #[debug(skip)]
-    transports: Arc<Mutex<Vec<Transport>>>,
-    reads: Arc<Semaphore>,
-    writes: Arc<Semaphore>,
-    uploads: Arc<Semaphore>,
+    connections: BTreeMap<Host, Connection> = BTreeMap::new(),
+    registries: Mutex<BTreeMap<Host, Registry>> = Mutex::new(BTreeMap::new()),
+    reads: Semaphore = Semaphore::const_new(16),
+    writes: Semaphore = Semaphore::const_new(16),
+    uploads: Semaphore = Semaphore::const_new(4),
 }
 
 impl Client {
     #[must_use]
-    pub fn new(credentials: AuthConfig) -> Self {
-        let [reads, writes, uploads] = [16, 16, 4].map(|limit| Arc::new(Semaphore::new(limit)));
-        Self { credentials, connections: Arc::default(), answers: Arc::default(), token_services: Arc::default(), transports: Arc::default(), reads, writes, uploads }
-    }
+    pub const fn new(credentials: AuthConfig) -> Self { Self { credentials, .. } }
 
     #[must_use]
-    pub fn with_connections(self, connections: BTreeMap<Host, Connection>) -> Self { Self { connections: Arc::new(connections), token_services: Arc::default(), transports: Arc::default(), ..self } }
+    pub fn with_connections(self, connections: BTreeMap<Host, Connection>) -> Self { Self { connections, registries: Mutex::default(), ..self } }
 
     #[must_use]
     pub const fn credentials(&self) -> &AuthConfig { &self.credentials }
@@ -137,10 +133,7 @@ impl Client {
     }
 
     pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
-        match self.read(reference, None, async |source| Ok(source.pinned(source.identify().await?))).await {
-            Err(absent) if absent.is_missing() => Ok(None),
-            found => found.map(Some),
-        }
+        self.read(reference, None, async |source| Ok(source.identify(&source.reference).await?.map(|digest| source.pinned(digest)))).await
     }
 
     pub async fn referrers(&self, image: &PinnedImage, artifact_type: Option<&str>) -> Result<Vec<Descriptor>, RegistryError> {
@@ -154,11 +147,12 @@ impl Client {
         visit: impl FnOnce(&C, &mut layout::Files) -> io::Result<T> + Send + 'static,
     ) -> Result<(C, T), RegistryError> {
         let (source, root) = self.open(&parse(&image.reference)?, image.credential.as_ref()).await?;
-        let refused = || RegistryError::Artifact { image: image.reference.clone() };
-        let Manifest::Image(manifest) = root.manifest else { return Err(refused()) };
-        let [layer] = manifest.layers().as_slice() else { return Err(refused()) };
-        let (configuration, content) = future::join(source.json::<C>(manifest.config()), source.fetch(layer)).await;
-        let (configuration, content) = (configuration?, content?);
+        let (config, layer) = match &root.manifest {
+            Manifest::Image(manifest) if let [layer] = manifest.layers().as_slice() => (manifest.config().digest(), layer),
+            Manifest::Image(_) | Manifest::Index(_) => return Err(RegistryError::Artifact { image: image.reference.clone() }),
+        };
+        let (configuration, content) = future::join(source.bytes(config), source.fetch(layer)).await;
+        let (configuration, content) = (decode_document::<C>(config.as_ref(), &configuration?)?, content?);
         let media_type = layer.media_type().clone();
         let visiting = task::spawn_blocking(move || visit(&configuration, &mut layout::files(&media_type, content)?).map(|visited| (configuration, visited)));
         Ok(visiting.await.map_err(io::Error::from)??)
@@ -185,12 +179,12 @@ impl Client {
 
     #[cfg(feature = "layout")]
     pub async fn publish(&self, layout: &Layout, target: &Reference) -> Result<PinnedImage, RegistryError> {
-        self.write(target, async |repository| Transfer::new(&**layout.content(), None, &repository, &self.uploads).publish(layout.root()).await).await
+        self.write(target, async |repository| Transfer::publish(&*layout.blobs, &repository, &layout.root).await).await
     }
 
     pub async fn copy(&self, image: &PinnedImage, target: &Reference) -> Result<PinnedImage, RegistryError> {
         let (source, root) = self.open(&parse(&image.reference)?, image.credential.as_ref()).await?;
-        self.write(target, async |repository| Transfer::new(&source, origin(&source, target), &repository, &self.uploads).publish(&root).await).await
+        self.write(target, async |repository| Transfer::publish(&source, &repository, &root).await).await
     }
 
     pub async fn claim<E: From<RegistryError>>(&self, tag: &Reference, make: impl AsyncFnOnce() -> Result<Digest, E>) -> Result<PinnedImage, E> {
@@ -200,7 +194,7 @@ impl Client {
             None => {
                 let digest = make().await?;
                 let naming = self.write(tag, async |target| {
-                    let image = target.read(&target.at(&digest)).await?;
+                    let image = target.manifest(&digest).await?;
                     match self.find(tag).await? {
                         Some(named) => Ok(named),
                         None => target.write(tag.tag(), &image).await.map(|()| target.pinned(image.digest)),
@@ -216,7 +210,7 @@ impl Client {
     pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {
         self.write(repository, async |target| {
             let parts = all(images.iter().map(async |id| {
-                let document = target.read(&target.at(id)).await?;
+                let document = target.manifest(id).await?;
                 let found = variants(&target, &document).await?;
                 Ok::<_, RegistryError>((document, found))
             }));
@@ -232,13 +226,13 @@ impl Client {
         let (held, opened) = future::join(self.open(&subject, image.credential.as_ref()), self.open(&artifact_reference, artifact.credential.as_ref())).await;
         let ((_, held), (source, root)) = (held?, opened?);
         let Manifest::Image(mut manifest) = root.manifest else { return Err(RegistryError::Artifact { image: artifact.reference.clone() }) };
-        manifest.set_subject(Some(held.descriptor()?));
+        manifest.set_subject(Some(held.descriptor()));
         let (artifact_type, annotations) = (manifest.artifact_type().clone().or_else(|| Some(manifest.config().media_type().clone())), manifest.annotations().clone());
         let document = Document::new(Manifest::Image(manifest))?;
-        let mut entry = document.descriptor()?;
+        let mut entry = document.descriptor();
         entry.set_artifact_type(artifact_type).set_annotations(annotations);
         self.write(&subject.clone_with_digest(document.digest.to_string()), async |target| {
-            let attached = Transfer::new(&source, origin(&source, &subject), &target, &self.uploads).publish(&document).await?;
+            let attached = Transfer::publish(&source, &target, &document).await?;
             target.refer(&held.digest, slice::from_ref(&entry)).await?;
             Ok(attached)
         })
@@ -260,14 +254,13 @@ impl Client {
         operation: &impl AsyncFn(Repository<'client>) -> Result<T, RegistryError>,
     ) -> Result<T, RegistryError> {
         let host = Host::from(reference);
-        let (mut waits, mut credential, mut sign_ins) = (held.is_some(), held, 0..2);
+        let (mut waits, mut credential, mut searches, mut sign_ins) = (held.is_some(), held, 0..1, 0..2);
         loop {
-            let is_located = self.token_services.lock().contains_key(&host);
             let repository = self.repository(access, reference, credential.clone(), waits).await?;
             match Box::pin(operation(repository)).await {
-                Err(refused) if refused.is_untrusted() && !is_located => {
-                    let service = token_service(&host, self.connections.get(&host)).await.ok_or(refused)?;
-                    self.token_services.lock().insert(host.clone(), service);
+                Err(refused) if refused.is_untrusted() && searches.next().is_some() => {
+                    let service = self.token_service(&host).await.ok_or(refused)?;
+                    self.registries.lock().entry(host.clone()).or_default().token_service = Some(service);
                 }
                 Err(refused) if (refused.is_unauthorized() || (refused.is_rate_limited() && !waits)) && sign_ins.next().is_some() => match self.credential(&host, credential.as_ref()).await {
                     Ok(Some(other)) if credential.as_ref() != Some(&other) => (credential, waits) = (Some(other), true),
@@ -282,46 +275,60 @@ impl Client {
 
     async fn credential(&self, host: &Host, refused: Option<&Credential>) -> Result<Option<Credential>, CredentialError> {
         let answer = {
-            let mut answers = self.answers.lock();
-            let answer = answers.entry(host.clone()).or_default();
-            if refused.is_some_and(|refused| matches!(answer.get(), Some(Ok(Some(known))) if known == refused)) {
-                *answer = Arc::default();
+            let mut registries = self.registries.lock();
+            let registry = registries.entry(host.clone()).or_default();
+            if refused.is_some_and(|refused| matches!(registry.answer.get(), Some(Ok(Some(known))) if known == refused)) {
+                registry.answer = Arc::default();
             }
-            Arc::clone(answer)
+            Arc::clone(&registry.answer)
         };
         answer.get_or_init(|| self.credentials.find(host)).await.clone()
     }
 
     async fn repository(&self, access: Access, reference: &Reference, credential: Option<Credential>, waits: bool) -> Result<Repository<'_>, RegistryError> {
-        let client = self.transport(access, Host::from(reference), credential.clone())?;
+        let client = self.transport(access, &Host::from(reference), credential.clone())?;
+        client.store_auth_if_needed(reference.resolve_registry(), &credential.as_ref().map_or(RegistryAuth::Anonymous, Into::into)).await;
         let requests = if access == Access::Reading { &self.reads } else { &self.writes };
-        Ok(Repository::new(client, reference.clone(), credential, requests, waits).await)
+        Ok(Repository { reference: reference.clone(), credential, client, requests, uploads: &self.uploads, waits })
     }
 
-    fn transport(&self, access: Access, host: Host, credential: Option<Credential>) -> Result<oci_client::Client, RegistryError> {
-        let token_service = self.token_services.lock().get(&host).cloned();
-        let mut transports = self.transports.lock();
-        if let Some(held) = transports.iter().find(|held| held.host == host && held.access == access && held.credential == credential && held.token_service == token_service) {
-            return Ok(held.client.clone());
+    fn transport(&self, access: Access, host: &Host, credential: Option<Credential>) -> Result<oci_client::Client, RegistryError> {
+        let mut registries = self.registries.lock();
+        let registry = registries.entry(host.clone()).or_default();
+        let used = (access, credential, registry.token_service.clone());
+        if let Some((_, client)) = registry.transports.iter().find(|(known, _)| *known == used) {
+            return Ok(client.clone());
         }
-        let (protocol, authority) = match self.connections.get(&host) {
-            Some(Connection::Authority(certificate)) => (ClientProtocol::Https, Some(Certificate { encoding: CertificateEncoding::Pem, data: certificate.clone().into_bytes() })),
-            Some(Connection::Http) => (ClientProtocol::Http, None),
-            None => (if host.is_loopback() { ClientProtocol::Http } else { ClientProtocol::Https }, None),
-        };
+        let is_plain = self.connections.get(host).map_or_else(|| host.is_loopback(), |stated| *stated == Connection::Http);
         let config = ClientConfig {
             platform_resolver: None,
-            protocol,
-            extra_root_certificates: authority.into_iter().collect(),
-            trusted_token_origins: HashMap::from([(host.to_string(), token_service.iter().cloned().collect())]),
+            protocol: if is_plain { ClientProtocol::Http } else { ClientProtocol::Https },
+            extra_root_certificates: self.authority(host).into_iter().collect(),
+            trusted_token_origins: HashMap::from([(host.to_string(), registry.token_service.iter().cloned().collect())]),
             use_monolithic_push: true,
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: (access == Access::Reading).then_some(Duration::from_mins(2)),
             ..ClientConfig::default()
         };
         let client = oci_client::Client::try_from(config).map_err(|source| RegistryError::Client { source: Box::new(source) })?;
-        transports.push(Transport { host, access, credential, token_service, client: client.clone() });
+        registry.transports.push((used, client.clone()));
         Ok(client)
+    }
+
+    fn authority(&self, host: &Host) -> Option<Certificate> {
+        match self.connections.get(host)? {
+            Connection::Authority(certificate) => Some(Certificate { encoding: CertificateEncoding::Pem, data: certificate.clone().into_bytes() }),
+            Connection::Http => None,
+        }
+    }
+
+    async fn token_service(&self, host: &Host) -> Option<Url> {
+        let certificates = self.authority(host).iter().map(reqwest::Certificate::try_from).collect::<Result<Vec<_>, _>>().ok()?;
+        let client = reqwest::Client::builder().tls_certs_merge(certificates).build().ok()?;
+        let answered = client.get(format!("https://{host}/v2/")).send().await.ok()?;
+        let challenges = parse_challenges(answered.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?).ok()?;
+        let (_, realm) = challenges.iter().flat_map(|challenge| &challenge.params).find(|(name, _)| name.eq_ignore_ascii_case("realm"))?;
+        realm.to_unescaped().parse::<Url>().ok()?.join("/").ok()
     }
 }
 
@@ -329,22 +336,8 @@ impl Client {
 
 fn parse(image: &str) -> Result<Reference, RegistryError> { image.parse().map_err(|source| RegistryError::Reference { image: image.to_owned(), source }) }
 
-fn origin<'source>(source: &'source Repository<'_>, target: &Reference) -> Option<&'source Reference> { Some(&source.reference).filter(|from| Host::from(*from) == Host::from(target)) }
-
 fn mirrored(reference: &Reference) -> Option<Reference> {
     let mut mirror = reference.clone();
     mirror.set_mirror_registry("mirror.gcr.io".to_owned());
     (reference.digest().is_some() && Host::from(reference) == Host::DOCKER_HUB).then_some(mirror)
-}
-
-async fn token_service(host: &Host, connection: Option<&Connection>) -> Option<Url> {
-    let certificates = match connection {
-        Some(Connection::Authority(certificate)) => reqwest::Certificate::from_pem_bundle(certificate.as_bytes()).ok()?,
-        Some(Connection::Http) | None => Vec::new(),
-    };
-    let client = reqwest::Client::builder().tls_certs_merge(certificates).build().ok()?;
-    let answered = client.get(format!("https://{host}/v2/")).send().await.ok()?;
-    let challenges = parse_challenges(answered.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?).ok()?;
-    let (_, realm) = challenges.iter().flat_map(|challenge| &challenge.params).find(|(name, _)| name.eq_ignore_ascii_case("realm"))?;
-    realm.to_unescaped().parse::<Url>().ok()?.join("/").ok()
 }

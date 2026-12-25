@@ -195,7 +195,8 @@ impl TokenCredential for IssuedToken {
 #[derive(Default, Deserialize)]
 struct Report {
     status: Option<PollerStatus>,
-    properties: Option<Provisioning>,
+    #[serde(default)]
+    properties: Value,
     #[serde(default)]
     error: Value,
 }
@@ -205,13 +206,7 @@ impl Report {
         if response.body.is_empty() { Ok(Self::default()) } else { parse(&response.body).map_err(ProviderError::sdk(PROVIDER, "decode the Azure operation")) }
     }
 
-    fn state(&self) -> Option<&PollerStatus> { self.status.as_ref().or_else(|| self.properties.as_ref()?.provisioning_state.as_ref()) }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Provisioning {
-    provisioning_state: Option<PollerStatus>,
+    fn state(&self) -> Option<PollerStatus> { self.status.clone().or_else(|| provisioning(&self.properties)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -230,11 +225,13 @@ fn started(method: Method, response: &Response) -> Result<Option<Operation>, Pro
     }
     let is_accepted = response.status == reqwest::StatusCode::ACCEPTED;
     match method {
-        Method::Put | Method::Patch if is_accepted || Report::of(response)?.state().is_some_and(is_pending) => Ok(followed(request)),
+        Method::Put | Method::Patch if is_accepted || Report::of(response)?.state().as_ref().is_some_and(is_pending) => Ok(followed(request)),
         _ if is_accepted => Err(ProviderError::sdk(PROVIDER, "read the Azure operation")(format!("{request} named no operation to follow"))),
         _ => Ok(None),
     }
 }
+
+fn provisioning(properties: &Value) -> Option<PollerStatus> { PollerStatus::deserialize(properties.get("provisioningState")?).ok() }
 
 #[must_use]
 pub const fn is_pending(status: &PollerStatus) -> bool { matches!(status, PollerStatus::InProgress | PollerStatus::UnknownValue(_)) }

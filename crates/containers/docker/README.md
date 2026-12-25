@@ -69,7 +69,8 @@ Such things are fixed host ports, writable volumes or folders, stated addresses 
 
 - `drain` is the time that open connections of the old container get to end, by default 10 seconds. A container that has to stop first gets none
 - Aliases reach both versions for a moment
-- A new version leaves its network and joins it again to get its aliases, as Docker adds none to a member. Docker can give it another address then, and nothing starts it again for that. Let its program listen on every address
+- To get its aliases, a new version leaves its network and joins it again, as Docker adds none to a member
+- Docker can give it another address on that occasion, and nothing starts it again. Let its program listen on every address
 - Container names move by renames and resolve to neither version in between, so clients have to repeat a failed lookup
 - To rename a container, state its former name in `replaces`. Without it, the old one is stopped at once
 

@@ -22,7 +22,7 @@ use zirbana_docker::containers::ports::{self, published};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
-use zirbana_jobs::postgres::RelayGroup;
+use zirbana_jobs::postgres::RunningRelay;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
@@ -96,7 +96,7 @@ pub struct Session {
     #[serde(skip)]
     held: Kept<Option<Client<UnixStream>>>,
     #[serde(skip)]
-    relays: Kept<Option<RelayGroup<String>>>,
+    relays: Kept<Vec<RunningRelay>>,
     pub files: Vec<PathBuf>,
     pub processes: Vec<Launch>,
     pub earlier: Vec<Launch>,
@@ -219,9 +219,9 @@ impl Session {
         let started = Box::pin(defined(&run.renewed(), host, start)).await;
         let next = match started {
             Err(failure) => Self { earlier: standing, moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self },
-            Ok(next) if next.relays.0.is_none() && !next.outcome.failures.is_empty() => Self { relays: self.relays, ..next },
+            Ok(next) if next.relays.0.is_empty() && !next.outcome.failures.is_empty() => Self { relays: self.relays, ..next },
             Ok(next) => {
-                if let Some(Err(failure)) = OptionFuture::from(self.relays.0.map(|relays| finish(relays, Ok(())))).await {
+                if let Err(failure) = finish(self.relays.0, Ok(())).await {
                     tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit");
                 }
                 next
@@ -232,10 +232,7 @@ impl Session {
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.failures));
-        match self.relays.0 {
-            Some(relays) => finish(relays, result).await,
-            None => result,
-        }
+        finish(self.relays.0, result).await
     }
 }
 

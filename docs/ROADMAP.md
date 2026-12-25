@@ -85,6 +85,8 @@ Within reach: `Application.images` replaces the base images and has no field in 
 Missing:
 - System packages, base images and a team's own Dockerfile as a source
 - Python projects locked by pip or Poetry
+- Build secrets while a .NET project is read, for a project SDK from a private feed
+- Workspace packages that the pnpm root alone uses, left out of the sources of an app
 - Faults in the folder of one app that hold back that app alone. They fail the plan of every app that needs a build
 
 Done when an app with a private package, `ffmpeg` and its own Dockerfile deploys, and image, registry and state hold no trace of the token.
@@ -230,7 +232,7 @@ Every company needs a call when a route, a backup or a payout fails.
 
 Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. `alert` in an environment states a limit on a stored metric, and `telemetry alert` judges it for each series. All of it runs once for each `telemetry slo` or `telemetry alert` that a person starts. Failed backups are a line in the journal of their machine.
 
-Within reach: `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
+Within reach: `Proxy::certificates` reads the certificate that each name serves. `RunningRelay::failures` holds what each relay cannot deliver, and nothing reads it.
 
 Missing:
 - Objectives and receivers in the definition, and evaluation on the team's machines
@@ -533,6 +535,7 @@ Within reach: `Build.cache` in `containers/build` reads and writes a cache in th
 Missing:
 - Builders apart from the serving machines: another machine, this computer or an address
 - Cache beside the declared `registry`
+- Registries over HTTP whose tokens come from another address, and the Docker of the computer that runs `up` set for a declared one
 - Images kept in the registry while a release needs them, and removed afterwards
 - Copies into the registry of another environment
 

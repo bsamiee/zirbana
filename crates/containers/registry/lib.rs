@@ -1,4 +1,4 @@
-#![feature(nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 mod client;
 pub mod credentials;
@@ -8,8 +8,6 @@ mod index;
 pub mod layout;
 pub mod platforms;
 mod repository;
-#[cfg(feature = "server")]
-mod server;
 mod transfer;
 
 pub use client::{Client, Connection, PinnedImage};

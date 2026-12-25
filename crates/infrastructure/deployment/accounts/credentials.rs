@@ -23,30 +23,40 @@ pub struct CredentialSets {
 }
 
 impl CredentialSets {
-    pub(super) fn first_complete<V>(self, value: impl Fn(&'static str) -> Option<V>, allows_login: bool) -> Option<Vec<(&'static str, V)>> {
-        let complete = self.any.iter().find_map(|names| names.iter().map(|&name| Some((name, value(name)?))).collect());
-        complete.or_else(|| (self.ambient && allows_login && self.any.iter().copied().flatten().all(|&name| value(name).is_none())).then(Vec::new))
+    pub(super) fn first_complete<V>(self, value: impl Fn(&'static str) -> Option<V>, allows_login: bool) -> Option<(&'static [&'static str], Vec<V>)> {
+        let complete = self.any.iter().find_map(|&names| Some((names, names.iter().copied().map(&value).collect::<Option<_>>()?)));
+        complete.or_else(|| (self.ambient && allows_login && self.any.iter().copied().flatten().all(|&name| value(name).is_none())).then(<_>::default))
     }
 }
 
-pub(super) const AWS: CredentialSets =
-    CredentialSets { any: &[&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], &["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"]], beside: Some("AWS_SESSION_TOKEN"), ambient: true };
-pub(super) const AZURE: CredentialSets = CredentialSets {
-    any: &[&["AZURE_ACCESS_TOKEN"], &["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"], &["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE"], &["AZURE_CLIENT_ID"]],
-    beside: Some("AZURE_AUTHORITY_HOST"),
-    ambient: true,
-};
+pub(super) const AWS_KEY: &[&str] = &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
+pub(super) const AWS: CredentialSets = CredentialSets { any: &[AWS_KEY, &["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"]], beside: Some("AWS_SESSION_TOKEN"), ambient: true };
+
+const AZURE_CLIENT: &str = "AZURE_CLIENT_ID";
+const AZURE_TENANT: &str = "AZURE_TENANT_ID";
+pub(super) const AZURE_SECRET: &[&str] = &[AZURE_TENANT, AZURE_CLIENT, "AZURE_CLIENT_SECRET"];
+pub(super) const AZURE_TOKEN: &[&str] = &["AZURE_ACCESS_TOKEN"];
+pub(super) const AZURE: CredentialSets =
+    CredentialSets { any: &[AZURE_TOKEN, AZURE_SECRET, &[AZURE_TENANT, AZURE_CLIENT, "AZURE_FEDERATED_TOKEN_FILE"], &[AZURE_CLIENT]], beside: Some("AZURE_AUTHORITY_HOST"), ambient: true };
+
+pub(super) const GOOGLE_KEY: &[&str] = &["GOOGLE_SERVICE_ACCOUNT_JSON"];
+pub(super) const GOOGLE: CredentialSets = CredentialSets { any: &[GOOGLE_KEY, &["GOOGLE_EXTERNAL_ACCOUNT_JSON"]], ambient: true, .. };
+
+const CLOUDFLARE_TOKEN: &str = "CLOUDFLARE_API_TOKEN";
+const R2_ENDPOINT: &str = "R2_ENDPOINT";
+const R2_ID: &str = "R2_ACCESS_KEY_ID";
+const R2_SECRET: &str = "R2_SECRET_ACCESS_KEY";
+pub(super) const CLOUDFLARE: CredentialSets = CredentialSets { any: &[&[CLOUDFLARE_TOKEN]], .. };
+pub(super) const R2: CredentialSets = CredentialSets { any: &[&[R2_ID, R2_SECRET, R2_ENDPOINT]], beside: Some("R2_SESSION_TOKEN"), .. };
+const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&[CLOUDFLARE_TOKEN, R2_ID, R2_SECRET, R2_ENDPOINT]], ..R2 };
+
 pub(super) const BACKBLAZE: CredentialSets = CredentialSets { any: &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], .. };
-pub(super) const CLOUDFLARE: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN"]], .. };
 pub(super) const DIGITALOCEAN: CredentialSets = CredentialSets { any: &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], .. };
 pub(super) const DOPPLER: CredentialSets = CredentialSets { any: &[&[DOPPLER_TOKEN]], .. };
-pub(super) const GOOGLE: CredentialSets = CredentialSets { any: &[&["GOOGLE_SERVICE_ACCOUNT_JSON"], &["GOOGLE_EXTERNAL_ACCOUNT_JSON"]], ambient: true, .. };
 pub(super) const HOSTINGER: CredentialSets = CredentialSets { any: &[&["HOSTINGER_API_TOKEN"]], .. };
 pub(super) const INCUS: CredentialSets = CredentialSets { any: &[&["INCUS_CLIENT_IDENTITY"]], beside: Some("INCUS_SERVER_CA"), .. };
 pub(super) const NETBIRD: CredentialSets = CredentialSets { any: &[&["NETBIRD_TOKEN"]], .. };
 pub(super) const POSTGRES: CredentialSets = CredentialSets { any: &[&["PGPASSWORD"]], .. };
-pub(super) const R2: CredentialSets = CredentialSets { any: &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], beside: Some("R2_SESSION_TOKEN"), .. };
-const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], ..R2 };
 pub(super) const S3: CredentialSets = CredentialSets { any: &[&["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]], beside: Some("S3_SESSION_TOKEN"), .. };
 pub(super) const SPACES: CredentialSets = CredentialSets { any: &[&["SPACES_KEY", "SPACES_SECRET"]], .. };
 pub(super) const TAILSCALE: CredentialSets = CredentialSets { any: &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], .. };

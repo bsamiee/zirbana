@@ -237,7 +237,7 @@ async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result
                return { id, kind, message, headers: {} };
            }));
            const delivered = await observer`
-               SELECT id, json_typeof(message) AS kind, message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${inputs.length + 1})), 5, '1 minute', NULL)
+               SELECT id, json_typeof(payload) AS kind, payload AS message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${inputs.length + 1})), 5, '1 minute', NULL)
            `;
            assert.deepEqual(new Set(delivered), new Set(expected));"#,
     )
