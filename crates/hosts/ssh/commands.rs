@@ -1,4 +1,5 @@
 use core::str::FromStr;
+use core::time::Duration;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use russh::client::{Config, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncWrite, duplex};
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::timeout;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::console::OutputStreams;
@@ -19,39 +21,50 @@ use crate::errors::{NoExitStatus, SshError};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Session {
-    read: ChannelReadHalf,
+    read: Option<ChannelReadHalf>,
     pub(crate) write: Arc<ChannelWriteHalf<Msg>>,
     connection: Client,
     permit: Option<OwnedSemaphorePermit>,
     requests: VecDeque<NoExitStatus>,
-    closed: bool,
+    is_running: bool,
     runtime: tokio::runtime::Handle,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.closed && !self.connection.is_closed() {
-            let (write, permit) = (self.write.clone(), self.permit.take());
-            self.runtime.spawn(async move {
-                drop(write.signal(Sig::TERM).await);
-                let result = write.close().await;
-                drop(permit);
-                result.unwrap_or_else(|error| tracing::debug!(%error, "could not close an abandoned SSH session"));
-            });
+        const GRACE: Duration = Duration::from_secs(5);
+        if self.connection.is_closed() {
+            return;
         }
+        let (read, permit, write, connection, is_running) = (self.read.take(), self.permit.take(), self.write.clone(), self.connection.clone(), self.is_running);
+        self.runtime.spawn(async move {
+            if let Some(mut read) = read {
+                if is_running {
+                    drop(write.signal(Sig::TERM).await);
+                    drop(write.eof().await);
+                    let ending = async { while !matches!(read.wait().await, Some(ChannelMsg::Close) | None) {} };
+                    drop(timeout(GRACE, ending).await);
+                }
+                write.close().await.unwrap_or_else(|error| tracing::debug!(%error, "could not close an abandoned SSH session"));
+            }
+            connection.settle(permit).await;
+        });
     }
 }
 
 impl Session {
     pub(crate) async fn request(&mut self, operation: &'static str, refusal: NoExitStatus, sending: impl Future<Output = Result<(), russh::Error>>) -> Result<(), SshError> {
+        sending.await.map_err(|source| self.connection.failure(operation, source))?;
         self.requests.push_back(refusal);
-        sending.await.map_err(|source| self.connection.failure(operation, source))
+        self.is_running = true;
+        Ok(())
     }
 
     pub(crate) async fn relay(&mut self, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
         let mut completion = Err(NoExitStatus::Missing);
         loop {
-            match self.read.wait().await {
+            let Some(read) = &mut self.read else { return Ok(completion) };
+            match read.wait().await {
                 Some(ChannelMsg::Data { data }) => output.stdout(&data).await?,
                 Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await?,
                 Some(ChannelMsg::Eof) => output.close_stdout(),
@@ -63,8 +76,7 @@ impl Session {
                     output.stderr(error_message.as_bytes()).await?;
                 }
                 Some(ChannelMsg::Close) | None => {
-                    self.closed = true;
-                    drop(self.permit.take());
+                    self.read = None;
                     return Ok(completion);
                 }
                 Some(_) => (),
@@ -121,7 +133,7 @@ impl Client {
         };
         let (channel, permit) = self.channel(permit, async |connection| connection.0.handle.channel_open_session().await).await.map_err(failed)?;
         let (read, write) = channel.split();
-        Ok(Session { read, write: Arc::new(write), connection: self.clone(), permit, requests: VecDeque::new(), closed: false, runtime: tokio::runtime::Handle::current() })
+        Ok(Session { read: Some(read), write: Arc::new(write), connection: self.clone(), permit, requests: VecDeque::new(), is_running: false, runtime: tokio::runtime::Handle::current() })
     }
 
     pub(crate) fn unended(&self, command: String, reason: NoExitStatus, stderr: String) -> SshError {

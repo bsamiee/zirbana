@@ -18,9 +18,9 @@ async fn kernel(auth: Auth) -> Result<Vec<u8>, SshError> {
 
 `ClientConfig` holds the host, port, user, `Auth` and `HostKeyPolicy`, and optionally a jump host, an opening timeout, keepalive and a limit of open sessions, ten by default as in OpenSSH. `Auth` takes a key, an OpenSSH certificate or an identity of an SSH agent. `authentication::private_key` decodes encrypted and plain keys.
 
-`HostKeyPolicy::Known` accepts the keys it lists, `CertificateAuthority` accepts host certificates it issued, and `AcceptNew` accepts the first key seen. Save `Client::host_key` to keep that identity across runs.
+`HostKeyPolicy::Known` accepts the keys it lists, `CertificateAuthority` accepts host certificates its keys issued, and `AcceptNew` accepts the first key seen. `Revoked` refuses the keys it lists, also as an authority, and leaves the rest to the policy it holds. Save `Client::host_key` to keep that identity across runs.
 
-`HostKeyPolicy::known_hosts` reads the keys an operator already trusts from the `known_hosts` files of OpenSSH, and returns the policy you give it for a host they do not name. It matches plain and hashed names with their port. Names with wildcards and lines marked `@cert-authority` or `@revoked` match no host.
+`HostKeyPolicy::known_hosts` reads the keys an operator already trusts from the `known_hosts` files of OpenSSH, and returns the policy you give it for a host they do not name. It matches names as OpenSSH does: plain, hashed or with wildcards, and with their port. Lines marked `@cert-authority` name authorities for a host without a key of its own, and lines marked `@revoked` revoke. A line it cannot read is skipped.
 
 `Client::open_stream` connects over a stream the caller provides. `Client::reconnect` dials the same route again.
 
