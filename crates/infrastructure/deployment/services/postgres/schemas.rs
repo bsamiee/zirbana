@@ -67,7 +67,7 @@ impl SchemaInput {
         }
     }
 
-    pub(crate) fn may_lose(&self) -> bool { if let Self::Captured(captured) = self { !captured.allowed_hazards.is_empty() } else { false } }
+    pub(crate) fn may_lose(&self) -> bool { if let Self::Captured(captured) = self { captured.allowed_hazards.iter().any(|hazard| *hazard != HazardKind::ExposeRows) } else { false } }
 
     fn digest(&self) -> String {
         match self {
