@@ -66,6 +66,8 @@ State `timeout` and `keepalive`. Without them, a call to a host that vanished wa
 
 After the first command, a client holds one session open ahead of the next while the limit allows it. It counts toward `MaxSessions` like a running command.
 
+Start a command that stays, such as `journalctl --follow`, with `hold`. It leaves one session of the limit free for further commands, and opens a connection of its own when there is none to spare.
+
 Connections stay open until their last `Client`, process, forward and stream is dropped. `Client::open_stream` uses a stream you provide. `reconnect` cannot open that again and returns `SshError::CallerStream`.
 
 ## [03]-[COMMANDS]

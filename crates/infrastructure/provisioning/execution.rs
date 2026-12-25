@@ -207,12 +207,13 @@ pub struct Step<'run, Address, E> {
 }
 
 impl<Address: Clone + Ord, E> Step<'_, Address, E> {
-    pub fn input<T: DeserializeOwned>(&self, name: &str) -> Result<T, ChangeError<Address>> {
-        let value = self.request.inputs.values.get(name).ok_or_else(|| self.missing(name))?;
-        serde_path_to_error::deserialize(value).map_err(|source| self.refused(Fault::unusable(name, source)))
-    }
+    pub fn input<T: DeserializeOwned>(&self, name: &str) -> Result<T, ChangeError<Address>> { self.decoded(name, self.request.inputs.values.get(name))?.ok_or_else(|| self.missing(name)) }
 
     pub fn secret(&self, name: &str) -> Result<&SecretString, ChangeError<Address>> { self.request.inputs.secrets.get(name).ok_or_else(|| self.missing(name)) }
+
+    fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
+        value.map(serde_path_to_error::deserialize).transpose().map_err(|source| self.refused(Fault::unusable(name, source)))
+    }
 
     fn missing(&self, name: &str) -> ChangeError<Address> { self.refused(Fault::Unusable { name: name.to_owned(), source: None }) }
 
@@ -220,6 +221,11 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub fn incomplete(&self) -> BTreeSet<&Address> {
         let has_outputs = |earlier: &&Address| self.scheduler.finished.get(earlier).and_then(SetOnce::get).is_none_or(Option::is_some);
         self.change.after.iter().filter(|earlier| !has_outputs(earlier)).collect()
+    }
+
+    pub fn earlier<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, ChangeError<Address>> {
+        let finished = self.scheduler.finished.get(address).filter(|_| self.change.after.contains(address)).and_then(SetOnce::get);
+        self.decoded(name, finished.and_then(|outputs| outputs.as_ref()?.values.get(name)))
     }
 
     pub fn settle_part(&self, part: &Address, result: Result<Outputs, E>) {
@@ -278,10 +284,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     #[must_use]
     pub fn standing(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
-    pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> {
-        let held = self.request.receipt.as_ref().map(serde_path_to_error::deserialize);
-        held.transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))
-    }
+    pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> { self.decoded("receipt", self.request.receipt.as_ref()) }
 
     pub async fn submit(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
         self.request.receipt = Some(serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?);

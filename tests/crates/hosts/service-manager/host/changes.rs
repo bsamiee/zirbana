@@ -5,6 +5,7 @@ use core::pin::pin;
 use core::time::Duration;
 use core::{assert_matches, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use futures::future::join_all;
 use proptest::prelude::*;
@@ -18,11 +19,11 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
-use zirbana_service_manager::{ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
-use super::fixtures::{PARALLEL, PREFIX, actions, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, actions, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,7 +47,7 @@ fn service() -> impl Strategy<Value = Service> {
         start,
         restart: if scheduled { Restart::Never } else { restart },
         after: after.map(str::to_owned).into_iter().collect(),
-        schedule: scheduled.then_some(Schedule::Interval(Duration::from_hours(1))),
+        schedule: scheduled.then_some(HOURLY),
         environment: environment.then(|| ("REGION".to_owned(), "west 1".to_owned())).into_iter().collect(),
         program: program.to_owned(),
         arguments: (!argument.is_empty()).then(|| argument.to_owned()).into_iter().collect(),
@@ -86,6 +87,18 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
     let files = left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>();
     assert_eq!((files, left.services), (Vec::new(), BTreeMap::new()), "withdrawn services leave nothing but the lock of their owner");
     assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_change_that_fails_in_both_scopes_is_reverted_over_a_client_of_three_sessions() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    let client = Client::open(ClientConfig { max_sessions: NonZero::new(3), ..container.options.clone() }).await?;
+    let services = manager(Machine::from(client)).await?;
+    let absent = Scope::ALL.map(|scope| Service { program: "/usr/bin/absent".to_owned(), restart: Restart::Never, ..sleeper(&scope.to_string(), scope, "600") });
+    assert_matches!(timeout(DEADLINE, services.reconcile(PREFIX, &absent, PARALLEL)).await?.map_err(first), Err(ServiceError::Job { .. }));
+    let left = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!(left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>(), Vec::<PathBuf>::new());
     Ok(())
 }
 
