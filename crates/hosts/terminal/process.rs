@@ -94,13 +94,13 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         failed: impl Fn(io::Error) -> Error + Send + Sync + 'static,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(&failed)?;
+        let mut group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(&failed)?;
         let closed = || failed(ErrorKind::BrokenPipe.into());
-        let (input, output, mut errors) = (child.stdin.take().ok_or_else(closed)?, child.stdout.take().ok_or_else(closed)?, child.stderr.take().ok_or_else(closed)?);
+        let (input, output, mut errors) = (group.child.stdin.take().ok_or_else(closed)?, group.child.stdout.take().ok_or_else(closed)?, group.child.stderr.take().ok_or_else(closed)?);
         let ending = async move {
             let mut stderr = Capture::default();
             copy(&mut errors, &mut stderr).await.map_err(&failed)?;
-            Ok((child.wait().await.map_err(&failed)?.into(), stderr))
+            Ok((group.wait().await.map_err(&failed)?.into(), stderr))
         };
         Ok(Self::new(name, input, output, ending, refused))
     }

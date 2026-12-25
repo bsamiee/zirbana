@@ -40,7 +40,7 @@ Queued bytes are drained at exit, even when a descendant holds the peer open. A 
 
 ## [04]-[PROCESSES]
 
-`process::Process` is one running command with an input, an output and an exit. `Process::spawn` starts it on this computer, and `zirbana-ssh` returns the same type for a remote command. Write its input and read its output as streams, or call `output` for stdout, stderr and status and `success` for the stdout of a command that must exit with zero. `fail_on_exit_status` reports a failed exit to the reader of a stream. A failure is a `CommandError` holding the command, its status and its stderr. Dropping the process stops it.
+`process::Process` is one running command with an input, an output and an exit. `Process::spawn` starts it on this computer, and `zirbana-ssh` returns the same type for a remote command. Write its input and read its output as streams, or call `output` for stdout, stderr and status and `success` for the stdout of a command that must exit with zero. `fail_on_exit_status` reports a failed exit to the reader of a stream. A failure is a `CommandError` holding the command, its status and its stderr. Dropping the process kills it with every process of its group, through `sudo` when it was started so. What a finished command left behind keeps running.
 
 `process::Group` runs a command in its own process group, captures its output and, when interrupted, stops the group: a descendant that still holds the output after the grace period is killed with it. `process::detach` and `process::raise_file_limit` prepare a daemon, and `process::wait_for_signal` completes on the first of the signals it is given.
 

@@ -1,17 +1,82 @@
+use core::error::Error;
 use core::mem::DropGuard;
+use core::time::Duration;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
 
+use futures::StreamExt;
+use rstest::rstest;
 use rustix::process::getuid;
 use tempfile::TempDir;
-use zirbana_machine::Machine;
-use zirbana_machine::commands::Privilege;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::pipe;
+use tokio::time::timeout;
+use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::{Machine, MachineError};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+enum Caller {
+    Output,
+    Lines,
+}
+
+fn fifo(folder: &Path, name: &str) -> Result<(OsString, pipe::Receiver, pipe::Sender), Box<dyn Error>> {
+    let path = folder.join(name);
+    Command::new("mkfifo").arg(&path).status()?;
+    let (receiver, sender) = (pipe::OpenOptions::new().open_receiver(&path)?, pipe::OpenOptions::new().open_sender(&path)?);
+    Ok((path.into(), receiver, sender))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
+#[case::child_of_a_shell("sleep 60 & echo; wait")]
+#[case::pipeline("{ echo; exec sleep 60; } | cat")]
+#[case::deaf_to_a_polite_signal("trap '' TERM HUP INT; echo; sleep 60; sleep 60")]
 #[tokio::test]
-async fn program_discovery_uses_the_first_runnable_file_for_each_scope() -> Result<(), Box<dyn core::error::Error>> {
+async fn a_dropped_command_ends_with_every_process_it_started(#[case] script: &str, #[values(Caller::Output, Caller::Lines)] caller: Caller) -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let (path, mut held, own) = fifo(folder.path(), "held")?;
+    let command = shell(&format!("exec 9>\"$1\"; {{ {script}; }} | tee /dev/fd/9"), [path]);
+    let running = async {
+        match caller {
+            Caller::Output => drop(Machine::Local.run(&command, &[], Privilege::User).await?),
+            Caller::Lines => Machine::Local.lines(&command, Privilege::User).await?.for_each(async |_| ()).await,
+        }
+        Ok::<_, MachineError>(())
+    };
+    tokio::select! {
+        ended = running => return Err(format!("the command ended by itself: {ended:?}").into()),
+        started = held.read_u8() => assert_eq!(started?, b'\n'),
+    }
+    drop(own);
+    assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_command_leaves_running_what_it_started() -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let ((answers, mut answer, _), (requests, _, mut request)) = (fifo(folder.path(), "answers")?, fifo(folder.path(), "requests")?);
+    let daemon = r#"{ read -r line; echo "$line"; } <"$1" >"$2" 2>/dev/null & echo started"#;
+    assert_eq!(Machine::Local.exec(shell(daemon, [requests, answers]), &[], Privilege::User).await?, b"started\n");
+    request.write_all(b"serving\n").await?;
+    let mut served = [0; 8];
+    timeout(DEADLINE, answer.read_exact(&mut served)).await??;
+    assert_eq!(&served, b"serving\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn program_discovery_uses_the_first_runnable_file_for_each_scope() -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let at = |path: &str| root.path().join(path);
     let folders = ["locked", "nested", "plain", "others", "bin with spaces"];
