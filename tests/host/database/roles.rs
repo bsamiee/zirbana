@@ -488,7 +488,7 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
     assert!(stale < 2_000, "the older order still finds {stale} of 2000 rows");
 
     let mut holder = pool.begin().await?;
-    sqlx::raw_sql("LOCK TABLE item IN ROW EXCLUSIVE MODE").execute(&mut *holder).await?;
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT FROM pg_class").execute(&mut *holder).await?;
     let cutting = async {
         until(&pool, "EXISTS (SELECT FROM pg_index WHERE NOT indisvalid)").await?;
         sqlx::raw_sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'REINDEX%'").execute(&pool).await?;

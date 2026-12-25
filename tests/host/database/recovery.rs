@@ -70,7 +70,7 @@ async fn stocked(server: &Shared, name: &str) -> Result<(), Box<dyn Error>> {
            COMMENT ON SCHEMA "Näh 5%" IS 'home of an extension';
            GRANT USAGE ON SCHEMA "Näh 5%" TO {reader};
            CREATE EXTENSION citext WITH SCHEMA "Näh 5%" VERSION '1.6';
-           SELECT lo_from_bytes(4242, decode(repeat('00ff', 3000), 'hex'));
+           SELECT lo_from_bytea(4242, decode(repeat('00ff', 3000), 'hex'));
            ALTER LARGE OBJECT 4242 OWNER TO {owner};
            GRANT SELECT ON LARGE OBJECT 4242 TO {reader};
            SET ROLE {owner};

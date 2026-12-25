@@ -72,10 +72,10 @@ async fn a_committed_send_is_handled_once_whichever_answer_its_relay_loses(#[val
         for (queue, payload) in [(MAIL, "first"), (EVENTS, "record"), (MAIL, "second")] {
             send(&source, queue, payload).await?;
         }
-        let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", server.port), line).await?;
+        let (port, proxy) = wire::postgres(format!("127.0.0.1:{}", server.port), line).await?;
         let relays = relaying(&source, port, &[(&target, BOTH)]).await?;
         let ended = line.until_killed(until(&source, DELIVERED)).await.transpose()?;
-        drop(relays.close().await);
+        drop((relays.close().await, proxy));
         if ended.is_none() {
             let _successor = relaying(&source, server.port.get(), &[(&target, BOTH)]).await?;
             until(&source, DELIVERED).await?;

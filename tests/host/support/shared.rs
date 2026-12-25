@@ -52,7 +52,7 @@ impl Shared {
             Endpoint { socket: home.path(Location::Socket { version }), socket_lock: home.path(Location::SocketLock { version }), session_lock: home.path(Location::SessionLock { version }) };
         let held = endpoint.hold_or_start(&key, Ready::within().into(), async |report| leases(&folder)?.stdout(report).stderr(Stdio::null()).spawn()).await?;
 
-        let project = Project::new(NAMESPACE, format!("host-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
+        let project = Project::new(NAMESPACE, format!("host-{name}-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
         let host_config = Some(HostConfig { port_bindings: Some([(format!("{port}/tcp"), Some(vec![binding]))].into()), ..HostConfig::default() });
         let networking_config = Some(NetworkingConfig { endpoints_config: Some([(project.network().name, EndpointSettings::default())].into()) });

@@ -161,7 +161,7 @@ def test_second_cancellation_stops_an_engine_that_ignores_shutdown(tmp_path: Pat
     """Cancel on entry and again from cleanup, which starts once the engine answers the first request."""
     engine = Scripted.playing(tmp_path, {"turns": [{"engine": [DELIVERY], "worker": ["shutdown"]}, {"engine": reply, "worker": []}], "status": None})
 
-    async def handler(_: Job) -> None:
+    async def handler(_job: Job) -> None:
         for _ in range(requests):
             worker.cancel()
         try:

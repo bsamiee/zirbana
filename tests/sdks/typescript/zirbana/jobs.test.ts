@@ -126,10 +126,11 @@ await test('a delivery reaches its handler whole wherever reads cut its line', {
         const raw = Buffer.concat([bytes.subarray(cut), ...(next === undefined ? [] : [next.bytes.subarray(0, next.cut)])]);
         return { engine: [], raw: raw.toString('latin1'), worker: [null] };
     });
-    await exchanged(context, { turns: [...turns, { engine: ['shutdown'], worker: [] }] }, ({ attempt, headers, payload: received }) => {
+    const { failure } = await exchanged(context, { turns: [...turns, { engine: ['shutdown'], worker: [] }] }, ({ attempt, headers, payload: received }) => {
         observed.push({ attempt, headers, received });
         return Promise.resolve();
     });
+    assert.ifError(failure);
     assert.deepEqual(observed, lines.map((_, index) => ({
         attempt: 1000 + index,
         headers: { '𐍈': 'north\u2028south\u2029' },

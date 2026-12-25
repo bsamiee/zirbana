@@ -116,6 +116,7 @@ const TAKE_POINT: &[&str] = &[
     "DO $$ BEGIN
          EXECUTE (SELECT format('COMMENT ON DATABASE api_point IS %L', shobj_description(oid, 'pg_database')) FROM pg_database WHERE datname = 'api_db');
      END $$",
+    "UPDATE pg_database SET datacl = (SELECT datacl FROM pg_database WHERE datname = 'api_db') WHERE datname = 'api_point'",
 ];
 const RETURN_TO_POINT: &[&str] = &["DROP DATABASE api_db WITH (FORCE)", "ALTER DATABASE api_point RENAME TO api_db"];
 
