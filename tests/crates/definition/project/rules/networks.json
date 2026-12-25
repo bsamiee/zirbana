@@ -32,7 +32,7 @@
                         },
                         { "cidr": "10.0.2.0/24", "machines": ["machine:gateway"] },
                         { "cidr": { "refused": "10.0.1.128/25" } },
-                        { "cidr": { "refused": "10.2.0.0/24" } },
+                        { "cidr": { "refused": { "refused": "10.2.0.7/24" } } },
                         { "cidr": "fd00:0:0:1::/64", "nat": { "refused": { "refused": { "size": 1 } } } }
                     ]
                 },
@@ -66,7 +66,12 @@
                     "subnets": [{ "cidr": "10.7.0.0/24", "machines": [{ "refused": "machine:google" }] }]
                 },
                 { "id": "network:second", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.8.0.0/16"], "peers": ["network:hosted", { "refused": "network:account" }] },
-                { "id": "network:account", "provider": { "digitalocean.vpc": { "region": "fra1", "credential": "OTHER" } }, "blocks": ["10.9.0.0/16"] },
+                {
+                    "id": "network:account",
+                    "provider": { "digitalocean.vpc": { "region": "fra1", "credential": "OTHER" } },
+                    "blocks": ["10.9.0.0/16"],
+                    "subnets": [{ "cidr": "10.9.0.0/24", "machines": [{ "refused": "machine:droplet" }] }]
+                },
                 {
                     "id": "network:own",
                     "blocks": ["10.10.0.0/16"],

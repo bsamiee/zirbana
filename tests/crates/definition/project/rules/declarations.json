@@ -3,7 +3,8 @@
     "backend": "studio",
     "apps": [
         { "related": { "id": "app:docs", "source": { "files": { "folder": "./public" } } } },
-        { "refused": { "id": "app:docs", "source": { "files": { "folder": "./manual" } } } }
+        { "refused": { "id": "app:docs", "source": { "files": { "folder": "./manual" } } } },
+        { "id": "app:site", "source": { "node": { "path": "./site" } }, "resources": { "docs": { "process": "app:docs/process:web" } } }
     ],
     "local": {
         "containers": [{ "related": { "id": "container:search", "image": "busybox:1.37.0" } }, { "refused": { "id": "container:search", "image": "busybox:1.36.0" } }],
