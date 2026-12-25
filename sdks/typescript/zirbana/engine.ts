@@ -33,13 +33,10 @@ export interface RunOptions {
 export interface Output {
     /** Exit status, or `null` when a signal ended the engine. */
     readonly status: number | null;
-    /** Signal that ended the engine, or `null` when it exited. */
     readonly signal: NodeJS.Signals | null;
     /** Whether `timeout` passed before the command was done, whatever status the engine stopped with. */
     readonly timedOut: boolean;
-    /** Standard output, read as UTF-8. */
     readonly stdout: string;
-    /** Standard error, read as UTF-8. */
     readonly stderr: string;
 }
 
@@ -50,11 +47,11 @@ export type Child<Stdio extends StdioOptions = 'pipe'> = ChildProcessByStdio<Pip
 
 /** The engine, and the folder and environment its commands start in. */
 export class Engine {
-    readonly directory: string | URL | undefined;
+    readonly directory: string | URL;
     readonly environment: Readonly<NodeJS.ProcessEnv>;
     readonly #executable: string | undefined;
 
-    constructor({ directory, environment, executable }: EngineOptions = {}) {
+    constructor({ directory = '.', environment, executable }: EngineOptions = {}) {
         this.directory = directory;
         this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#evaluation'), ...environment };
         this.#executable = executable;
@@ -67,8 +64,7 @@ export class Engine {
 
     /** Starts a command and returns its process, for logs and for commands that need a terminal. */
     start<const Stdio extends StdioOptions = 'pipe'>(args: readonly string[], options: StartOptions<Stdio> = {}): Child<Stdio> {
-        const directory = this.directory === undefined ? undefined : realpathSync.native(this.directory);
-        return spawn(this.executable, args, { ...options, cwd: directory, env: { ...process.env, ...this.environment } }) as Child<Stdio>;
+        return spawn(this.executable, args, { ...options, cwd: realpathSync.native(this.directory), env: { ...process.env, ...this.environment } }) as Child<Stdio>;
     }
 
     /** Runs a command without input until the engine ends, and returns what it wrote, whatever its exit status. */
@@ -79,7 +75,8 @@ export class Engine {
         await once(child, 'spawn');
         const [stdout, stderr] = [flowing(child.stdout), flowing(child.stderr)];
         await once(child, 'exit');
-        await polled();
+        await setImmediate();
+        await setImmediate();
         child.stdout.destroy();
         child.stderr.destroy();
         signal?.throwIfAborted();
@@ -93,11 +90,6 @@ const flowing = (stream: Readable): readonly string[] => {
     const chunks: string[] = [];
     stream.setEncoding('utf8').on('data', (chunk: string) => { chunks.push(chunk); });
     return chunks;
-};
-
-const polled = async (): Promise<void> => {
-    await setImmediate();
-    await setImmediate();
 };
 
 const installed = ({ name, optionalDependencies }: { readonly name: string; readonly optionalDependencies?: object }): string => {
