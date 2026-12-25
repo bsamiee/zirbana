@@ -260,7 +260,7 @@ impl State {
         let is_newest = self.versions.last().map(|(newest, _)| newest.as_str()) == version;
         let is_ready = |job: &Job| {
             let run = job.run_version.as_deref();
-            version.is_none() || run == version || run.is_none_or(|run| is_newest && self.versions.iter().all(|(present, _)| present != run))
+            version.is_none() || run.is_some() && run == version || is_newest && run.is_none_or(|run| self.versions.iter().all(|(present, _)| present != run))
         };
         let waiting = self.waiting.iter().find(|(_, job)| is_ready(job)).map(|(&(at, id), _)| (at, id, None));
         let held = self.held.iter().filter(|(_, held)| is_ready(&held.job)).map(|(&delivery, held)| (held.until, held.job.id, Some(delivery)));

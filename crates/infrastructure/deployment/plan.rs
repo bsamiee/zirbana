@@ -94,7 +94,7 @@ pub struct Proposal<'project> {
 impl<'project> Proposal<'project> {
     pub async fn prepare(run: &Run, document: &'project Document, name: &Name, apps: &Apps, host: &'project Host) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        run.bounded(async || Box::pin(observe(run, document, named, (apps, None), host, Review::Direct)).await).await
+        run.observing(async || Box::pin(observe(run, document, named, (apps, None), host, Review::Direct)).await).await
     }
 
     #[must_use]
@@ -110,7 +110,7 @@ impl<'project> Proposal<'project> {
         review: Review<'_>,
     ) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        run.bounded(async || Box::pin(observe(run, document, named, (apps, Some(restored)), host, review)).await).await
+        run.observing(async || Box::pin(observe(run, document, named, (apps, Some(restored)), host, review)).await).await
     }
 
     pub(crate) fn into_report(self) -> Plan { self.plan }
@@ -120,7 +120,7 @@ impl<'project> Proposal<'project> {
             Some(opening) => {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Planner { operator: Operator { document, host, .. }, named, apps, restored, .. } = opening.planner;
-                (run.bounded(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion)
+                (run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -232,8 +232,8 @@ async fn observe<'project>(
     }
     if let Some(state) = &state {
         inventory.renamed.clone_from(&state.moving);
-        let undeclared = crate::retirement::resources::undeclared(state, named, |address| candidates.dependencies.declares(address));
-        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).collect();
+        let undeclared = crate::retirement::resources::undeclared(state, named, |address| crate::ingress::declares(&candidates, address));
+        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(state.departed(named).map(|machine| (machine, Stays::Read))).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
@@ -388,7 +388,7 @@ pub async fn inspect(run: &Run, document: &Document, environment: &Target, apps:
         Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.inspect()).await).await,
         Target::Named(name) => {
             let (named, review) = (self::environment(document, name)?, if saves { Review::Capture } else { Review::Direct });
-            Ok(run.bounded(async || Box::pin(observe(run, document, named, (apps, None), host, review)).await).await?.plan)
+            Ok(run.observing(async || Box::pin(observe(run, document, named, (apps, None), host, review)).await).await?.plan)
         }
     }
 }

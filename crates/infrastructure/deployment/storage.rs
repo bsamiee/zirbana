@@ -96,12 +96,11 @@ impl<'definition> AssetWork<'definition> {
     // --- [OBSERVATION]
 
     pub(crate) async fn look(&self) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
-        let lookup = self.held.as_ref().map(|held| held.identity.id.as_str()).or(self.asset.origin().id());
-        let Some(id) = lookup else { return Ok(None) };
-        let found = supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| {
-            let is_recorded = self.held.as_ref().is_none_or(|held| found.is(supplier.provider(), &held.identity) && supplier.owns(&found, held.owner));
-            is_recorded.then(|| found.map(AssetDetails::from)).ok_or_else(|| self.refuse("has another native identity or owner than the recorded one"))
-        }).transpose()?);
+        let found = match (&self.held, self.asset.origin().id()) {
+            (Some(held), _) => supplied!(self, supplier => supplier.recorded(held).await?.map(|found| found.map(AssetDetails::from))),
+            (None, Some(id)) => supplied!(self, supplier => supplier.read(Lookup::Id(id)).await?.map(|found| found.map(AssetDetails::from))),
+            (None, None) => None,
+        };
         match (found, self.asset.origin()) {
             (Some(found), Origin::Existing(_)) => self.usable(found).map(Some),
             (found, _) => Ok(found),
@@ -175,7 +174,7 @@ impl<'definition> AssetWork<'definition> {
             (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
-        Ok(state::object(&held, origin)?.with("observed", &found.observed)?)
+        Ok(state::object(step, &held, origin)?.with("observed", &found.observed)?)
     }
 
     async fn obtained<T: Native + Stocked>(
@@ -192,7 +191,6 @@ impl<'definition> AssetWork<'definition> {
 
     pub(crate) async fn attach(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let (held, location) = (self.object()?, self.target_machine());
-        (self.accounts.prefix() == location.capacity.credential_scope()).ok_or_else(|| self.refuse("the asset and its attachment target belong to different accounts"))?;
         let holder = self.holder.as_ref().ok_or_else(|| self.refuse("the attachment target has no verified provider allocation"))?;
         let machine = self.machine(location, holder).await?;
         let slot = interface(self.asset);
@@ -240,11 +238,8 @@ impl<'definition> AssetWork<'definition> {
     }
 
     pub(crate) async fn remove(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let (held, is_adopted) = (self.object()?, self.asset.origin().id().is_some());
-        supplied!(self, supplier => {
-            (!is_adopted || supplier.marks()).ok_or_else(|| self.refuse("the provider records no owner on it, so it stays with the account it was borrowed from"))?;
-            step.remove(supplier, held).await?;
-        });
+        let held = self.object()?;
+        supplied!(self, supplier => step.remove(supplier, held).await?);
         Ok(Outputs::default())
     }
 

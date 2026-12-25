@@ -8,11 +8,11 @@ dotnet add package Zirbana
 
 No version is on NuGet before the first release. Until then, add a `ProjectReference` to `sdks/dotnet/Zirbana/Zirbana.csproj` in a checkout of the repository.
 
-To handle jobs, test against real databases or run Zirbana from a program, use [Zirbana.Engine](../Zirbana.Engine/README.md).
+To handle jobs, test against real databases or run Zirbana from a program, use [Zirbana.Engine](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana.Engine/README.md).
 
 ## [01]-[APP_ACCESS]
 
-Declare the app in `backend.ts`, which needs the [`zirbana` package of npm](../../typescript/zirbana/README.md). [Python](../../python/zirbana/README.md) works too.
+Declare the app in `backend.ts`, which needs the [`zirbana` package of npm](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md). [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md) works too.
 
 ```ts
 import { app, backend, dotnet, postgres, queue } from 'zirbana';
@@ -80,4 +80,4 @@ internal sealed record Order(string Id);
 - Apps that are trimmed or compiled ahead of time pass a source-generated `JsonTypeInfo<T>`
 - Handlers in any language continue the trace of `Activity.Current`
 
-Jobs run at least once, so their handler has to stand a repeat. [Jobs and streams](../../../docs/design/jobs-and-streams.md) explains lost commits, delivery, retries and dead letters.
+Jobs run at least once, so their handler has to stand a repeat. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains lost commits, delivery, retries and dead letters.

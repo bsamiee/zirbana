@@ -7,7 +7,6 @@ use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use zirbana::errors::grouped;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana::names::Name;
 use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
@@ -24,6 +23,7 @@ use zirbana_postgres::{PostgresError, Server};
 use super::DatabaseRequest;
 use crate::DeploymentError;
 use crate::record::Instance;
+use crate::worker::Transfers;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,7 +34,6 @@ pub(crate) const SCHEMA: &str = "jobs";
 #[derive(Debug, Default)]
 pub(crate) struct QueueRequest {
     pub(crate) definitions: Vec<QueueDefinition>,
-    pub(crate) relay_targets: usize,
     pub(crate) producers: BTreeMap<String, usize>,
 }
 
@@ -48,16 +47,6 @@ pub(super) struct QueueWork<'request> {
 
 impl QueueWork<'_> {
     fn is_retained(&self) -> bool { self.current.as_ref().is_none_or(|relay| relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none())) }
-
-    fn undeclared_homes(&self) -> impl Iterator<Item = &RemoteDatabase> {
-        let declared = self.wanted.iter().filter_map(|queue| match &queue.location {
-            QueueLocation::Remote { destination, .. } => destination.database.as_ref(),
-            QueueLocation::Local { .. } => None,
-        });
-        let declared = declared.collect::<Vec<_>>();
-        let retained = self.current.iter().flat_map(|relay| relay.queues.values()).filter(|queue| queue.retained);
-        retained.filter_map(|queue| queue.destination.as_ref()?.database.as_ref()).filter(move |home| !declared.contains(home))
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -65,13 +54,7 @@ impl QueueWork<'_> {
 // --- [DECLARATION]
 
 impl QueueRequest {
-    pub(crate) fn resolve(
-        database: &str,
-        queues: &BTreeSet<MessageBinding>,
-        streams: &BTreeSet<MessageBinding>,
-        bindings: &Bindings<'_, ServiceEngine>,
-        relay_targets: usize,
-    ) -> Result<Self, DeploymentError> {
+    pub(crate) fn resolve(database: &str, queues: &BTreeSet<MessageBinding>, streams: &BTreeSet<MessageBinding>, bindings: &Bindings<'_, ServiceEngine>) -> Result<Self, DeploymentError> {
         let definitions = queues.iter().map(|work| (work, false)).chain(streams.iter().map(|work| (work, true))).map(|(work @ MessageBinding { name, native_name, delivery }, is_stream)| {
             let (senders, location) = match delivery {
                 DeliveryMode::Stored { retention, partition, size, .. } => {
@@ -91,7 +74,7 @@ impl QueueRequest {
             };
             Ok(QueueDefinition { name: native_name.clone(), senders, location })
         });
-        Ok(Self { definitions: definitions.collect::<Result<_, DeploymentError>>()?, relay_targets, producers: producers(queues.iter().chain(streams)).collect() })
+        Ok(Self { definitions: definitions.collect::<Result<_, DeploymentError>>()?, producers: producers(queues.iter().chain(streams)).collect() })
     }
 }
 
@@ -108,18 +91,12 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
     relay.into_iter().chain(producers(share.kind.messages()).map(|(role, _)| role)).unique()
 }
 
-pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], work: &BTreeMap<&str, QueueWork<'request>>, instance: &Name, live: &LiveState) -> Vec<LoginSpec<'request>> {
-    let transfers = work.values().flat_map(|held| held.undeclared_homes().map(|home| (held.roles.writer.as_str(), (home.instance.as_str(), home.name.as_str())))).collect::<BTreeSet<_>>();
-    let declared = requests.iter().filter(|request| !request.queues.definitions.is_empty()).map(|request| (&request.roles, request.queues.relay_targets, 0));
-    let retired = work.values().filter(|held| held.wanted.is_empty() && held.is_retained()).map(|held| {
-        let limit = held.roles.additional.first().and_then(|relay| live.roles.get(relay)?.connection_limit).unwrap_or_default();
-        (held.roles, 0, u64::try_from(limit).unwrap_or_default().saturating_sub(1))
-    });
-    let relays = declared.chain(retired).filter_map(|(roles, targets, kept)| {
-        let writer = roles.writer.as_str();
-        let undeclared = transfers.iter().filter(|(source, home)| *source == writer || *home == (instance.as_ref(), writer)).count();
-        let direct_connections = OutboxRelay::connections((targets + undeclared).max(1)).max(kept);
-        Some(LoginSpec { role: roles.additional.first()?, direct_connections, pooled_clients: BTreeMap::from([(writer, 1)]) })
+pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], work: &BTreeMap<&str, QueueWork<'request>>, transfers: &Transfers) -> Vec<LoginSpec<'request>> {
+    let declared = requests.iter().filter(|request| !request.queues.definitions.is_empty()).map(|request| &request.roles);
+    let retired = work.values().filter(|held| held.wanted.is_empty() && held.is_retained()).map(|held| held.roles);
+    let relays = declared.chain(retired).filter_map(|roles| {
+        let direct_connections = OutboxRelay::connections(transfers.partners.get(&roles.writer).copied().unwrap_or_default());
+        Some(LoginSpec { role: roles.additional.first()?, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
     });
     let senders = requests.iter().flat_map(|request| {
         let clients = |replicas: usize| (replicas as u64).saturating_mul(2 * u64::from(Postgres::CONNECTIONS));
@@ -136,7 +113,7 @@ pub(super) async fn review<'request>(
     (desired, recorded): (&'request [DatabaseRequest<'request>], &'request [(String, RoleNames)]),
     stored: &Instance,
     live: &LiveState,
-    draining: Option<&BTreeSet<String>>,
+    transfers: &Transfers,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
@@ -154,7 +131,7 @@ pub(super) async fn review<'request>(
                 Installed::Absent | Installed::Behind => None,
                 Installed::Current(work) => Some(work),
             };
-            Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), current })))
+            Ok(Some((database, QueueWork { roles, wanted, is_draining: transfers.draining.contains(database), current })))
         };
         observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
     });

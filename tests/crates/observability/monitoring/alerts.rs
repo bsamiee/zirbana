@@ -1,25 +1,22 @@
-use core::error::Error;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
 use jiff::{SignedDuration, Timestamp};
-use proptest::collection::vec;
+use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use proptest::property_test;
 use proptest::sample::select;
-use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{Bound, BurnRateRule, ThresholdRule};
 use zirbana_monitoring::probes::CheckResult;
 
+use crate::Failure;
 use crate::objectives::PROBE;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
-const ABOVE: Bound = Bound::Above { limit: 5.0, fresh_for: Duration::from_secs(30) };
-const BELOW: Bound = Bound::Below { limit: 5.0, fresh_for: Duration::from_secs(30) };
 
 fn latest_checks(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
     let times = (1..).map(|back: i64| through - SignedDuration::from_mins(back));
@@ -27,55 +24,48 @@ fn latest_checks(through: Timestamp, failed: impl IntoIterator<Item = Option<boo
     times.zip(failed).filter_map(check).collect()
 }
 
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[rstest]
-#[case::held(ABOVE, 60, &[(10, 9.0), (40, 6.0), (90, 7.0)], Some(10), Some(true))]
-#[case::held_to_the_second(ABOVE, 60, &[(30, 9.0), (90, 7.0)], Some(30), Some(true))]
-#[case::a_second_short_between_its_samples(ABOVE, 60, &[(31, 9.0), (90, 7.0)], Some(31), None)]
-#[case::began_after_a_sample_within_the_bound(ABOVE, 60, &[(10, 4.0), (60, 6.0), (90, 7.0)], Some(60), Some(false))]
-#[case::may_have_begun_before_the_samples(ABOVE, 60, &[(60, 6.0), (90, 7.0)], Some(60), None)]
-#[case::interrupted(ABOVE, 60, &[(10, 9.0), (40, 5.0), (90, 7.0)], Some(90), Some(false))]
-#[case::clear(ABOVE, 60, &[(10, 9.0), (90, 5.0)], None, Some(false))]
-#[case::below(BELOW, 60, &[(10, 4.0), (90, 1.0)], Some(10), Some(true))]
-#[case::latest_as_old_as_it_may_be(ABOVE, 60, &[(10, 9.0), (70, 9.0)], Some(10), Some(true))]
-#[case::latest_a_second_too_old(ABOVE, 59, &[(10, 9.0), (69, 9.0)], Some(10), None)]
-#[case::fresh_breach_that_need_not_last(ABOVE, 0, &[(99, 9.0)], Some(99), Some(true))]
-#[case::fresh_sample_within_the_bound(ABOVE, 0, &[(99, 1.0)], None, Some(false))]
-#[case::old_breach_that_need_not_last(ABOVE, 0, &[(40, 9.0)], Some(40), None)]
-#[case::old_sample_within_the_bound(ABOVE, 0, &[(40, 1.0)], None, None)]
-#[case::old_sample_that_the_caller_calls_fresh(Bound::Above { limit: 5.0, fresh_for: MINUTE }, 0, &[(40, 9.0)], Some(40), Some(true))]
-#[case::not_a_number_after_a_breach(ABOVE, 60, &[(10, 9.0), (80, 9.0), (90, f64::NAN)], Some(10), Some(true))]
-#[case::not_a_number_alone(ABOVE, 0, &[(90, f64::NAN)], None, None)]
-#[case::unknown(ABOVE, 0, &[], None, None)]
-#[case::later_samples_alone(BELOW, 0, &[(101, 1.0)], None, None)]
-#[case::silent(Bound::Absent, 60, &[(40, 9.0)], Some(40), Some(true))]
-#[case::silent_for_less(Bound::Absent, 60, &[(41, 9.0)], Some(41), Some(false))]
-#[case::silent_but_for_no_number(Bound::Absent, 60, &[(40, 9.0), (90, f64::NAN)], Some(40), Some(true))]
-#[case::never_seen(Bound::Absent, 60, &[], None, Some(true))]
-fn a_threshold_is_decided_by_fresh_samples_that_cover_the_time_it_has_to_hold(
-    #[case] bound: Bound,
-    #[case] held: u64,
-    #[case] samples: &[(i64, f64)],
-    #[case] since: Option<i64>,
-    #[case] firing: Option<bool>,
-) -> Result<(), Box<dyn Error>> {
-    let rule = ThresholdRule { name: "depth".to_owned(), bound, held: Duration::from_secs(held) };
-    let samples = samples.iter().rev().map(|&(at, value)| Ok((Timestamp::from_second(at)?, value))).collect::<Result<Vec<_>, jiff::Error>>()?;
-    let alert = rule.evaluate(BTreeMap::new(), samples, Timestamp::from_second(100)?);
-    assert_eq!((alert.evidence.since.map(Timestamp::as_second), alert.firing), (since, firing));
-    Ok(())
+fn bounds(fresh: u64) -> impl Strategy<Value = Bound> {
+    let (limit, fresh_for) = (5.0, Duration::from_secs(fresh));
+    select(vec![Bound::Above { limit, fresh_for }, Bound::Below { limit, fresh_for }, Bound::Absent])
 }
 
-#[rstest]
-#[case::at_its_share(4, Some(false))]
-#[case::past_its_share(5, Some(true))]
-fn a_burn_rate_fires_once_failures_exceed_their_share(#[case] failures: usize, #[case] firing: Option<bool>) -> Result<(), Box<dyn Error>> {
-    let rule = "page=0.02:10m:10m".parse()?;
-    let objective = ServiceLevelObjective::new("0.9".parse()?, 2_000 * MINUTE, MINUTE, [rule])?;
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[property_test]
+fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
+    #[strategy = (0..=6_u64).prop_flat_map(bounds)] bound: Bound,
+    #[strategy = 0..=6_u64] held: u64,
+    #[strategy = btree_map(0..=12_i64, select(vec![1.0, 1.0, 5.0, 9.0, 9.0, f64::NAN]), 0..7)] samples: BTreeMap<i64, f64>,
+) {
+    let (now, at) = (10, |second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second));
+    let rule = ThresholdRule { name: "depth".to_owned(), bound, held: Duration::from_secs(held) };
+    let alert = rule.evaluate(BTreeMap::new(), samples.iter().rev().map(|(&second, &value)| (at(second), value)), at(now));
+
+    let known = samples.into_iter().filter(|(second, value)| *second <= now && !value.is_nan()).collect::<BTreeMap<_, _>>();
+    let latest = known.last_key_value().map(|(&second, _)| second);
+    let breaches = |second: i64, before: bool| match (known.range(..=second).next_back(), bound) {
+        (Some((_, value)), Bound::Above { limit, .. }) => *value > limit,
+        (Some((_, value)), Bound::Below { limit, .. }) => *value < limit,
+        (Some(_), Bound::Absent) | (None, _) => before,
+    };
+    let fires = |last: i64, before: bool| (0..=held).all(|back| breaches(last.saturating_sub_unsigned(back), before));
+    let expected = match bound {
+        Bound::Absent => (latest, Some(latest.is_none_or(|last| now.abs_diff(last) >= held))),
+        Bound::Above { fresh_for, .. } | Bound::Below { fresh_for, .. } => {
+            let fresh = latest.filter(|last| now.abs_diff(*last) <= fresh_for.as_secs());
+            let since = latest.and_then(|last| (0..=last).rev().take_while(|second| breaches(*second, false)).last());
+            (since, fresh.filter(|last| fires(*last, false) == fires(*last, true)).map(|last| fires(last, true)))
+        }
+    };
+    prop_assert_eq!((alert.evidence.since.map(Timestamp::as_second), alert.firing), expected);
+}
+
+#[test]
+fn a_burn_rate_fires_once_failures_exceed_their_share() -> Result<(), Failure> {
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.9".parse()?, 2_000 * MINUTE, MINUTE, ["page=0.02:10m:10m".parse()?])?;
     let through = Timestamp::from_second(600_000)?;
-    let report = objective.evaluate(PROBE, latest_checks(through, (0..10).map(|back| Some(back < failures))), through);
-    assert_eq!(report.alerts().map(|alert| alert.firing).collect::<Vec<_>>(), [firing], "2% of a budget of 200 failures is 4");
+    let firing = |failures| objective.evaluate(PROBE, latest_checks(through, (0..10).map(|back| Some(back < failures))), through).alerts().map(|alert| alert.firing).collect::<Vec<_>>();
+    assert_eq!([4, 5].map(firing), [[Some(false)], [Some(true)]], "2% of a budget of 200 failures is 4");
     Ok(())
 }
 
@@ -91,7 +81,7 @@ fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
     let share = budget * (1_000 - target) * u64::from(long * multiple);
     prop_assume!(share < u64::from(long) * 1_000_000, "the rule could never fire");
     let rule = BurnRateRule { name: "page".to_owned(), budget: Decimal::new(budget.cast_signed(), 3), short: MINUTE * short, long: MINUTE * long };
-    let objective = ServiceLevelObjective::new(Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule]).map_err(|refused| TestCaseError::fail(refused.to_string()))?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule])?;
     let through = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(600_000);
     let report = objective.evaluate(PROBE, latest_checks(through, checks.iter().copied()), through);
 

@@ -32,7 +32,7 @@ use crate::disclosure::Kept;
 use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
-use crate::machines::daemons::{manager, supervise};
+use crate::machines::daemons::{manager, service, service_prefix, supervise};
 use crate::rollout::Outcome;
 use crate::services::Services;
 use crate::services::ports::{settle, start};
@@ -161,10 +161,11 @@ impl<'run> Starting<'run> {
             Some(reached) => Some(reached.clone()),
             None => {
                 guest::converge(document, host, needs, *bound).await?;
-                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await? }
+                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await?.left() }
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
+        let docker = self.claim.fenced(docker);
         let checkout = self.claim.state().checkout.clone().map(|checkout| checkout.bound(&docker, daemon.info.id.as_deref())).transpose()?;
         let binding = self.claim.update(|state| {
             state.checkout = checkout;
@@ -192,7 +193,9 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        supervise(&manager(Machine::Local, &host.home), &host.root, project, None, &resources.daemons, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
+        let prefix = service_prefix(project);
+        let services = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        supervise(&manager(Machine::Local, &host.home), &prefix, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
     }
 
     // --- [SERVICES]
@@ -230,7 +233,7 @@ impl<'run> Starting<'run> {
         let (services, refused) = self.environment.resolved(&self.inputs);
         let is_whole = instance.shares.iter().all(|share| refused.iter().all(|(owner, _)| *owner != share.owner));
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
-        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await
+        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await.map(drop)
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {

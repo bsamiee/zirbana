@@ -25,7 +25,6 @@ fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source
     let service = ServiceIdentity { instance: stated("portfolio.4242"), ..ServiceIdentity::new("studio", "local", "portfolio") };
     let local = instrumentation(&service, None, None, &app.source).into_iter().collect::<BTreeMap<_, _>>();
     let expected = [
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
         ("OTEL_SERVICE_NAME", "portfolio"),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,service.name=portfolio,deployment.environment.name=local,service.instance.id=portfolio.4242"),
     ]

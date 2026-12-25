@@ -18,7 +18,7 @@ Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tes
 |  [08]   | Python and .NET SDKs        | `pytest`                                                                        |
 |  [09]   | Python lint and types       | `ruff check` and `ty check`                                                     |
 |  [10]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts`                           |
-|  [11]   | TypeScript lint and types   | `oxlint` and `tsc -p tests/tsconfig.json`                                       |
+|  [11]   | TypeScript lint and types   | `oxlint` and `tsc -p sdks/typescript/zirbana --noEmit`                          |
 
 - Rows 01, 02 and 06 skip every host suite. Run rows 03, 05 and 07 as well, or a broken one stays unseen
 - Host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`
@@ -31,6 +31,7 @@ When an agent calls `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
+- `docker` is the exception. It goes to the sandbox that holds the checkout's containers, also while another command runs there
 - Variables set in front of a command never reach the sandbox
 - Run a whole shell line in the sandbox with `boatparty run sh -c '<line>'`
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine

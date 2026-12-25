@@ -66,7 +66,7 @@ const REQUESTS: [(&str, &[&str]); 32] = [
     ("telemetry query", &[]),
     ("telemetry releases", &["production", "--otlp"]),
     ("telemetry retention", &[]),
-    ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
+    ("telemetry slo", &["pages", "--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
     ("up", &[]),
 ];
 
@@ -163,7 +163,10 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     let shares = json!({ "shop_db": { "login": { "password": format!("{MARK}login") } } });
     let server = json!({ "secrets": { "password": format!("{MARK}administrator") }, "ports": {}, "shares": shares });
-    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
+    let launch = json!({ "image": "debian/13", "remote": format!("https://trial:{MARK}images@images.invalid") });
+    let guest = json!({ "id": "machine:guest", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "trial", "launch": launch } } });
+    let declared = json!({ "id": "environment:production", "machines": [guest] });
+    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "declared": declared }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
     database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
     database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
@@ -298,7 +301,7 @@ fn two_saved_plans_of_one_definition_have_no_digest_of_it_in_common() -> io::Res
 #[case::store_in_an_argument(json!({}), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#], "--to")]
 #[case::header_without_a_name(json!({}), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"], "--header")]
 #[case::endpoint(json!({}), &["telemetry", "probe", "http://trial:confidential-word@127.0.0.1:99999"], "<ENDPOINT>")]
-#[case::webhook(json!({}), &["telemetry", "slo", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
+#[case::webhook(json!({}), &["telemetry", "slo", "pages", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
 #[case::duty_of_a_service(json!({}), &["internal", "maintain", "--help"], "ZIRBANA_MAINTENANCE")]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;

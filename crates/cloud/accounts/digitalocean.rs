@@ -1,7 +1,9 @@
 use core::num::NonZero;
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use derive_more::{Deref, From};
+use derive_more::Deref;
+use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -9,6 +11,7 @@ use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::errors::ProviderError;
@@ -26,11 +29,19 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [CLIENTS]
 
-#[derive(Debug, Clone, Deref, From)]
-pub struct Client(http::Client);
+#[derive(Debug, Clone, Deref)]
+pub struct Client {
+    #[deref]
+    api: http::Client,
+    team: Arc<OnceCell<Option<String>>>,
+}
+
+impl From<http::Client> for Client {
+    fn from(api: http::Client) -> Self { Self { api, team: Arc::default() } }
+}
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.digitalocean.com/v2/")?.authorized("Bearer", token).map(Self::from) }
 
     pub fn rows<'client, 'path, 'query, Item>(
         &'client self,
@@ -58,6 +69,8 @@ impl Client {
     }
 
     pub async fn account(&self) -> Result<Account, ProviderError> { self.get::<Answer<_>>(["account"], &[]).await.map(|answer| answer.item) }
+
+    pub async fn team(&self) -> Result<Option<String>, ProviderError> { self.team.get_or_try_init(async || self.account().await.map(|account| account.team().map(str::to_owned))).await.cloned() }
 
     pub async fn tag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
         match self.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
@@ -152,7 +165,7 @@ impl Scope for Team {
 
     fn location(&self) -> &Location { &self.location }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.team().await }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
@@ -193,7 +206,9 @@ impl Natives<Value> for Team {
     async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = found.identity.id.as_str();
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
-        self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
+        self.client.tag(&owner_tag(owner), kind, [id]).await?;
+        let former = found.owning_request().filter(|former| *former != owner).map(owner_tag);
+        OptionFuture::from(former.as_deref().map(|former| self.client.delete(["tags", former]))).await.transpose().map(|_| None).map_err(ProviderError::unconfirmed)
     }
 
     async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -209,7 +224,10 @@ pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }
 #[must_use]
 pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
 
-pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> { Owner::among(tags.into_iter().filter_map(|tag| tag.split_once(':'))) }
+pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> {
+    let marks = tags.into_iter().filter_map(|tag| Owner::among(tag.split_once(':')));
+    marks.min_by_key(Owner::is_nobody)
+}
 
 fn sole<'wire, D, T>(answer: D) -> Result<T, D::Error>
 where

@@ -14,6 +14,7 @@ use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
+use zirbana_terminal::process::CommandError;
 
 use super::server::{cut_at_each_statement, described, until};
 use crate::support::shared::{self, Shared};
@@ -158,7 +159,7 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     for (edit, reason) in change.impossible {
         let refused = declared.reconcile(folder(&declared, &[*edit], kinds.clone()).spec(&declared)).await;
         let stated = match &refused {
-            Err(PostgresError::Refused { reason: stated, .. } | PostgresError::Docker(deref!(DockerError::Exited { stderr: stated, .. }))) => stated.as_str(),
+            Err(PostgresError::Refused { reason: stated, .. } | PostgresError::Docker(deref!(DockerError::Exited { source: CommandError { diagnostic: stated, .. }, .. }))) => stated.as_str(),
             _ => "",
         };
         assert!(stated.contains(reason), "{refused:?} for {edit:?}, where {reason} is at fault");
