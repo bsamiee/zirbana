@@ -9,11 +9,11 @@ use uuid::Uuid;
 use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
-use zirbana_jobs::postgres::schema::{Definition, Privileges, Schema};
+use zirbana_jobs::postgres::schema::{Definition, Schema};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
+use zirbana_postgres::roles::privileges::grant_schema;
 use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
 
 use super::server::{login, sqlstate};
@@ -23,22 +23,23 @@ use crate::support::services::{LocalServices, credential, deployment_failure, en
 
 const DATABASE: &str = "media_inbox";
 const PRODUCER: &str = "notify_uploads";
-const UNNAMED: &str = "SELECT jobs.enqueue_scheduled('uploads', $1::timestamptz, false) = $1::timestamptz";
-const NAMED: &str = "SELECT jobs.enqueue_scheduled('uploads', $1::timestamptz, false, 'digest') = $1::timestamptz";
+const UNNAMED: &str = "SELECT last_scheduled_at = $1::timestamptz FROM jobs.enqueue_scheduled('uploads', '', $1::timestamptz)";
+const NAMED: &str = "SELECT last_scheduled_at = $1::timestamptz FROM jobs.enqueue_scheduled('uploads', 'digest', $1::timestamptz)";
+const RECOVERED: &str = "SELECT count(*) = 0 FROM jobs.recover_lease('uploads', ARRAY[uuidv7()], '1 min') WHERE $1::text IS NOT NULL";
 const CATALOG: &str = "TABLE observed.catalog";
 const ROWS: &str = "SELECT * FROM observed.rows()";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const EARLIER: &str = r#"
-DROP FUNCTION jobs.holds_records, jobs.enqueue_scheduled;
-CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean) RETURNS timestamptz LANGUAGE sql AS $$
+DROP FUNCTION jobs.holds_records, jobs.recover_lease;
+CREATE OR REPLACE FUNCTION jobs.enqueue_scheduled(queue_name text, schedule_name text, due timestamptz DEFAULT NULL) RETURNS TABLE (last_scheduled_at timestamptz, clock timestamptz) LANGUAGE sql AS $$
     WITH advanced AS (
-        INSERT INTO jobs.schedule AS s (queue, name, last_scheduled_at) VALUES (enqueue_scheduled.name, '', due)
-        ON CONFLICT (queue, name) DO UPDATE SET last_scheduled_at = due WHERE NOT first AND s.last_scheduled_at < due RETURNING s.queue
+        INSERT INTO jobs.schedule AS s (queue, name, last_scheduled_at) VALUES (queue_name, schedule_name, due)
+        ON CONFLICT (queue, name) DO UPDATE SET last_scheduled_at = due WHERE s.last_scheduled_at < due RETURNING s.queue
     )
     SELECT jobs.enqueue(uuidv7(), a.queue, to_json(to_char(due AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', NULL, NULL, clock_timestamp()) FROM advanced a;
-    SELECT s.last_scheduled_at FROM jobs.schedule s WHERE s.queue = enqueue_scheduled.name AND s.name = ''
+    SELECT s.last_scheduled_at, clock_timestamp() FROM jobs.schedule s WHERE s.queue = queue_name AND s.name = schedule_name
 $$;
 "#;
 
@@ -106,32 +107,31 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     let declared = observed(&mut admin, CATALOG).await?;
 
     let current = Schema::default().definition();
-    let previous = Definition { routines: format!("{}{EARLIER}", current.routines), ..current };
+    let previous = Definition { declaration: format!("{}{EARLIER}", current.declaration), ..current };
     let mut owner = open(&mover).await?;
     assert_eq!(reconcile(&mut owner, &previous.schema_objects()).await?, SchemaChange::Repaired, "install the previous declaration");
     owner.close().await?;
-    let Privileges { tables, sequences, routines } = Privileges::WORKER;
-    let granted = BTreeMap::from([(DATABASE, SchemaGrant { tables, sequences, routines }), (PRODUCER, SchemaGrant { tables: &[], sequences: &[], routines: Privileges::PRODUCER.routines })]);
+    let granted = BTreeMap::from([(DATABASE, Schema::WORKER), (PRODUCER, Schema::PRODUCER)]);
     grant_schema(&mut admin, "jobs", "zirbana", (&granted, &[])).await?;
     sqlx::raw_sql(REFUSE_COMPLETING_GRANT).execute(&mut admin).await?;
 
     let (mut worker, mut producer) = (open(DATABASE).await?, open(PRODUCER).await?);
     let [first, second, next, digest] = ["2026-11-30T03:00:00Z", "2026-12-01T03:00:00Z", "2026-12-02T03:00:00Z", "2026-11-30T05:00:00Z"];
     let sent = send(&mut producer).await?;
-    let (leased, delivery) = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease('uploads', 5, 1, '10 min', NULL)").fetch_one(&mut worker).await?;
+    let (leased, delivery) = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease('uploads', ARRAY[uuidv7()], 5, '10 min', NULL)").fetch_one(&mut worker).await?;
     assert_eq!(leased, sent, "the worker leases the producer's upload");
     assert!(schedule(&mut worker, UNNAMED, first).await?, "the previous declaration schedules {first}");
-    assert_eq!(sqlstate(schedule(&mut worker, NAMED, digest).await)?.as_deref(), Some(unsupported), "the previous declaration has no named schedules");
+    assert_eq!(sqlstate(schedule(&mut worker, RECOVERED, digest).await)?.as_deref(), Some(unsupported), "the previous declaration recovers no lease");
 
     let (catalog, serving) = (observed(&mut admin, CATALOG).await?, observed(&mut admin, ROWS).await?);
     let failure = deployment_failure(apply().await);
     assert_matches!(
         failure,
-        Some(DeploymentError::At { subject: Subject::Declared(concerned), source: deref!(DeploymentError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, source } }) })
-            if concerned.to_string() == "app:media/queue:inbox" && database == DATABASE && source.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("ZG001"),
+        Some(DeploymentError::At { subject: Subject::Declared(concerned), source: deref!(DeploymentError::Queues { database, source: JobsError::Store { code: ErrorCode::Refused, cause } }) })
+            if concerned.to_string() == "app:media/queue:inbox" && database == DATABASE && cause.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("ZG001"),
         "deployment reports the refusal of the grant that completes the declared catalog"
     );
-    assert_eq!(sqlstate(schedule(&mut worker, NAMED, digest).await)?.as_deref(), Some(unsupported), "the worker still meets the previous declaration after the refusal");
+    assert_eq!(sqlstate(schedule(&mut worker, RECOVERED, digest).await)?.as_deref(), Some(unsupported), "the worker still meets the previous declaration after the refusal");
     assert_unchanged(&catalog, &observed(&mut admin, CATALOG).await?, "the refused upgrade");
     assert_unchanged(&serving, &observed(&mut admin, ROWS).await?, "the refused upgrade");
     for slot in [first, second] {
@@ -146,7 +146,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     assert_unchanged(&accepted, &observed(&mut admin, ROWS).await?, "the retry");
     let callers = "SELECT rolname::text FROM pg_roles WHERE rolcanlogin AND NOT rolsuper AND has_function_privilege(oid, 'jobs.enqueue_scheduled'::regproc, 'EXECUTE') ORDER BY 1";
     assert_eq!(sqlx::query_scalar::<_, String>(callers).fetch_all(&mut admin).await?, [DATABASE, &mover], "logins that can schedule after the retry");
-    for (statement, slot) in [(UNNAMED, second), (UNNAMED, next), (NAMED, digest), (NAMED, digest)] {
+    for (statement, slot) in [(RECOVERED, digest), (UNNAMED, second), (UNNAMED, next), (NAMED, digest), (NAMED, digest)] {
         assert!(schedule(&mut worker, statement, slot).await?, "the connected worker schedules {slot} with {statement} after the retry");
     }
     assert_eq!(send(&mut producer).await?, sent, "the producer repeats its key after the retry");

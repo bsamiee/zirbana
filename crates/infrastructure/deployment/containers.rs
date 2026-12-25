@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Report;
 use std::path::PathBuf;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
@@ -9,7 +10,6 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
@@ -18,7 +18,7 @@ use zirbana::reference::Address;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::name_of;
-use zirbana_docker::expiry::Deadline;
+use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
@@ -60,11 +60,8 @@ pub fn declared(
     now: Timestamp,
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
-    let identity = container.id.to_string();
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?
-        .map(|lifetime| lifetime.deadline(project, (&name, &identity), observed, deadlines, now).map(|deadline| lifetime.labels(project, &identity, deadline)))
-        .transpose()?;
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.deadline(project, &name, observed, deadlines, now).map(|deadline| lifetime.labels(&project.namespace, deadline))).transpose()?;
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
@@ -138,16 +135,20 @@ pub(crate) async fn planned(
     };
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expiring = containers.iter().filter_map(|container| {
-        let record = |expiring: zirbana_docker::expiry::Lifetime| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder));
-        expiry(container.lifetime).map(|expiring| expiring.map(record)).transpose()
+        let ended = ended_lifetime(project, &container.id.to_string(), &folder);
+        expiry(container.lifetime).map(|expiring| expiring.map(|expiring| (project.container_name(container.id.name()), (ended, expiring)))).transpose()
     });
-    let expired = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
-    let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expired.contains_key(name))).filter_map(|container| container.id.as_deref());
+    let expiring = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
+    let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expiring.contains_key(name))).filter_map(|container| container.id.as_deref());
     let current = held.map(|id| (home.path(Location::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
-    let read = machine.read_all(current.keys().chain(expired.values()).map(PathBuf::as_path), privilege).await?;
-    let read = read.into_iter().map(|(file, bytes)| Deadline::decode(&file, &bytes).map(|deadline| (file, deadline))).collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
-    let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
-    let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
+    let read = machine.read_all(current.keys().chain(expiring.values().map(|(ended, _)| ended)).map(PathBuf::as_path), privilege).await?;
+    let recorded = current.iter().filter_map(|(file, id)| {
+        let unreadable = |error: &DockerError| tracing::warn!(container = id, error = %Report::new(error), "its recorded deadline cannot be read, so it starts another");
+        Deadline::decode(file, read.get(file)?).inspect_err(unreadable).ok().map(|deadline| ((*id).to_owned(), deadline))
+    });
+    let deadlines = recorded.collect::<BTreeMap<_, _>>();
+    let has_ended = |(ended, policy): &(PathBuf, zirbana_docker::expiry::Lifetime)| read.get(ended).is_some_and(|record| policy.has_ended(record));
+    let has_expired = |container: &Container<_>| expiring.get(&project.container_name(container.id.name())).is_some_and(has_ended);
     let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
     let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
@@ -215,8 +216,6 @@ fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogCo
     let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", labels)];
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect()) }
 }
-
-pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
     docker.replace_file(&NAMESPACE, container, Upload { path: path.to_owned(), uid, gid, bytes: content.to_vec().into(), .. }).await

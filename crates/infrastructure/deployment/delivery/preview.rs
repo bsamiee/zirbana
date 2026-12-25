@@ -64,7 +64,7 @@ impl State {
     pub(super) async fn read(run: &Run, document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<Self, DeploymentError> {
         let index = Name::try_new(format!("previews-{}", namespace(repository, environment)))?;
         document.environment(&index).is_none().ok_or_else(|| ReconcileError::Conflict(index.clone()))?;
-        let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
+        let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?.clone();
         let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
         let (release, previews) = (release?, active(&recorded?)?);
         Ok(Self { backend: document.backend.clone(), basis: release.basis()?, applied: release.applied().and_then(|applied| applied.source), previews, storage, index })

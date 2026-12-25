@@ -7,14 +7,15 @@
         {
             "id": "environment:production",
             "zone": { "cloudflare.zone": { "id": "zone:example.org" } },
-            "ingress": { "machine": "machine:web", "certificates": { "email": "ops@example.org" } },
+            "ingress": { "machine": "machine:web", "certificates": { "email": "ops@example.org", "directory": "https://ca.example.org/directory" } },
             "machines": [
                 { "id": "machine:web", "existing": "1", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 2222 } },
                 { "id": "machine:admin", "existing": "2", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } },
                 { "id": "machine:ops", "existing": "3", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 443 } } },
                 { "id": "machine:inner", "existing": "4", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80, "private": true } },
                 { "id": "machine:other", "existing": "5", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
-                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } }
+                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
+                { "id": "machine:shared", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }
             ],
             "networks": [
                 {
@@ -23,6 +24,13 @@
                     "blocks": ["10.20.0.0/16"],
                     "operators": ["0.0.0.0/1", "::/0", { "refused": "192.0.2.7/24" }],
                     "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:web", "machine:inner"] }, { "cidr": "10.20.1.0/24", "machines": ["machine:admin", "machine:ops"] }]
+                },
+                {
+                    "id": "network:everyone",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.70.0.0/16"],
+                    "operators": ["0.0.0.0/1", "128.0.0.0/1", "::/0"],
+                    "subnets": [{ "cidr": "10.70.0.0/24", "machines": ["machine:web", "machine:shared"] }]
                 },
                 {
                     "id": "network:separate",

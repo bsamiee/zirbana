@@ -179,6 +179,11 @@ impl Snapshot {
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
     }
 
+    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
+        let guarded = self.records.iter_mut().filter(|(address, _)| is_written(address) && protected.iter().any(|held| held.contains(address)));
+        guarded.for_each(|(_, record)| record.protect(true));
+    }
+
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
         fronted.filter_map(|name| Some(reverse_proxy(self.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()

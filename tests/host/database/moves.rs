@@ -58,7 +58,7 @@ impl Database {
     }
 
     async fn receive(&self, queue: &str) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
-        sqlx::query_as("SELECT id, (message->>'id')::int FROM jobs.lease($1, 5, 5, '10 min', NULL)").bind(queue).fetch_all(&self.app).await
+        sqlx::query_as("SELECT id, (message->>'id')::int FROM jobs.lease($1, ARRAY(SELECT uuidv7() FROM generate_series(1, 5)), 5, '10 min', NULL)").bind(queue).fetch_all(&self.app).await
     }
 
     async fn rows(&self) -> Result<Vec<(String, Value)>, sqlx::Error> {
@@ -104,11 +104,11 @@ impl Queues {
 
     async fn rows(&self) -> Result<[Vec<(String, Value)>; 4], sqlx::Error> { Ok([self.source.rows().await?, self.media.rows().await?, self.spare.rows().await?, self.archive.rows().await?]) }
 
-    async fn leased_upload(&self) -> Result<(String, String), Box<dyn Error>> {
+    async fn leased_upload(&self) -> Result<(Uuid, Uuid), Box<dyn Error>> {
         let sent = self.source.send("uploads", 17).await?;
         assert_eq!(relay(&self.source.mover, &self.media.mover).await?, ["accepted"], "api_db forwards {sent}");
         let lease = leased(&self.media.app, "uploads", "10 min").await?;
-        assert_eq!(lease.0, sent.to_string(), "media_db leases the upload from api_db");
+        assert_eq!(lease.0, sent, "media_db leases the upload from api_db");
         Ok(lease)
     }
 
@@ -203,7 +203,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         until(&source.mover, "SELECT NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await
     };
     let upkeep = OutboxRelay::new(log.options(), Schema::default());
-    let (recovered, _, _) = tokio::join!(Box::pin(recovery), shutdown.run_until_cancelled(delivery.run()), shutdown.run_until_cancelled(upkeep.run()));
+    let (recovered, ..) = tokio::join!(Box::pin(recovery), shutdown.run_until_cancelled(delivery.run()), shutdown.run_until_cancelled(upkeep.run()));
     recovered?;
     assert_eq!(sqlx::query("UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL WHERE id = $1").bind(committed).execute(&source.mover).await?.rows_affected(), 1);
     assert_eq!(relay(&source.mover, &home.mover).await?, ["duplicate"]);
@@ -216,7 +216,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
     reader.complete(entry.lease.completion(Outcome::Completed)).await?;
     reader.close().await?;
     let groups = Schema::default().statistics(&log.mover).await?.consumer_groups;
-    assert_eq!(groups, [ConsumerGroup { stream: "api_events".to_owned(), name: "api/notifications".to_owned(), position: 1, lag: 0, dropped: 0, leased: 0 }]);
+    assert_eq!(groups, [ConsumerGroup { stream: "api_events".to_owned(), name: "api/notifications".to_owned(), position: 1, lag: 0, dropped: 0, leased: 0, dead: 0, paused: false }]);
     let routes = sqlx::query_as::<_, (String, bool, Option<String>)>("SELECT name, stream, remote_app FROM jobs.queue ORDER BY name").fetch_all(&source.mover).await?;
     assert_eq!(routes, [("api_events".to_owned(), true, Some("api".to_owned())), ("uploads".to_owned(), false, Some("media".to_owned()))]);
     Ok(())
@@ -253,7 +253,7 @@ async fn a_lease_blocks_a_move_after_receipts_expire_until_the_worker_finishes_a
     sqlx::query("SELECT jobs.receipts_pruned($1::json)").bind(positions).execute(&source.mover).await?;
 
     queues.refused(("archive", "db"), "media_db").await?;
-    assert!(Schema::default().complete(&media.app, &lease(&job, &token)).await?, "original delivery {token} of {job}");
+    assert!(Schema::default().complete(&media.app, &lease(job, token)).await?, "original delivery {token} of {job}");
     queues.refused(("archive", "db"), "media_db").await?;
     place(&queues.case, None).await?;
     queues.move_to_archive().await?;
@@ -270,7 +270,7 @@ async fn a_receipt_keeps_its_home_after_the_job_expires_and_the_source_is_restor
     let mut admin = PgConnection::connect_with(&endpoints(&queues.held)?.options("postgres")?).await?;
     sqlx::query("CREATE DATABASE api_restored TEMPLATE api_db").execute(&mut admin).await?;
     let (job, token) = queues.leased_upload().await?;
-    assert!(Schema::default().complete(&queues.media.app, &lease(&job, &token)).await?, "delivery {token} of {job}");
+    assert!(Schema::default().complete(&queues.media.app, &lease(job, token)).await?, "delivery {token} of {job}");
     sqlx::query("UPDATE jobs.job j SET finished_at = finished_at - q.retention FROM jobs.queue q WHERE j.queue = q.name").execute(&queues.media.mover).await?;
     let expired = sqlx::query_scalar::<_, i32>("SELECT deleted_jobs FROM jobs.delete_expired()").fetch_one(&queues.media.mover).await?;
     assert_eq!(expired, 1, "media_db expires {job}");

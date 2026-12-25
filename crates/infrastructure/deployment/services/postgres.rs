@@ -1,6 +1,7 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::nonpoison::Mutex;
 
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
@@ -56,6 +57,7 @@ pub(crate) struct DatabaseRequest<'request> {
     pub(crate) settings: BTreeMap<String, String>,
     pub(crate) limits: Limits,
     pub(crate) replicas: usize,
+    pub(crate) is_selected: bool,
     pub(crate) schema: Option<&'request SchemaInput>,
     pub(crate) queues: &'request QueueRequest,
 }
@@ -78,6 +80,7 @@ impl<'request> DatabaseRequest<'request> {
             settings,
             limits,
             replicas: share.replicas,
+            is_selected: true,
             schema: None,
             queues: NO_QUEUES,
         }
@@ -155,7 +158,7 @@ pub(crate) fn passwords(record: &Instance) -> BTreeMap<String, &SecretString> {
     record.shares.keys().filter_map(|role| Some((role.clone(), record.share_secret(role, Generated::Password)?))).collect()
 }
 
-pub(crate) fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> DeploymentError {
+fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> DeploymentError {
     let at = |field: &str| Site::from(owner.cloned().unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]);
     match failure {
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
@@ -167,9 +170,7 @@ pub(crate) fn refused(failure: PostgresError, instance: &Name, owner: Option<&Ad
     }
 }
 
-pub(crate) fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &str) -> Option<&'request Address> {
-    desired.iter().find(|request| request.native_name == database).map(|request| request.owner)
-}
+fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &str) -> Option<&'request Address> { desired.iter().find(|request| request.native_name == database).map(|request| request.owner) }
 
 // --- [REVIEW]
 
@@ -187,13 +188,7 @@ pub(crate) enum Reached<'target> {
 }
 
 impl Review {
-    pub(crate) async fn of<P>(
-        instance: &placed::Instance<P>,
-        inputs: &SchemaInputs,
-        is_compatible: bool,
-        includes: impl Fn(&Address) -> bool,
-        reached: Reached<'_>,
-    ) -> Result<Self, DeploymentError> {
+    pub(crate) async fn of<P>(instance: &placed::Instance<P>, inputs: &SchemaInputs, is_compatible: bool, includes: impl Fn(&Address) -> bool, reached: Reached<'_>) -> Result<Self, DeploymentError> {
         let databases = instance.shares.iter().filter(|share| includes(&share.owner)).filter_map(|share| match &share.kind {
             ShareKind::Database { structure, extensions, settings, limits, .. } => {
                 let schema = structure.as_ref().map_or(Some(None), |structure| inputs.get(instance.name(), &share.owner, structure).map(Some))?;
@@ -286,37 +281,45 @@ impl DatabaseRequest<'_> {
 
 // --- [RECONCILIATION]
 
-pub(super) async fn reconcile(
-    target: ServiceTarget<'_>,
+pub(crate) async fn reconcile(
+    server: &Server<'_>,
+    stored: InstanceRecord<'_>,
     desired: &[DatabaseRequest<'_>],
-    unselected: &BTreeSet<String>,
     draining: Option<&BTreeSet<String>>,
-    before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
-    settled: impl AsyncFn(&str, Result<(), DeploymentError>),
+    created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
+    opened: impl AsyncFn(&str, Option<u64>) -> Result<(), DeploymentError>,
+    settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
-    let ServiceTarget { stored, .. } = target;
-    let server = target.postgres()?;
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let (recorded, logins) = (recorded_roles(desired, stored.instance), queues::logins(desired));
     let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &recorded };
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
-    let (work, unreviewed) = queues::review(&server, (desired, &recorded), stored.instance, &observed, draining).await;
+    let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, draining).await;
     let logins = logins.iter().cloned().chain(queues::retained_logins(&work, &observed)).collect::<Vec<_>>();
     let spec = ServerSpec { logins: &logins, ..spec };
-    let (plan, failed) = server.plan(&spec, &observed, unread).await;
-    let failed = failed.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
-    let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(failed).collect::<BTreeMap<_, _>>();
-    let failed = failed.into_iter().filter(|(database, _)| !unselected.contains(database)).collect::<BTreeMap<_, _>>();
+    let (plan, unplanned) = server.plan(&spec, &observed, unread).await;
+    let unplanned = unplanned.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
+    let unselected = desired.iter().filter(|request| !request.is_selected).map(|request| request.native_name).collect::<BTreeSet<_>>();
+    let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
+    let failed = failed.filter(|(database, _)| !unselected.contains(database.as_str())).collect::<BTreeMap<_, _>>();
     let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, |database| !unselected.contains(database));
-    before(&plan.created()).await?;
-    let ready =
-        desired.iter().map(|request| request.native_name).chain(work.keys().copied()).filter(|database| !(failed.contains_key(*database) || unselected.contains(*database))).collect::<BTreeSet<_>>();
-    for (database, failure) in failed {
-        settled(&database, Err(failure)).await;
-    }
-    let queues = async |database: &str, is_ready: &(dyn Fn(&str) -> bool + Sync)| match work.get(database) {
-        Some(queued) => queues::apply(&server, database, queued, is_ready).await,
-        None => Ok(()),
+    let making = plan.created();
+    created(&desired.iter().filter(|request| making.contains(request.native_name)).map(|request| request.owner).collect()).await?;
+    let known = desired.iter().map(|request| request.native_name).chain(work.keys().copied());
+    let ready = known.filter(|database| !(failed.contains_key(*database) || unselected.contains(database))).collect::<BTreeSet<_>>();
+    let undeclared = Mutex::new(Vec::new());
+    let finish = |database: &str, result: Result<(), DeploymentError>| match owner(desired, database) {
+        Some(owner) => settled(owner, result),
+        None => undeclared.lock().extend(result.err()),
     };
-    Ok(server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), queues, settled).await)
+    failed.into_iter().for_each(|(database, failure)| finish(&database, Err(failure)));
+    let pooled = spec.pooled_connections(&observed, server.concurrency);
+    let attached = async |database: &str, is_ready: &(dyn Fn(&str) -> bool + Sync)| {
+        if let Some(queued) = work.get(database) {
+            queues::apply(server, database, queued, is_ready).await?;
+        }
+        opened(database, pooled.get(database).copied()).await
+    };
+    let left = server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), attached, async |database: &str, result| finish(database, result)).await;
+    Ok(left.into_iter().chain(undeclared.into_inner()).collect())
 }

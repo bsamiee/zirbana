@@ -5,15 +5,15 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_jobs::postgres::Postgres;
-use zirbana_jobs::postgres::schema::{Installed, Privileges, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
 use zirbana_postgres::databases::Claim;
-use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
+use zirbana_postgres::roles::privileges::grant_schema;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
@@ -103,11 +103,12 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
 
 pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, request.queues.relay_targets));
+    let relays =
+        requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, OutboxRelay::connections(request.queues.relay_targets.max(1))));
     let destinations = requests.iter().flat_map(|request| {
         producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
-            (role, (request.native_name, replicas.saturating_mul(u64::from(Postgres::DEFAULT_POOL_CONNECTIONS))))
+            (role, (request.native_name, replicas.saturating_mul(u64::from(Postgres::CONNECTIONS))))
         })
     });
     let senders = destinations.filter(|(role, _)| !databases.contains(role)).into_group_map();
@@ -115,15 +116,9 @@ pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) 
     relays.chain(senders).collect()
 }
 
-fn relay_login(roles: &RoleNames, targets: usize) -> Option<LoginSpec<'_>> {
-    let direct_connections = 2 + targets.max(1) as u64;
+fn relay_login(roles: &RoleNames, direct_connections: u64) -> Option<LoginSpec<'_>> {
     roles.additional.first().map(|role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
 }
-
-const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { tables, sequences, routines } }
-
-const WORKER: SchemaGrant<'static> = grant(Privileges::WORKER);
-const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 
@@ -168,7 +163,7 @@ fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |sourc
 pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, live: &LiveState) -> impl Iterator<Item = LoginSpec<'request>> {
     work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| {
         let held = work.roles.additional.first().and_then(|role| live.roles.get(role)).and_then(|role| role.connection_limit).unwrap_or_default();
-        relay_login(work.roles, usize::try_from(held.saturating_sub(2)).unwrap_or_default())
+        relay_login(work.roles, u64::try_from(held).unwrap_or_default().max(OutboxRelay::connections(1)))
     })
 }
 
@@ -195,7 +190,7 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         }
         let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
         let receives = is_declared || schema.has_worker_work(&mut *transaction).await?;
-        let granted = expected.iter().map(|&role| (role, PRODUCER)).chain(receives.then_some((writer, WORKER))).collect::<BTreeMap<_, _>>();
+        let granted = expected.iter().map(|&role| (role, Schema::PRODUCER)).chain(receives.then_some((writer, Schema::WORKER))).collect::<BTreeMap<_, _>>();
         grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)
     };

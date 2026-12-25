@@ -7,12 +7,12 @@ use itertools::Itertools;
 use nonempty_collections::NonEmptyArrayExt;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
-use zirbana::app::process::{Http, Probe, Ready};
+use zirbana::app::process::{Probe, Ready};
 use zirbana::quantities::Size;
 use zirbana_accounts::{Lookup, Provider, Refusal, Supplier};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
-use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy};
+use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, healthcheck};
 use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
@@ -24,9 +24,9 @@ use crate::DeploymentError;
 
 const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
-pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PORT, Ready::Probe { probe: Probe::Http(Http { port: PORT, path: PathAndQuery::from_static("/healthz") }), .. });
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn ready() -> (NonZero<u16>, Ready<NonZero<u16>>) { (PORT, Ready::Probe { probe: Probe::Exec(healthcheck(PORT)), .. }) }
 
 pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
     let listen = format!("-s3.port={PORT}");
@@ -50,7 +50,7 @@ pub(super) fn container(memory: Option<Size>, secrets: &BTreeMap<Generated, Secr
     let env = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
     let env = env.into_iter().filter_map(|(word, variable)| Some((variable, secrets.get(&word)?.clone()))).chain([("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1".into())]);
     let env = env.chain(memory.map(|Size(bytes)| ("GOMEMLIMIT", bytes.to_string().into())));
-    let (port, ready) = READY;
+    let (port, ready) = ready();
     ServiceContainer { command: command.map(str::to_owned).into_nonempty_vec(), env: env.collect(), port, ready, .. }
 }
 
@@ -85,9 +85,9 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
     connected(target, async |server| {
-        let logins = target.shares(wanted.keys().copied());
+        let logins = target.shares(requests);
         let tenancies = logins.into_iter().map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
-        let planned = server.observe(tenancies, target.bound).await.into_iter().map(|(tenancy, observed)| {
+        let planned = server.observe(tenancies, target.bound).await?.into_iter().map(|(tenancy, observed)| {
             let (held, stated) = (observed?, wanted.get(tenancy.user));
             let is_missing = held.bucket.is_none() && stated.is_some_and(|(share, _)| share.origin.id().is_some());
             (!is_missing).ok_or_else(|| Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent))?;

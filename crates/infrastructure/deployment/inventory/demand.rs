@@ -122,7 +122,7 @@ impl Machine {
                         _ => true,
                     },
                     cpus: known().find_map(|held| held.vcpus),
-                    memory_bytes: known().find_map(|held| held.memory_bytes).or_else(|| Some(offer?.host_resources.as_ref()?.memory_bytes)),
+                    memory_bytes: known().find_map(|held| held.memory_bytes),
                     gpus: known().find_map(|held| held.gpus),
                     disk_bytes: match (self.provision, offer.and_then(|offer| offer.storage)) {
                         (Some(Provision::Allocate | Provision::Initialize), Some(Storage::Included(bytes))) => Some(bytes),

@@ -5,12 +5,6 @@ use zirbana::project::{Document, Version};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Column<'schema> {
-    key: &'schema str,
-    required: bool,
-    samples: Vec<Value>,
-}
-
 struct Sampler<'schema> {
     schema: &'schema Value,
     together: bool,
@@ -44,16 +38,16 @@ impl<'schema> Sampler<'schema> {
 
     fn records(&self, node: &'schema Value, fields: &'schema Map<String, Value>) -> Vec<Value> {
         let required = |key: &str| node.get("required").and_then(Value::as_array).is_some_and(|required| required.iter().any(|field| field == key));
-        let columns = fields.iter().map(|(key, field)| Column { key, required: required(key), samples: self.samples(field, key) }).collect::<Vec<_>>();
-        let least = columns.iter().filter(|column| column.required).filter_map(|column| Some((column.key.to_owned(), column.samples.first()?.clone()))).collect::<Map<_, _>>();
+        let columns = fields.iter().map(|(key, field)| (key.as_str(), self.samples(field, key))).collect::<Vec<_>>();
+        let least = columns.iter().filter(|(key, _)| required(key)).filter_map(|(key, samples)| Some(((*key).to_owned(), samples.first()?.clone()))).collect::<Map<_, _>>();
         let stating = |key: &str, sample: &Value| Value::from_iter(least.clone().into_iter().chain([(key.to_owned(), sample.clone())]));
-        let alone = columns.iter().flat_map(|Column { key, samples, .. }| samples.iter().map(|sample| stating(key, sample)));
+        let alone = columns.iter().flat_map(|(key, samples)| samples.iter().map(|sample| stating(key, sample)));
         let row = |index: usize| {
             let unchosen = if index.is_multiple_of(2) { "existing" } else { "adopt" };
-            let cells = columns.iter().filter(|column| column.key != unchosen).filter_map(|Column { key, samples, .. }| Some(((*key).to_owned(), samples.get(index % samples.len())?.clone())));
+            let cells = columns.iter().filter(|(key, _)| *key != unchosen).filter_map(|(key, samples)| Some(((*key).to_owned(), samples.get(index % samples.len())?.clone())));
             Value::from_iter(cells)
         };
-        let rows = columns.iter().map(|column| column.samples.len()).max().unwrap_or_default().max(2);
+        let rows = columns.iter().map(|(_, samples)| samples.len()).max().unwrap_or_default().max(2);
         iter::once(Value::Object(least.clone())).chain(if self.together { (0..rows).map(row).collect::<Vec<_>>() } else { alone.collect() }).collect()
     }
 }
@@ -75,6 +69,9 @@ pub fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Opti
 #[must_use]
 pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
 
+#[must_use]
+pub fn is_entry(key: &str) -> bool { key.strip_prefix('k').is_some_and(|index| index.parse::<usize>().is_ok()) }
+
 fn text(node: &Value, name: &str) -> String {
     let word = name.to_ascii_lowercase();
     if let Some(kind) = name.strip_prefix("Id_") {
@@ -88,7 +85,8 @@ fn text(node: &Value, name: &str) -> String {
         "Days" => "30d",
         "Size" => "50 MB",
         "HttpProbe" => ":9100/metrics?full=1",
-        "path" | "callback" if node.get("description").is_some_and(|text| text.as_str().is_some_and(|text| text.contains("path prefix") || text.contains("callback path"))) => "/orders",
+        "callback" => "/orders",
+        "path" if node.get("description").and_then(Value::as_str).is_some_and(|description| description.starts_with("URL path")) => "/orders",
         "reference" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         "ImageRepository" => "ghcr.io/acme/shop",
         "github.Cron" => "0 3 * * 1",

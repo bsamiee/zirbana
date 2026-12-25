@@ -205,7 +205,7 @@ impl<'run> Deploying<'run> {
             let (app, connectivity, state) = (held.declared()?, self.connectivity()?, self.claim.state());
             let hosted = self.databases.iter().filter_map(|(&name, cell)| Some((name, cell.get()?))).collect();
             let target = (id, &host.ready()?.docker, &self.operator.project);
-            let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names, self.bound).await?;
+            let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names).await?;
             configuration::deployed(app, self.named, provided)
         });
         configured.await.cloned()
@@ -257,8 +257,7 @@ impl<'run> Deploying<'run> {
         let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
         let process = self.named.sized(&reference, process);
         let device = runtime.devices.get(&(reference, NonZero::<usize>::MIN)).cloned();
-        let state = self.claim.state();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device, instances: &host.target.instances, record: &state.services };
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
         Box::pin(task.run(ready(identity), prepare, step)).await
