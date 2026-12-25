@@ -1,5 +1,4 @@
 use core::mem::DropGuard;
-use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
@@ -8,7 +7,6 @@ use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use futures::future::Either;
-use rustix::process::{Resource, getrlimit};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
@@ -48,9 +46,9 @@ impl Endpoint {
 
     pub async fn hold_or_start(&self, key: &LeaseKey, startup: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
         let begun = Instant::now();
-        match within(startup, "waiting for the running lease server", self.held_or_vacant(key)).await? {
+        match within(begun, startup, "waiting for another lease server to start or stop", self.held_or_vacant(key)).await? {
             Either::Left(client) => Ok(client),
-            Either::Right(_vacant) => within(startup.saturating_sub(begun.elapsed()), "starting the lease server", self.start(key, start)).await,
+            Either::Right(_vacant) => within(begun, startup, "starting the lease server", self.start(key, start)).await,
         }
     }
 
@@ -59,7 +57,7 @@ impl Endpoint {
             match self.admitted(Some(key)).await? {
                 Some(client) => break Ok(Either::Left(client)),
                 None if let Some([vacant, _]) = self.try_reclaim()? => break Ok(Either::Right(vacant)),
-                None => sleep(Duration::from_millis(100)).await,
+                None => sleep(Duration::from_millis(20)).await,
             }
         }
     }
@@ -156,7 +154,7 @@ impl Listener {
         shutdown: impl Future<Output = ()>,
     ) -> (Outcome<C>, Result<[Lock; 2], LeaseError>) {
         let Self { socket, bound } = self;
-        let policy = Policy { max_connections: policy.max_connections.or_else(connections), connection_timeout: policy.connection_timeout.or(policy.idle), ..policy };
+        let policy = Policy { connection_timeout: policy.connection_timeout.or(policy.idle), ..policy };
         let leaving = OnceCell::new();
         let exclusive = || lock(&bound.endpoint.socket_lock, Access::Exclusive);
         let idle = async || leaving.get_or_try_init(exclusive).await.map(drop);
@@ -178,8 +176,8 @@ impl Listener {
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> LeaseError + '_ { |source| LeaseError::Endpoint { path: path.to_owned(), source } }
 
-async fn within<T>(limit: Duration, operation: &'static str, work: impl Future<Output = Result<T, LeaseError>>) -> Result<T, LeaseError> {
-    timeout(limit, work).await.unwrap_or(Err(LeaseError::Timeout { operation, limit }))
+async fn within<T>(begun: Instant, limit: Duration, operation: &'static str, work: impl Future<Output = Result<T, LeaseError>>) -> Result<T, LeaseError> {
+    timeout(limit.saturating_sub(begun.elapsed()), work).await.unwrap_or(Err(LeaseError::Timeout { operation, limit }))
 }
 
 fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, Access::Exclusive).map_err(at(path)) }
@@ -193,5 +191,3 @@ fn unlink(path: &Path) -> Result<(), LeaseError> {
         Some(_) => Err(at(path)(io::Error::new(ErrorKind::AlreadyExists, "the path holds a file that is not a socket"))),
     }
 }
-
-fn connections() -> Option<NonZero<usize>> { getrlimit(Resource::Nofile).current.and_then(|limit| NonZero::new(usize::try_from(limit / 4).ok()?)) }

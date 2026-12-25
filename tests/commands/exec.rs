@@ -1,3 +1,4 @@
+use core::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -5,6 +6,7 @@ use std::process::{Command, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use zirbana::reference::LOCAL;
 
 use super::{Answer, Lifeline, Project};
 
@@ -81,5 +83,15 @@ fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
     drop(reader);
     let ended = Answer::from(shell(&project, "yes | head -n 100000; echo finished >&2; exit 3").stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
     assert_eq!((ended.status, ended.stderr.as_str()), (Some(3), "finished\n"));
+    Ok(())
+}
+
+#[test]
+fn a_command_without_services_starts_beside_a_run_that_holds_the_checkout() -> Result<(), Box<dyn Error>> {
+    let project = Project::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {APPS} }};"#)), ("web/package.json", "{}")])?;
+    let generated = Answer::of(&mut project.engine(&["generate"]))?;
+    project.claim(LOCAL)?;
+    let answer = Answer::of(&mut shell(&project, "echo started"))?;
+    assert_eq!(answer, Answer { status: Some(0), stdout: "started\n".to_owned(), stderr: String::new() }, "after {generated:?}");
     Ok(())
 }

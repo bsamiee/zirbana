@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use serde_json::Value;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use validated::Validated;
 use zirbana::container;
@@ -29,8 +30,7 @@ use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
 
-use self::graph::Reading;
-use self::graph::here;
+use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
@@ -82,21 +82,31 @@ pub(crate) struct LocalEnvironment<'run> {
     bound: NonZero<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct Session {
+    #[serde(skip)]
     held: Option<Client<UnixStream>>,
+    #[serde(skip)]
     relays: Option<RelayGroup<String>>,
+    #[serde(skip)]
     home: PathBuf,
     pub files: Vec<PathBuf>,
     pub processes: Vec<Launch>,
     pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
+    #[serde(serialize_with = "relocated")]
     pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
+    #[serde(skip)]
     pub(crate) record: Record,
+    #[serde(flatten)]
     pub outcome: Outcome,
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Session").field("ports", &self.ports).field("processes", &self.processes.len()).finish_non_exhaustive() }
+}
+
+fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(moved.iter().map(|((instance, port), before)| json!({ "instance": instance, "port": port, "from": before })))
 }
 
 impl fmt::Display for Session {
@@ -220,7 +230,15 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)).await).await?;
-        let worked = Box::pin(work(&claim)).await;
+        let worked = async {
+            let keeping = claim.update(|state| {
+                state.keep_key(&Snapshot::fresh_key());
+                Ok::<_, DeploymentError>(())
+            });
+            keeping.await?;
+            Box::pin(work(&claim)).await
+        };
+        let worked = worked.await;
         released(claim, worked).await
     }
 
