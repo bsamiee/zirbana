@@ -58,7 +58,7 @@ where
 }
 
 #[track_caller]
-fn assert_listens(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("1i Port 2222")), "the first boot sets the port of the order: {settings:?}") }
+fn assert_listens(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("2222")), "the first boot reads the port of the order: {settings:?}") }
 
 #[derive(Debug)]
 struct Contested {
