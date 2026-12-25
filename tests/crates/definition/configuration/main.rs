@@ -1,5 +1,6 @@
 #![feature(default_field_values)]
 
+mod crates;
 mod placement;
 mod reading;
 
