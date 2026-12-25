@@ -2,9 +2,9 @@ import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio, SpawnOptions, StdioOptions, StdioPipe } from 'node:child_process';
 import { addAbortListener, once } from 'node:events';
 import { realpathSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import type { Readable, Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import manifest from 'zirbana/package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -93,11 +93,11 @@ const flowing = (stream: Readable): readonly string[] => {
 };
 
 const installed = ({ name, version, optionalDependencies }: { readonly name: string; readonly version?: string; readonly optionalDependencies: object }): string => {
+    if (version === undefined) return name;
     const engine = `@${name}/cli-${process.platform}-${process.arch}`;
     try {
-        return createRequire(import.meta.url).resolve(`${engine}/${name}`);
+        return fileURLToPath(import.meta.resolve(`${engine}/${name}`));
     } catch (cause) {
-        if (version === undefined) return name;
         throw new Error(`${engine} is not installed. The engines of ${name} are its optional dependencies: ${Object.keys(optionalDependencies).join(', ')}`, { cause });
     }
 };
