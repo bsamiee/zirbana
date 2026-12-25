@@ -76,7 +76,6 @@ zirbana-accounts.workspace = true
 zirbana-costs.workspace = true
 
 [dev-dependencies]
-google-cloud-gax.workspace = true
 rstest.workspace = true
 serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

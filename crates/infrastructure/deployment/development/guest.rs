@@ -13,6 +13,7 @@ use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
 use zirbana_docker::containers::names;
+use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
@@ -130,7 +131,7 @@ pub fn configuration(settings: &zirbana::local::Docker) -> Configuration {
         disk: None,
         parameters: BTreeMap::from([("release".to_owned(), RELEASE.to_string())]),
         provision: Vec::new(),
-        hosts: BTreeMap::from([("host.docker.internal".to_owned(), "host.lima.internal".to_owned())]),
+        hosts: BTreeMap::from([(HOST_ALIAS.to_owned(), "host.lima.internal".to_owned())]),
         forwards: vec![SocketForward { guest: SYSTEM_SOCKET.to_owned(), host: format!("{{{{.Dir}}}}/{SOCKET}") }],
     }
 }

@@ -72,7 +72,7 @@ impl Catalog for Account {
     }
 }
 
-fn region(account: &Account) -> &str { account.location().region.as_deref().unwrap_or_default() }
+fn region(account: &Account) -> &str { account.region().unwrap_or_default() }
 
 async fn machine_prices(account: &Account, size: Option<&str>) -> Listing {
     let terms = [
