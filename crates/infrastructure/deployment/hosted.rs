@@ -151,7 +151,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts).await?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin) = (&step.change.address.clone(), &configuration.origin);
+    let (address, origin) = (&step.change.address, &configuration.origin);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let name = &configuration.resource;
         let wanted = servers::Request {
@@ -164,7 +164,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
+    let (held, _) = obtain(servers, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
     }
@@ -331,7 +331,7 @@ pub(crate) async fn dispose(instance: &Address, database: &str, accounts: &Accou
 }
 
 pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (configuration, held) = configuration(state, address)?.zip(state.held(address)?).ok_or_else(|| refused(address, "has no recorded database"))?;
     step.remove(&configuration.account(accounts).await? as &dyn Supplier<Server>, &held).await?;
     Ok(Outputs::default())

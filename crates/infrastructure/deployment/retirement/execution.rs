@@ -87,7 +87,7 @@ impl Removing<'_> {
         let runtime = self.runtime(step)?;
         let is_serving = runtime.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
         match self.inputs.named.machines.iter().find(|machine| Address::from(&machine.id).contains(step)) {
-            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, &self.suppliers.claim.state()).await,
+            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, self.suppliers.state).await,
             _ => Ok(()),
         }
     }
@@ -103,8 +103,8 @@ impl Removing<'_> {
     }
 
     async fn stop_daemons(&self, step: &Address) -> Result<(), DeploymentError> {
-        let ((machine, home), state) = (self.host(step).await?, self.suppliers.claim.state());
-        let is_included = |daemon: &_| self.inputs.protection(&state, &Address::from(daemon)).is_none();
+        let ((machine, home), state) = (self.host(step).await?, self.suppliers.state);
+        let is_included = |daemon: &_| self.inputs.protection(state, &Address::from(daemon)).is_none();
         supervise(&manager(machine, &home), Path::new("/"), self.suppliers.connections.project, None, &[], &is_included, self.bound).await
     }
 

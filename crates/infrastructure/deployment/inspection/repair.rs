@@ -6,7 +6,7 @@ use std::error::Report;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
@@ -23,8 +23,8 @@ use zirbana_provisioning::record::{Record, Request};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
-use crate::apply::execute;
-use crate::changes::{self, acquisition, change};
+use crate::apply::{completed, execute};
+use crate::changes::{self, acquisition, change, made, taken};
 use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
 use crate::machines::connections::{Connections, enrolled};
@@ -34,11 +34,15 @@ use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, is_released};
 use crate::storage::refused;
-use crate::suppliers::Suppliers;
+use crate::suppliers::{Identities, Suppliers};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ADOPTION: &str = "adoption";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Adoption {
     pub environment: Name,
@@ -301,22 +305,33 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
     let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
     let scope = zirbana_state::Scope::write([&address]).reading([crate::state::environment()]);
     let adopting = operator.claimed(run, scope, format!("state adopt {environment} {name}"), async |claim| {
-        let (connections, state) = (&operator.connections(named), claim.state());
-        let is_held = is_direct || state.acquired(&address, &machine.origin)?.is_some();
-        if !is_held {
-            let protected = changes::protected(document, Some(named)).contains(&address);
-            let order = change(&state, address.clone(), acquisition(&machine.origin), servers::work(machine)?);
-            operator.suppliers(connections, claim, &state).settle(run, Change { protected, ..order }).await?;
-        }
-        let current = claim.state();
-        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, (&*current).into()).await }).await?;
-        let ssh_host_key = enrolled(machine, &current, &connection)?;
-        let is_known = current.hosts.get(name) == Some(&ssh_host_key);
-        if !is_known {
-            servers::record_host(claim, name, ssh_host_key.clone()).await?;
-        }
-        let allocation = current.held(&address)?.map(|held| held.identity.id);
-        Ok(Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_held && is_known) })
+        let (connections, state) = (&operator.connections(named), &*claim.state());
+        let (runtime, is_held) = (changes::machine(name, Some(Segment::Runtime)), is_direct || state.acquired(&address, &machine.origin)?.is_some());
+        let order = Change {
+            protected: changes::protected(document, Some(named)).contains(&address),
+            outputs: made(),
+            ..change(state, address.clone(), acquisition(&machine.origin), servers::work(machine)?)
+        };
+        let login = Change { recorded: false, basis: None, ..change(state, runtime.clone(), Action::Run, Value::Null) };
+        let changes = if is_held { vec![login] } else { vec![order, Change { dependencies: [address.clone()].into(), inputs: [taken(&address)].into(), ..login }] };
+        let suppliers = operator.suppliers(connections, claim, state);
+        let adopted = execute(run, Graph::new(changes, [])?, BTreeMap::new(), claim, false, pending(), async |step| match step.change.address.segments() {
+            [Segment::Machine(_)] => Box::pin(suppliers.perform(step, None)).await,
+            _ => {
+                let identities = Identities::of(state, step);
+                let opening = async { if is_direct { connections.open(machine, identities).await } else { servers::first_login(connections, machine, identities).await } };
+                let ssh_host_key = enrolled(machine, state, &step.bounded(Box::pin(opening)).await??)?;
+                let is_known = state.hosts.get(name) == Some(&ssh_host_key);
+                if !is_known {
+                    servers::record_host(claim, name, ssh_host_key.clone()).await?;
+                }
+                let allocation = identities.acquired(&address, &machine.origin)?.map(|held| held.identity.id);
+                let adoption = Adoption { environment: environment.clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_held && is_known) };
+                Ok(Outputs::default().with(ADOPTION, &adoption)?)
+            }
+        });
+        let adoption = completed(adopted.await)?.remove(&runtime).and_then(|mut outputs| outputs.values.remove(ADOPTION));
+        Ok(serde_path_to_error::deserialize(adoption.ok_or_else(|| refused(&runtime, "was not reached"))?)?)
     });
     adopting.await
 }

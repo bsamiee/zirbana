@@ -212,7 +212,7 @@ impl<'definition> AssetWork<'definition> {
     where
         AssetDetails: From<T>,
     {
-        let (held, found) = obtain(supplier, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
+        let (held, found) = obtain(supplier, self.asset.origin(), self.held.clone(), step, create).await?;
         Ok((held, found.map(AssetDetails::from)))
     }
 

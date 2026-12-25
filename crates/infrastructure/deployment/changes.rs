@@ -23,7 +23,7 @@ use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{DeliveryMode, Instance, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Input, Interruption, Output, Reason};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
@@ -133,6 +133,10 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
 }
 
 // --- [IDENTITIES]
+
+pub(crate) fn made() -> BTreeMap<String, Output> { [(OBJECT.to_owned(), Output::of::<Recorded>())].into() }
+
+pub(crate) fn taken(from: &Address) -> (String, Input<Address>) { (from.to_string(), Input::of::<Recorded>(from.clone(), OBJECT)) }
 
 fn is_identified(address: &Address) -> bool {
     matches!(address.kind(), Kind::Machine | Kind::Runtime | Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Image | Kind::Network | Kind::Subnet | Kind::Gateway | Kind::Zone | Kind::Tunnel)
@@ -247,9 +251,9 @@ impl Decisions<'_> {
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
             let producers = change.dependencies.iter().filter(|on| takes(address, on) && decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)));
-            let inputs = producers.map(|on| (on.to_string(), Input::of::<Recorded>(on.clone(), OBJECT))).collect();
+            let inputs = producers.map(taken).collect();
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded | Goal::Supplied(_), .. }));
-            let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
+            let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address), is_reconciled, stays(address));
             let (interruption, data, cost) = effects(&change, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
@@ -299,26 +303,20 @@ impl Decisions<'_> {
             protected: protected && !is_step && *goal != Goal::Withdrawn,
             scope: machine.filter(|_| is_step),
             part_of: part_of.clone(),
-            outputs: is_made.then(|| (OBJECT.to_owned(), Output::of::<Recorded>())).into_iter().collect(),
+            outputs: is_made.then(made).unwrap_or_default(),
             ..planned
         }
     }
 
-    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, (is_reconciled, stays): (bool, bool)) -> Change<Address, Value> {
+    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, is_reconciled: bool, stays: bool) -> Change<Address, Value> {
         let record = self.state.record(&change.address);
-        let standing = record.and_then(|record| record.standing.as_ref());
-        let is_rebound = standing.is_none_or(|request| change.needs() != request.dependencies.iter().collect());
-        let due = by.map(|by| Reason::Required(by.to_string())).or_else(|| (is_reconciled && standing.is_some() && is_rebound).then_some(Reason::Standing));
-        let next = match due.filter(|_| matches!(change.action, Action::Check | Action::Keep)) {
-            Some(reason) => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
-            None => change,
-        };
-        let is_kept = next.recorded && (next.action == Action::Keep || next.action == Action::Update && stays);
-        let is_made = next.outputs.keys().all(|name| record.and_then(Record::outputs).is_some_and(|held| held.values.contains_key(name)));
-        match is_kept.then_some(!is_rebound && is_made) {
-            None => next,
-            Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..next },
-            Some(false) => Change { action: Action::Update, reason: Reason::Standing, ..next },
+        let is_made = |request: &Request<Address>| matches!(&request.outcome, Some(Ok(outputs)) if change.outputs.keys().all(|name| outputs.values.contains_key(name)));
+        let stands = record.and_then(|record| record.standing.as_ref()).map(|request| is_made(request) && change.needs() == request.dependencies.iter().collect());
+        let required = by.filter(|_| !stays).map(|by| Reason::Required(by.to_string()));
+        match (change.action, required.or_else(|| (stands == Some(false)).then_some(Reason::Standing))) {
+            (Action::Check | Action::Keep, Some(reason)) if is_reconciled => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
+            (Action::Update, _) if change.recorded && stays && stands == Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..change },
+            _ => change,
         }
     }
 

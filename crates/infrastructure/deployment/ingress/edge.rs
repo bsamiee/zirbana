@@ -57,11 +57,11 @@ pub(crate) fn tunnels(named: &Environment) -> BTreeMap<Address, (&DnsZone, &clou
 }
 
 pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let (zone, tunnel) = declared(named, address)?;
     let (tunnels, _) = accounts.edge(zone, tunnel).await?;
     let origin = &tunnel.origin;
-    let (held, _) = obtain(&*tunnels, address, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
+    let (held, _) = obtain(&*tunnels, origin, state.acquired(address, origin)?, step, async |ordering| Ok(ordering.create(&*tunnels, ()).await?)).await?;
     Ok(object(&held, origin)?)
 }
 
@@ -103,7 +103,7 @@ pub(crate) async fn remove<'docker>(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let held = state.held(address)?.ok_or_else(|| refused(address, "has no recorded native identity"))?;
     let connector = connector_name(&proxy_name(project), &held.identity.id);
     let stopped = join_all(dockers.into_iter().map(|docker| docker.stop_and_remove(&connector))).await;

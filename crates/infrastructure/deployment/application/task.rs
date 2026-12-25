@@ -157,7 +157,7 @@ impl Task<'_> {
         prepare: impl Future<Output = Result<(I, Configuration), DeploymentError>>,
         step: &mut Step<'_, Address, DeploymentError>,
     ) -> Result<Outputs, DeploymentError> {
-        let (address, AppHost { docker, project, .. }) = (&step.change.address.clone(), self.host);
+        let (address, AppHost { docker, project, .. }) = (&step.change.address, self.host);
         if let Some(status) = attempt.exit {
             return ended(docker, address, &attempt, Exit { status, cause: None }).await;
         }
@@ -224,7 +224,7 @@ pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Addres
 }
 
 pub(crate) async fn observe(docker: &Docker, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let attempt = step.receipt::<Attempt>()?.ok_or_else(|| refused(address, "has no recorded attempt"))?;
     if let Some(status) = attempt.exit {
         return ended(docker, address, &attempt, Exit { status, cause: None }).await;

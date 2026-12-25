@@ -93,7 +93,7 @@ impl<'run> Starting<'run> {
     }
 
     pub(super) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let performed = match address.segments() {
             [Segment::Machine(_)] => step.bounded(Box::pin(install_local(self.environment.host, &self.environment.scopes()))).await?,
             [Segment::Machine(_), Segment::Runtime] => step.bounded(Box::pin(self.prepare())).await?,

@@ -12,7 +12,7 @@ use zirbana::machine::{Capacity, Machine, Retirement};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Refusal, Supplier};
-use zirbana_compute::machines::{self, BootDisk, Change, NetworkAttachment, Power, PowerState};
+use zirbana_compute::machines::{self, BootDisk, Change, Power, PowerState};
 use zirbana_machine::cloud_init::{CloudInit, wait};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_ssh::SshError;
@@ -22,6 +22,7 @@ use crate::accounts::Accounts;
 use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, login_key};
+use crate::network::Topology;
 use crate::state::{Claim, Snapshot, object};
 use crate::suppliers::{Identities, obtain, unsupported_by};
 use crate::{DeploymentError, changes};
@@ -134,22 +135,23 @@ pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
 pub(crate) async fn converge(
     connections: &Connections<'_>,
     machine: &Machine,
-    attachment: Option<&NetworkAttachment>,
+    topology: &Topology<'_>,
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
-    let (held, address) = (allocated(machine, state)?, step.change.address.clone());
+    let held = allocated(machine, state)?;
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
-    let create = async |ordering: &mut Step<'_, _, _>| {
+    let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
+        let attachment = topology.attachment(&machine.id, Identities::of(state, ordering))?;
         let launch = machine.server_connection().and_then(|login| launch(&machine.capacity, &login));
         let launch = launch.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
-        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
+        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment.as_ref(), public_key: &public, launch: &launch };
         Ok(ordering.create(machines, request).await?)
     };
-    let (held, found) = obtain(machines, &address, &machine.origin, held, step, create).await?;
+    let (held, found) = obtain(machines, &machine.origin, held, step, create).await?;
     let is_resizing = step.reached() > usize::from(held.owner == Some(step.request.id));
     let due = if is_resizing { Some(Provision::Resize) } else { outstanding(machine, Some(&held), &found, state)? };
     match due {

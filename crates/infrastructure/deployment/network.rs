@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
@@ -20,8 +20,8 @@ use zirbana_accounts::{Lookup, Recorded, Scope, Supplier};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_provisioning::record::Record;
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
 use zirbana_virtual_networks::Networks;
 use zirbana_virtual_networks::group::{Goal, Group, Members};
 use zirbana_virtual_networks::resources::{IngressRule, Machine};
@@ -230,11 +230,15 @@ impl<'deployment> Topology<'deployment> {
     }
 
     pub(crate) fn attachment(&self, machine: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Option<NetworkAttachment>, DeploymentError> {
-        let joined = self.environment.subnets_for(machine).find_map(|(network, subnet)| Some((Address::from(&network.id), subnet, Place::from(network.provider.as_ref()?).provider())));
-        let Some((network, subnet, provider)) = joined else { return Ok(None) };
-        let held = identities.held(&network)?.zip(identities.held(&network.child(Segment::Subnet(subnet.cidr)))?);
-        let ip_forwarding = self.gateways().any(|gateway| gateway == machine.name());
-        Ok(held.map(|(whole, segment)| NetworkAttachment { provider, network: whole.identity.id, subnet: segment.identity.id, ip_forwarding }))
+        let joined = self.environment.subnets_for(machine).find_map(|(network, subnet)| Some((network, subnet, Place::from(network.provider.as_ref()?).provider())));
+        let attached = joined.map(|(network, subnet, provider)| {
+            let address = Address::from(&network.id);
+            let ends = [address.child(Segment::Subnet(subnet.cidr)), address];
+            let [segment, whole] = ends.try_map(|end| identities.held(&end)?.ok_or_else(|| refused(&end, format!("has no native identity that {machine} could join"))))?;
+            let ip_forwarding = self.gateways().any(|gateway| gateway == machine.name());
+            Ok(NetworkAttachment { provider, network: whole.identity.id, subnet: segment.identity.id, ip_forwarding })
+        });
+        attached.transpose()
     }
 
     pub(crate) async fn close(&self, network: &Name, ingress: Option<&Ingress>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -252,7 +256,7 @@ impl<'deployment> Topology<'deployment> {
         step: &mut Step<'_, Address, DeploymentError>,
         state: &Snapshot,
     ) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let is_gateway = self.gateways().any(|gateway| gateway == machine.name());
         let forwarded = self.provided().find_map(|network| {
             let routes = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine);
@@ -276,7 +280,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn ensure(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         if self.keys(native, address).is_empty() {
             return Ok(Outputs::default());
         }
@@ -290,11 +294,11 @@ impl<'deployment> Topology<'deployment> {
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
             return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?);
         }
-        let is_created = acquired.is_none()
-            && origin == Some(&Origin::Create)
-            && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
-        let created = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
-        let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
+        let is_new = origin.is_some() && acquired.is_none();
+        let standing = OptionFuture::from(is_new.then(|| supplier.read(Lookup::Owner(step.request.id)))).await.transpose()?.flatten();
+        let is_created = is_new && *stated == Origin::Create && standing.as_ref().is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
+        let found = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?) } else { standing };
+        let held = group.recorded(found.map(|found| Recorded { identity: found.identity, owner: None }).or(acquired), step.request.id);
         let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
         let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
         Ok(object(&made, stated)?.with(ADOPTED, &is_adopted)?)
@@ -328,7 +332,7 @@ impl<'deployment> Topology<'deployment> {
     }
 
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let group = self.group(native, address, Goal::Absent)?;
         step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.held(address)?, step.request.id)).await?;
         Ok(Outputs::default())

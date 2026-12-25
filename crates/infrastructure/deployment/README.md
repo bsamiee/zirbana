@@ -106,14 +106,14 @@ Plans hold one [graph](../provisioning/README.md) with a change for each address
 | [INDEX] | [ADDRESS]                                         | [STARTS_AFTER]                                            | [TIME]     |
 | :-----: | :------------------------------------------------ | :-------------------------------------------------------- | :--------- |
 |  [01]   | `network:main`, its subnets and peerings          | Networks they belong to                                   | 10 minutes |
-|  [02]   | `network:main/ingress`, the firewall              | Network                                                   | 5 minutes  |
+|  [02]   | `network:main/ingress`, the firewall              | Network and its subnets                                   | 5 minutes  |
 |  [03]   | `…/gateway` of a subnet                           | Subnet                                                    | 15 minutes |
-|  [04]   | `…/route-table` of a subnet                       | Subnet, gateway, peerings, forwarding machine             | 5 minutes  |
+|  [04]   | `…/route-table` of a subnet                       | Subnet, firewall, gateway, peerings, forwarding machine   | 5 minutes  |
 |  [05]   | `disk:data`, `address:edge`                       | Snapshot of the disk                                      | 10 and 5   |
 |  [06]   | `snapshot:data`, `image:base`                     | Disk or machine it copies                                 | 1 hour     |
 |  [07]   | `machine:web`                                     | Its subnets                                               | 15 minutes |
 |  [08]   | `disk:data/attachment`, `address:edge/attachment` | Object and machine. Moved address: workloads there        | 10 minutes |
-|  [09]   | `machine:web/runtime`, Docker                     | Machine, jump host, firewall, route table, attachments    | 15 minutes |
+|  [09]   | `machine:web/runtime`, Docker                     | Machine, jump hosts, firewall, route table, attachments   | 15 minutes |
 |  [10]   | `instance:main/runtime` at a provider             | Nothing                                                   | 45 minutes |
 |  [11]   | `machine:web/services`, servers and containers    | Runtime                                                   | Own checks |
 |  [12]   | `instance:main`, its databases and queues         | Server, and servers it exchanges messages with            | 45 minutes |
