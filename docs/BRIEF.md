@@ -33,8 +33,6 @@ Judge a replacement by the work a team no longer does by hand. Zirbana uses exis
 |  [06]   | Background work  | Durable execution systems                    | Commit work with app data and resume after interruption          |
 |  [07]   | Operations       | Provider consoles, collectors and dashboards | Observe, diagnose and act through the same addresses             |
 
-Teams keep the definition in version control. Zirbana derives supplier calls, runtime configuration and release actions from it.
-
 ## [03]-[COMPANIES]
 
 Ten companies test the product. One is supported when its team can develop, deploy, operate and recover everything in its row.
