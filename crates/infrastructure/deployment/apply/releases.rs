@@ -259,7 +259,7 @@ impl<'run> Deploying<'run> {
             let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() })?, self.claim.state());
             let shares = data_shares(&self.placement.dependencies, &self.placement.resources.instances, &app.id);
             let data = data_identity(&state.services, &self.operator.project, shares, |instance| {
-                let serving = instance.placed.machine().map(|on| self.host(on.name())?.ready()).transpose()?;
+                let serving = instance.placed.machine().map(|server| self.host(server.name())?.ready()).transpose()?;
                 Ok(serving.map(|serving| &serving.docker))
             });
             Ok(Purpose::Release { contents, data: data.await? })
