@@ -66,9 +66,10 @@ pub(super) async fn handed_over(serving: &Proxy<ProxyContainer<'_>>, change: &Sw
 pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let (serving, emptied) = (serving(docker, &proxy), Routes::default());
+    let loaded = serving.loaded().await?;
     let files = publications(state)?.into_iter().filter(|(_, held)| held.gateway == *machine && !held.is_empty()).map(|(_, held)| held.change.file).collect::<BTreeSet<_>>();
     for file in files {
-        handed_over(&serving, &serving.prepare(&file, &emptied, None).await?, &emptied, LEAVES_WITHIN).await?;
+        handed_over(&serving, &serving.prepare(&file, &emptied, &loaded, None).await?, &emptied, LEAVES_WITHIN).await?;
     }
     Ok(())
 }

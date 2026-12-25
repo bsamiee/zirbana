@@ -83,8 +83,8 @@ pub(super) async fn connected(
     };
     let Some(&(_, zone, Edge::Tunnel(tunnel))) = declared.first() else { return Ok(Vec::new()) };
     let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;
-    let served = Box::pin(tunnels.serve(held, &origins, within, connect)).await?;
-    let entrance = |caches| Entrance { hostname: served.observed.hostname.clone(), cache_rules: cache_rules.clone(), caches };
+    let hostname = Box::pin(tunnels.serve(held, &origins, within, connect)).await?;
+    let entrance = |caches| Entrance { hostname: hostname.clone(), cache_rules: cache_rules.clone(), caches };
     Ok(declared.iter().map(|&(host, _, Edge::Tunnel(cloudflare::Tunnel { cache, .. }))| (host.clone(), entrance(*cache))).collect())
 }
 
