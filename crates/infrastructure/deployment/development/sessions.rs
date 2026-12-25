@@ -11,7 +11,6 @@ use jiff::Timestamp;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio_util::sync::CancellationToken;
 use zirbana::app::process::Ready;
 use zirbana::resource::Request;
 use zirbana_docker::Docker;
@@ -29,7 +28,7 @@ use crate::development::{cleanup, fixtures, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
 use crate::ownership::{NAMESPACE, home_identity, session};
-use crate::{Cancel, DeploymentError, Exchange};
+use crate::{DeploymentError, Exchange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -57,10 +56,7 @@ pub(crate) async fn opened(home: &Path, engine: &Engine, key: &LeaseKey) -> Resu
 
 pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
     let (docker, owner, mut lease) = opened(home, engine, key).await?;
-    let acquire = async |asked: LeaseRequest<Request>, stop: CancellationToken| {
-        let withdrawn = DeploymentError::Ended { command: "lease a fixture", cancel: Cancel::Requested };
-        stop.run_until_cancelled(fixtures::lease(&docker, home, &owner, asked)).await.ok_or(withdrawn)?
-    };
+    let acquire = async |asked: LeaseRequest<Request>, _| fixtures::lease(&docker, home, &owner, asked).await;
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let server = Exclusive { concurrency: processors(), .. };
     let outcome = server.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
