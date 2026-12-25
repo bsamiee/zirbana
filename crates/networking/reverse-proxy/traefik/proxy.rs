@@ -4,14 +4,14 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use backon::{BackoffBuilder, ExponentialBuilder, RetryableWithContext};
+use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_path_to_error::Track;
 use tokio::time::{Instant, timeout};
 
-use super::configuration::{LoadBalancer, Server, Service};
-use super::runtime::LoadedConfiguration;
+use super::runtime::{Fault, LoadedConfiguration, document, marked};
 use super::{Administration, FILE_PROVIDER, Routes};
 use crate::routes::RouteError;
 
@@ -70,33 +70,28 @@ pub struct Proxy<H> {
     pub directory: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Rejection {
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct LogEntry {
+    level: String,
     provider_name: String,
-    error: String,
+    pub router_name: String,
+    error: Option<String>,
+    message: String,
+}
+
+impl LogEntry {
+    pub(super) fn reason(self) -> String { self.error.unwrap_or(self.message) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Switch {
-    #[must_use]
-    pub fn reversed(&self, routes: &Routes) -> Self {
-        let retired = &canonical(routes.upstreams()) - &canonical(self.previous.upstreams());
-        Self { file: self.file.clone(), previous: routes.clone(), retired }
-    }
-}
 
 impl<H: Host> Proxy<H> {
     // --- [OBSERVATION]
 
     pub async fn loaded(&self) -> Result<LoadedConfiguration, H::Error> { Ok(decode(&self.host.get(&self.administration.configuration_url()).await?)?) }
 
-    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, H::Error> {
-        let url = self.administration.configuration_url();
-        let Ok(loaded) = self.until(within, async || self.host.get(&url).await, |answer: Vec<u8>| Ok(Ok::<_, !>(decode(&answer)?))).await?;
-        Ok(loaded)
-    }
+    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, H::Error> { until(within, async || self.loaded().await, |_| true).await }
 
     pub async fn installed(&self, file: &str) -> Result<Option<Routes>, H::Error> {
         let held = self.host.read(&self.path(file)).await?.map(|held| Routes::read(&held)).transpose()?;
@@ -106,40 +101,30 @@ impl<H: Host> Proxy<H> {
         }))
     }
 
+    pub(super) async fn logged_errors(&self) -> Vec<LogEntry> {
+        let log = self.host.log().await.unwrap_or_default();
+        let entries = log.split(|byte| *byte == b'\n').filter_map(|line| LogEntry::deserialize(decode::<Value>(line).ok()?).ok());
+        entries.filter(|entry| entry.level == "error").collect()
+    }
+
     // --- [FILES]
 
-    pub async fn install(&self, file: &str, routes: &Routes, within: Duration) -> Result<(), H::Error> {
-        let (path, url) = (self.path(file), self.administration.configuration_url());
-        let (revision, contents) = (*routes != Routes::default()).then(|| marked(file, routes)).transpose()?.unzip();
-        if self.host.read(&path).await? != contents {
-            self.host.write(&path, contents.as_deref()).await?;
-        }
-        let judge = |answer: Vec<u8>| {
-            let loaded: LoadedConfiguration = decode(&answer)?;
-            Ok(if loaded.revision(&document(file)) == revision.as_deref() {
-                let faults = loaded.faults(routes).collect::<Vec<_>>();
-                faults.is_empty().ok_or(Some(faults))
-            } else {
-                Err(None)
-            })
+    pub async fn install(&self, file: &str, routes: &Routes, within: Duration) -> Result<LoadedConfiguration, H::Error> {
+        let path = self.path(file);
+        self.host.write(&path, marked(file, routes)?.as_deref()).await?;
+        let is_final = |faults: Vec<Fault>| faults.is_empty() || faults.iter().any(|fault| matches!(fault, Fault::Refused(_)));
+        let loaded = until(within, async || self.loaded().await, |loaded| loaded.faults(file, routes).is_some_and(is_final)).await?;
+        let reasons = match loaded.faults(file, routes) {
+            Some(faults) => faults.into_iter().map(|(Fault::Refused(reason) | Fault::Displaced(reason))| reason).collect(),
+            None => vec![self.rejection().await],
         };
-        match self.until(within, async || self.host.get(&url).await, judge).await? {
-            Ok(()) => Ok(()),
-            Err(faults) => {
-                let reasons = match faults {
-                    Some(faults) => faults,
-                    None => vec![self.rejection().await],
-                };
-                Err(RouteError::Unloaded { file: path, reasons }.into())
-            }
-        }
+        reasons.is_empty().ok_or(RouteError::Unloaded { file: path, reasons })?;
+        Ok(loaded)
     }
 
     async fn rejection(&self) -> String {
-        let log = self.host.log().await.unwrap_or_default();
-        let mut lines = log.rsplit(|byte| *byte == b'\n').filter_map(|line| decode::<Rejection>(line).ok());
-        let refused = lines.find(|line| FILE_PROVIDER.strip_prefix('@') == Some(line.provider_name.as_str()));
-        let error = refused.map_or_else(|| format!("its log names the file in {} that is invalid", self.directory), |line| line.error);
+        let refused = self.logged_errors().await.into_iter().rfind(|entry| FILE_PROVIDER.strip_prefix('@') == Some(entry.provider_name.as_str()));
+        let error = refused.map_or_else(|| format!("its log names the file in {} that is invalid", self.directory), LogEntry::reason);
         format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")
     }
 
@@ -147,8 +132,8 @@ impl<H: Host> Proxy<H> {
 
     // --- [ROUTES]
 
-    pub async fn prepare(&self, file: &str, routes: &Routes, unfinished: Option<&Switch>) -> Result<Switch, H::Error> {
-        let (installed, loaded) = (self.installed(file).await?.unwrap_or_default(), self.loaded().await?);
+    pub async fn prepare(&self, file: &str, routes: &Routes, loaded: &LoadedConfiguration, unfinished: Option<&Switch>) -> Result<Switch, H::Error> {
+        let installed = self.installed(file).await?.unwrap_or_default();
         let live = loaded.upstreams_of(iter::chain(installed.routers.keys(), routes.routers.keys()));
         let earlier = unfinished.into_iter().flat_map(|change| &change.retired).copied();
         let retired = &canonical(installed.upstreams().chain(live).chain(earlier)) - &canonical(routes.upstreams());
@@ -156,75 +141,50 @@ impl<H: Host> Proxy<H> {
         Ok(Switch { file: file.to_owned(), previous, retired })
     }
 
-    pub async fn switch(&self, change: &Switch, routes: &Routes, within: Duration) -> Result<(), H::Error> { self.install(&change.file, routes, within).await }
+    pub async fn switch(&self, change: &Switch, routes: &Routes, within: Duration) -> Result<LoadedConfiguration, H::Error> { self.install(&change.file, routes, within).await }
 
-    pub async fn restore(&self, change: &Switch, within: Duration) -> Result<(), H::Error> { self.install(&change.file, &change.previous, within).await }
+    pub async fn restore(&self, change: &Switch, within: Duration) -> Result<LoadedConfiguration, H::Error> { self.install(&change.file, &change.previous, within).await }
 
-    pub async fn drain(&self, change: &Switch, within: Duration) -> Result<Drain, H::Error> {
-        let url = self.administration.configuration_url();
-        let look = async || {
-            let answer = self.host.get(&url).await?;
-            Ok::<_, H::Error>((answer, self.host.peers().await?))
+    pub async fn drain(&self, retired: &BTreeSet<SocketAddr>, loaded: &LoadedConfiguration, within: Duration) -> Result<Drain, H::Error> {
+        let routed = retired & &canonical(loaded.upstreams());
+        let connected = match retired - &routed {
+            none if none.is_empty() => none,
+            leaving => until(within, async || self.host.peers().await.map(|peers| &leaving & &canonical(peers)), BTreeSet::is_empty).await?,
         };
-        let judge = |(answer, peers): (Vec<u8>, BTreeSet<SocketAddr>)| {
-            let routed = &change.retired & &canonical(decode::<LoadedConfiguration>(&answer)?.upstreams());
-            let connected = &(&change.retired - &routed) & &canonical(peers);
-            let is_over = connected.is_empty();
-            let drain = Drain { routed, connected };
-            Ok(if is_over { Ok(drain) } else { Err(drain) })
-        };
-        let (Ok(drain) | Err(drain)) = self.until(within, look, judge).await?;
-        Ok(drain)
+        Ok(Drain { routed, connected })
     }
 
     pub async fn hand_over(&self, change: &Switch, routes: &Routes, loads_within: Duration, drains_within: Duration) -> Result<Drain, HandOverError<H::Error>> {
         match self.switch(change, routes, loads_within).await {
-            Ok(()) => self.drain(change, drains_within).await.map_err(HandOverError::Unobserved),
+            Ok(loaded) => self.drain(&change.retired, &loaded, drains_within).await.map_err(HandOverError::Unobserved),
             Err(failure) => match self.restore(change, loads_within).await {
-                Ok(()) => Err(HandOverError::Returned { failure, drain: self.drain(&change.reversed(routes), drains_within).await }),
+                Ok(loaded) => {
+                    let withdrawn = &canonical(routes.upstreams()) - &canonical(change.previous.upstreams());
+                    Err(HandOverError::Returned { failure, drain: self.drain(&withdrawn, &loaded, drains_within).await })
+                }
                 Err(restoring) => Err(HandOverError::Unrestored { failure, restoring }),
             },
         }
     }
-
-    // --- [WAITING]
-
-    pub(super) async fn until<S, T, W>(
-        &self,
-        within: Duration,
-        look: impl AsyncFn() -> Result<S, H::Error>,
-        judge: impl Fn(S) -> Result<Result<T, W>, RouteError>,
-    ) -> Result<Result<T, W>, H::Error> {
-        let started = Instant::now();
-        let longest = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
-        let attempt = async |last: Option<Result<W, H::Error>>| match timeout(longest, look()).await {
-            Err(_) => (last, Err(())),
-            Ok(Err(error)) => (Some(Err(error)), Err(())),
-            Ok(Ok(seen)) => match judge(seen) {
-                Ok(Err(pending)) => (Some(Ok(pending)), Err(())),
-                Ok(Ok(found)) => (None, Ok(Ok(found))),
-                Err(error) => (None, Ok(Err(error))),
-            },
-        };
-        let waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(Duration::from_secs(1)).without_max_times();
-        let waits = waits.build().map_while(|wait| Some(wait.min(within.saturating_sub(started.elapsed()))).filter(|wait| !wait.is_zero()));
-        match attempt.retry(waits).context(None).await {
-            (_, Ok(found)) => Ok(Ok(found?)),
-            (Some(last), Err(())) => last.map(Err),
-            (None, Err(())) => Err(RouteError::Unanswered { within }.into()),
-        }
-    }
 }
 
-fn marked(file: &str, routes: &Routes) -> Result<(String, Vec<u8>), RouteError> {
-    let revision = hex::encode(hmac_sha256::Hash::hash(&routes.render()?));
-    let mark = Service { load_balancer: LoadBalancer { servers: vec![Server { url: revision.clone() }], servers_transport: None } };
-    let services = routes.services.clone().into_iter().chain([(document(file), mark)]).collect();
-    let contents = Routes { services, ..routes.clone() }.render()?;
-    Ok((revision, contents))
+// --- [WAITING]
+
+pub(super) async fn until<T, E: From<RouteError>>(within: Duration, look: impl AsyncFn() -> Result<T, E>, is_settled: impl Fn(&T) -> bool) -> Result<T, E> {
+    let started = Instant::now();
+    let answers_within = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
+    let attempt = async || match timeout(answers_within, look()).await {
+        Ok(Ok(seen)) if is_settled(&seen) => Ok(seen),
+        Ok(last) => Err(last),
+        Err(_) => Err(Err(RouteError::Unanswered { within: answers_within }.into())),
+    };
+    let longest = (within / 100).clamp(Duration::from_secs(1), Duration::from_secs(5));
+    let waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(longest).without_max_times();
+    let waits = waits.build().map_while(|wait| Some(wait.min(within.saturating_sub(started.elapsed()))).filter(|wait| !wait.is_zero()));
+    attempt.retry(waits).await.or_else(|last| last)
 }
 
-fn document(file: &str) -> String { format!("{file}.toml") }
+// --- [ANSWERS]
 
 pub(super) fn decode<T: DeserializeOwned>(answer: &[u8]) -> Result<T, RouteError> {
     let mut json = serde_json::Deserializer::from_slice(answer);
