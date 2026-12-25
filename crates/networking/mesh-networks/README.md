@@ -1,10 +1,10 @@
 # [MESH_NETWORKS]
 
-`zirbana-mesh-networks` adds machines to a WireGuard mesh and removes them, through the API of its control plane. It issues enrollment keys that work once, finds and deletes peers, and at Tailscale enables the routes a peer offers.
+`zirbana-mesh-networks` adds machines to a WireGuard mesh of Tailscale or NetBird and removes them. It issues enrollment keys that work once, finds and deletes peers, and at Tailscale enables the routes a peer offers.
 
-Control planes are features: `tailscale`, and `netbird` for the hosted service or your own server. No feature is on by default. The library needs a nightly Rust toolchain. On the machines, you install and start the client of the mesh yourself.
+You install and start the client of the mesh on each machine yourself. The library neither reads nor writes access rules, so write rules for the tag or group before a machine joins.
 
-## [01]-[USE]
+## [01]-[ADD_A_MACHINE]
 
 ```toml
 [dependencies]
@@ -13,6 +13,8 @@ uuid = "1"
 zirbana-accounts = "0.0.0"
 zirbana-mesh-networks = { version = "0.0.0", features = ["tailscale"] }
 ```
+
+Features are `tailscale`, and `netbird` for the hosted service or your own server. Neither is on by default. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 This function lets one machine join and returns what you need to remove it later. Your `join` runs `tailscale up --auth-key` or `netbird up --setup-key` on the machine with `IssuedKey::secret`, and returns the mesh address the machine then has.
 
@@ -41,55 +43,40 @@ pub async fn enroll(token: &str, request: Uuid, join: impl AsyncFnOnce(IssuedKey
 }
 ```
 
-Store `request` before the call and the returned `Recorded` after it. The library cannot tell which key a peer used, so you find the peer by its mesh address.
+Store `request` before the call, with a new one for each machine, and the returned `Recorded` after it. If the program stopped after the machine joined, find the machine by its address with `discover`. Otherwise call the function again.
 
 ## [02]-[ENROLLMENT_KEYS]
 
-One key admits one machine. `lifetime` ends the time in which the key can be used, and a machine that joined stays in the mesh afterwards. With `ephemeral`, the control plane deletes the peer by itself once it was offline for a while.
+Whoever holds an unused key can join the mesh with its groups. Keep `lifetime` short, and call `delete_enrollment_keys(request)` when the machine joined or when you give up. Call it on the network that issued the key, as any other finds none and reports no error.
 
-Whoever holds an unused key can join with its groups. Keep the lifetime short, and call `delete_enrollment_keys(request)` when a machine joined or when you give up. It deletes every key of that request and returns them. Machines that joined with one stay.
+- `lifetime` limits the use of the key. A machine that joined stays in the mesh
+- `create_enrollment_key` deletes the earlier key of the same `request`. Do not call it again while a machine still joins
+- With `ephemeral`, the control plane deletes the peer once it was offline for a while
 
-`create_enrollment_key` first deletes the keys of the same request and then issues a new one. A second call therefore ends the key of the first. Use one request for each machine, and do not call again while a machine still joins.
+| [INDEX] | [SUBJECT]                 | [TAILSCALE]                | [NETBIRD]                     |
+| :-----: | :------------------------ | :------------------------- | :---------------------------- |
+|  [01]   | `groups`                  | Tags, such as `tag:server` | Group IDs                     |
+|  [02]   | `lifetime`                | Up to 90 days              | One day to one year           |
+|  [03]   | `description`             | At most 17 characters      | No limit in this library      |
+|  [04]   | Approval of a new machine | Given by the key           | Decided by the account        |
+|  [05]   | Routes of a peer          | Read and changed           | Not read, `change` is refused |
 
-| [INDEX] | [SUBJECT]                 | [TAILSCALE]                                    | [NETBIRD]                  |
-| :-----: | :------------------------ | :--------------------------------------------- | :------------------------- |
-|  [01]   | `groups`                  | Tags, such as `tag:server`                     | Group IDs                  |
-|  [02]   | `lifetime`                | Up to 90 days                                  | One day to one year        |
-|  [03]   | `description`             | At most 17 characters                          | No limit in this library   |
-|  [04]   | Approval of a new machine | By the key itself                              | By settings of the account |
-|  [05]   | `Peer::expires`           | Time to sign in again, `None` if there is none | Always `None`              |
-|  [06]   | `Peer::routes`            | Advertised and enabled ones                    | Always `None`              |
-
-Tailscale's key approves the machine even where the tailnet asks an administrator to approve devices. Without a tag, a device belongs to the user of the token and has to sign in again when its own key expires.
+At Tailscale, state a tag. Without one, the machine belongs to the user of the token and drops out of the mesh when its own key expires, which `Peer::expires` states.
 
 ## [03]-[PEERS]
 
-`Peers` extends `Supplier<Peer>` of [`zirbana-accounts`](../../cloud/accounts/README.md), which gives you `discover`, `read`, `change` and `remove`.
+`discover`, `read`, `change` and `remove` are operations of [`zirbana-accounts`](../../cloud/accounts/README.md).
 
-Peers are `ready` when they are approved and connected, and Tailscale reports no tailnet lock error. `Observation::failure` holds the reason a control plane gives for keeping a peer out.
+`remove` ends the connections of a machine in the mesh, and it needs a new key to come back. Control planes record no owner, so `remove` deletes any peer you name, also one that somebody else added. If you reach the machine through the mesh alone, you lose access to it.
 
-`remove` deletes the peer from the control plane, which ends its connections in the mesh. The client on the machine stays installed, and needs a new key to come back. Control planes record no owner, so `remove` deletes any peer you name, also one that somebody else added.
+## [04]-[ROUTES]
 
-## [04]-[ROUTES_AND_ACCESS]
+At Tailscale, `change` takes address ranges, each with `true` to enable it or `false` to disable it. Other enabled routes stay. A route carries traffic once the machine advertises it too, for example with `tailscale set --advertise-routes`.
 
-At Tailscale, `change` takes the ranges you manage, each with `true` to enable it or `false` to disable it. All other enabled routes stay. A route carries traffic once the machine advertises it as well, for example with `tailscale set --advertise-routes`. The library reads that list and cannot change it. The order of both does not matter.
+If programs change the routes of one machine at the same moment, the later one can undo the other. Call `change` again.
 
-Tailscale replaces the whole list of a device at once and offers no version to compare. When programs write at the same time, the later one can undo the other. Call `change` again, which writes only when your routes differ.
+## [05]-[CREDENTIALS]
 
-NetBird keeps routes apart from peers. The library does not read them, and refuses `change` there as unsupported.
-
-Access rules decide who reaches whom. The library neither reads nor writes them at either control plane, and it changes no tags or groups of a peer. Write rules that admit the tag or group before a machine joins.
-
-## [05]-[INTERRUPTIONS]
-
-Every call can be repeated after a lost reply or a stopped program:
-- `create_enrollment_key` with the same request deletes the key nobody received and issues another
-- `delete_enrollment_keys` deletes what is left. Call it on the network that issued the keys, as another one finds none and reports no error
-
-If your program stopped after the machine joined, look for its address with `discover` before you issue another key.
-
-## [06]-[CREDENTIALS]
-
-`tailscale::Client` takes an access token or an OAuth client with the scopes `devices:core`, `devices:routes` and `auth_keys`. Tokens of an OAuth client are renewed by the library. Its keys need at least one tag which that client owns.
+`tailscale::Client` takes an access token, or an OAuth client with the scopes `devices:core`, `devices:routes` and `auth_keys`. Keys of an OAuth client need at least one tag which that client owns.
 
 `netbird::Client` takes a token and the URL of the management API with its path, such as `https://api.netbird.io/api`.

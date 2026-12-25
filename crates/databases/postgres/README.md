@@ -1,6 +1,6 @@
 # [POSTGRESQL]
 
-`zirbana-postgres` runs PostgreSQL 19 with PgBouncer in Docker, changes its databases, roles, extensions, settings and tables to what you declare, and archives and restores a database. It also administers a server that somebody else runs. [PostgreSQL in a deployment](../../../docs/design/postgresql.md) describes logins, connection shares and schema changes as Zirbana uses them.
+`zirbana-postgres` runs PostgreSQL 19 with PgBouncer in Docker and brings databases, roles, extensions, settings and tables to what you declare. It archives a database, proves that the archive restores, and puts a restored copy into service. On a server that somebody else runs, it manages databases, roles and extensions.
 
 ```toml
 [dependencies]
@@ -11,17 +11,11 @@ zirbana-postgres = { version = "0.0.0", features = ["docker"] }
 zirbana-registry = "0.0.0"
 ```
 
-| [INDEX] | [FEATURE]       | [ADDS]                                                                               |
-| :-----: | :-------------- | :----------------------------------------------------------------------------------- |
-|  [01]   | `client`        | Sessions with a server, its administration and its statistics. On by default         |
-|  [02]   | `docker`        | Servers in containers, archives, `switch`, declared schemas and disposable databases |
-|  [03]   | `opentelemetry` | Metrics from the samples of a server and its pools                                   |
-
-Without `client`, `installation` and `pgbouncer` still state the names, ports, limits and kept settings of a server, and the libraries its extensions load. Containers run PostgreSQL 19 alone. Other servers need version 17, `schema::installation` needs 18, and `statistics`, `repack` and `vacuum_priorities` need 19. Every session is refused while `PGOPTIONS` is set in the environment of your program.
+Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation` and `pgbouncer` still state names, ports, limits and libraries. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
 
 ## [01]-[SERVER_ON_DOCKER]
 
-Start a server, declare a database with its tables, capture it, prove that the archive restores, and put a restored copy into service:
+Start a server, declare a database with its tables, archive it, prove that the archive restores, and put a restored copy into service:
 
 ```rust
 #![feature(default_field_values)]
@@ -62,50 +56,51 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 }
 ```
 
-`image` names an image with its digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`. `logins` are the passwords of `orders`, `orders_read` and `orders_owner`. You draw and store them. `replicas` counts the running copies of your app, by which connections are divided. `surge` counts those a release starts beside them, and `ServerSpec::unserved_copies` names the ones that find no connection.
+- `image` names an image by digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`
+- `logins` are passwords you draw and store, for `orders`, `orders_read` and `orders_owner`. The app signs in as `orders`, through the pooler on port 6432
+- `replicas` counts the running copies of your app, by which connections are divided
+- `memory` sizes the caches of PostgreSQL. It does not limit the container
 
-- Both ports listen on `127.0.0.1` of the Docker host, without TLS. Sessions to an engine behind SSH go through a forwarded port
-- `run` can be repeated. It loads changed settings in place and restarts the container where PostgreSQL needs that, which ends every session
-- `Server::needs_restart` tells you before that, for a stopped server too. Settings it cannot start with are refused while it still runs
-- `memory` sizes shared buffers, the cache estimate and maintenance memory. It does not limit the container
-- PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first and then pass the new one
-- Without its volume, a server starts empty. State the number from `docker::identity` as `Server::system`, and `run` fails on any other cluster
-- `Server::containers` returns both containers for a Docker plan of your own. Call `Server::reload` after you applied it
+`run` and `reconcile` can be repeated, also after an interruption, and do what is left. Ports listen on `127.0.0.1` of the Docker host without TLS.
 
-Some extensions load when the server starts, such as `pg_cron` and `pg_stat_statements`. Give `Installation::requested` the extensions of each database, and pass its `parameters` as `Configuration::settings`. Extensions stay installed after you stop declaring them, so keep their libraries with `Installation::preserving`.
+Show changes before they happen: `reconcile` is `observe`, `plan` and `apply`, which you can call one by one. `Server::needs_restart` says whether `run` would restart the server, which ends every session.
 
 ## [02]-[RECOVERY]
 
-`dump` writes one database as a tar archive. Writers continue meanwhile, changes to tables wait, and the archive holds one moment. A compressed copy first lies in Docker's storage. When `dump` fails or is interrupted, delete the file it was writing.
+`dump` writes one database into a tar archive while clients go on writing. Store the returned `Snapshot` beside it. `rehearse` restores the archive in a server without network and compares it, so call it for each archive you count on.
 
-Archives hold rows, large objects, planner statistics, extensions, settings and grants of the database, and the roles it uses without their passwords. `recover` needs nothing else. Store the returned `Snapshot` beside it, as `rehearse` needs its image and the settings of the server.
+`recover` builds a copy beside the live database, on any server of this package. The copy gets its name once row counts and sequences match the archive, so a database of that name is complete. After an interruption, call `recover` again.
 
-`rehearse` restores into a server of its own without network, and removes that server. It compares what `recover` compares and then runs `pg_amcheck` on every table and index. The engine you pass needs room for the whole database.
+`switch` exchanges the names of the copy and the live database in one transaction and ends their sessions. Writes since the archive are in the former database alone, here `orders_before`. Copy those you need, then drop it yourself.
 
-### [02.1]-[RECOVER]
+- Archives hold the roles of the database without their passwords. `reconcile` sets them again
+- Copies need disk space for a second database. If you give up, drop `recovering <name>`
 
-`recover` builds a copy on any server of this package, beside the databases it holds. The copy is called `recovering <name>` until its row counts, large objects, sequence positions and locale match the archive, and then gets the name you asked for.
+## [03]-[DECLARED_SCHEMAS]
 
-- No partial copy ever has that name. After an interruption or a lost reply, call `recover` again. It starts over, or refuses because the name exists
-- Interrupted copies take up disk until then. If you give up, drop the database `recovering <name>`
-- It refuses a name over 52 bytes, and a disk with less room than the size of the database at capture and `max_wal_size`
-- It refuses a role that exists with another comment than at capture, as the data would go to somebody else's login
-- Missing roles are created without a password. `reconcile` with the same owner sets the passwords. Existing roles stay as they are
-- Subscriptions are left out. `VerifiedRestore::changed` lists them, extensions of another version and materialized views that could not be refreshed
-- Databases with `pg_cron` are built as `contrib_regression`, the one other name it accepts. The next `recover` drops what an interruption left
+`schema::read` takes the `.sql` files at the top of a folder, which describe the whole schema. `reconcile` runs them on a temporary server, compares the result with the live database and changes what differs.
 
-### [02.2]-[SWITCH]
+What the files lack is dropped, also when somebody made it by hand. For a loss of data, `reconcile` refuses until `allowed_hazards` holds its kind, such as `DropColumn`. Renaming a table or a column in a file gives a new, empty one and drops the old one.
 
-`switch(recovered, serving, retained)` ends the sessions on `recovered` and `serving` and exchanges their names in one transaction. Clients have to reconnect. New sessions can be refused for a moment, through the pool for about a second.
+Files cannot write rows, or change grants or settings. Extensions and settings belong in the `DatabaseSpec`. Publications, subscriptions, foreign tables, operators, casts, collations, text search objects and event triggers are refused in files, and those made by hand stay. [Declared schemas](../../../docs/design/postgresql.md#03-declarative_schema) explains losses, locks, the order of statements and what an interrupted change leaves.
 
-Afterwards the former database has the name `retained`. Writes since the archive are there alone, so copy those you need and then drop it yourself. Until then, the server holds both.
+## [04]-[EXISTING_DATABASES]
 
-- After a lost reply, call `switch` again. If the former call succeeded, it refuses and lists the names the server holds, `retained` among them
-- It refuses while the serving database has a replication slot, a subscription or a prepared transaction, as these would stay with the retired one
+`Server::owner` marks every database and role the package makes. `DatabaseSpec::acquisition` decides about a database without your mark:
 
-## [03]-[DISPOSABLE_DATABASES]
+| [INDEX] | [ACQUISITION] | [EFFECT]                                                                          |
+| :-----: | :------------ | :-------------------------------------------------------------------------------- |
+|  [01]   | `Create`      | Refused. This is the default                                                      |
+|  [02]   | `Adopt`       | Yours with all objects. Logins get new passwords, former owners lose their rights |
+|  [03]   | `Read`        | Your logins get rights on the tables of that moment, nothing else changes         |
 
-`Fixture::lease` returns an empty database for a test, on a server that keeps its data in memory. The example reads the types of a query from it:
+State everything you manage in each call. Your logins lose access to databases that `databases`, `logins` and `recorded` do not name for them, and rights that somebody gave them by hand. List databases you managed before in `ServerSpec::recorded`. Those missing from `databases` keep their data and lose their logins. `Server::drop_database` deletes one with its roles, and refuses it without your mark.
+
+For a server of a provider, state its host, port and administrator in `Endpoints`, with `superuser: false` and without `pooler` and `container`. The default is no TLS, so pass the certificate authority as `Tls::Verified`. Archives and declared schemas are refused there.
+
+## [05]-[TEST_DATABASES]
+
+`Fixture::lease` returns an empty database on a server that keeps its data in memory. This function reads the types of a query from it:
 
 ```rust
 #![feature(default_field_values)]
@@ -130,87 +125,15 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 }
 ```
 
-`FixtureDatabase` also takes extensions, settings and a declared schema. The fixture holds the name of the database, which is the login too, both ports and the passwords of writer and reader.
+`Shared` keeps the server for the next lease, until you remove its containers. `Exclusive` removes it on release. A killed process leaves its database or server behind.
 
-- `Shared` keeps the server for later leases with the same image and settings, and copies each database from a template. Release drops the copy
-- That server runs until you remove its containers, `<namespace>.<project>.<hash>.postgres` and the same name with `-pgbouncer`
-- `Fixture` and a dropped `lease` release themselves in the background. Await `Docker::finished` before the process ends. Killed processes leave their database or server behind
+### [05.1]-[STATEMENT_DESCRIPTION]
 
-## [04]-[ADMINISTRATION]
+`describe` returns the types of parameters and columns of a statement without running it. A column counts as nullable unless its table declares `NOT NULL` and the statement cannot add a null. To describe statements in a database of your own, call `statements::describe` as the login that will run them.
 
-`reconcile` runs `observe`, `plan` and `apply`. Call them one by one to show a plan before it runs. A database that cannot be read, is refused or fails does not hold back the others, and the error names each one. Repeat `reconcile` after a failure or an interruption. It reads the server again and does what is left.
+## [06]-[LOSSES_AND_LIMITS]
 
-### [04.1]-[OWNERSHIP]
-
-Each role and database gets a comment with `Server::owner`. `DatabaseSpec::acquisition` decides about a database that exists:
-
-| [INDEX] | [ACQUISITION] | [DATABASE_EXISTS]                                                     | [DATABASE_MISSING] |
-| :-----: | :------------ | :-------------------------------------------------------------------- | :----------------- |
-|  [01]   | `Create`      | Refused without your mark, unless a login with your mark owns it      | Created            |
-|  [02]   | `Adopt`       | Taken over with every object, unless another owner marked it          | Refused            |
-|  [03]   | `Read`        | Both logins get their rights on the objects present, and nothing else | Refused            |
-
-- `Adopt` sets new passwords for logins that exist under the names in `roles`. Former owners of objects lose their rights in the database
-- Large objects of a former owner go to the writer, and so do row policies and user mappings that named that owner
-- `Create` and `Adopt` revoke what `PUBLIC` could do, so other logins need grants of their own
-- Grants, memberships and attributes that somebody gave your logins by hand are revoked by the next call
-- Logins also lose the databases that `databases`, `logins` and `recorded` do not name for them, so state all of them in one call
-- Tables made after a `Read` need another one before the logins reach them. One database can be read by many requests, each with its own `roles`
-- `ServerSpec::recorded` lists databases you managed before, with their roles. Those missing from `databases` keep their data and lose their logins
-- `Server::drop_database` ends all sessions, deletes database and roles, and revokes what the roles hold elsewhere. Repeat it if interrupted
-- It refuses both without your mark, and roles that own objects in another database
-
-### [04.2]-[SERVERS_OF_A_PROVIDER]
-
-State host and port, the provider's administrator, `superuser: false`, and no `pooler` or `container`. Pass the provider's certificate authority in `Tls::Verified`, which verifies certificate and host name. `Tls::Mode` takes another mode, and the default is no TLS.
-
-Archives, declared schemas and settings of the server need a container and are refused. `ServerSpec::pooled_connections` tells you how many connections each writer leaves to the pool of the provider.
-
-### [04.3]-[MAINTENANCE]
-
-- `ServerSpec::logins` creates further logins, and `roles::privileges::grant_schema` gives them stated rights in one schema and revokes the rest
-- `Server::repack` rewrites a bloated table while it serves. Its `lock_timeout` bounds each wait for a lock, among them the exclusive one at the end
-- `Server::extension_indexes` lists indexes built before the last update of their extension, and `Server::rebuild_indexes` rebuilds those you name
-- `Endpoints::reconnect_pooler` renews the pool's connections and returns `false` if transactions outlasted the time you gave
-- `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
-- `schema::installation::reconcile` installs or repairs the schema of a library. Its `rows` run each time and must bear that
-- `schema::installation::install` refuses a schema of another version with `SchemaChanged`. Run `reconcile` as its owner after an update
-- It repairs options changed by hand, and refuses a schema it did not install, a function, index, column or constraint somebody added, and lost data
-
-## [05]-[DECLARED_SCHEMAS]
-
-`DatabaseSpec::schema` takes a `Declaration`, SQL files that describe the whole schema. `schema::read` loads them from a folder. Each plan runs them in an empty database on a temporary server, reads both catalogs and compares every object.
-
-Statements that write rows, move a sequence, or change grants or settings are refused by file. Kinds that are not compared, such as extensions, publications, foreign tables, operators and text search objects, are refused by name.
-
-Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before rows show to more readers: through row security that goes or is no longer forced, a changed policy or function that a policy calls, or a view that loses `security_invoker`.
-
-These objects stay in the database, whatever the files say:
-- Kinds that are refused in files, such as a publication made by hand
-- Members of an extension, and schemas in `reserved_schemas`
-- Partitions and templates that `pg_partman` manages, and tables of `pgmq` queues
-
-Some edits replace an object instead of changing it:
-- Another name or schema gives a new, empty object. With the loss allowed, the rows of the former one are gone
-- Another partition key replaces the table and needs `DropTable`. A column that becomes generated needs `DropColumn`
-- Enums without a former value, and domains or ranges over another type, are replaced. That is refused while a column uses them
-- Views, policies, triggers and functions that depend on a replaced object are made again with it
-- New columns go to the end of the table. Order of columns is not compared
-
-Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. Values are read in the time zone and date format the database has after the same plan. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
-
-`Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` is `None` for a new database, or holds the reason when another change of the plan has to come first. Otherwise it is a `Comparison`:
-- `locks` names each locked table and whether reads wait too. `Definition` is brief, `Scan` reads all rows, `Rewrite` writes them
-- `locks` comes from a run on a copy without rows, and holds the error when that run failed
-
-`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. A new partition is attached beside running reads and writes. Repeat `reconcile` in both cases.
-
-To reconcile the rest of a database without its files, state `Desired::Applied` with the digest that `Declaration::digest` returned for them. Planning refuses a database that holds another schema.
-
-## [06]-[STATEMENT_DESCRIPTION]
-
-`statements::describe` returns the types of the parameters and columns of a statement without running it, and `describe_all` those of many. A refusal has the line and column. Connect as the login that will run the statement, with `statement_cache_capacity(0)`, outside a transaction and not through a pool.
-
-- `Column::is_nullable` is false for a `NOT NULL` column of a table, unless an outer join, grouping sets, `MERGE`, `OLD` or `NEW` can add a null
-- Expressions, columns of views, foreign tables and tables with rules count as nullable
-- Parsing can take locks, so set `lock_timeout` and `statement_timeout`. `Fixture::describe` limits statements to 15 seconds
+- Without its volume, a server starts empty. Store the number from `docker::identity` and state it as `Server::system`, and `run` refuses any other cluster
+- PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first, then pass the new one
+- Archives hold one moment each. Nothing restores to a time between them, and nothing replicates or fails over
+- Extensions such as `pg_cron` load at the start of the server. Pass `parameters` of `Installation::requested` as `Configuration::settings`
