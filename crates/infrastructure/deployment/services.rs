@@ -173,7 +173,12 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 }
 
 pub(crate) fn unserved<P>(instance: &Instance<P>, engine: ServiceEngine) -> Refusal {
-    Site::from(instance.address()).refuse(format!("needs {engine} to supply {}, and this engine cannot run it", instance.category))
+    let usual = interface(instance.category).engine.filter(|usual| usual.is_runnable());
+    let remedy = usual.map_or_else(
+        || "Use a provider of your own, and give the app its values as `settings`".to_owned(),
+        |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"),
+    );
+    Site::from(instance.address()).refuse(format!("needs {engine} to supply {}, which no deployment can run. {remedy}", instance.category))
 }
 
 // --- [RESOLUTION]

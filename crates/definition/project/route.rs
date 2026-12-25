@@ -42,7 +42,7 @@ pub struct Route {
 }
 
 impl Route {
-    const fn is_direct(&self) -> bool { matches!(self, Self { visibility: Visibility::Public, edge: None, .. }) }
+    const fn is_direct(&self) -> bool { matches!(self, Self { target: Target::Declared(_), visibility: Visibility::Public, edge: None, .. }) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

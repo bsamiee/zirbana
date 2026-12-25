@@ -95,7 +95,7 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     let ports = runs(&document.apps).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
-    let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
+    let fronted = instances.iter().any(|instance| instance.placed.is_runnable() && interface(instance.category).routing == Routing::Proxied);
     let front = fronted.then(|| reverse_proxy(None, |engine| engine)).transpose();
     instances.extend(front.iter().flatten().cloned());
     let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));

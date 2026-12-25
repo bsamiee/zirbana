@@ -361,7 +361,7 @@ async fn begin(
         }
         state.begin_release(&identity, covered)?;
         state.guard(protected, |address| claim.writes(address));
-        state.services = core::mem::take(&mut state.services).place(owned(placement)).0;
+        state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| !deployment.refusals.contains_key(&instance.address()))).0;
         Ok(identity)
     });
     beginning.await

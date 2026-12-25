@@ -271,7 +271,10 @@ impl<'project> Planner<'project> {
     fn unavailable(&self, candidates: &Placement<Candidates, Candidates>) -> Vec<Refusal> {
         let instances = &candidates.resources.instances;
         let hosted = instances.iter().filter(|instance| instance.placed.provider().is_some()).map(Instance::address).collect();
-        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| unavailable(&declaration, &hosted));
+        let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| {
+            let refused = unavailable(&declaration, &hosted)?;
+            Some(if declaration.address.kind() == Kind::Container { Refusal { at: declaration.address.into(), ..refused } } else { refused })
+        });
         let unstated = self.named.machines.iter().filter(|machine| machine.reach() == Reach::Priced);
         let unstated = unstated.map(|machine| Site::from(&machine.id).refuse("states neither the image a new server launches from nor the ID of an existing one"));
         unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).collect()
