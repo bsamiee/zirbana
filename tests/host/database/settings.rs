@@ -98,7 +98,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
 
         let unpinned = BTreeMap::from([("citext".to_owned(), None)]);
         let (_, updated) = converge(&unpinned, &BTreeMap::new()).await?;
-        assert_matches!(updated.changes.as_slice(), [DatabaseChange::UpdateExtensions { .. }, DatabaseChange::Configure { .. }, DatabaseChange::GrantPrivileges { .. }]);
+        assert_matches!(updated.changes.as_slice(), [DatabaseChange::UpdateExtensions { .. }, DatabaseChange::GrantPrivileges { .. }, DatabaseChange::Configure { .. }]);
         let current = "SELECT extversion = default_version FROM pg_extension JOIN pg_available_extensions ON name = extname WHERE extname = 'citext'";
         assert!(sqlx::query_scalar::<_, bool>(current).fetch_one(&mut reader).await?);
 
