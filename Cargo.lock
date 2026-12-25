@@ -9771,6 +9771,7 @@ dependencies = [
  "zirbana-docker",
  "zirbana-filesystem",
  "zirbana-registry",
+ "zirbana-terminal",
 ]
 
 [[package]]
