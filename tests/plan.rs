@@ -27,7 +27,6 @@ use zirbana_placement::selection;
 use zirbana_placement_tests::{changed, deployed, observed};
 use zirbana_project_tests::decode;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
-use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -59,7 +58,7 @@ const PRODUCTION: &str = r#"{
 
 fn signed() -> Result<PinnedImage, Box<dyn Error>> {
     let credential = Credential::Password("registry-reader".to_owned(), "pull-only-fixture".into());
-    Ok(PinnedImage::new(&"ghcr.io/acme/search:2".parse()?, format!("sha256:{}", "9".repeat(64)).parse()?, Some(HostCredential { host: "ghcr.io".parse()?, credential })))
+    Ok(PinnedImage::new(&"ghcr.io/acme/search:2".parse()?, format!("sha256:{}", "9".repeat(64)).parse()?, Some(credential)))
 }
 
 fn reviewed(inventory: Inventory) -> Result<Plan, Box<dyn Error>> {

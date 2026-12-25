@@ -90,7 +90,7 @@ Rollbacks name the cause and change nothing in these cases:
 - Database, bucket or queue of that release was renamed or removed
 - Neither the machine nor the `registry` has the image
 
-As each release runs its tasks, an app with one can hardly ever go back. Tasks of other apps do not count, and a task which that release finished does not run again. After a task or a schema change, check out the earlier source and `apply` it as a new release. That runs its tasks again and returns the schema, where dropping what was added needs `structure.allow`. To return the data itself, see [backups](backup-and-movement.md).
+As each release runs its tasks, an app with one can hardly ever go back. Rollbacks look at the apps that move, or at every app when one is removed or none moves. A task whose last run finished for the same contents and data does not run again. After a task or a schema change, check out the earlier source and `apply` it as a new release. That runs its tasks again and returns the schema, where dropping what was added needs `structure.allow`. To return the data itself, see [backups](backup-and-movement.md).
 
 State keeps every release, so the images decide how far you can go back. Each machine keeps the containers and images of the running release and of the one it replaced. That is one step, and a new machine has none. With a [`registry`](builds.md#04-delivery), you can return to each release that still has its image there.
 

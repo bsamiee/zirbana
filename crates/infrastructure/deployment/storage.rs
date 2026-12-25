@@ -21,7 +21,7 @@ use crate::accounts::{Accounts, AssetDetails};
 use crate::changes::{joined, stated};
 use crate::inventory::each;
 use crate::machines::servers::located;
-use crate::suppliers::obtain;
+use crate::suppliers::{Identities, obtain};
 use crate::{DeploymentError, state};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -69,7 +69,7 @@ pub(crate) struct AssetWork<'definition> {
 }
 
 impl<'definition> AssetWork<'definition> {
-    pub(crate) async fn open(address: &reference::Address, environment: &'definition Environment, accounts: &Accounts, state: &state::Snapshot) -> Result<Self, DeploymentError> {
+    pub(crate) async fn open(address: &reference::Address, environment: &'definition Environment, accounts: &Accounts, identities: Identities<'_>) -> Result<Self, DeploymentError> {
         let refuse = |reason: &str| refused(address, reason);
         let declared = |wanted: &reference::Address| environment.assets().find(|held| held.address() == *wanted).ok_or_else(|| refuse("its declared source asset is missing"));
         let asset = declared(address)?;
@@ -88,15 +88,15 @@ impl<'definition> AssetWork<'definition> {
             Asset::Image(_) | Asset::Snapshot(_) => None,
         };
         let accounts = accounts.scope(location.credential_scope().or_else(|| scope.capacity.credential_scope()));
-        let source = asset.dependency().map(|origin| state.held(&origin)).transpose()?.flatten();
+        let source = asset.dependency().map(|origin| identities.held(&origin)).transpose()?.flatten();
         let provider = accounts.placed(&scope.capacity, scope.origin.id(), placement).await?;
         let holder = match asset {
             Asset::Image(_) => Some(&scope.id),
             _ => asset.attachment(),
         };
-        let holder = holder.map(|machine| state.held(&machine.into())).transpose()?.flatten();
-        let held = state.acquired(address, asset.origin())?;
-        let previous = state.output(&address.child(Segment::Attachment), ATTACHMENT)?;
+        let holder = holder.map(|machine| identities.held(&machine.into())).transpose()?.flatten();
+        let held = identities.acquired(address, asset.origin())?;
+        let previous = identities.state.output(&address.child(Segment::Attachment), ATTACHMENT)?;
         Ok(Self { asset, scope, accounts, provider, source, holder, held, previous, environment })
     }
 
@@ -319,7 +319,7 @@ pub(crate) async fn observe(
     each(environment.assets(), bound, async |asset| {
         let address = asset.address();
         let read = async {
-            let work = AssetWork::open(&address, environment, accounts, state).await?;
+            let work = AssetWork::open(&address, environment, accounts, state.into()).await?;
             let found = work.look().await?;
             let stands = found.as_ref().filter(|found| work.stands(found)).map(|_| address.clone());
             let placed = found.as_ref().filter(|found| work.is_placed(found)).map(|_| address.child(Segment::Attachment));
