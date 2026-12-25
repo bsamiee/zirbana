@@ -353,7 +353,7 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     studio.peer().volume = disk.visible(CREATED);
     let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
     let applied = studio.apply(&studio.project).await?;
-    assert!(applied.plan.to_string().contains("  takes: `object` of disk:data\n"), "the plan says what the snapshot takes: {}", applied.plan);
+    assert!(applied.plan.to_string().contains("  disk:data: `object` of disk:data\n"), "the plan says what the snapshot takes: {}", applied.plan);
     unconfirmed(Ok(applied), &snapshot)?;
     assert_matches!(studio.peer().writes.as_slice(), [_, _, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
     let Some(Ok(Outputs { values, .. })) = recovered.outcome else { return Err("the recovered disk has no outputs".into()) };
