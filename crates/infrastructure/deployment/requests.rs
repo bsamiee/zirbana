@@ -21,7 +21,7 @@ use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock
 use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
-use crate::{Cancel, Definition, DeploymentError, Recovery};
+use crate::{Cancel, Definition, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -53,6 +53,17 @@ pub trait Command: Operation {
     async fn attach(self, run: &Run, host: &Host) -> Result<ExitStatus, DeploymentError>;
 
     async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{command} {environment}")]
+pub struct Advice {
+    pub command: &'static str,
+    pub environment: Name,
+}
+
+impl Advice {
+    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,19 +139,6 @@ pub async fn defined<T>(run: &Run, host: &Host, work: impl AsyncFnOnce(&Run, &De
 async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, work: impl AsyncFnOnce(&Run, &Document) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let answered = defined(lifetime, host, async |run, definition| work(run, definition.document()).await).await;
     answered.map_err(|error| error.within(environment.cloned()))
-}
-
-impl Recovery {
-    #[must_use]
-    pub const fn request(self) -> &'static str {
-        match self {
-            Self::Replan => Plan::NAME,
-            Self::VerifyBackup => BackupList::NAME,
-            Self::InspectState => Inspect::NAME,
-            Self::RepairState => Repair::NAME,
-            Self::SettleRequest(_) => Settle::NAME,
-        }
-    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

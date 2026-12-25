@@ -191,8 +191,7 @@ impl Docker {
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) if spec.project.shares(Some(&held.labels)) => Ok(()),
-            Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
+            Some(held) => spec.project.conflict(Some(&held.labels), ConflictOwner::Volume).map_or(Ok(()), |owner| Err(DockerError::from(Conflict { name: volume.to_owned(), owner }))),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });
         future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;

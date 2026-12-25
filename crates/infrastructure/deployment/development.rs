@@ -300,8 +300,7 @@ impl<'run> LocalEnvironment<'run> {
             None => ports::unused(&BTreeSet::new()).next().transpose(),
         };
         let (record, replaced, _) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused, reserve).await?;
-        let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
-        let durable = durable.filter_map(name_of).map(str::to_owned).collect();
+        let durable = durable(&observed).map(str::to_owned).collect();
         let (retain_others, lifetime) = match lifetime {
             Lifetime::Kept => (false, ServiceLifetime::Durable),
             Lifetime::Session | Lifetime::Command => (true, ServiceLifetime::Session { owner: &owner, durable: &durable }),
@@ -316,4 +315,9 @@ impl<'run> LocalEnvironment<'run> {
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }
+}
+
+fn durable(observed: &Observation) -> impl Iterator<Item = &str> {
+    let outlasts = |labels: Option<&_>| labelled(labels, WorkloadLabel::ServiceEngine).is_some() && labelled(labels, Label::Session).is_none();
+    observed.containers.iter().filter(move |held| outlasts(labels(held))).filter_map(name_of)
 }

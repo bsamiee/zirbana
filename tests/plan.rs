@@ -37,7 +37,8 @@ use zirbana_deployment::plan::{Apps, Proposal, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::state::ClaimStore;
-use zirbana_deployment::{DeploymentError, Recovery};
+use zirbana::reference::Address;
+use zirbana_deployment::DeploymentError;
 use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_placement::PlanError;
@@ -182,10 +183,10 @@ fn a_plan_shows_neither_a_credential_nor_the_value_of_a_setting() -> Result<(), 
 #[test]
 fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(), Box<dyn Error>> {
     let mut unread = Inventory::default();
-    unread.failures.extend([DeploymentError::Reported("no answer".to_owned()), DeploymentError::IncompleteBackup.at(Segment::Environment(literal!(Name, "production")))]);
+    unread.failures.extend([DeploymentError::Reported("no answer".to_owned()), DeploymentError::IncompleteBackup]);
     let plan = reviewed(unread)?;
     assert!(plan.partial(), "{plan}");
-    assert_eq!(DeploymentError::PartialPlan(Box::new(plan)).recovery(), Some((Recovery::VerifyBackup, Some("production"))));
+    assert_eq!(DeploymentError::PartialPlan(Box::new(plan)).advice().map(|advice| advice.to_string()).as_deref(), Some("backup list production"));
     Ok(())
 }
 

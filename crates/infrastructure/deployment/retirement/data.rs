@@ -88,7 +88,7 @@ impl Server<'_> {
         }
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
-        let is_missing = leaving.is_some_and(|runtime| runtime.view.volumes_complete && runtime.view.volumes.iter().all(|held| held.name != volume));
+        let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume));
         let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
         Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),

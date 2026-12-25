@@ -371,14 +371,14 @@ Done when a new developer sees at every moment what `up` waits for, and finds th
 
 Agents and people work on one backend from many checkouts at once.
 
-Works: each checkout has its own services, volumes and credentials. Processes publish their declared `port` on the computer, so a second checkout cannot serve beside the first, and apps that state the same port are refused (`infrastructure/placement/resources.rs`). No command resets local data.
+Works: each checkout has its own services, volumes and credentials. Processes publish their declared `port` on the computer, so a second checkout cannot serve beside the first, and apps that state the same port are refused (`infrastructure/placement/resources.rs`).
 
 Within reach: `Server::dump`, `Server::recover` and `copy_dataset` copy a live database and a `kv()` server.
 
 Missing:
 - Addresses per checkout and app, apart from the port a program listens on
-- Data of one checkout in another, and a reset to an empty or seeded state
-- Removal of images that no checkout needs, as every edit leaves one, and of generated files of an app that is gone
+- Data of one checkout in another
+- Removal of generated files of an app that is gone
 
 Done when a second checkout of the example serves beside the first in one browser, with a copy of its data.
 

@@ -18,7 +18,7 @@ use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
-use zirbana_deployment::retirement::{self, Selection, report};
+use zirbana_deployment::retirement::{self, RemovalError, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
 use zirbana_placement_tests::Backend;
@@ -303,7 +303,7 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
 
         checkout.update(|state| replace(state, &zone)).await?;
         let refused = Box::pin(saved.apply(&run, document, host)).await;
-        assert_matches!(refused, Err(DeploymentError::Store(StateFailure::Changed { address, .. })) if address == zone.to_string(), "the zone was recorded again");
+        assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Changed(address) if **address == zone), "the zone was recorded again");
 
         let beside = settled.after(&past.backend, &Step::Apply { chosen: chosen.clone(), changed: chosen.clone(), unfinished: Vec::new() })?;
         checkout.update(|state| *state = beside.state).await?;

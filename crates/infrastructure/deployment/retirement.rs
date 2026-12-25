@@ -83,6 +83,8 @@ pub enum RemovalError {
     DifferentEngine { expected: String, actual: String },
     #[error("the observed dependencies or ownership changed")]
     Drift,
+    #[error("{0} changed after the removal was planned")]
+    Changed(Box<Address>),
     #[error("{0}")]
     Refused(Cow<'static, str>),
 }
@@ -200,8 +202,9 @@ fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Va
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
     let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
-    let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
-    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
+    let emptied = machines.keys().filter(|_| matches!(selection, Selection::Workloads));
+    let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine(machine, Some(part))));
+    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),
         environment: environment.clone(),
@@ -245,7 +248,7 @@ impl Retirement {
         state.unsettled(scope).filter(|_| !(self.is_whole() || self.gives_up())).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
     }
 
-    fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), StateFailure> {
+    fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
         let is_begun = |change: &Change<Address, Value>| {
             let latest = state.record(&change.address).and_then(|record| record.latest.as_ref());
             latest.is_some_and(|request| request.action == Action::Remove && request.basis == change.basis)
@@ -257,7 +260,7 @@ impl Retirement {
         };
         let current = state.parts(scope)?;
         let changed = current.keys().chain(self.basis.keys()).find(|part| current.get(*part) != self.basis.get(*part) && !is_ours(part));
-        changed.map_or(Ok(()), |part| Err(StateFailure::Changed { environment: self.environment.to_string(), address: part.to_string() }))
+        changed.map_or(Ok(()), |part| Err(RemovalError::Changed(Box::new(part.clone())).into()))
     }
 }
 

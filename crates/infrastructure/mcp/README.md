@@ -71,7 +71,7 @@ Failures are results with `isError`, or failed tasks with the same fields under 
 - `partial` holds the report of what was done before the failure
 - `next` is a call that can help, with its arguments
 
-Agents tend to follow `next`. It names `state-unlock` also while another run is healthy, so [look at that run first](../../../cli/README.md#042-another_run_holds_an_address).
+Agents tend to follow `next`. For an address that another run holds it is `state-inspect`, which ends nothing. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` return exit code or signal and both streams. Streams over 512 KiB keep their first and last 256 KiB, and `omittedBytes` counts the rest.
 

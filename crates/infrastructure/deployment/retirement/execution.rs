@@ -19,9 +19,11 @@ use super::observation::Runtime;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
 use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
+use crate::application::image::discard_unneeded;
 use crate::ingress::{detach, dns};
 use crate::machines::daemons::{manager, service_prefix, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::release::Running;
 use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -122,6 +124,11 @@ impl Removing<'_> {
             let standing = self.standing();
             let removing = stream::iter(&members).map(|member| self.remove(step, runtime, member, &standing)).buffer_unordered(self.bound.get());
             failures.extend(removing.collect::<Vec<_>>().await.into_iter().filter_map(Result::err));
+        }
+        if let (Selection::Workloads, [Segment::Machine(name), Segment::Release], []) = (&self.plan.selection, step.change.address.segments(), failures.as_slice()) {
+            let running = self.suppliers.state.released().filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+            let known = running.into_iter().filter_map(|mut held| held.images.remove(name)).collect::<Vec<_>>();
+            discard_unneeded(&runtime.docker, self.suppliers.connections.project, &known, &[], true, self.bound).await?;
         }
         DeploymentError::all(failures)
     }

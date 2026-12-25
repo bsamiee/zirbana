@@ -140,7 +140,7 @@ pub async fn follows(environment: &Environment, steps: impl IntoIterator<Item = 
                         model.claims.push(Claimed { write, read, standing: Standing::Live });
                         open.insert(by, (user, claim));
                     }
-                    Err(StateFailure::Held { holder, address, .. }) if rivals.contains(&holder.user) && [Some(write), read].into_iter().flatten().any(|ours| is_within(ours, &address)) => (),
+                    Err(StateFailure::Held { holder, address, .. }) if rivals.contains(&holder.user) && [Some(write), read].into_iter().flatten().any(|ours| is_within(ours, address.as_deref().unwrap_or_default())) => (),
                     answer => return Err(format!("{step:?} answered {answer:?} beside {model:?}").into()),
                 }
             }
