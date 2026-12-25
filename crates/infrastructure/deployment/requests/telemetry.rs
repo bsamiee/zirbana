@@ -222,6 +222,8 @@ pub struct Objective {
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
+    #[arg(help = "Name of the objective, such as pages. It tells its alerts from those of other objectives for the same probe")]
+    pub objective: String,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
@@ -232,7 +234,7 @@ pub struct Objective {
     pub window: Duration,
     #[arg(long)]
     pub until: Option<Moment>,
-    #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. The name identifies the alert when its settings change")]
+    #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. Both names identify the alert when its settings change")]
     #[serde(default)]
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
@@ -357,16 +359,16 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
 }
 
 pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let Objective { history, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
-    let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), alerts)?;
+    let Objective { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
+    let objective = ServiceLevelObjective::new(objective, target, window.into(), identity.every.into(), alerts)?;
     let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
-    let (store, definition) = (MonitoringStore::new(&history.path(host)), identity.identity().to_string());
+    let store = MonitoringStore::new(&history.path(host));
     run.bounded(async || {
         let now = Timestamp::now();
         let report = store.evaluate(identity.identity(), &objective, until.map_or(now, |moment| moment.0), now).await?;
         let sent = reply.send(&report);
         let notifying = receiver.as_ref().map(async |held| {
-            let rules = report.rules().collect::<Vec<_>>();
+            let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
             let stated = Definition { name: &definition, rules: &rules, destinations: &[&definition] };
             store.record_alerts(&stated, report.alerts(), report.through).await?;
             store.deliver(&definition, held).await

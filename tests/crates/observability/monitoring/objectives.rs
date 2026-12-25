@@ -27,7 +27,7 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
 ) {
     let (slots, spare) = window;
     let at = |slot: i64, second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(720_000 + 60 * slot + second);
-    let objective = ServiceLevelObjective::new(Decimal::new(target, 3), Duration::from_secs(60 * slots.cast_unsigned() + spare), Duration::from_mins(1), [])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target, 3), Duration::from_secs(60 * slots.cast_unsigned() + spare), Duration::from_mins(1), [])?;
     let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| checked(at(slot, second), failure)), at(slots, 30));
 
     let decided = (0..slots).filter_map(|slot| {

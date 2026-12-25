@@ -104,7 +104,7 @@ Processes of a named environment receive endpoint and protocol in the standard `
 
 - Tasks and the processes of `zirbana up` receive none of these variables
 - `zirbana exec` passes the collector of the backend and the first four attributes
-- Without a declared collector, processes receive no endpoint. Most SDKs then send to their own container, where nothing listens
+- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable. Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, as most would otherwise send to their own container, where nothing listens
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
 - For a collector with a login, declare a `secret()` setting and pass it to the exporter in app code
 
@@ -128,7 +128,7 @@ Definitions hold no alerts. You need a probe that keeps running and an evaluatio
 ```sh
 zirbana telemetry probe https://shop.example.com --watch \
     --namespace shop --environment production --name storefront --location office
-zirbana telemetry slo --namespace shop --environment production --name storefront --location office \
+zirbana telemetry slo pages --namespace shop --environment production --name storefront --location office \
     --target 0.999 --window 30d --alert page=0.02:5m:1h --webhook https://alerts.example.com/zirbana
 ```
 
@@ -142,7 +142,8 @@ Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, wi
 
 - Alerts start and end only while `slo` runs. If you stop its schedule during an incident, the receiver never learns of the end
 - Undetermined evidence leaves an alert as it was
-- Leaving a rule out of the next `slo` ends its alert. Changing its numbers or the webhook address continues it
+- Leaving a rule out of the next `slo` of the same objective ends its alert. Changing its numbers or the webhook address continues it
+- Objectives with other names keep their alerts and receivers apart, such as `pages` and `tickets` for one probe
 - Without `--webhook`, `slo` prints the state of each rule and records nothing
 - Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good
 - `slo` exits with status 0 for a missed objective and a firing alert, and fails when it cannot deliver a notification

@@ -3,6 +3,7 @@ mod exec;
 mod generate;
 mod interruption;
 mod mcp;
+mod objectives;
 mod outcomes;
 mod prune;
 mod secrets;

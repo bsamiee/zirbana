@@ -110,7 +110,7 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 |  [03]   | `telemetry serve`                          | Receives OpenTelemetry data and shows it at `127.0.0.1:4318`                 |
 |  [04]   | `telemetry query errors`                   | Prints stored `errors`, `series`, `services` or `batches` of the last hour   |
 |  [05]   | `telemetry probe https://shop.example.com` | Checks an endpoint and stores the result. `--watch` repeats it every minute  |
-|  [06]   | `telemetry slo --target 0.999`             | Evaluates those checks. `--webhook` sends alerts                             |
+|  [06]   | `telemetry slo pages --target 0.999`       | Evaluates those checks. `--webhook` sends alerts                             |
 |  [07]   | `telemetry releases production`            | Copies the releases of an environment into the history                       |
 |  [08]   | `telemetry retention logs --age 30d`       | Deletes older logs from the history. Without arguments it prints the limits  |
 

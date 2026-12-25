@@ -16,6 +16,7 @@ use crate::probes::{CheckResult, ProbeIdentity};
 
 #[derive(Debug, Clone)]
 pub struct ServiceLevelObjective {
+    name: String,
     target: Decimal,
     pub(crate) window: Duration,
     interval: Interval,
@@ -25,6 +26,7 @@ pub struct ServiceLevelObjective {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectiveReport<'probe> {
     pub probe: ProbeIdentity<'probe>,
+    pub objective: String,
     pub through: Timestamp,
     #[serde(with = "rust_decimal::serde::float")]
     pub target: Decimal,
@@ -81,8 +83,8 @@ impl Interval {
 // --- [EVALUATION]
 
 impl ServiceLevelObjective {
-    pub fn new(target: Decimal, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = BurnRateRule>) -> Result<Self, InvalidSetting> {
-        let objective = Self { target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
+    pub fn new(name: String, target: Decimal, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = BurnRateRule>) -> Result<Self, InvalidSetting> {
+        let objective = Self { name, target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
         (Decimal::ZERO < target && target < Decimal::ONE).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
         objective.alerts.iter().try_for_each(|BurnRateRule { name, budget, short, long }| {
@@ -132,6 +134,7 @@ impl ServiceLevelObjective {
         let measured = measure(range.end, self.window);
         ObjectiveReport {
             probe,
+            objective: self.name.clone(),
             through,
             target: self.target,
             window: self.window,
@@ -174,7 +177,7 @@ impl fmt::Display for ObjectiveReport<'_> {
             None => "undetermined",
         };
         let met = decided(self.met, "met", "missed");
-        writeln!(out, "{} through {} · objective {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * self.target).normalize(), shown(self.window))?;
+        writeln!(out, "{} through {} · objective {} of {}% {met} over {}", self.probe, self.through, self.objective, (Decimal::ONE_HUNDRED * self.target).normalize(), shown(self.window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved)?;
         self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
         self.outages.iter().try_for_each(|outage| {

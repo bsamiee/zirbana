@@ -20,13 +20,13 @@ async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> 
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?;
     store.record_check(&probe.check().await).await?;
 
-    let objective = ServiceLevelObjective::new("0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
     let now = Timestamp::now();
     let report = store.evaluate(identity, &objective, now, now).await?;
     println!("{report}");
 
-    let rules = report.rules().collect::<Vec<_>>();
-    let stated = Definition { name: "storefront", rules: &rules, destinations: &["oncall"] };
+    let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
+    let stated = Definition { name: &definition, rules: &rules, destinations: &["oncall"] };
     store.record_alerts(&stated, report.alerts(), now).await?;
     let deliveries = store.deliver("oncall", &Webhook::new(receiver, Duration::from_secs(10))?).await?;
     deliveries.failures.iter().for_each(|(alert, error)| eprintln!("{} is still pending: {error}", alert.rule));
@@ -54,7 +54,9 @@ async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> 
 
 ## [03]-[ALERTS]
 
-Rule name and subject identify an alert. Subjects are a probe or a metric series. Changing a target, window, budget or webhook address continues the same alert.
+Names of the definition and the rule, with the subject, identify an alert. Subjects are a probe or a metric series. Changing a target, window, budget or webhook address continues the same alert.
+
+Each objective has a name, and `ObjectiveReport::definition` joins it with the probe. Objectives for paging and for tickets can thus watch one probe with rules and receivers of their own.
 
 - `record_alerts` queues a notification for each destination whose last one no longer holds
 - Destinations added during an incident learn that it is firing. Destinations removed during it learn how it ends, and nothing later
