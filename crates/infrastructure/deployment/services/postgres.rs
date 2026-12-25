@@ -32,8 +32,8 @@ use super::ServiceTarget;
 use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
-use crate::worker::Transfers;
 use crate::state::Snapshot;
+use crate::worker::Transfers;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
