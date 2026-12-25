@@ -97,6 +97,10 @@ pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> 
     let staged = placements.into_iter().enumerate().try_fold(Vec::<Staged>::new(), |mut staged, (index, Placement { path, content })| {
         path.file_name().ok_or(ErrorKind::InvalidInput).map_err(unreplaced(&path))?;
         let path = path::absolute(path)?.components().collect::<PathBuf>();
+        let content = match content {
+            Content::Copy(source) if existing(fs_err::symlink_metadata(&source))?.is_none() => Content::Absent,
+            stated => stated,
+        };
         let within = staged.iter().rev().find_map(|outer| path.strip_prefix(&outer.path).ok().map(|rest| (&outer.beside, outer.beside.iter().chain(rest).collect::<PathBuf>())));
         let is_linked = |folder: &Path| fs_err::symlink_metadata(folder).is_ok_and(|held| held.is_symlink());
         match within {
@@ -142,7 +146,7 @@ fn fill(at: &Path, content: Content, batch: &str) -> io::Result<()> {
             file.sync_all()
         }
         Content::Link(target) => folder().and_then(|()| symlink(target, at)),
-        Content::Copy(source) => existing(fs_err::symlink_metadata(&source))?.map_or(Ok(()), |held| folder().and_then(|()| duplicate(&source, &held, at, batch))),
+        Content::Copy(source) => folder().and_then(|()| duplicate(&source, &fs_err::symlink_metadata(&source)?, at, batch)),
     }
 }
 
