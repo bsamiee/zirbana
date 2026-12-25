@@ -180,6 +180,7 @@ Take a server you own out of the definition to end its use, and run `apply`, whi
 - After a failure, repeat the command. It removes what is left
 - While a machine of the definition does not answer, the server waits, as both names can lead to the same one
 - Servers that are declared under another name are only forgotten under the old one
+- `apply` forgets that old name by itself when both state the same address and port and no data is recorded there
 - `--delete machine:web` forgets the server and changes nothing on it, for one that is gone or that you empty yourself
 
 `destroy` reaches the server with the address and login of the last complete `apply`, so keep its key set until then. A server that no complete `apply` recorded, and one under `existing`, are not emptied. Declare it again and run `destroy production --workloads --apply`, which removes its containers and units.
