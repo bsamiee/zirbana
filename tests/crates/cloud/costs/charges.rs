@@ -64,32 +64,28 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
 
 fn google(request: &Request<Bytes>) -> Option<Value> {
     static LOOKS: AtomicUsize = AtomicUsize::new(0);
-    let cell = |day: &str, category: &str, cost: &str| json!({ "f": [{ "v": json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "EUR", "consumedQuantity": "1", "consumedUnit": "hour" }).to_string() }] });
-    let job = json!({ "projectId": "shop", "jobId": "job-1", "location": "EU" });
-    let column = |name: &str| json!({ "name": name, "type": "STRING" });
-    match request.uri().path() {
-        "/v1/projects/shop/billingInfo" => Some(json!({ "projectId": "shop", "billingAccountName": "billingAccounts/1", "billingEnabled": true })),
-        "/bigquery/v2/projects/shop/datasets/billing/tables/export" => {
-            let resource = json!({ "name": "resource", "type": "RECORD", "fields": [column("name"), column("global_name")] });
-            Some(json!({ "type": "TABLE", "timePartitioning": { "type": "DAY" }, "schema": { "fields": [column("cost_type"), resource] } }))
-        }
-        "/bigquery/v2/projects/shop/datasets/billing/tables/view" => Some(json!({ "type": "VIEW", "schema": { "fields": [column("cost_type")] } })),
-        "/bigquery/v2/projects/shop/queries" => {
+    let row = |day: &str, category: &str, cost: &str| {
+        let charge = json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "EUR", "consumedQuantity": "1", "consumedUnit": "hour" });
+        json!({ "f": [{ "v": charge.to_string() }] })
+    };
+    let page = |rows: &[Value], next: &str| Some(json!({ "jobComplete": true, "rows": rows, "pageToken": next }));
+    match (request.uri().path(), asked(request, "pageToken").unwrap_or_default()) {
+        ("/v1/projects/shop/billingInfo", _) => Some(json!({ "projectId": "shop", "billingAccountName": "billingAccounts/1", "billingEnabled": true })),
+        ("/bigquery/v2/projects/shop/queries", _) => {
+            LOOKS.store(0, Ordering::Relaxed);
             let asked = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
             let sql = asked.get("query")?.as_str()?;
-            if sql.contains("`shop.billing.view`") {
-                let is_plain = !sql.contains("_PARTITIONTIME") && !sql.contains("resource.");
-                return is_plain.then(|| json!({ "jobReference": job, "jobComplete": true, "rows": [cell("2026-11-01", "Usage", "1.10")] }));
-            }
-            LOOKS.store(0, Ordering::Relaxed);
-            let is_bounded = sql.contains("_PARTITIONTIME >= TIMESTAMP(\"2026-10-31\")") && sql.contains("COALESCE(resource.global_name, resource.name, ");
-            is_bounded.then(|| json!({ "jobReference": job, "jobComplete": false }))
+            let job = match ["`shop.billing.view`", "_PARTITIONTIME >= TIMESTAMP(\"2026-10-31\")", "COALESCE(resource.global_name, resource.name)"].map(|part| sql.contains(part)) {
+                [true, false, false] => Some("view"),
+                [false, true, true] => Some("export"),
+                _ => None,
+            }?;
+            Some(json!({ "jobReference": { "projectId": "shop", "jobId": job, "location": "EU" }, "jobComplete": false }))
         }
-        "/bigquery/v2/projects/shop/queries/job-1" if asked(request, "pageToken").is_some_and(|token| token == "2") =>
-            Some(json!({ "jobReference": job, "jobComplete": true, "rows": [cell("2026-11-02", "Tax", "0.19")] })),
-        "/bigquery/v2/projects/shop/queries/job-1" if LOOKS.fetch_add(1, Ordering::Relaxed) < 3 => Some(json!({ "jobReference": job, "jobComplete": false })),
-        "/bigquery/v2/projects/shop/queries/job-1" =>
-            Some(json!({ "jobReference": job, "jobComplete": true, "pageToken": "2", "rows": [cell("2026-11-01", "Usage", "1.10"), cell("2026-11-01", "Credit", "-1.10")] })),
+        ("/bigquery/v2/projects/shop/queries/view", _) => page(&[row("2026-11-01", "Usage", "1.10")], ""),
+        ("/bigquery/v2/projects/shop/queries/export", "2") => page(&[row("2026-11-02", "Tax", "0.19")], ""),
+        ("/bigquery/v2/projects/shop/queries/export", _) if LOOKS.fetch_add(1, Ordering::Relaxed) < 3 => Some(json!({ "jobComplete": false })),
+        ("/bigquery/v2/projects/shop/queries/export", _) => page(&[row("2026-11-01", "Usage", "1.10"), row("2026-11-01", "Credit", "-1.10")], "2"),
         _ => None,
     }
 }
@@ -184,7 +180,7 @@ fn azure_names_every_charge_it_could_not_read() -> Outcome {
 #[test]
 fn google_names_every_charge_it_could_not_read() -> Outcome {
     let key = google_key("shop")?;
-    let open = async |_: &str| Ok(Box::new(google_export(&key, "shop.billing.export")?) as Box<dyn Billing>);
+    let open = async |_: &str| Ok(Box::new(google_export(&key, "shop.billing.gcp_billing_export_resource_v1_1")?) as Box<dyn Billing>);
     reports_what_is_missing(google, &open, &[(date(2026, 11, 1), Usage, "1.10"), (date(2026, 11, 1), Credit, "-1.10"), (date(2026, 11, 2), Tax, "0.19")])
 }
 
@@ -231,7 +227,7 @@ fn digitalocean_states_the_currency_of_every_balance() -> Outcome {
     online(Answers(digitalocean), async |_| {
         let statement = digitalocean::Client::connect("token")?.statement(NOVEMBER, Timestamp::UNIX_EPOCH).await?;
         assert_eq!(
-            statement.balances.iter().map(|balance| (balance.name, balance.billing_currency.as_str())).collect::<Vec<_>>(),
+            statement.balances.iter().map(|balance| (balance.name, balance.billing_currency)).collect::<Vec<_>>(),
             [("account", "USD"), ("month to date", "USD"), ("usage", "USD")],
             "an amount has a currency"
         );

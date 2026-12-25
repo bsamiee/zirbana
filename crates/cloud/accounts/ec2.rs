@@ -134,7 +134,7 @@ impl Account {
 
     pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
         let placed = |Regional { region, native: found }: Regional<Observation<T>>| Observation { location: Location { region: Some(region), ..found.location }, ..found };
-        self.everywhere(list).map_ok(placed).boxed()
+        self.regional(list).map_ok(placed).boxed()
     }
 
     pub async fn tag_owner<T: Sync>(&self, found: &Observation<T>, owner: Uuid) -> Result<(), ProviderError> {
@@ -142,15 +142,15 @@ impl Account {
         call.send().await.map(drop).map_err(write_error("tag the EC2 resource with its owner"))
     }
 
-    fn everywhere<'scope, Item: Send + 'scope>(
+    pub fn regional<'scope, Item: Send + 'scope>(
         &'scope self,
         list: impl Fn(SdkConfig) -> BoxStream<'scope, Result<Item, ProviderError>> + Send + 'scope,
     ) -> BoxStream<'scope, Result<Regional<Item>, ProviderError>> {
-        let regional = move |region: String| {
+        let within = move |region: String| {
             let rows = list(self.at(&Location { region: Some(region.clone()), zone: None })).map_err(ProviderError::unread(region.clone()));
             rows.map_ok(move |native| Regional { region: region.clone(), native })
         };
-        self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(regional).try_flatten_unordered(None).boxed()
+        self.regions().map_ok(|regions| stream::iter(regions).map(Ok)).try_flatten_stream().map_ok(within).try_flatten_unordered(None).boxed()
     }
 
     async fn regions(&self) -> Result<Vec<String>, ProviderError> {
@@ -171,7 +171,7 @@ impl<N: Native> Natives<Regional<N>> for Account {
 
     fn rows(&self, filter: &'static str, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Regional<N>, ProviderError>> {
         let filters = lookup.map(|lookup| vec![selection(filter, lookup)]);
-        self.everywhere(move |config| N::list(&Client::new(&config), filters.clone()))
+        self.regional(move |config| N::list(&Client::new(&config), filters.clone()))
     }
 
     async fn fetch(&self, filter: &'static str, id: &str) -> Result<Option<Regional<N>>, ProviderError> {

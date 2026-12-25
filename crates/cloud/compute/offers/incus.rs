@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::error::Report;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
@@ -51,7 +52,7 @@ impl Catalog for Project {
         };
         let (host, project) = futures::join!(client.read::<Resources>(&["resources"], &[]), usage(client));
         let availability = if matches!(project, Ok(None)) { Availability::Unavailable } else { Availability::Unknown };
-        let warnings = host.as_ref().err().into_iter().chain(project.as_ref().err()).map(ToString::to_string).collect();
+        let warnings = host.as_ref().err().into_iter().chain(project.as_ref().err()).map(|error| Report::new(error).to_string()).collect();
         let host_resources = host.ok().map(|host| HostResources {
             architecture: host.cpu.architecture,
             cpu_threads: host.cpu.total,
