@@ -156,6 +156,24 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
     at_each_write(fault, trial).await
 }
 
+#[tokio::test]
+async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial::new(IN_TURN)?;
+        trial.converge(&trial.engine, "first").await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        drop(line.until_killed(trial.converge(&docker, "second")).await);
+        let web = trial.project.container_name("web");
+        let (observed, replaced, predecessors) =
+            tokio::join!(trial.engine.observe_project(&trial.project, BOUND), trial.engine.replacements(&trial.project), trial.engine.predecessors(&trial.project, &web));
+        assert_eq!((observed.map_err(shown)?.replacing(&trial.project), replaced?, predecessors?), Default::default(), "the next run saw a replacement under way after {line}");
+        trial.converge(&trial.engine, "third").await.map_err(|failure| format!("the next run after {line}: {failure}"))?;
+        assert_eq!(trial.held().await?, trial.serving("third", &[]), "the next run after {line}");
+        Ok(())
+    };
+    at_each_write(Fault::Dropped, trial).await
+}
+
 #[rstest]
 #[case::rolled_back(Handover::RollBack, "first", &[])]
 #[case::completed(Handover::Complete, "second", &[])]
