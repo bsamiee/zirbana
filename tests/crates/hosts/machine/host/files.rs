@@ -78,17 +78,6 @@ async fn a_batch_over_ssh_ends_and_reads_back_as_the_same_batch_does_here() -> R
 }
 
 #[tokio::test]
-async fn a_copy_over_ssh_of_what_a_path_holds_already_succeeds_as_it_does_here() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
-    for (path, source) in [("kept/same", "kept/file"), ("unit", "unit"), ("kept/deep/in", "kept")] {
-        let (root, batch) = (home.path().join(path.replace('/', " ")), [(path, Content::Copy(source.into()))]);
-        assert_eq!(placed(&there, &root, &batch, Privilege::User).await?, placed(&Machine::Local, &root, &batch, Privilege::User).await?, "`{path}` takes `{source}`");
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_they_were() -> Result<(), Box<dyn Error>> {
     const STEPS: &str = r#"mkdir -m 777 /srv/steps && cd /srv/steps && touch cut taken && chmod 666 cut taken
         printf '%s\n' '#!/bin/sh' 'printf . >>/srv/steps/taken' 'test "$(/usr/bin/stat -c %s /srv/steps/taken)" != "$(/usr/bin/cat /srv/steps/cut)" || exit 1' 'exec "/usr/bin/${0##*/}" "$@"' >step

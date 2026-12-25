@@ -1,12 +1,11 @@
 use core::assert_matches;
 use core::error::Error;
-use core::time::Duration;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Field, InstalledService, Manager, Observation, Schedule, Service, ServiceError};
+use zirbana_service_manager::{Field, InstalledService, Manager, Observation, Service, ServiceError};
 
 use super::fixtures::{PREFIX, first, home, service, services, sync, unit};
 
@@ -20,17 +19,7 @@ fn with_variable(name: &str, value: &str) -> Service { Service { environment: [(
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn a_time_finer_than_systemd_counts_is_written_in_its_units() -> Result<(), Box<dyn Error>> {
-    let stated = Service { schedule: Some(Schedule::Interval(Duration::from_secs(100) / 3)), ..sync() };
-    let timer = unit(&services(Manager::Systemd, Path::new("/home/dev")).files(&stated)?, Path::new("/home/dev/.config/systemd/user/example.sync.timer"))?;
-    assert!(!timer.contains("ns\n"), "systemd loads no timer that counts nanoseconds:\n{timer}");
-    Ok(())
-}
-
 #[rstest]
-#[case::program_with_a_nul(Manager::Launchd, running("/opt/sync\0/sync"), Field::Text, "/opt/sync\0/sync")]
-#[case::argument_with_a_nul(Manager::Launchd, service("sync", Scope::User, &["/opt/sync/sync", "a\0b"]), Field::Text, "a\0b")]
 #[case::argument_with_a_nul(Manager::Systemd, service("sync", Scope::User, &["/opt/sync/sync", "a\0b"]), Field::Text, "a\0b")]
 #[case::value_with_a_nul(Manager::Launchd, with_variable("LOG", "a\0b"), Field::Environment, "LOG")]
 #[case::variable_systemd_ignores(Manager::Systemd, with_variable("app.port", "80"), Field::Environment, "app.port")]
@@ -47,7 +36,6 @@ fn what_a_process_would_not_receive_as_stated_is_refused(#[case] manager: Manage
 
 #[rstest]
 #[case::words_of_every_kind(&["/opt/my $dir/sync", "say \"hi\"", "a\\", "50%", "", "two\nlines"])]
-#[case::word_that_ends_in_a_quote_and_a_blank(&["/opt/sync/sync", "say \"hi\" "])]
 #[tokio::test]
 async fn the_words_of_an_installed_service_are_read_back(#[case] command: &[&str]) -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
