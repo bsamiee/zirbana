@@ -30,9 +30,9 @@ use crate::{DeploymentError, worker};
 
 #[derive(Default)]
 pub(crate) struct Supervised {
-    live: BTreeMap<Address, Live>,
-    leaving: BTreeSet<Address>,
-    failures: Vec<DeploymentError>,
+    pub(crate) live: BTreeMap<Address, Live>,
+    pub(crate) leaving: BTreeSet<Address>,
+    pub(crate) failures: Vec<DeploymentError>,
 }
 
 struct Host<'plan> {
@@ -68,7 +68,7 @@ impl Live {
 }
 
 impl Supervised {
-    fn read<'plan>(services: &ServiceManager, wanted: &[Service], observed: &Observation, changes: impl Iterator<Item = (Address, &'plan Change)>) -> Result<Self, ServiceError> {
+    pub(crate) fn read<'plan>(services: &ServiceManager, wanted: &[Service], observed: &Observation, changes: impl Iterator<Item = (Address, &'plan Change)>) -> Result<Self, ServiceError> {
         changes.into_iter().try_fold(Self::default(), |mut read, (address, change)| {
             match (&change.action, wanted.iter().find(|service| service.id == change.service)) {
                 (Action::Overridden(paths), _) => read.failures.push(DeploymentError::from(ServiceError::Overridden { service: change.service.clone(), paths: paths.clone() }).at(address)),
@@ -159,8 +159,8 @@ pub(crate) async fn supervised(planner: &Planner<'_>, placement: &Placement, mac
         let serves = |instance: &Instance<InstancePlacement>| instance.placed.machine() == Some(id) && instance.shares.iter().any(|share| is_included(&share.owner));
         planner.is_whole() || resources.daemons.iter().any(|daemon| daemon.on == *id && is_included(&(&daemon.id).into())) || resources.instances.iter().any(serves)
     };
-    let reached = planner.named.machines.iter().map(|machine| &machine.id).filter(|id| supervises(id)).filter_map(|id| Some((id, machines.get(id.name())?)));
-    each(reached, planner.bound, async |(id, reached)| (id.name().clone(), Box::pin(Host { planner, placement, state, checksums, id, reached }.read()).await)).await
+    let hosts = planner.named.machines.iter().map(|machine| &machine.id).filter(|id| supervises(id)).filter_map(|id| Some((id, machines.get(id.name())?)));
+    each(hosts, planner.bound, async |(id, reached)| (id.name().clone(), Box::pin(Host { planner, placement, state, checksums, id, reached }.read()).await)).await
 }
 
 impl Inventory {

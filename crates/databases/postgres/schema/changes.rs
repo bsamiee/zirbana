@@ -161,7 +161,7 @@ struct Comparison<'schema> {
 }
 
 impl Catalog {
-    pub(crate) fn is_empty(&self) -> bool { self.objects.is_empty() }
+    pub(crate) const fn is_empty(&self) -> bool { self.objects.is_empty() }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> { self.objects.keys().map(String::as_str) }
 
@@ -195,9 +195,9 @@ impl Catalog {
         let named = named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))).join(", ");
         named.is_empty().ok_or_else(|| refused(named))?;
         let compared = Comparison::new(&self.objects, &desired.objects).map_err(refused)?;
-        let (hazards, denied): (BTreeSet<_>, BTreeSet<_>) = compared.hazards().partition(|hazard| allowed.contains(&hazard.kind));
+        let (permitted, denied): (BTreeSet<_>, BTreeSet<_>) = compared.hazards().partition(|hazard| allowed.contains(&hazard.kind));
         NEVec::try_from_vec(denied.into_iter().collect()).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;
-        Ok(Changes { hazards: hazards.into_iter().collect(), ..compared.changes().map_err(refused)? })
+        Ok(Changes { hazards: permitted.into_iter().collect(), ..compared.changes().map_err(refused)? })
     }
 }
 

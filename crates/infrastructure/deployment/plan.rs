@@ -9,6 +9,7 @@ use std::error::Report;
 use itertools::{Either, Itertools};
 use nonempty_collections::{NEBTreeSet, NEVec};
 use oci_spec::distribution::Reference;
+use oci_spec::image::{Os, Platform};
 pub use saved::Executable;
 use schemars::JsonSchema;
 use secrecy::SecretString;
@@ -26,7 +27,7 @@ use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
-use zirbana_registry::{Client, PinnedImage};
+use zirbana_registry::{Client, PinnedImage, platforms};
 use zirbana_state::records::Fingerprint;
 
 use crate::accounts::requirements::Scope;
@@ -174,6 +175,11 @@ pub(crate) fn placement(document: &Document, named: &Environment, native: &Nativ
     placed(document, named, native).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
+pub(crate) fn platform(inventory: &Inventory, machine: &Name) -> Option<Platform> {
+    let architecture = inventory.machines.get(machine)?.architectures().iter().exactly_one().ok()?;
+    Some(platforms::new(Os::Linux, architecture.clone(), None))
+}
+
 pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> {
     let refused = |refusals| DeploymentError::Refused { refusals, environment: None };
     let own = document.declarations(None).into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
@@ -231,7 +237,7 @@ async fn observe<'project>(
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
         let built = document.apps.iter().filter(|app| accepted.processes.iter().any(|placed| placed.process.app == app.id) && concerns(&Address::from(&app.id).into()));
-        let failed = planner.build(&mut artifacts.builds, built.collect(), accepted, &machines, review).await;
+        let failed = planner.build(&mut artifacts.builds, built.collect(), accepted, &inventory, &machines, review).await;
         inventory.failures.extend(failed);
     }
     let mut plan = match assigned.as_ref() {
@@ -311,11 +317,12 @@ impl<'project> Planner<'project> {
 
     // --- [ARTIFACTS]
 
-    async fn build(&self, builds: &mut Builds<'project>, apps: Vec<&App>, accepted: &Placement, machines: &BTreeMap<Name, Reached>, review: Review<'_>) -> Vec<DeploymentError> {
+    async fn build(&self, builds: &mut Builds<'project>, apps: Vec<&App>, accepted: &Placement, inventory: &Inventory, machines: &BTreeMap<Name, Reached>, review: Review<'_>) -> Vec<DeploymentError> {
         let (operator, is_image) = (&self.operator, |app: &App| matches!(app.source, Source::Image(_)));
+        let engine = |name: &Name| machines.get(name).and_then(|machine| machine.engine.as_ref()).map(|(docker, daemon, _)| (docker, &daemon.platform));
         let hosts = |app: &App| {
             let on = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
-            on.map(|name| (name, machines.get(name).and_then(|machine| machine.engine.as_ref()).map(|(docker, daemon, _)| (docker, &daemon.platform)))).collect::<Vec<_>>()
+            on.map(|name| (name, engine(name))).collect::<Vec<_>>()
         };
         let recorded = if let Review::Restore(recorded) = review { recorded } else { &BTreeMap::new() };
         let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded.get(app.id.name()).map_or(Either::Right(app), |held| Either::Left((app, held))));
@@ -324,11 +331,14 @@ impl<'project> Planner<'project> {
             let engines = if is_image(app) { Vec::new() } else { hosts(app) };
             failures.extend(builds.restore(contents, engines, app.id.name(), &earlier.images).await.err().map(|error| error.at(&app.id)));
         }
-        let engines = |app: &App| NEVec::try_from_vec(hosts(app).into_iter().map(|(_, engine)| engine).collect::<Option<Vec<_>>>()?);
-        let built = built.into_iter().filter(|app| !is_image(app)).map(|app| (app, engines(app))).collect();
+        let built = built.into_iter().filter(|app| !is_image(app)).map(|app| {
+            let on = hosts(app);
+            let platforms = on.iter().map(|&(name, held)| held.map_or_else(|| platform(inventory, name), |(_, platform)| Some(platform.clone()))).collect::<Option<Vec<_>>>();
+            (app, platforms.and_then(NEVec::try_from_vec), on.iter().find_map(|&(_, held)| held).or_else(|| machines.keys().find_map(engine)))
+        });
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| operator.host.auth_config.clone()), ..operator.host.clone() };
         let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
-        let failed = Box::pin(builds.plan(&host, built, (reviewed, matches!(review, Review::Capture { saves: true })), self.bound)).await;
+        let failed = Box::pin(builds.plan(&host, built.collect(), (reviewed, matches!(review, Review::Capture { saves: true })), self.bound)).await;
         failures.into_iter().chain(failed.into_iter().map(|(app, error)| error.at(Segment::App(app)))).collect()
     }
 

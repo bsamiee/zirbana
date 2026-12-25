@@ -141,12 +141,12 @@ impl Server<'_> {
         let extended = extensions.iter().map(ExtensionChange::statement).join(";\n");
         let comparing = async |helper: Helper<'_>| {
             let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
-            let owned = [("owner", owner), ("target", database)].map(|(name, value)| format!("{name}={value}"));
-            let owned = owned.each_ref().map(|value| ["-v", value]).concat();
+            let names = [format!("owner={owner}"), format!("target={database}")];
+            let variables = names.each_ref().map(|name| ["-v", name]).concat();
             let created = async |held: &BTreeSet<String>| {
                 let scratch = replica.create(administrator, database, held).await?;
                 scratch.psql(replica.prepare.join(";\n").as_bytes(), &[]).await?;
-                scratch.psql(OWNER, &owned).await.map(|_| scratch)
+                scratch.psql(OWNER, &variables).await.map(|_| scratch)
             };
             let scratch = created(&BTreeSet::new()).await?;
             scratch.psql(extended.as_bytes(), &[]).await?;
@@ -161,10 +161,10 @@ impl Server<'_> {
                 return Ok(Comparison { changes, locks: Ok(Vec::new()), desired });
             }
             let rehearsing = async {
-                administrator.psql(b"DROP DATABASE :\"target\" WITH (FORCE)", &owned).await?;
-                let scratch = created(&replica.roles.keys().cloned().collect()).await?;
+                administrator.psql(b"DROP DATABASE :\"target\" WITH (FORCE)", &variables).await?;
+                let restored = created(&replica.roles.keys().cloned().collect()).await?;
                 session.psql(format!("{REHEARSAL}{}", live.created(database)?.statements().join(";\n")).as_bytes(), &[]).await?;
-                scratch.psql(extended.as_bytes(), &[]).await?;
+                restored.psql(extended.as_bytes(), &[]).await?;
                 changes.rehearse(session).await
             };
             let locks = rehearsing.await.map_err(|failure: PostgresError| Report::new(failure).to_string());

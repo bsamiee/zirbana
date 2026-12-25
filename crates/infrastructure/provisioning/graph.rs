@@ -329,17 +329,17 @@ fn is_stated(value: &Value) -> bool { !(value.is_null() || value.as_array().is_s
 fn nested(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
     let within = |text: &str| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2));
     match value {
-        Value::Object(fields) => fields.iter().filter(|(_, value)| is_stated(value)).try_for_each(|(name, value)| match value {
+        Value::Object(fields) => fields.iter().filter(|(_, held)| is_stated(held)).try_for_each(|(name, held)| match held {
             Value::Object(_) | Value::Array(_) => {
                 writeln!(out, "{:depth$}{name}:", "")?;
-                nested(out, value, depth + 2)
+                nested(out, held, depth + 2)
             }
             Value::String(text) => writeln!(out, "{:depth$}{name}: {}", "", within(text)),
-            value => writeln!(out, "{:depth$}{name}: {value}", ""),
+            plain => writeln!(out, "{:depth$}{name}: {plain}", ""),
         }),
         Value::Array(items) => items.iter().try_for_each(|item| nested(out, item, depth)),
         Value::String(text) => writeln!(out, "{:depth$}{}", "", within(text)),
-        value => writeln!(out, "{:depth$}{value}", ""),
+        plain => writeln!(out, "{:depth$}{plain}", ""),
     }
 }
 

@@ -4,23 +4,17 @@ Keep a serving process and its data available as the definition, capacity and ru
 
 Paths start at `crates/` unless they name a repository root. `deployment/` means `crates/infrastructure/deployment/`. A future package starts with its first independently useful operation. The [contracts](design/) describe behavior in detail.
 
-## [01]-[EXECUTABLE_CHANGES]
+## [01]-[OPERABLE_RELEASES]
 
-Pass native identities and host keys as typed outputs of their producers, in place of reads from the state during a run.
-
-Compare what a plan can only assume today. A review states a schema by its digest and calls its interruption unknown. Show the statements `databases/postgres` would run. Read the live unit of each daemon before the review, and the digest of a program that is already on its host. Bind an app whose machine does not exist yet to its own capture in place of the whole checkout.
-
-State and concurrency. Previews, backups, daemon restarts and `state repair` without a machine still claim a whole environment. Claim what they write and read, as `apply` does.
-
-## [02]-[OPERABLE_RELEASES]
-
-These changes use the operation and recovery contracts above. Work on isolated client libraries and native operations can proceed in parallel.
+These changes use the [operation and recovery contract](design/releases.md). Work on isolated client libraries and native operations can proceed in parallel.
 
 Install a matching engine and create a project. Finish the npm, PyPI, NuGet and crates.io distributions in `sdks/` and `.github/workflows/`. Add `init` in `cli/` with working local and deployment definitions.
 
 Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
 Run a task on a schedule. In `definition/project` and `deployment/application`, accept a cron expression beside the release and new-database triggers. Record each occurrence with its output and exit status, and state what happens to a missed one.
+
+Run unrelated operations at the same time. Previews, backups, daemon restarts and `state repair` without a machine each claim a whole environment. In `deployment/delivery`, `deployment/continuity`, `deployment/requests` and `deployment/inspection`, claim what each writes and reads, as `apply` does.
 
 Report deliveries through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, show each relay's current failure, pending work, conflicting receipts and last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
 
@@ -38,7 +32,7 @@ Change a busy database safely. In `databases/postgres/schema`, add explicit rena
 
 Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
-Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo. Deploy separate previews at the same time.
+Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
 
 Diagnose an outage without an attached client. In `observability/telemetry` and `observability/monitoring`, connect persistent collection, external probes, objectives, dashboards, alert delivery, silencing and status pages. Show missing series and delayed samples.
 
@@ -48,7 +42,7 @@ Reconcile existing accounts. In `deployment/inventory` and `cloud/costs`, show f
 
 Evaluate a declared operating policy. In `deployment/plan` and `deployment/inventory`, apply the same regional, cost and retention rules to discovered resources, proposed changes and the objects left after removal. Explain which objects lack evidence. Refresh the observations on which a selected change depends and show the age of all others.
 
-## [03]-[DEFINITION_AND_DEVELOPMENT]
+## [02]-[DEFINITION_AND_DEVELOPMENT]
 
 Definition and native extensions. Implement the [target interface](SHAPE.md) in `definition/project` and `definition/bindings`. Preserve typed app keys, source positions, omission and provider outputs. Add native resources with typed properties, import, replacement and drift. Give an explicit action a request identity and result. Keep transient values out of plans, reports and journals.
 
@@ -66,7 +60,7 @@ Build and distribution. In `containers/build/ecosystems`, cover npm, Yarn, Bun, 
 
 Extend [Rust subscriptions, workflow steps, signals and schedules](../crates/messaging/jobs/README.md) to the other SDKs, starting with [TypeScript and Python queue clients](design/jobs-and-streams.md). Start with a subscriber that reconnects at its durable position and reports expired history. Let a handler reject a job, delay its retry and decode a typed message. Preserve 64-bit offsets, headers and cancellation reasons through each language. A workflow resumed after a crash reuses recorded results and reports a changed sequence before repeating a side effect. Expose replay, dead letters, priority, batches, child workflows and per-key concurrency.
 
-## [04]-[SUPPLIERS_AND_DATA]
+## [03]-[SUPPLIERS_AND_DATA]
 
 New suppliers need a selectable account, capabilities, observed native state and a recoverable change path. Record which guarantees differ before moving data. The [provider](design/providers.md) and [movement](design/backup-and-movement.md) contracts apply to each implementation.
 
@@ -92,7 +86,7 @@ Messaging. In `messaging/brokers` and `messaging/jobs`, relay committed work to 
 
 Networks and edge. Extend `networking/mesh-networks`, `virtual-networks` and `edge` for enrollment, plain WireGuard, private DNS, cross-account peering, private endpoints, load balancing, tunnels, CDN, signed playback and fixed egress. Support additional address ranges and IPv6 per network, and cache policy and purge per route. Reconcile routes before retiring the old path.
 
-## [05]-[COMPANY_SERVICES]
+## [04]-[COMPANY_SERVICES]
 
 Recover a marketplace payment after the supplier accepts it and the reply is lost. In `billing/payments`, commit the purchase intent with app data. Match a retry or a delayed webhook to the same supplier receipt before paying the seller. Carry that identity into catalog charges, usage and refunds.
 
@@ -102,7 +96,7 @@ Identity and access. Deploy a provider for the `identity()` request. Add directo
 
 Traffic and policy. In `networking/reverse-proxy`, enforce limits, WAF rules and bans. Verify image signatures and scan results in `containers/registry`. Export operator, directory and application events with actor and retention policy in `deployment/access`. Route model requests within provider, residency and cost limits in `networking/model-gateway`. Serve OpenFeature flags in `deployment/services` with measured propagation. Cover hosted and self-hosted choices where the service permits them.
 
-## [06]-[FLEETS_AND_REGIONS]
+## [05]-[FLEETS_AND_REGIONS]
 
 Move one image-backed process from SSH to an existing cluster in `containers/kubernetes`. Keep its database address, switch traffic after readiness and restore the original process if the handoff fails. Preserve neighboring objects during adoption and removal. Extend to managed clusters and install K3s over SSH in `containers/k3s`. Add Fargate, Cloud Run, Container Apps and App Platform in `cloud/compute`. Report the workload features each target can preserve.
 

@@ -125,7 +125,7 @@ impl ServiceManager {
         let settings = |files: &BTreeMap<PathBuf, Entry>| grouped::<_, _, Vec<_>>(self.owned_paths(id).iter().filter_map(|path| Some(settings(path, files.get(path)?))).flatten());
         let (stated, found) = (settings(&wanted), settings(held));
         let program = PathBuf::from(self.execution(service)?.0);
-        let is_copied = service.upload.as_ref().is_none_or(|source| digests.get(source).is_some_and(|stated| digests.get(&program) == Some(stated)));
+        let is_copied = service.upload.as_ref().is_none_or(|source| digests.get(source).is_some_and(|sent| digests.get(&program) == Some(sent)));
         let is_running = offline.contains(&id.scope) || service.start == Start::Manual || status.is_some_and(|status| is_loaded(service, status));
         let is_enrolled = status.and_then(|status| status.enabled).is_none_or(|enabled| enabled == (service.start != Start::Manual));
         let native = [

@@ -63,6 +63,7 @@ impl ImageDefinition {
 
     pub(crate) fn on(self, mut platforms: NEVec<Platform>) -> Self {
         platforms.sort_by_key(|platform| platforms::display(platform).to_string());
+        platforms.dedup_by_key(|platform| platforms::display(platform).to_string());
         Self { platforms, ..self }
     }
 

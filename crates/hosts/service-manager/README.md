@@ -22,6 +22,8 @@ async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NE
 
 `ServiceManager::reconcile` runs the four steps in one call when nobody reviews the plan.
 
+`ServiceManager::compare` tells a reviewer what stands behind a change. It takes one service and the `Observation` that `plan` takes. Its `Comparison` holds the status of the service, the digest of its program on the host, whether it is installed, and each `Difference`. A difference is the program, the process, the enablement, a unit file the manager has not loaded, or a setting or variable by name.
+
 ## [01]-[SERVICES]
 
 `Service` states its program, arguments, variables, limits, logs, order, restart rule, readiness and stop. Module `supervision` holds the vocabulary of those statements: `Scope`, `Start`, `Restart`, `Attempts`, `Signal`, `Stop`, `Limits`, `Logs` and `Check`. It builds without a machine or a service manager, and feature `schema` describes it as JSON Schema. The default feature `manager` adds everything else in this document. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.

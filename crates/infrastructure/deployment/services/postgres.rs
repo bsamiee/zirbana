@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
-use zirbana_placement::services::Share;
+use zirbana_placement::services::{self as placed, Share, ShareKind};
 use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
@@ -24,7 +25,7 @@ use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
-use self::schemas::SchemaInput;
+use self::schemas::{SchemaInput, SchemaInputs};
 use super::ServiceTarget;
 use crate::changes::{Live, Standing};
 use crate::containers::pinned;
@@ -172,13 +173,50 @@ pub(crate) fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &
 
 // --- [REVIEW]
 
+#[derive(Default)]
 pub(crate) struct Review {
     pub(crate) observed: LiveState,
     pub(crate) live: BTreeMap<Address, Live>,
     pub(crate) failures: Vec<(Address, DeploymentError)>,
 }
 
-pub(crate) async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> Result<Review, DeploymentError> {
+pub(crate) enum Reached<'target> {
+    New,
+    Serving(ServiceTarget<'target>),
+    Silent(&'static str),
+}
+
+impl Review {
+    pub(crate) async fn of<P>(
+        instance: &placed::Instance<P>,
+        inputs: &SchemaInputs,
+        is_compatible: bool,
+        includes: impl Fn(&Address) -> bool,
+        reached: Reached<'_>,
+    ) -> Result<Self, DeploymentError> {
+        let databases = instance.shares.iter().filter(|share| includes(&share.owner)).filter_map(|share| match &share.kind {
+            ShareKind::Database { structure, extensions, settings, limits, .. } => {
+                let schema = structure.as_ref().map_or(Some(None), |structure| inputs.get(instance.name(), &share.owner, structure).map(Some))?;
+                Some((DatabaseRequest::new(share, (extensions, settings), *limits), schema))
+            }
+            ShareKind::Bucket(_) | ShareKind::Identity(_) | ShareKind::Prefix => None,
+        });
+        let (databases, schemas): (Vec<_>, Vec<_>) = databases.unzip();
+        let requests = iter::zip(databases, &schemas).map(|(request, schema)| {
+            let extensions = if is_compatible { request.extensions } else { BTreeMap::new() };
+            DatabaseRequest { extensions, schema: schema.as_deref(), ..request }
+        });
+        let requests = requests.collect::<Vec<_>>();
+        let each = |live: &dyn Fn(&DatabaseRequest<'_>) -> Live| Self { live: requests.iter().map(|request| (request.owner.clone(), live(request))).collect(), ..Self::default() };
+        match reached {
+            Reached::Serving(target) => Box::pin(review(target, &requests)).await,
+            Reached::Silent(reason) => Ok(each(&|_| Live::unread(reason))),
+            Reached::New => Ok(each(&|request| request.absent())),
+        }
+    }
+}
+
+async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> Result<Review, DeploymentError> {
     let ServiceTarget { stored, .. } = target;
     let server = target.postgres()?;
     let server = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..server };
@@ -193,11 +231,11 @@ pub(crate) async fn review(target: ServiceTarget<'_>, requests: &[DatabaseReques
         let owner = owner(requests, &database)?;
         Some((owner.clone(), refused(failure, stored.name, Some(owner))))
     });
-    Ok(Review { live, failures: failures.collect(), observed })
+    Ok(Review { observed, live, failures: failures.collect() })
 }
 
 impl DatabaseRequest<'_> {
-    pub(crate) fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
+    fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
 
     fn live(&self, plan: &ServerPlan, observed: &LiveState) -> Live {
         let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name)).collect::<Vec<_>>();
@@ -223,10 +261,10 @@ impl DatabaseRequest<'_> {
                 (Interruption::Unknown, if may_lose { DataEffect::Unknown } else { DataEffect::Retained }, json!({ "unresolved": reason }))
             }
             Some(Ok(compared)) => {
-                let Comparison { changes, locks, .. } = compared.as_ref();
+                let Comparison { changes: planned, locks, .. } = compared.as_ref();
                 let interruption = locks.as_ref().map_or(Interruption::Unknown, |locks| locks.iter().map(waiting).max().unwrap_or(Interruption::None));
                 let is_rewritten = locks.iter().flatten().any(|lock| lock.work == Work::Rewrite);
-                let losses = changes.hazards.iter().map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
+                let losses = planned.hazards.iter().map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
                 let data = match losses {
                     Some(true) => DataEffect::Deleted,
                     Some(false) => DataEffect::Rewritten,
@@ -234,8 +272,8 @@ impl DatabaseRequest<'_> {
                     None => DataEffect::Retained,
                 };
                 let locks = locks.as_ref().map_or_else(|reason| json!({ "unresolved": reason }), |locks| locks.iter().map(ToString::to_string).collect());
-                let hazards = changes.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
-                (interruption, data, json!({ "statements": changes.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks }))
+                let hazards = planned.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
+                (interruption, data, json!({ "statements": planned.statements().collect::<Vec<_>>(), "hazards": hazards, "locks": locks }))
             }
         };
         Live {

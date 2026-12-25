@@ -9,14 +9,14 @@ use serde::Serialize;
 use serde_with::skip_serializing_none;
 use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana::resource::postgres::{Setting, Structure};
+use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::installation;
 use zirbana_placement::selection::Role;
-use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement, ShareKind};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 
@@ -143,31 +143,24 @@ impl Machine<'_> {
         let (cached, compatible) = tokio::join!(holds(&image.reference), native);
         let mut failures = Vec::new();
         let is_compatible = answer(compatible, &mut failures) == Some(true);
-        let captured = |share: &Share, structure: Option<&Structure>| structure.map_or(Some(None), |structure| self.schemas.get(target, &share.owner, structure).map(Some));
-        let included = instance.shares.iter().filter(|share| self.placement.selection.role(&share.owner) == Some(Role::Included));
-        let included = included.filter_map(|share| if let ShareKind::Database { structure, .. } = &share.kind { Some((&share.owner, captured(share, structure.as_ref())?)) } else { None }).collect::<BTreeMap<_, _>>();
-        let requests = databases.into_iter().filter_map(|request| {
-            let schema = included.get(request.owner)?.as_deref();
-            Some(DatabaseRequest { schema, extensions: if is_compatible { request.extensions } else { BTreeMap::new() }, ..request })
-        });
-        let requests = requests.collect::<Vec<_>>();
         let service = stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: self.docker, project: self.project, stored, bound: self.bound });
+        let reached = match service {
+            Some(service) => postgres::Reached::Serving(service),
+            None if volume.is_none() => postgres::Reached::New,
+            None => postgres::Reached::Silent("its server does not run"),
+        };
+        let is_included = |owner: &Address| self.placement.selection.role(owner) == Some(Role::Included);
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
             OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
-            OptionFuture::from(service.map(|service| Box::pin(postgres::review(service, &requests)))),
+            Review::of(instance, self.schemas, is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();
-        let (live, extensions, outdated) = match answer(reviewed.transpose(), &mut failures).flatten() {
-            Some(Review { observed, live, failures: unread }) => {
-                failures.extend(unread.into_iter().map(|(owner, error)| error.at(owner)));
-                let outdated = observed.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect();
-                (live, is_compatible.then_some(observed.extension_changes), outdated)
-            }
-            None if volume.is_none() => (requests.iter().map(|request| (request.owner.clone(), request.absent())).collect(), None, BTreeMap::new()),
-            None => (requests.iter().map(|request| (request.owner.clone(), Live::unread("its server does not answer"))).collect(), None, BTreeMap::new()),
-        };
+        let Review { observed, live, failures: unread } = answer(reviewed, &mut failures).unwrap_or_default();
+        failures.extend(unread.into_iter().map(|(owner, error)| error.at(owner)));
+        let extensions = service.filter(|_| is_compatible).map(|_| observed.extension_changes);
+        let outdated = observed.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect();
         Ok((Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated }, live, failures))
     }
 }

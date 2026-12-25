@@ -200,8 +200,10 @@ impl Decisions<'_> {
         let stated = stated.into_iter().map(|stated| (stated.address.clone(), stated)).collect::<BTreeMap<_, _>>();
         let is_stated = |above: &Address| stated.keys().any(|address| above.contains(address));
         let regions = self.refusals.keys().filter_map(|subject| Some((subject, above(subject).find(is_stated)?))).collect::<BTreeMap<_, _>>();
-        let refused = self.refusals.keys().map(|subject| (subject.clone(), Wanted::step(subject.clone(), Action::Run)));
-        let wanted = refused.chain(stated.clone()).collect::<BTreeMap<_, _>>();
+        let refused = self.refusals.iter().map(|(subject, reason)| (subject, Live::unread(reason))).collect::<BTreeMap<_, _>>();
+        let live = |address: &Address| refused.get(address).or_else(|| self.live.get(address));
+        let withheld = self.refusals.keys().map(|subject| (subject.clone(), Wanted::step(subject.clone(), Action::Run)));
+        let wanted = withheld.chain(stated.clone()).collect::<BTreeMap<_, _>>();
         let withholds = |by: &Address, address: &Address| regions.get(by).is_some_and(|region| region.contains(address));
         let related = |of: &Wanted, relation: Order| {
             let is_named = |on: &Wanted| relation == Order::Needs && (of.needs.contains(&on.address) || withholds(&on.address, &of.address));
@@ -210,17 +212,14 @@ impl Decisions<'_> {
         };
         let decided = wanted.iter().map(|(address, wanted)| {
             let change = Change { dependencies: related(wanted, Order::Needs), after: related(wanted, Order::After), ..self.decided(wanted) };
-            let refused = self.refusals.get(address).map(|reason| Live::unread(reason));
-            let live = refused.as_ref().or_else(|| self.live.get(address));
-            let change = Change { observed: live.map(|live| live.shown.clone()).filter(|shown| !shown.is_null()), ..change };
-            (address, if refused.is_some() { Change { action: Action::Run, recorded: false, basis: None, ..change } } else { change })
+            let change = Change { observed: live(address).map(|seen| seen.shown.clone()).filter(|shown| !shown.is_null()), ..change };
+            (address, if refused.contains_key(address) { Change { action: Action::Run, recorded: false, basis: None, ..change } } else { change })
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
             let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), stays(address));
-            let refused = self.refusals.get(address).map(|reason| Live::unread(reason));
-            let (interruption, data, cost) = effects(&change, refused.as_ref().or_else(|| self.live.get(address)), priced(address));
+            let (interruption, data, cost) = effects(&change, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
@@ -295,8 +294,8 @@ impl Decisions<'_> {
             [owner @ (Segment::App(_) | Segment::Container(_)), Segment::Ingress] =>
                 needed(address).find(|change| change.address.segments().first() == Some(owner) && (change.action.is_change() || created(&change.address).is_some())),
             [.., Segment::Database(_)] | [Segment::Machine(_), Segment::Daemon(_)] if is_unread(address) => {
-                let needed = &decided.get(decided.get(address)?.part_of.as_ref()?)?.dependencies;
-                decided.values().find(|change| change.action.is_change() && [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|part| needed.contains(part)))
+                let used = &decided.get(decided.get(address)?.part_of.as_ref()?)?.dependencies;
+                decided.values().find(|change| change.action.is_change() && [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|part| used.contains(part)))
             }
             _ => None,
         };

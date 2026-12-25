@@ -762,7 +762,7 @@ async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_ref
         let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(POOLER)).ok_or("PostgreSQL runs")?;
         trial.docker.stop(&server).await?;
         let unread = planned(&[]).await?.ok_or("the review lists the unread database")?;
-        assert!(unread.contains("  unresolved: its server does not answer\n  interruption: unknown"), "{unread}");
+        assert!(unread.contains("  unresolved: its server does not run\n  interruption: unknown"), "{unread}");
         Ok(())
     }))
     .await

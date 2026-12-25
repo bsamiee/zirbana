@@ -12,16 +12,12 @@ use itertools::Itertools;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-#[cfg(target_os = "macos")]
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
-#[cfg(target_os = "macos")]
 use zirbana::app::process::{Restart, Start, Supervision};
-#[cfg(target_os = "macos")]
 use zirbana::daemon::{Daemon, Scope};
-#[cfg(target_os = "macos")]
 use zirbana::project::{DocumentError, Project, Version};
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::ownership::{NAMESPACE, home_identity};
@@ -29,10 +25,7 @@ use zirbana_docker::{Docker, DockerError, Host, Label};
 use zirbana_docker_tests::Object;
 use zirbana_leases::LeaseError;
 use zirbana_leases::server::wait_ready;
-#[cfg(target_os = "macos")]
-use zirbana_placement::resources::Os;
-#[cfg(target_os = "macos")]
-use zirbana_placement::resources::resolved;
+use zirbana_placement::resources::{Os, resolved};
 #[cfg(target_os = "macos")]
 use zirbana_service_manager::{ProcessState, ServiceManager};
 
@@ -55,7 +48,6 @@ pub(crate) fn unique(purpose: &str) -> String {
     format!("{purpose}-{}", hex::encode(suffix))
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
     let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
     let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
