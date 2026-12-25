@@ -112,8 +112,8 @@ async fn containers(
             };
             let held = docker.project_containers(project).await?.into_iter();
             let current = held.filter(|held| project.runs_currently(held) && (with_stopped || held.state == Some(ContainerSummaryStateEnum::RUNNING)));
-            let located = current.filter_map(|held| Some((located(project, &held, task.as_deref())?, held.id?))).filter(|(found, _)| found.segments().starts_with(&wanted));
-            Ok::<_, DeploymentError>(located.map(|(address, id)| Container { machine: name.clone(), address, docker: docker.clone(), id }).collect::<Vec<_>>())
+            let placed = current.filter_map(|container| Some((located(project, &container, task.as_deref())?, container.id?))).filter(|(found, _)| found.segments().starts_with(&wanted));
+            Ok::<_, DeploymentError>(placed.map(|(found, id)| Container { machine: name.clone(), address: found, docker: docker.clone(), id }).collect::<Vec<_>>())
         };
         matching.await.map_err(|error| (name, error))
     });
@@ -131,7 +131,7 @@ async fn containers(
 }
 
 fn service<P: ServicePlacement>(address: &Address, subject: &[Segment], document: &Document, instances: &[Instance<P>]) -> Result<Option<Service>, DeploymentError> {
-    let account = |user: &str, share: &Share| Some((user.to_owned(), share.object().to_owned()));
+    let login = |user: &str, share: &Share| Some((user.to_owned(), share.object().to_owned()));
     let found = match subject {
         [Segment::App(app), resource] => {
             let absent = || unavailable(address, "the app declares no resource of this kind with this key");
@@ -139,12 +139,12 @@ fn service<P: ServicePlacement>(address: &Address, subject: &[Segment], document
             let named = |key: &Key, request: &Request| request.address(&app.id, key).kind() == Kind::from(resource) && resource.name().is_some_and(|name| name.to_string() == key.as_ref());
             let (key, _) = app.resources.iter().find(|(key, request)| named(key, request)).ok_or_else(absent)?;
             let Some(Binding::Service(bound)) = Bindings::new(instances).get(app, key)? else { return Err(absent()) };
-            Some((bound.instance, account(bound.credential_name(), bound.share)))
+            Some((bound.instance, login(bound.credential_name(), bound.share)))
         }
         [Segment::Instance(_)] => instances.iter().find(|instance| instance.address().segments() == subject).map(|instance| (instance, None)),
         _ => instances.iter().find_map(|instance| {
             let share = instance.shares.iter().find(|share| share.owner.segments() == subject)?;
-            Some((instance, account(&share.native_name, share)))
+            Some((instance, login(&share.native_name, share)))
         }),
     };
     let described = found.map(|(instance, account)| {
@@ -178,9 +178,8 @@ impl Connect {
         match name.segments() {
             [Segment::Machine(machine)] => {
                 let opened = run.bounded(async || {
-                    let named = environment.environment(document)?;
-                    let declared = named.and_then(|named| Some((named, named.machines.iter().find(|declared| declared.id.name() == machine)?)));
-                    let (named, declared) = declared.ok_or_else(|| unknown(name, machine))?;
+                    let holding = environment.environment(document)?.and_then(|named| Some((named, named.machines.iter().find(|declared| declared.id.name() == machine)?)));
+                    let (named, declared) = holding.ok_or_else(|| unknown(name, machine))?;
                     let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
                     operator.connections(named).client(declared, &operator.state().await?).await
                 });

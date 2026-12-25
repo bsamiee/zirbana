@@ -1,14 +1,15 @@
 use core::{fmt, iter};
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use futures::StreamExt;
-use futures::future::{join, join_all};
+use futures::future::join_all;
 use itertools::{Either, Itertools};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
-use crate::resource::{Lookup, Observation, Owner, Recorded};
+use crate::resource::{Lookup, Observation, Owner, Recorded, is_same};
 use crate::supplier::{Resource, Standing, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -17,10 +18,6 @@ use crate::supplier::{Resource, Standing, Supplier};
 pub struct Records {
     pub objects: Vec<Recorded>,
     pub requests: BTreeSet<Uuid>,
-}
-
-impl Records {
-    fn has_requested(&self, request: Uuid) -> bool { self.requests.contains(&request) || self.objects.iter().any(|held| held.owner == Some(request)) }
 }
 
 #[derive(Debug, Clone)]
@@ -64,12 +61,6 @@ pub struct Surveyed<T> {
     pub declared: Vec<(&'static str, Standing)>,
 }
 
-impl<T> Surveyed<T> {
-    pub fn conflicts(&self) -> impl Iterator<Item = (&'static str, Refusal)> {
-        self.declared.iter().filter_map(|(field, standing)| if let Standing::Refused(refusal) = standing { Some((*field, *refusal)) } else { None })
-    }
-}
-
 impl<T> fmt::Display for Surveyed<T> {
     fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Observation { identity, name, location, .. } = &self.found;
@@ -100,7 +91,7 @@ impl<T> Survey<T> {
             }
             self.resources.iter().try_for_each(|held| writeln!(line, "{kind} {held}"))?;
             self.absent.iter().try_for_each(|id| writeln!(line, "{kind} {id} is absent"))?;
-            self.failures.iter().try_for_each(|failure| writeln!(line, "{kind} unread: {failure}"))
+            self.failures.iter().try_for_each(|failure| writeln!(line, "{kind} unread: {}", Report::new(failure)))
         })
     }
 }
@@ -110,8 +101,9 @@ impl<T> Survey<T> {
 impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn holder(&self, found: &Observation<T>, records: &Records) -> Holder {
+        let is_own = |request| records.requests.contains(&request) || records.objects.iter().any(|held| held.owner == Some(request));
         match &found.owner {
-            Some(Owner::Request(request)) if records.has_requested(*request) => Holder::Project,
+            Some(Owner::Request(request)) if is_own(*request) => Holder::Project,
             Some(Owner::Request(request)) => Holder::Another(*request),
             Some(Owner::Other(mark)) => Holder::Other(mark.clone()),
             None if self.marks() => Holder::Nobody,
@@ -122,14 +114,19 @@ impl<T: Resource> dyn Supplier<T> + '_ {
 
     pub async fn survey<'input>(&self, records: &Records, declared: &[Declaration<'input, T>]) -> Survey<T>
     where T::Change<'input>: Copy + Into<&'static str> {
-        let stated = join_all(declared.iter().map(|wanted| self.read(Lookup::Id(wanted.id))));
-        let (listed, stated) = join(self.discover().collect::<Vec<_>>(), stated).await;
-        let (listed, unlisted): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-        let answered = declared.iter().zip(stated).map(|(wanted, found)| found.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)));
-        let (answered, unread): (Vec<_>, Vec<_>) = answered.partition_result();
+        let (mut listed, unlisted): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
+        let stated = declared.iter().map(|wanted| {
+            let sole = listed.iter().positions(|held| is_same(self.provider(), &held.identity.id, wanted.id)).exactly_one().ok();
+            (wanted, sole.and_then(|at| listed.try_remove(at)))
+        });
+        let answered = join_all(stated.map(async |(wanted, held)| match held {
+            Some(found) => Ok((wanted, Some(found))),
+            None => self.read(Lookup::Id(wanted.id)).await.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)),
+        }));
+        let (answered, unread): (Vec<_>, Vec<_>) = answered.await.into_iter().partition_result();
         let (named, absent): (Vec<_>, Vec<_>) = answered.into_iter().partition_map(|(wanted, found)| found.map_or_else(|| Either::Right(wanted.id.to_owned()), |found| Either::Left((wanted, found))));
-        let others = listed.into_iter().filter(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity))).collect::<Vec<_>>();
-        let others = others.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
+        listed.retain(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity)));
+        let others = listed.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
         let named = named.into_iter().map(|(wanted, found)| {
             let holder = self.holder(&found, records);
             let changes = wanted.changes.iter().map(|change| ((*change).into(), T::compare(&found, change, self.provider())));
@@ -140,4 +137,4 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     }
 }
 
-fn reported<S: Serializer>(failures: &[ProviderError], serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(failures.iter().map(ToString::to_string)) }
+fn reported<S: Serializer>(failures: &[ProviderError], serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(failures.iter().map(|failure| Report::new(failure).to_string())) }

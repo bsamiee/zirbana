@@ -9,6 +9,7 @@ use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgSslMode;
 use url::Host;
 use uuid::Uuid;
@@ -21,7 +22,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::offers::Offer;
-use zirbana_managed_databases::pools::{self, Pool, Pooler};
+use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
@@ -92,7 +93,7 @@ impl Change {
         let (name, address, backend) = (instance.name(), instance.address().child(Segment::Runtime), &operator.document.backend);
         let refuse = |reason: &str| unsupported_by(name, reason);
         let (provider, origin) = (managed(instance).ok_or_else(|| refuse("names no managed PostgreSQL"))?, origin(named, instance));
-        let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{}/{name}", named.id.name()).as_bytes())[..12]));
+        let resource = format!("db-{}", hex::encode(&Sha256::digest(format!("{backend}/{}/{name}", named.id.name()).as_bytes()).0[..12]));
         let major = instance.placed.major.ok_or_else(|| refuse("no supported PostgreSQL major was resolved"))?;
         let team = operator.accounts.database_account(&resource, provider)?;
         let servers: &dyn Supplier<Server> = &team;
@@ -152,7 +153,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         let wanted = servers::Request {
             name: &configuration.resource,
             engine: Engine::Postgres,
-            origin: servers::Origin::Empty { edition: None, version: Some(&version), administrator: None },
+            origin: servers::Origin::Empty { version: Some(&version), administrator: None },
             capacity: &capacity,
             network: None,
             sources: None,
@@ -200,17 +201,17 @@ pub(crate) async fn share(
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
-    let open = team.pools(&cluster.identity.id).await?;
+    let open = pools::held(&team, &cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
     let pooled = async |database: &str, connections: Option<u64>| {
         let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
-        let (holder, settings) = (Uuid::new_v5(&owner, user.as_bytes()), pools::Settings { database, user: Some(user), size, .. });
+        let holder = Uuid::new_v5(&owner, user.as_bytes());
         match open.iter().find(|pool| pool.is_owned_by(holder)) {
-            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &settings, owner).await,
-            None => pools.create(pools::Request { server: &cluster, settings }, holder).await,
+            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &size, owner).await,
+            None => pools.create(pools::Request { server: &cluster, database, user, size }, holder).await,
         }?;
-        let made = team.pools(&cluster.identity.id).await?.into_iter().find(|pool| pool.is_owned_by(holder));
+        let made = pools::held(&team, &cluster.identity.id).await?.into_iter().find(|pool| pool.is_owned_by(holder));
         let pool = made.ok_or_else(|| unsupported_by(name, "the provider holds no such pool"))?.observed;
         let public = pool.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| unsupported_by(name, "the pool has no public endpoint"))?;
         let (at, listening) = endpoint(&address, public)?;
@@ -234,7 +235,7 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
     let Some(held) = state.held(&address.child(Segment::Runtime))? else { return Ok(()) };
     let (identity, owner) = (&held.identity, change.configuration.holder(&held));
     let team = change.configuration.account(accounts).await?;
-    for pool in team.pools(&identity.id).await? {
+    for pool in pools::held(&team, &identity.id).await? {
         let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
         if holder.is_some() {
             (&team as &dyn Supplier<Pool>).remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;
@@ -331,8 +332,8 @@ pub(crate) async fn remove(accounts: &Accounts, step: &mut Step<'_, Address, Dep
 fn endpoint(address: &Address, Endpoint { host, port, .. }: &Endpoint) -> Result<(Host<String>, NonZero<u16>), DeploymentError> {
     let port = NonZero::new(*port).ok_or_else(|| refused(address, "has no TCP port at its provider"))?;
     let host = match host.parse() {
-        Ok(IpAddr::V4(address)) => Host::Ipv4(address),
-        Ok(IpAddr::V6(address)) => Host::Ipv6(address),
+        Ok(IpAddr::V4(ip)) => Host::Ipv4(ip),
+        Ok(IpAddr::V6(ip)) => Host::Ipv6(ip),
         Err(_) => Host::parse(host).map_err(|source| refused(address, format!("has the unusable host {host}: {source}")))?,
     };
     Ok((host, port))

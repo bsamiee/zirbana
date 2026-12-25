@@ -39,12 +39,30 @@ Editors complete the options of each builder, and in an `override` the keys of i
 
 ## [02]-[APP_ACCESS]
 
-`zirbana generate` writes the app's resource readers. Import `getDb` to read one connection. Install `postgres` (`^4.3.0`) for `send` and generated PostgreSQL queries. With `postgres({ queries: './queries' })`, generation needs Docker. Import `queries` from the same module, give duplicate result columns distinct aliases, and call `await queries.db.search(sql, term)` on a Postgres.js client or transaction for `search.sql`.
+`zirbana generate` writes the app's resource readers. Import `getDb` to read one connection. Install `postgres` (`^4.3.0`) for generated PostgreSQL queries. With `postgres({ queries: './queries' })`, generation needs Docker. Import `queries` from the same module, give duplicate result columns distinct aliases, and call `await queries.db.search(sql, term)` on a Postgres.js client or transaction for `search.sql`.
 
-Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range. On the receiving side, `await work(getReceipts(), handler, { signal, slots: 10 })` runs up to ten handlers at once and drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
+Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getReceipts(), payload)` inside the transaction that records the change. Use `bigint` for integers outside the safe `number` range.
 
-- `send` takes a `key` that suppresses duplicates of an unfinished job, `headers` and a `delay` in PostgreSQL interval text (`'1 hour'`)
-- `work` takes a handler `timeout` (`'2m'`), `retry` limits and a worker `version`
+Jobs run at least once. Write each handler so that it can run again for the same job, after a retry, a lost worker or an upgrade of the engine. `job.id` is the same on every attempt, so use it to name an outside effect. Record a result with `job.step`, and later attempts read it back. The [jobs library](../../../crates/messaging/jobs/README.md) lists what repeats a job.
+
+On the receiving side, `await work(getReceipts(), handler, { signal, slots: 10 })` runs up to ten handlers at once and drains when the caller aborts. Use the handler's own signal to stop work when a delivery expires.
+
+| [INDEX] | [CLIENT]                 | [TRANSACTION]                                                                                            |
+| :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
+|  [01]   | Postgres.js, PGlite      | Argument of the `begin` or `transaction` callback                                                        |
+|  [02]   | `pg` (node-postgres)     | Client that ran `BEGIN`                                                                                  |
+|  [03]   | Drizzle on node-postgres | Client given to `drizzle({ client })`, taken from the pool for the transaction                           |
+|  [04]   | Kysely                   | `{ query: (text, parameters) => transaction.executeQuery<object>(CompiledQuery.raw(text, parameters)) }` |
+
+- `send` takes a `key` that suppresses duplicates of an unfinished job, `headers` and a `delay` such as `'1h 30m'`
+- `work` takes a handler `timeout` (`'2m'`), `retry` limits, `schedules`, a drain's `grace` and a worker `version`
+- Handlers return nothing to complete the job, and `'failed'` or `{ failed: { reason } }` to keep it as a dead letter
+- `{ retry: { delay, reason } }` tries the job again. A throw does too, with its message as the reason
+- `job.step(name, effect)` records a result once, as JSON holds it. A `Date` comes back as text. No attempt passes a step whose effect threw
+- `job.sleep(duration)` and `job.wait(name, { timeout })` suspend the job and free its slot
+- `signal(transaction, queue, name, payload)` answers a wait, before or after the job reaches it
+- `subscribe(stream, name, handler, { from })` reads a stream. Workers of one name share its records
+- Workers without a `signal` drain at the first SIGTERM or SIGINT, and the next one ends the process
 
 ## [03]-[TEST]
 

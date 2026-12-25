@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
@@ -86,7 +85,7 @@ impl<'target> ServiceTarget<'target> {
 struct ShareRequest<'definition> {
     share: &'definition Share,
     is_selected: bool,
-    schema: Option<Arc<SchemaInput>>,
+    schema: Option<SchemaInput>,
     queues: QueueRequest,
 }
 
@@ -106,7 +105,7 @@ impl<'definition> ShareRequest<'definition> {
 
     fn database(&self) -> Option<DatabaseRequest<'_>> {
         let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
-        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_deref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
+        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {
@@ -219,7 +218,7 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> { self.entries.iter().filter(|plan| plan.is_proxy()).map(|_| traefik::ADMINISTRATION.port).collect() }
 
-    fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> { ServiceTarget { docker, project: self.project, stored, bound: self.bound } }
+    const fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> { ServiceTarget { docker, project: self.project, stored, bound: self.bound } }
 
     // --- [CREDENTIALS]
 
@@ -330,8 +329,8 @@ impl<'definition> Services<'definition> {
         settled: impl Fn(&Address, Result<(), DeploymentError>),
     ) -> Result<(), DeploymentError> {
         let Some(plan) = self.entries.iter().find(|plan| !plan.is_proxy()) else { return Ok(()) };
-        let filling = self.fill(plan, document, docker, claim, retires, settled);
-        let Some(proxy) = self.entries.iter().find(|plan| plan.is_proxy()) else { return DeploymentError::all(filling.await?) };
+        let filling = Box::pin(self.fill(plan, document, docker, claim, retires, settled));
+        let Some(proxy) = self.entries.iter().find(|entry| entry.is_proxy()) else { return DeploymentError::all(filling.await?) };
         let _writing = proxies.lock().await;
         let state = claim.state();
         let proxy = self.target(docker, state.services.stored(proxy.source.name())?);

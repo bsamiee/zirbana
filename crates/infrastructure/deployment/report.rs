@@ -27,7 +27,7 @@ use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_placement::resources::{Resources, Run};
+use zirbana_placement::resources::{Resources, Run, runs};
 use zirbana_placement::scheduling::Choice;
 use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
@@ -244,8 +244,6 @@ impl Plan {
         }
     }
 
-    pub(crate) fn schemas(&self) -> &[Schema] { if let Scope::Named { schemas, .. } = &self.scope { schemas } else { &[] } }
-
     pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
         if let Scope::Named { selection, .. } = &mut self.scope {
             *selection = selected;
@@ -260,8 +258,8 @@ impl Plan {
         self
     }
 
-    pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Result<Self, PlanError> {
-        let runs = local::runs(document)?.into_iter().map(|run| Run { on: BTreeMap::new(), ..run });
+    pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Self {
+        let runs = runs(&document.apps, Start::Manual).map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
         let needed = |app: &App| {
             let needed = dependencies.needed(&app.id);
@@ -270,7 +268,7 @@ impl Plan {
         let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
         let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
         let placed = |&engine: &_| InstancePlacement { hosting: Hosting::Machine { engine, on: None }, major: None };
-        Ok(Self { changes: Some(changes), ..Self::new((document, None), resources, runs, |()| None, placed, scope) })
+        Self { changes: Some(changes), ..Self::new((document, None), resources, runs, |()| None, placed, scope) }
     }
 
     #[must_use]

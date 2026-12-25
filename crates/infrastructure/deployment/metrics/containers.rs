@@ -8,6 +8,7 @@ use opentelemetry_proto::tonic::metrics::v1::Metric;
 use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
+use zirbana_docker::containers::names;
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::ServiceEngine;
@@ -114,7 +115,7 @@ impl fmt::Display for ContainerSamples {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn read(docker: &Docker, id: String, container: ContainerSummary, pools: &BTreeMap<String, ServiceTarget<'_>>, sampling: &Sampling) -> ((String, ContainerSample), Vec<SampleFailure>) {
-    let names = container.names.iter().flatten().map(|raw| raw.trim_start_matches('/')).collect::<Vec<_>>();
+    let names = names(&container).collect::<Vec<_>>();
     let pool = names.iter().find_map(|name| pools.get(*name).map(|target| (*name, *target)));
     let name = pool.map(|(name, _)| name).or_else(|| names.first().copied()).map(str::to_owned);
     let failure = |subject: &str, error: DeploymentError| SampleFailure { subject: format!("{subject} {id}"), error };

@@ -97,7 +97,7 @@ pub(crate) async fn start(
             redrawn.extend(owners.iter().cloned());
             taken.extend(occupied);
             let (_, again) = prepare(&taken, Some(&redrawn)).await?;
-            operations = again.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map(|(_, group)| group).unwrap_or_default();
+            operations = again.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_default(|(_, group)| group);
         };
         let left = withheld.into_iter().map(|(resource, needs)| (resource.clone(), DockerError::Withheld { resource, needs }));
         let unstarted = failed.into_iter().chain(left).map(|(resource, error)| (operations.units.get(resource.name()).cloned(), [error.into()]));

@@ -10,7 +10,7 @@ use itertools::Itertools;
 use oci_spec::image::Digest;
 use zirbana::app::App;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::{is_running, ports};
+use zirbana_docker::containers::{is_running, names, ports};
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, DockerError};
@@ -123,7 +123,7 @@ impl AppHost<'_> {
         let is_holder = |held: &&ContainerSummary| {
             application(held).is_some_and(|running| app.names().any(|name| *name == running))
                 && held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port))
-                && !held.names.iter().flatten().any(|name| desired.contains(name.trim_start_matches('/')))
+                && !names(held).any(|name| desired.contains(name))
                 && spec.project.runs_currently(held)
                 && has_same_owner(held.labels.as_ref(), Some(&owner))
         };

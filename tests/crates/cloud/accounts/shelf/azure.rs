@@ -22,6 +22,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             answered(StatusCode::OK, &json!({ "value": listed.map(|(held, _)| whole(objects, held)).collect_vec() }))
         }
         ("GET", [.., _, "instanceView"]) => answered(StatusCode::OK, &objects.published("instanceView")),
+        ("GET", [.., "capabilities"]) => answered(StatusCode::OK, &json!({ "value": [objects.published("capabilities")] })),
+        ("GET", [.., "firewallRules"]) => answered(StatusCode::OK, &json!({ "value": objects.within(&place).collect_vec() })),
         ("GET", [zone @ .., "all"]) => {
             let zone = format!("{}/", zone.iter().join("/").to_ascii_lowercase());
             let sets = objects.held.iter().filter(|(held, _)| held.starts_with(&zone)).map(|(_, set)| set).collect_vec();
@@ -53,6 +55,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let tags = json!({ "tags": at(&call.body, "/properties/tags") });
             objects.edit(&owner.iter().join("/").to_ascii_lowercase(), &tags).map_or_else(missing, |_| answered(StatusCode::OK, &call.body))
         }
+        ("PATCH", _) => objects.edit(&place, &call.body).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
         ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::OK, ""),
         _ => missing(),
     }
@@ -75,7 +78,7 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
     };
     let properties = match place.split('/').nth_back(1)? {
         "virtualnetworks" => json!({ "subnets": list("subnets"), "virtualNetworkPeerings": list("virtualnetworkpeerings") }),
-        "networksecuritygroups" => json!({ "securityRules": list("securityrules"), "subnets": users("networkSecurityGroup") }),
+        "networksecuritygroups" => json!({ "subnets": users("networkSecurityGroup") }),
         "routetables" => json!({ "subnets": users("routeTable") }),
         "virtualnetworkpeerings" => {
             let network = place.split("/virtualnetworkpeerings/").next()?;

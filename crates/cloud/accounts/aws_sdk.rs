@@ -54,10 +54,8 @@ pub fn status(code: &str) -> Option<StatusCode> {
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let is_refused = |failure| {
-        matches!(failure, &(CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)))
-    };
-    cause.downcast_ref().map(is_refused).map(Answer::unissued)
+    let failure = cause.downcast_ref()?;
+    Some(Answer::unissued(matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))))
 }
 
 pub fn read_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError

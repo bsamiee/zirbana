@@ -206,7 +206,7 @@ async fn local_machine(run: &Run, document: &Document, host: &Host, sampling: &S
     let operator = Operator::open(run, document, None, host, Scope::Access).await?;
     let state = sampling.within("read local service placements", operator.known_state()).await?;
     let docker = sampling.within("reach local Docker", operator.docker(None, &state));
-    Ok(MachineSample::observe(&Machine::Local, docker, &operator.project, &state.services, sampling).await)
+    Ok(Box::pin(MachineSample::observe(&Machine::Local, docker, &operator.project, &state.services, sampling)).await)
 }
 
 async fn remote_machines(run: &Run, document: &Document, environment: &Environment, controller: &Host, sampling: &Sampling) -> BTreeMap<Name, MachineSample> {
@@ -222,7 +222,7 @@ async fn remote_machines(run: &Run, document: &Document, environment: &Environme
             let (operator, connections, state) = access.as_ref().map_err(|error| Arc::clone(error))?;
             let connection = Box::pin(sampling.within("reach machine", connections.client(machine, state))).await.map_err(Arc::new)?;
             let docker = async { Ok::<_, DeploymentError>(Docker::connect(zirbana_docker::Host::from(&connection))?) };
-            Ok(MachineSample::observe(&connection.clone().into(), docker, &operator.project, &state.services, sampling).await)
+            Ok(Box::pin(MachineSample::observe(&connection.clone().into(), docker, &operator.project, &state.services, sampling)).await)
         };
         (machine.id.name().clone(), Box::pin(reached).await.unwrap_or_else(|error| MachineSample { containers: Err(error), host: None }))
     });

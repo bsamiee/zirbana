@@ -1,6 +1,7 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use async_trait::async_trait;
 use aws_sdk_s3::config::Builder;
@@ -10,7 +11,7 @@ use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycl
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use aws_sdk_s3::types::{
     self, BucketLocationConstraint, BucketVersioningStatus, CreateBucketConfiguration, DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ObjectOwnership,
-    PublicAccessBlockConfiguration, VersioningConfiguration,
+    PublicAccessBlockConfiguration, Tag, VersioningConfiguration,
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -24,7 +25,7 @@ use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Opera
 
 use self::access::{Access, CONTESTED, is_open, public_policies, public_read};
 use self::lifecycle::{RELEASED_DAYS, expiration_days, expiring, is_released};
-use self::retention::{default_retention, is_enabled, pairs, tagged};
+use self::retention::{default_retention, is_enabled, pairs};
 use crate::client::{ObjectStorage, is_unsupported};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -171,7 +172,7 @@ impl Bucket {
         let Self { access, public_access_block: block, versioning, lifecycle, object_lock: lock, retained, encryption } = self;
         let access = [access.as_ref().err(), block.as_ref().err()];
         let failures = [versioning.as_ref().err(), lifecycle.as_ref().err(), lock.as_ref().err(), retained.as_ref().err(), encryption.as_ref().err()];
-        let unread = access.into_iter().chain(failures).flatten().filter(|error| !is_unsupported(error)).map(ToString::to_string);
+        let unread = access.into_iter().chain(failures).flatten().filter(|error| !is_unsupported(error)).map(|error| Report::new(error).to_string());
         unread.chain(self.expirations().1.into_iter().map(str::to_owned))
     }
 
@@ -349,11 +350,9 @@ impl Supplier<Bucket> for ObjectStorage {
             return Ok(Submission::new(name, None));
         }
         let is_marked = self.marks();
-        let claim = Retained::default().restated(None, spec.retention_days(self.provider)).map_or_default(|(_, claim)| claim);
-        let marks = iter::once((Owner::KEY, Some(owner.to_string()))).chain(claim.marks()).filter(|_| is_marked);
-        let tags = marks.filter_map(|mark| tagged(&mark)).collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(self.provider, CREATE))?;
+        let mark = is_marked.then(|| Tag::builder().key(Owner::KEY).value(owner.to_string()).build()).transpose().map_err(ProviderError::sdk(self.provider, CREATE))?;
         let region = self.s3.config().region().map(AsRef::as_ref).filter(|region| !matches!(*region, "auto" | "us-east-1"));
-        let configuration = CreateBucketConfiguration::builder().set_location_constraint(region.map(BucketLocationConstraint::from)).set_tags((!tags.is_empty()).then_some(tags)).build();
+        let configuration = CreateBucketConfiguration::builder().set_location_constraint(region.map(BucketLocationConstraint::from)).set_tags(mark.map(|mark| vec![mark])).build();
         let request = self.s3.create_bucket().bucket(name).create_bucket_configuration(configuration).set_object_lock_enabled_for_bucket(spec.append_only.then_some(true));
         let once = request.set_object_ownership(is_marked.then_some(ObjectOwnership::BucketOwnerEnforced)).customize().config_override(Builder::new().retry_classifier(ThrottledAlone));
         match once.send().await {
