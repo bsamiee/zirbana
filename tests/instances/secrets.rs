@@ -68,7 +68,7 @@ fn an_operation_asks_for_the_secrets_of_what_it_reaches(#[case] text: &str, #[ca
     let asked = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| {
         let wanted = required(&document, environment, scope).into_iter().map(|(secret, owner)| {
             let owner = if let Subject::Declared(address) = owner { address.to_string() } else { "backend".to_owned() };
-            (owner, secret.variables().next().map(String::from).unwrap_or_default())
+            (owner, secret.variables().next().map_or_default(String::from))
         });
         wanted.collect::<BTreeSet<_>>()
     });

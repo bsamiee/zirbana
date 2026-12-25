@@ -63,7 +63,6 @@ cargo_metadata.workspace = true
 flate2.workspace = true
 hex.workspace = true
 http.workspace = true
-insta.workspace = true
 jsonrpsee-types.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }

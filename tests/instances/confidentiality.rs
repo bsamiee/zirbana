@@ -197,18 +197,18 @@ async fn a_secret_leaves_only_through_the_state_the_declaration_and_a_requested_
 
     let store = json!({ "s3Compatible": { "bucket": "state", "endpoint": format!("http://{peer}"), "region": "us-east-1" } });
     let probe = "telemetry probe --name web --location here --namespace tools --environment production";
-    let stated = [format!("state move --to {store}"), format!("{probe} --header authorization:{MARK}header http://trial:{MARK}password@{peer}/?token={MARK}query")];
+    let written = marked(declared.to_string().as_bytes());
+    let others = [format!("state move --to {store}"), format!("{probe} --header authorization:{MARK}header http://trial:{MARK}password@{peer}/?token={MARK}query")];
     let reports = REPORTS.into_iter().flat_map(|report| [report.to_owned(), format!("{report} --json")]);
-    let printing = stream::iter(reports.chain(COMMANDS.map(str::to_owned)).chain(stated)).map(async |command| {
+    let answers = stream::iter(reports.chain(COMMANDS.map(str::to_owned)).chain(others)).map(async |command| {
         let Output { status, stdout, stderr } = trial.run(&command).await?;
         let printed = [stdout, stderr].concat();
         (ExitCode::try_from(status) != Ok(ExitCode::Usage)).ok_or_else(|| format!("{command}: {}", String::from_utf8_lossy(&printed)))?;
         Ok::<_, Box<dyn Error>>((command, marked(&printed)))
     });
-    let printed = printing.buffer_unordered(4).try_collect::<BTreeMap<_, _>>().await?;
-    let stated = marked(declared.to_string().as_bytes());
-    let legitimate = BTreeMap::from([(CONNECTED.to_owned(), BTreeSet::from(["stripe".to_owned()])), ("config".to_owned(), stated.clone())]);
-    assert_eq!(printed.into_iter().filter(|(_, places)| !places.is_empty()).collect::<BTreeMap<_, _>>(), legitimate, "the places whose secret a command printed");
+    let shown = answers.buffer_unordered(4).try_collect::<BTreeMap<_, _>>().await?;
+    let legitimate = BTreeMap::from([(CONNECTED.to_owned(), BTreeSet::from(["stripe".to_owned()])), ("config".to_owned(), written.clone())]);
+    assert_eq!(shown.into_iter().filter(|(_, places)| !places.is_empty()).collect::<BTreeMap<_, _>>(), legitimate, "the places whose secret a command printed");
 
     let states = [trial.state("production")?, trial.state(LOCAL)?].map(|folder| folder.join(BACKEND));
     let files = [&trial.root, &trial.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
@@ -218,7 +218,7 @@ async fn a_secret_leaves_only_through_the_state_the_declaration_and_a_requested_
     });
     let (held, exposed) = files.filter_ok(|(_, places, _)| !places.is_empty()).process_results(|files| files.partition::<Vec<_>, _>(|(is_state, ..)| *is_state))?;
     let exposed = exposed.into_iter().map(|(_, places, path)| (path, places)).collect::<BTreeMap<_, _>>();
-    assert_eq!(exposed, BTreeMap::from([(trial.root.path().join("backend.ts"), stated)]), "the files beside the state that hold a secret");
+    assert_eq!(exposed, BTreeMap::from([(trial.root.path().join("backend.ts"), written)]), "the files beside the state that hold a secret");
     let held = held.into_iter().flat_map(|(_, places, _)| places).collect::<BTreeSet<_>>();
     assert_eq!(held, BTreeSet::from(["administrator", "bucket", "login", "output", "release-key"].map(str::to_owned)), "the state keeps what it recorded");
     Ok(())
@@ -281,7 +281,7 @@ async fn a_rotated_variable_changes_its_container_and_nothing_else() -> Result<(
         let image = format!("cache.invalid/cache@sha256:{}", "0".repeat(64));
         trial.define(&json!({ "local": { "containers": [{ "id": "container:cache", "image": image, "env": { "TOKEN": token } }] } }))?;
         let mut report = zirbana::decoding::read::<Value>(&trial.run("plan --json").await?.stdout)?;
-        let changes = report.get_mut("changes").map(Value::take).unwrap_or_default();
+        let changes = report.get_mut("changes").map_or_default(Value::take);
         Ok::<_, Box<dyn Error>>((serde_path_to_error::deserialize::<_, Graph<Address, Value>>(changes)?, report))
     };
     let (missing, _) = planned("first").await?;
@@ -294,10 +294,10 @@ async fn a_rotated_variable_changes_its_container_and_nothing_else() -> Result<(
         Ok(())
     });
     applying.await?;
+    let reasons = |graph: &Graph<Address, Value>| graph.changes().map(|change| (change.address.to_string(), change.reason.clone())).collect::<Vec<_>>();
     let ((standing, before), (rotated, after)) = (planned("first").await?, planned("second").await?);
-    let [standing, rotated] = [standing, rotated].map(|graph| graph.changes().map(|change| (change.address.to_string(), change.reason.clone())).collect::<Vec<_>>());
     let changed = ("container:cache".to_owned(), Reason::Declared(BTreeSet::from(["environment".to_owned()])));
-    assert_eq!((standing, rotated), (Vec::new(), vec![changed]), "the changes before and after the rotation");
+    assert_eq!((reasons(&standing), reasons(&rotated)), (Vec::new(), vec![changed]), "the changes before and after the rotation");
     assert_eq!(before, after, "the rest of the report");
     Ok(())
 }

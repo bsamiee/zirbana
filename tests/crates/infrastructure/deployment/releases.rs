@@ -124,7 +124,7 @@ fn a_repair_of_one_app_takes_the_place_of_its_release(#[strategy = pasts()] past
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] past: Past) {
-    let state = Past { steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect(), backend: past.backend.clone() }.recorded()?.state;
+    let state = Past { backend: past.backend.clone(), steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect() }.recorded()?.state;
     let [definition, recorded] = [serde_json::to_string(&past.backend.document)?, serde_json::to_string(&state)?].map(|text| text.replace("app:api", "app:store"));
     let mut renamed = Document::decode(definition.as_bytes())?;
     let former = "app:api".parse::<Address>()?;

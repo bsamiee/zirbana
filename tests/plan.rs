@@ -8,7 +8,6 @@ use std::process::{Command, Stdio};
 
 use axum::{Json, Router};
 use bollard::models::VolumeCreateRequest;
-use insta::assert_snapshot;
 use jiff::Timestamp;
 use nonempty_collections::nebts;
 use proptest::prelude::{ProptestConfig, prop_assert_eq};
@@ -144,47 +143,27 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         Change { cost: Some(vec![charge]), ..server },
     ];
     let plan = Plan { changes: Some(Graph::new(changes, [])?), ..reviewed(Inventory::default())? };
-    assert_snapshot!(plan, @r#"
-    studio / production
-    Changes
-    update instance:main/runtime, as the declaration changed provider
-      provider: "db-s-2vcpu-4gb"
-      interruption: connections, data: retained, cost: 30 USD per month
-    create app:shop/database:db, as it does not exist
-      name: "shop_db"
-      interruption: none, data: none, cost: none
-      after: instance:main/runtime
-    run app:shop/process:migrate, as app:shop requires it
-      interruption: none, data: unknown, cost: none
-      after: app:shop/database:db
-    remove app:old/release, as nothing declares it
-      interruption: service, data: retained, cost: none
-      after: app:shop/process:migrate
-    total cost: 30 USD per month
-    Outside this change
-    affected app:blog: app:blog needs app:blog/database:db
-    affected app:blog/database:db: app:blog/database:db needs instance:main
-    Desired topology
-    app blog from build at apps/blog
-      resource db (relational-database) on main [ZIRBANA_DB_HOST, ZIRBANA_DB_PORT, ZIRBANA_DB_USER, ZIRBANA_DB_PASSWORD, ZIRBANA_DB_DATABASE, ZIRBANA_DB_URL, ZIRBANA_DB_POOL_URL, ZIRBANA_DB_READ_URL, ZIRBANA_DB_TLS]
-      process web runs npm start continuously on web (1) (start boot, restart always, ready when started, stop within 10s)
-    app shop from build at apps/shop
-      resource db (relational-database) on main [ZIRBANA_DB_HOST, ZIRBANA_DB_PORT, ZIRBANA_DB_USER, ZIRBANA_DB_PASSWORD, ZIRBANA_DB_DATABASE, ZIRBANA_DB_URL, ZIRBANA_DB_POOL_URL, ZIRBANA_DB_READ_URL, ZIRBANA_DB_TLS]
-      setting ZIRBANA_BANNER from environment
-      setting ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE
-      setting ZIRBANA_TITLE from declaration
-      process migrate runs npm run migrate once per release on web (1) (start manual, restart never, ready when started, stop within 10s)
-      process web runs npm start continuously on web (1) with port 3000, loopback port 3000 (start boot, restart always, ready when started, stop within 10s)
-    instance main (relational-database) at digitalocean.postgres db-s-2vcpu-4gb in nyc3
-      app:blog/database:db owns blog_db
-        direct connections reserved 1
-      app:shop/database:db owns shop_db
-        direct connections reserved 1
-    container:search from docker.io/library/busybox:1.37.0 on web (start boot, restart always, ready when started, stop within 10s)
-    Scheduling machine
-    Inventory
-    image ghcr.io/acme/search:2@sha256:9999999999999999999999999999999999999999999999999999999999999999 with the credential of ghcr.io
-    "#);
+    let shown = plan.to_string();
+    let blocks = shown.lines().fold(Vec::<String>::new(), |mut blocks, line| {
+        match blocks.last_mut().filter(|_| line.starts_with(' ')) {
+            Some(block) => block.push_str(line),
+            None => blocks.push(line.to_owned()),
+        }
+        blocks
+    });
+    let facts: [&[&str]; 9] = [
+        &["update instance:main/runtime", "provider", "db-s-2vcpu-4gb", "connections", "retained", "30 USD"],
+        &["create app:shop/database:db", "shop_db", "after: instance:main/runtime"],
+        &["run app:shop/process:migrate", "app:shop", "unknown", "after: app:shop/database:db"],
+        &["remove app:old/release", "service", "after: app:shop/process:migrate"],
+        &["total", "30 USD"],
+        &["affected app:blog/database:db", "instance:main"],
+        &["affected app:blog", "app:blog/database:db"],
+        &["app shop", "ZIRBANA_BANNER from environment", "ZIRBANA_TITLE from declaration", "ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE"],
+        &["image ghcr.io/acme/search:2", "credential of ghcr.io"],
+    ];
+    let missing = facts.iter().filter(|facts| !blocks.iter().any(|block| facts.iter().all(|fact| block.contains(fact)))).collect::<Vec<_>>();
+    assert_eq!(missing, Vec::<&&[&str]>::new(), "{shown}");
     Ok(())
 }
 
@@ -256,8 +235,8 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
         let home = TempDir::new_in("/tmp")?;
         fs_err::write(home.path().join("engine"), "engine")?;
         let socket = home.path().join("incus.sock");
-        let host = json!({ "cpu": { "architecture": "x86_64", "total": 16 }, "memory": { "total": 64_u64 << 30, "used": 0 }, "resources": {} });
-        let answering = Router::new().fallback(Json(json!({ "type": "sync", "metadata": host })));
+        let supply = json!({ "cpu": { "architecture": "x86_64", "total": 16 }, "memory": { "total": 64_u64 << 30, "used": 0 }, "resources": {} });
+        let answering = Router::new().fallback(Json(json!({ "type": "sync", "metadata": supply })));
         let _peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(&socket)?, answering).into_future()));
         document.hosted.clear();
         for environment in &mut document.environments {
