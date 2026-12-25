@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::docker::{Installation, Membership};
+use zirbana_machine::docker::{Daemon, Installation, Membership};
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::BlockDevice;
 use zirbana_machine::{Machine, sysctl};
@@ -41,7 +41,7 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
     const EARLIER: &str = "printf later >/srv/program; printf earlier >/usr/local/bin/program; chmod 700 /usr/local/bin/program";
     let (_container, client) = Container::start().await?;
     let (machine, patience) = (Machine::from(client), Duration::from_mins(2));
-    assert_eq!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
+    assert_eq!(Installation::observe(&machine, "docker").await?, Installation { release: None, cli: false, daemon: Daemon::Stopped, membership: Membership::Absent });
 
     machine.ensure_program("curl", "curl", patience).await?;
     machine.exec(shell(EARLIER, [""; 0]), &[], Privilege::Root).await?;
