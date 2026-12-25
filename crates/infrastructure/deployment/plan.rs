@@ -28,7 +28,7 @@ use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage, platforms};
-use zirbana_state::records::Fingerprint;
+use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
@@ -74,10 +74,6 @@ enum Review<'plan> {
     Capture { saves: bool },
     Execute(&'plan Executable),
     Restore(&'plan BTreeMap<Name, (Contents, Running)>),
-}
-
-impl Review<'_> {
-    const fn is_kept(self) -> bool { matches!(self, Self::Capture { .. } | Self::Execute(_)) }
 }
 
 pub type Apps = BTreeSet<Id<{ Kind::App }>>;
@@ -155,6 +151,7 @@ pub(crate) struct Opening<'project> {
 pub(crate) struct Deployment<'project> {
     pub assignment: Assignment<'project>,
     pub artifacts: Artifacts<'project>,
+    pub reviewed: Option<Revision>,
     pub scope: zirbana_state::Scope,
     pub basis: BTreeMap<Address, Fingerprint>,
     pub key: SecretString,
@@ -372,11 +369,11 @@ impl<'project> Planner<'project> {
         let scope = if assignment.is_whole() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
-        if review.is_kept() && !plan.partial() {
+        if matches!(review, Review::Capture { saves: true }) && !plan.partial() {
             plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?));
         }
         plan.propose(selection, graph);
-        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })
+        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: reviewed.map(|saved| saved.revision), scope, basis, key, refusals }), opening: None, restored: None })
     }
 }
 
