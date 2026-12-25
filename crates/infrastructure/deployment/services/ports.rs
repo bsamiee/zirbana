@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
@@ -97,8 +98,12 @@ pub(crate) async fn start(
             taken.extend(occupied);
             operations = prepare(&taken, Some(&redrawn)).await?.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_default(|(_, group)| group);
         };
-        let left = withheld.into_iter().map(|(resource, needs)| (resource.clone(), DockerError::Withheld { resource, needs }));
-        let unstarted = failed.into_iter().chain(left).map(|(resource, error)| (operations.units.get(resource.name()).cloned(), [error.into()]));
+        let left = withheld.into_iter().map(|(resource, needs)| {
+            let reason = format!("{resource} stays as it was, as it needs {}", needs.iter().format(", "));
+            (resource, DeploymentError::Reported(reason))
+        });
+        let stopped = failed.into_iter().map(|(resource, error)| (resource, error.into())).chain(left);
+        let unstarted = stopped.map(|(resource, error)| (operations.units.get(resource.name()).cloned(), [error]));
         let unread = operations.unread.into_iter().map(|(owner, error)| (Some(owner), [error]));
         let mut failures = grouped::<_, _, Vec<DeploymentError>>(unstarted.chain(unread));
         let recording = stream::iter(operations.instances).map(async |(address, instance)| {

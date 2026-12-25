@@ -14,7 +14,7 @@ use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::pgbouncer::PoolerSample;
-use zirbana_postgres::statistics::ServerSample as PostgresSample;
+use zirbana_postgres::statistics::{DatabaseSizes, ServerSample as PostgresSample};
 use zirbana_valkey::ServerSample as ValkeySample;
 use zirbana_valkey::container::Engine;
 
@@ -45,6 +45,7 @@ pub(super) struct ContainerSample {
     pub(super) application: Option<ProcessReference>,
     #[serde(flatten)]
     server: Option<ServerSample>,
+    sizes: Option<DatabaseSizes>,
     pooler: Option<Box<PoolerSample>>,
     #[serde(flatten)]
     status: ContainerUsage,
@@ -87,12 +88,12 @@ impl ContainerSamples {
 
 impl ContainerSample {
     pub(super) fn metrics(&self) -> impl Iterator<Item = Metric> {
-        let Self { status, server, pooler, .. } = self;
+        let Self { status, server, sizes, pooler, .. } = self;
         let server = server.iter().flat_map(|server| match server {
             ServerSample::Postgres(server) => server.metrics().collect::<Vec<_>>(),
             ServerSample::Redis(server) => server.metrics().collect(),
         });
-        status.metrics().chain(server).chain(pooler.iter().flat_map(|pooler| pooler.metrics()))
+        status.metrics().chain(server).chain(sizes.iter().flat_map(DatabaseSizes::metrics)).chain(pooler.iter().flat_map(|pooler| pooler.metrics()))
     }
 }
 
@@ -105,6 +106,7 @@ impl fmt::Display for ContainerSamples {
                 None => writeln!(out, "{id}"),
             }?;
             sample.server.iter().try_for_each(|server| write!(out, "{server}"))?;
+            sample.sizes.iter().try_for_each(|sizes| write!(out, "{sizes}"))?;
             sample.pooler.iter().try_for_each(|server| write!(out, "{server}"))?;
             write!(out, "{}", sample.status)
         })?;
@@ -134,14 +136,18 @@ async fn read(docker: &Docker, id: String, container: ContainerSummary, pools: &
         };
         sampling.within("sample the service", sampled).await.map_err(|error| failure(&engine.to_string(), error))
     }));
+    let sizes = OptionFuture::from(run_engine.filter(|&engine| engine == ServiceEngine::Postgres).map(async |_| {
+        let sampled = async { Ok::<_, DeploymentError>(zirbana_postgres::docker::sample(docker, &id).await?) };
+        sampling.within("measure the databases", sampled).await.map_err(|error| failure("databases of", error))
+    }));
     let pooler = OptionFuture::from(pool.filter(|_| is_running).map(async |(_, target)| {
         let sampled = async { Ok::<_, DeploymentError>(target.postgres()?.endpoints.with_pooler(async |connection| PoolerSample::observe(connection).await).await?.map(Box::new)) };
         sampling.within("sample PgBouncer", sampled).await.map_err(|error| failure("PgBouncer", error))
     }));
-    let (status, server, pooler) = tokio::join!(docker.statistics(&id, None, sampling.deadline()), server, pooler);
-    let ((server, unserved), (pooler, unpooled)) = (separate(server), separate(pooler));
-    let sample = ContainerSample { name, application, server, pooler: pooler.flatten(), status };
-    ((id, sample), unserved.into_iter().chain(unpooled).collect())
+    let (status, server, sizes, pooler) = tokio::join!(docker.statistics(&id, None, sampling.deadline()), server, sizes, pooler);
+    let ((server, unserved), (sizes, unmeasured), (pooler, unpooled)) = (separate(server), separate(sizes), separate(pooler));
+    let sample = ContainerSample { name, application, server, sizes, pooler: pooler.flatten(), status };
+    ((id, sample), unserved.into_iter().chain(unmeasured).chain(unpooled).collect())
 }
 
 fn separate<T, E>(outcome: Option<Result<T, E>>) -> (Option<T>, Option<E>) { outcome.map_or((None, None), |outcome| outcome.map_or_else(|error| (None, Some(error)), |value| (Some(value), None))) }

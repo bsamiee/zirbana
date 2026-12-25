@@ -5,12 +5,16 @@ use bytesize::ByteSize;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use zirbana_service_manager::supervision::Period;
 
 use crate::errors::InvalidValue;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DURATION: &str = "a span of time above zero in whole microseconds, with no month or year";
+
+const INTERVAL: &str =
+    "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`";
 
 const DAYS: &str = "a span of whole days above zero, with no month or year";
 
@@ -57,6 +61,27 @@ impl TryFrom<core::time::Duration> for Duration {
 
 impl From<Duration> for core::time::Duration {
     fn from(value: Duration) -> Self { value.0.unsigned_abs() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[schemars(description = "Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, \
+    and whole hours that divide a week, such as `7d`.")]
+#[schemars(with = "String")]
+#[display("{}", Duration::from(*self))]
+pub struct Interval(pub Period);
+
+impl From<Interval> for Duration {
+    fn from(Interval(period): Interval) -> Self { Self(SignedDuration::from_mins(period.minutes().into())) }
+}
+
+impl FromStr for Interval {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let length = length(s, INTERVAL)?;
+        let interval = u16::try_from(length.as_mins()).ok().and_then(Period::from_mins).map(Self);
+        interval.filter(|&interval| Duration::from(interval).0 == length).ok_or_else(|| InvalidValue::new(INTERVAL, s))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]

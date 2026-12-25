@@ -47,6 +47,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::storage::refused;
+use crate::suppliers::Identities;
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -89,7 +90,7 @@ impl<'run> Host<'run> {
         Self { machine, target, runtime, planned: assignment.machines.get(name), provision: known.and_then(|held| held.provision), facts: known.and_then(|held| held.host.as_ref()), login, proxies }
     }
 
-    fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
+    pub(super) fn standing(&self) -> Option<&'run Reached> { self.planned.filter(|_| !self.provision.is_some_and(Provision::is_reconnecting)) }
 
     fn facts(&self) -> Option<&ssh::Observation> { self.runtime.get().and_then(|runtime| runtime.facts.as_ref()).or(self.facts) }
 
@@ -107,11 +108,11 @@ impl<'run> Deploying<'run> {
 
     // --- [CONNECTIONS]
 
-    pub(super) async fn login(&self, host: &'run Host<'run>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
+    pub(super) async fn login(&self, host: &'run Host<'run>, step: &Step<'_, Address, DeploymentError>) -> Result<&'run zirbana_ssh::Client, DeploymentError> {
         let opened = host.login.get_or_try_init(async || match (host.standing(), &host.machine.capacity) {
             (Some(planned), _) => Ok(planned.connection.clone()),
             (None, Capacity::Ssh(_)) => Err(servers::unsupported(host.machine, "the SSH connection was not resolved")),
-            (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, &self.claim.state())).await,
+            (None, _) => Box::pin(servers::first_login(&self.connections, host.machine, Identities::of(self.state, step))).await,
         });
         opened.await
     }
@@ -121,27 +122,24 @@ impl<'run> Deploying<'run> {
         let (evidence, _) = demand::evidence(known.iter().map(|(&name, &facts)| (name, facts)), &self.inventory.peers);
         let (routes, _) = self.placement.admit(self.operator.document, self.named, &evidence);
         let interfaces = known.into_iter().map(|(name, facts)| (name, &facts.connectivity.0)).collect();
-        let state = self.claim.state();
-        let peerings = state.standing().filter_map(|address| if let [Segment::Network(network), Segment::Peering(peer)] = address.segments() { Some((network.clone(), peer.clone())) } else { None });
-        let (attachments, peerings) = (self.topology.attachments(&state)?, peerings.collect());
-        read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces, attachments: &attachments, peerings: &peerings })
+        read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces })
     }
 
     pub(super) fn connectivity(&self) -> Result<Connectivity, DeploymentError> { self.paths(|paths| Ok(Connectivity::observe(self.operator.document, paths))) }
 
     // --- [RUNTIME]
 
-    pub(super) async fn prepare(&self, name: &Name) -> Result<(), DeploymentError> {
+    pub(super) async fn prepare(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let (host, project) = (self.host(name)?, &self.operator.project);
-        let (id, recorded) = (&host.machine.id, self.claim.state());
-        let connection = self.login(host).await?.clone();
-        let trusted = enrolled(host.machine, &recorded, &connection)?;
-        let connection = servers::initialized(host.machine, connection, &recorded, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
-        if recorded.hosts.get(name) != Some(&trusted) {
+        let id = &host.machine.id;
+        let connection = self.login(host, step).await?.clone();
+        let trusted = enrolled(host.machine, self.state, &connection)?;
+        let connection = servers::initialized(host.machine, connection, self.state, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
+        if self.state.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
-        let standing = host.standing().filter(|planned| planned.connection.host() == connection.host()).and_then(|planned| planned.engine.as_ref());
+        let standing = host.standing().and_then(|planned| planned.engine.as_ref());
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
@@ -299,7 +297,8 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let Shared { endpoint, databases, failures } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
+        let taken = Identities::of(self.state, step).taken(&address.child(Segment::Runtime))?;
+        let Shared { endpoint, databases, failures } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
         DeploymentError::all(failures)
@@ -307,13 +306,12 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {
         let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
-        let state = self.claim.state();
-        let unclaimed = unclaimed(instance, &state);
+        let unclaimed = unclaimed(instance, &self.claim.state());
         match (&instance.placed.hosting, self.inventory.managed.get(instance.name())) {
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await,
-            (Hosting::Provider(_), Some(change)) if !unclaimed.is_empty() => {
-                let Shared { failures, .. } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, address, &unclaimed, &self.operator.accounts, &state).await;
+            (Hosting::Provider(_), Some(change)) if change.held.is_some() && !unclaimed.is_empty() => {
+                let Shared { failures, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
+                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
                 crate::errors::both(DeploymentError::all(failures), released).map(drop)
             }
             (Hosting::Provider(_), _) => Ok(()),
