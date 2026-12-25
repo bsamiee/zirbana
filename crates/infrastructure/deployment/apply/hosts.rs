@@ -332,22 +332,21 @@ impl<'run> Deploying<'run> {
         let mut relays = worker::routes(&host.target.instances, name)?;
         relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
         let version = runtime.installed.as_ref().and_then(|(_, version)| version.as_deref());
-        let relay = version.map(|version| relays.daemon(&host.machine.id, &state.services, version)).transpose()?.flatten();
-        let wanted = self.placement.resources.daemons.iter().cloned().chain(relay).filter(|daemon| daemon.on == host.machine.id).map(|daemon| Daemon { on: (), ..daemon }).collect();
-        let archive = continuity::schedule::service(&self.operator.document.backend, self.named, &host.target.instances, &state.services, &self.operator.held.names);
-        let (archive, unscheduled) = archive.map_or_else(|error| (None, Err(error)), |archive| (archive, Ok(())));
+        let relay = version.map(|version| relays.daemon(&state.services, version)).transpose()?.flatten();
+        let here = self.placement.resources.daemons.iter().filter(|daemon| daemon.on == host.machine.id).cloned().map(|daemon| Daemon { on: (), ..daemon }).collect();
+        let here = located(&machine, Manager::Systemd.default_path().as_ref(), here, Some(target), self.bound).await;
+        let (here, unlocated) = here.map_or_else(|error| (Vec::new(), Some(error)), |here| (here, None));
+        let archive = continuity::schedule::service(&self.operator, self.named, &host.target.instances, &state.services);
+        let (archive, unscheduled) = archive.map_or_else(|error| (None, Some(error)), |archive| (archive, None));
         let is_included = |daemon: &Id<{ Kind::Daemon }>| match daemon.name().as_ref() {
-            BACKUP => unscheduled.is_ok(),
+            BACKUP => unscheduled.is_none(),
             OUTBOX_RELAY => true,
-            _ => self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
+            _ => unlocated.is_none() && self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
         };
-        let supervising = async {
-            let (wanted, prefix) = (located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?, service_prefix(project));
-            let services = wanted.iter().map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
-            supervise(&manager(machine.clone(), &destination.home), project, Some(target), &services, &is_included, self.bound).await
-        };
-        let supervised = Box::pin(supervising).await;
-        crate::errors::both(supervised, unscheduled).map(drop)
+        let prefix = service_prefix(project);
+        let services = here.iter().chain(&relay).map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
+        let supervised = supervise(&manager(machine, &destination.home), &prefix, Some(target), &services, &is_included, self.bound).await;
+        DeploymentError::all([unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }
 
     // --- [CONTAINERS]

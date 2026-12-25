@@ -172,8 +172,9 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        let services = resources.daemons.iter().map(|daemon| service(&service_prefix(project), daemon, &host.home, &host.root)).collect::<Vec<_>>();
-        supervise(&manager(Machine::Local, &host.home), project, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
+        let prefix = service_prefix(project);
+        let services = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        supervise(&manager(Machine::Local, &host.home), &prefix, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
     }
 
     // --- [SERVICES]

@@ -275,7 +275,12 @@ fn check_environment(scope: &Scope<'_>, receivers: &BTreeSet<Address>) -> Vec<Re
     });
     let machines = root.rows("machines", &environment.machines).flat_map(|(at, machine)| machine.check(&at, scope));
     let reserved = root.rows("daemons", &environment.daemons).filter_map(|(at, daemon)| {
-        let (name, purpose) = [(BACKUP, "scheduled backups"), (OUTBOX_RELAY, "PostgreSQL message delivery")].into_iter().find(|(name, _)| daemon.id.name().as_ref() == *name)?;
+        let name = daemon.id.name();
+        let purpose = match name.as_ref() {
+            BACKUP => Some("scheduled backups"),
+            OUTBOX_RELAY => Some("PostgreSQL message delivery"),
+            _ => None,
+        }?;
         Some(at.key("id").refuse(format!("named environments reserve `{name}` for {purpose}")))
     });
     check_workloads(root, &environment.containers, &environment.daemons)

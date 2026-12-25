@@ -51,10 +51,10 @@ When a database fails, its former archives stay and the run continues with the n
 
 ```sh
 zirbana backup list production
-zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-shop.production.service --lines 50
+zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.production.backup.service --lines 50
 ```
 
-Its unit name ends in `<backend>.<environment>`. `backup list` prints service, database, archive ID, moment of capture and size, newest first.
+Its unit is `zirbana.<backend>.<environment>.backup`, and `zirbana daemon status daemon:backup production` prints its state. `backup list` prints service, database, archive ID, moment of capture and size, newest first.
 
 After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Unfinished uploads older than `every` go as well.
 
