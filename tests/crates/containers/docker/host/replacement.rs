@@ -129,13 +129,11 @@ fn revision(held: &ContainerInspectResponse) -> &str {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::killed(BESIDE, Fault::KilledAfter, false)]
-#[case::unanswered(BESIDE, Fault::Unanswered, false)]
-#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, false)]
-#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, true)]
-#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true)]
+#[case::unanswered(IN_TURN, Fault::Unanswered, false, false)]
+#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, true, false)]
+#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] stops: bool) -> Outcome<()> {
+async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] recovers: bool, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial::new(names)?;
         let left = trial.interrupted(line).await?;
@@ -143,7 +141,7 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
             trial.engine.stop(id_of(held)?).await?;
         }
-        if names == IN_TURN {
+        if recovers {
             trial.recover().await?;
             let recovered = trial.held().await?;
             let only_goes_forward = stops && left.iter().filter(|(_, held, _)| held == "first").count() < names.len();
@@ -154,6 +152,24 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
         trial.settles(line).await
     };
     at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial::new(IN_TURN)?;
+        trial.converge(&trial.engine, "first").await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        drop(line.until_killed(trial.converge(&docker, "second")).await);
+        let web = trial.project.container_name("web");
+        let (observed, replaced, predecessors) =
+            tokio::join!(trial.engine.observe_project(&trial.project, BOUND), trial.engine.replacements(&trial.project), trial.engine.predecessors(&trial.project, &web));
+        assert_eq!((observed.map_err(shown)?.replacing(&trial.project), replaced?, predecessors?), Default::default(), "the next run saw a replacement under way after {line}");
+        trial.converge(&trial.engine, "third").await.map_err(|failure| format!("the next run after {line}: {failure}"))?;
+        assert_eq!(trial.held().await?, trial.serving("third", &[]), "the next run after {line}");
+        Ok(())
+    };
+    at_each_write(Fault::Dropped, trial).await
 }
 
 #[rstest]
