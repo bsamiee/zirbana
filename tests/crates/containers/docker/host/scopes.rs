@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+use futures::future::join_all;
 use rstest::rstest;
 use rustix::io::fcntl_dupfd_cloexec;
 use serde_json::json;
@@ -59,7 +60,9 @@ async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_hol
     let (first, second) = (started(&engine, &one).await?, started(&engine, &other).await?);
     assert_eq!((first.len(), second.len()), (4, 4), "two containers, a network and a volume of each session");
     let refused = engine.remove_each(&one, first.iter().map(String::as_str), BOUND).await.map_err(|conflicts| conflicts.len().get());
-    assert_eq!(refused, Err(3), "only its scope removes the containers and the network of a session");
+    assert_eq!(refused, Err(2), "only its scope removes the containers of a session");
+    let networks = join_all(first.iter().map(|id| engine.remove_owned_network(&one, id))).await;
+    assert_eq!(networks.iter().filter(|removed| removed.is_err()).count(), 1, "only its scope removes the network of a session: {networks:?}");
     let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session, project: None };
     match remover {
         Remover::Caller => engine.remove_scope(scope, BOUND).await.map_err(shown)?,

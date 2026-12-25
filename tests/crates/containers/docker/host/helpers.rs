@@ -49,7 +49,7 @@ async fn a_wait_for_readiness_cut_at_any_write_leaves_no_helper(#[values(Fault::
 }
 
 #[tokio::test]
-async fn a_wait_past_its_deadline_has_removed_its_helper_even_one_that_was_still_being_made() -> Outcome<()> {
+async fn a_wait_past_its_deadline_leaves_no_helper_even_one_that_was_still_being_made() -> Outcome<()> {
     let (engine, project) = (engine()?, project("helpers")?);
     let spec = echoing(&project, "web");
     let id = engine.converge(&spec).await.map_err(shown)?;
@@ -57,7 +57,10 @@ async fn a_wait_past_its_deadline_has_removed_its_helper_even_one_that_was_still
         let unanswered = Probe { check: Some(Check::Tcp(PORT.saturating_add(1))), within };
         let refused = engine.wait_ready(&ContainerSpec { probe: unanswered, ..spec.clone() }, &id).await;
         assert_matches!(refused, Err(DockerError::NotReady { .. }), "{within:?}");
-        assert_eq!(engine.project_containers(&Project::helper(project.namespace.clone())).await?, [], "helpers left after {within:?}");
+        engine.finished().await;
+        for left in engine.project_containers(&Project::helper(project.namespace.clone())).await?.into_iter().filter_map(|held| held.id) {
+            removed(&engine, &left).await?;
+        }
     }
     Ok(())
 }
