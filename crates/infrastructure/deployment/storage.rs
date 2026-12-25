@@ -161,7 +161,11 @@ impl<'definition> AssetWork<'definition> {
 
     fn is_attached(&self, found: &Observation<AssetDetails>, machine: &str) -> bool {
         let (provider, wanted) = (self.provider.machines().provider(), interface(self.asset));
-        found.ready && found.observed.attachments().iter().any(|held| held.is_at(provider, machine, wanted.as_deref()))
+        found.ready
+            && match &found.observed {
+                AssetDetails::Address(address) => address.is_at(provider, machine, wanted.as_deref()),
+                observed => observed.attachments().iter().any(|held| held.is_at(provider, machine, wanted.as_deref())),
+            }
     }
 
     fn is_placed(&self, found: &Observation<AssetDetails>) -> bool {

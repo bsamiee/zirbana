@@ -92,7 +92,7 @@ impl Catalog for Account {
         let locations = listed.into_iter().chain(unlisted).collect::<BTreeSet<_>>();
         let offers = plans?.into_iter().filter_map(|plan| {
             let id = plan.id.filter(|id| name.is_none_or(|name| id == name))?;
-            let incomplete = || ProviderError::sdk(PROVIDER, "read a price")(format!("the billing catalog holds an incomplete one for {id}"));
+            let incomplete = || ProviderError::sdk(PROVIDER, "read a price")(format!("the billing catalog holds an incomplete price for {id}. hPanel shows it before an order"));
             let rates = plan.prices.into_iter().flatten().map(|price| price.price().ok_or_else(incomplete)).collect();
             let (prices, warnings) = Listing { products: vec![Product { rates, ..Product::default() }], failure: None }.quote(&id, |_| true);
             let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());

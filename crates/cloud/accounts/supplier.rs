@@ -238,9 +238,7 @@ where Account: Natives<Self::Native>
 
     async fn observe(account: &Account, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
 
-    fn discover<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        Self::rows(account, lookup).map(async |native| Self::observe(account, native?).await).buffered(CONCURRENT_READS).boxed()
-    }
+    fn discover<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> { observed(Self::rows(account, lookup), |native| Self::observe(account, native)) }
 
     fn id(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { account.id(Self::ENDPOINT, owner) }
 
@@ -291,4 +289,20 @@ where
         T::check_removal(self, found).await?;
         T::delete(self, found, request).await
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn observed<'scope, Native: Send + 'scope, T: Send + 'scope, Read>(
+    rows: BoxStream<'scope, Result<Native, ProviderError>>,
+    observe: impl Fn(Native) -> Read + Send + 'scope,
+) -> Discovery<'scope, T>
+where
+    Read: Future<Output = Result<Observation<T>, ProviderError>> + Send + 'scope,
+{
+    let reads = rows.map(move |native| {
+        let read = native.map(&observe);
+        async move { read?.await }
+    });
+    reads.buffered(CONCURRENT_READS).boxed()
 }

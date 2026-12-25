@@ -103,16 +103,25 @@ impl Client {
         T: Clone + Send + Sync + 'static,
     {
         [HOST, &self.desk].into_iter().filter_map(look).collect::<Result<(), _>>()?;
-        let retries = Looking { desk: Arc::clone(&self.desk), policy: Aip194Strict.with_time_limit(Duration::from_mins(2)) };
+        let retries = Looking { desk: Arc::clone(&self.desk), policy: Unthrottled.with_time_limit(Duration::from_mins(2)) };
         let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(Answered(AdaptiveThrottler::default()));
         self.cache.get("", async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
 }
 
 #[derive(Debug)]
+struct Unthrottled;
+
+impl RetryPolicy for Unthrottled {
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
+        if status(&error) == Some(StatusCode::TOO_MANY_REQUESTS) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) }
+    }
+}
+
+#[derive(Debug)]
 struct Looking {
     desk: Arc<str>,
-    policy: LimitedElapsedTime<Aip194Strict>,
+    policy: LimitedElapsedTime<Unthrottled>,
 }
 
 impl RetryPolicy for Looking {
@@ -124,16 +133,7 @@ impl RetryPolicy for Looking {
         if error.http_status_code().is_some() || error.status().is_some() {
             reached(host);
         }
-        let flow = match self.policy.on_error(state, error) {
-            RetryResult::Permanent(limited) if status(&limited) == Some(StatusCode::TOO_MANY_REQUESTS) =>
-                if self.policy.remaining_time(state).is_some_and(|left| left.is_zero()) {
-                    RetryResult::Exhausted(limited)
-                } else {
-                    RetryResult::Continue(limited)
-                },
-            flow => flow,
-        };
-        match (look(host), flow) {
+        match (look(host), self.policy.on_error(state, error)) {
             (Some(Ok(())), flow) => flow,
             (_, flow) if !is_unanswered => flow,
             (None, RetryResult::Continue(unanswered)) if usize::try_from(state.attempt_count).is_ok_and(|attempts| attempts <= REPEATS) => RetryResult::Continue(unanswered),
@@ -299,7 +299,8 @@ where Status: core::fmt::Debug + PartialEq {
         Some(Err(reason)) => Ok(Progress::Failed { reason }),
         Some(Ok(status)) if status == *done => Ok(Progress::Finished),
         Some(Ok(status)) if underway.contains(&status) => Ok(Progress::Pending { after: None }),
-        Some(Ok(status)) => Err(ProviderError::sdk(Provider::Google, reading)(format!("the status of {name} is {status:?}"))),
+        Some(Ok(status)) =>
+            Err(ProviderError::sdk(Provider::Google, reading)(format!("the status of {name} is {status:?}, which is neither done nor underway. Look at it in the Google Cloud console"))),
     }
 }
 
