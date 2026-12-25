@@ -101,6 +101,7 @@ impl Removing<'_> {
             [_, Segment::Daemon(timer)] => daemon.name() == timer,
             _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(&state, &daemon.into()).is_none(),
         };
+        self.suppliers.claim.admit().await?;
         supervise(&manager(machine, &home), &service_prefix(self.suppliers.connections.project), None, &[], &is_included, self.bound).await
     }
 

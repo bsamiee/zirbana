@@ -145,7 +145,7 @@ impl Docker {
             };
             match replaced.await {
                 Ok(()) => Ok(()),
-                failed => DockerError::cleaned(failed, docker.run_as_root(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
+                failed => DockerError::cleaned(failed, docker.unfenced().run_as_root(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
             }
         };
         self.finishing(Box::pin(replacing)).await

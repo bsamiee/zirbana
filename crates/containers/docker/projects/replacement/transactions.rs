@@ -122,7 +122,10 @@ impl Transaction {
 
     pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
 
-    pub(super) fn installed(&self, id: &str) -> bool { self.candidates().any(|record| record.id == id) }
+    pub(super) fn installed(&self, id: &str) -> bool {
+        let is_stranded = self.candidates().next().is_none();
+        self.records.iter().any(|record| record.id == id && (is_stranded || record.is_candidate()))
+    }
 
     pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 

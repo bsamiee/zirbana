@@ -124,17 +124,23 @@ impl<'deployment> Gateway<'deployment> {
         certificates: Option<&Acme>,
         account: Option<&[u8]>,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
-        let proxy = Box::pin(self.container(observed, addresses, certificates)).await?;
+        let converged = Box::pin(self.container(observed, addresses, certificates)).await;
+        let current = converged.as_ref().ok().or_else(|| self.held(observed)?.id.as_ref()).cloned();
         let answered = async {
+            let proxy = converged?;
             if let Some(account) = account.filter(|_| certificates.is_some()) {
                 self.adopt(&proxy, account).await?;
             }
-            serving(self.docker, &proxy).answering(LOADS_WITHIN).await
+            let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
+            Ok((proxy, loaded))
         };
         match Box::pin(answered).await {
-            Ok(loaded) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
-            Ok(loaded) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
-            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &proxy, Handover::RollBack)).await.map_err(DeploymentError::from)),
+            Ok((proxy, loaded)) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
+            Ok((proxy, loaded)) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
+            Err(error) => {
+                let undone = OptionFuture::from(current.as_deref().map(|id| Box::pin(self.docker.settle(self.project, id, Handover::RollBack)))).await.transpose();
+                DeploymentError::cleaned(Err(error), undone.map(drop).map_err(DeploymentError::from))
+            }
         }
     }
 

@@ -10,6 +10,7 @@ use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{has_ended, is_completed, names};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
+use uuid::Uuid;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_state::records::Revision;
 
@@ -35,6 +36,7 @@ pub(crate) struct AppHost<'run> {
     pub project: &'run Project,
     pub observed: &'run Observation,
     pub bound: NonZero<usize>,
+    pub claim: Uuid,
 }
 
 pub(crate) struct Runtime<'deployment> {
@@ -67,11 +69,13 @@ impl AppHost<'_> {
         self.retire(launched, observed.listed.iter().filter(|held| application(held).is_some_and(|app| names.contains(&app))), true).await
     }
 
-    pub(crate) async fn withdraw(self, launched: &[&Launch], units: &BTreeSet<&str>, is_serving: bool) -> Result<(), DeploymentError> {
-        let Self { docker, project, observed, .. } = self;
-        let found = observed.listed.iter().filter(|held| names(held).any(|name| units.contains(name))).filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
-        let made = launched.iter().filter_map(|launch| launch.id.as_deref()).filter(|id| !found.contains(id)).map(|id| (id, is_serving));
-        let withdrawn = join_all(made.chain(found.iter().map(|&id| (id, false))).map(async |(id, leaves)| {
+    pub(crate) async fn withdraw(self, units: &BTreeSet<&str>, is_serving: bool) -> Result<(), DeploymentError> {
+        let Self { docker, project, observed, claim, .. } = self;
+        let (listed, claim) = (docker.project_containers(project).await?, claim.to_string());
+        let is_unit = |held: &&ContainerSummary| names(held).any(|name| units.contains(name));
+        let made = listed.iter().filter(is_unit).filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Claim) == Some(&claim)).map(|held| (held, is_serving));
+        let found = observed.listed.iter().filter(is_unit).map(|held| (held, false));
+        let withdrawn = join_all(made.chain(found).filter_map(|(held, leaves)| Some((held.id.as_deref()?, leaves))).map(async |(id, leaves)| {
             if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }
         }));
         DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err).map(DeploymentError::from))

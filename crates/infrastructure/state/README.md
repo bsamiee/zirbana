@@ -67,7 +67,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 - `state` shows the claimed addresses, as they were at the claim, with your own writes. `found` shows the whole environment at that moment
 - `inspect` reads everything without a claim. It also lists claims of crashed programs, until another claim needs their addresses
 
-Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect. `fence` returns the same question as a closure for clients that ask before each request, such as `Docker::fenced` of [zirbana-docker](../../containers/docker/README.md#01-plans). It lets the request pass when the store does not answer.
+Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect. `fence` returns the same question as a closure for clients that ask before each request, such as `Docker::fenced` of [zirbana-docker](../../containers/docker/README.md#01-plans). While the store does not answer, it lets requests pass until `lease` is over since the last renewal.
 
 ### [02.1]-[END]
 

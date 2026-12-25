@@ -14,6 +14,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
+use uuid::Uuid;
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::Record;
@@ -204,6 +205,8 @@ impl Claim {
     }
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
+
+    pub(crate) const fn id(&self) -> Uuid { self.held.id() }
 
     pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
 

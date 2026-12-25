@@ -1,4 +1,3 @@
-use core::any::Any;
 use core::fmt::{self, Display};
 use core::future::ready;
 use core::pin::pin;
@@ -13,11 +12,12 @@ use jiff::SignedDuration;
 use object_store::UpdateVersion;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
-use crate::claim::{Claim, Holder, Scope};
+use crate::claim::{Claim, Holder, Presence, Scope};
 use crate::encryption::{Readers, Seal, StateKey, Vault};
 use crate::errors::{KeyFault, StateFailure};
 use crate::records::{Address, Change, Snapshot, Value};
@@ -447,11 +447,12 @@ impl Environment {
 
     // --- [PRESENCE]
 
-    async fn attend(&self, claim: Uuid) -> Result<Box<dyn Any + Send + Sync>, StateFailure> {
+    async fn attend(&self, claim: Uuid) -> Result<Presence, StateFailure> {
         let mark = self.mark(claim);
         if let Some(held) = self.store.hold(&mark).await? {
-            return Ok(held);
+            return Ok(Presence::new(held, None));
         }
+        let (renewals, renewed) = watch::channel(Instant::now());
         let (store, lease) = (Arc::clone(&self.store), self.lease);
         let contents = Bytes::from(serde_json::to_vec(&lease)?);
         let mut version = put(&*store, &mark, None, &contents).await?.ok_or_else(|| self.ended())?;
@@ -459,14 +460,18 @@ impl Environment {
         renewing.spawn(async move {
             loop {
                 sleep(lease / 3).await;
+                let asked = Instant::now();
                 match timeout(lease / 6, put(&*store, &mark, Some(&version), &contents)).await {
-                    Ok(Ok(Some(renewed))) => version = renewed,
+                    Ok(Ok(Some(next))) => {
+                        version = next;
+                        renewals.send_replace(asked);
+                    }
                     Ok(Ok(None)) => break,
                     Ok(Err(_)) | Err(_) => (),
                 }
             }
         });
-        Ok(Box::new(renewing))
+        Ok(Presence::new(Box::new(renewing), Some(renewed)))
     }
 
     async fn is_abandoned(&self, theirs: Uuid, ours: Uuid) -> Result<bool, StateFailure> {

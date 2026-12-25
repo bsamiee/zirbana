@@ -73,7 +73,7 @@ From the moment the new one is ready until the old one gives them up, aliases re
 - Files outside volumes go with the old container. Volumes your request names always stay
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
 - Old containers with `AutoRemove` go when they stop, with their unnamed volumes. If one has to stop first, a copy takes its place in case the new version fails: its settings, its volumes, and the uploads that the new version has too. If Docker refuses the copy, a warning says so and there is no way back
-- First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
+- First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads` or `Retention::Keep`
 
 What an interruption leaves:
 - Caller drops the future -> Goes back by itself if the new container is not ready, or completes

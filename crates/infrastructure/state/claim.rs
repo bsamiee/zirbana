@@ -9,6 +9,7 @@ use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::encryption::{Readers, Seal};
@@ -76,7 +77,17 @@ pub struct Claim<A, V> {
     found: Snapshot<A, V>,
     state: watch::Sender<Snapshot<A, V>>,
     log: Mutex<Log<A, V>>,
-    _presence: Box<dyn Any + Send + Sync>,
+    presence: Presence,
+}
+
+#[derive(Debug)]
+pub(crate) struct Presence {
+    _held: Box<dyn Any + Send + Sync>,
+    renewed: Option<watch::Receiver<Instant>>,
+}
+
+impl Presence {
+    pub(crate) fn new(held: Box<dyn Any + Send + Sync>, renewed: Option<watch::Receiver<Instant>>) -> Self { Self { _held: held, renewed } }
 }
 
 #[derive(Debug)]
@@ -97,10 +108,13 @@ struct Unanswered<A, V> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<A: Address, V: Value> Claim<A, V> {
-    pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (found, seal): (Snapshot<A, V>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
+    pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (found, seal): (Snapshot<A, V>, Seal), presence: Presence) -> Self {
         let state = watch::Sender::new(found.within(&scope));
-        Self { environment, id, scope, seal, found, state, log: Mutex::new(Log { next: 1, is_released: false, written: Vec::new(), unanswered: None }), _presence: presence }
+        Self { environment, id, scope, seal, found, state, log: Mutex::new(Log { next: 1, is_released: false, written: Vec::new(), unanswered: None }), presence }
     }
+
+    #[must_use]
+    pub const fn id(&self) -> Uuid { self.id }
 
     #[must_use]
     pub const fn found(&self) -> &Snapshot<A, V> { &self.found }
@@ -143,13 +157,13 @@ impl<A: Address, V: Value> Claim<A, V> {
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.environment.require_held(self.id).await }
 
     pub fn fence(&self) -> impl Fn() -> BoxFuture<'static, Result<(), StateFailure>> + Send + Sync + use<A, V> {
-        let (environment, id) = (self.environment.clone(), self.id);
+        let (environment, id, renewed) = (self.environment.clone(), self.id, self.presence.renewed.clone());
         move || {
-            let environment = environment.clone();
+            let (environment, renewed) = (environment.clone(), renewed.clone());
             Box::pin(async move {
-                match environment.require_held(id).await {
-                    Err(ended @ StateFailure::Ended { .. }) => Err(ended),
-                    Ok(()) | Err(_) => Ok(()),
+                match timeout(environment.lease / 6, environment.require_held(id)).await {
+                    Ok(answer @ (Ok(()) | Err(StateFailure::Ended { .. }))) => answer,
+                    Ok(Err(_)) | Err(_) => renewed.is_none_or(|renewed| renewed.borrow().elapsed() < environment.lease).ok_or_else(|| environment.ended()),
                 }
             })
         }

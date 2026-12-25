@@ -105,9 +105,12 @@ struct Replacement {
 impl Docker {
     pub async fn replace(&self, members: NEVec<Member>) -> Result<Vec<String>, NEVec<DockerError>> {
         let (project, name) = (members.first().spec.project.clone(), members.first().spec.name.clone());
-        let transactions = self.transactions(&project).await?;
-        let unsettled = transactions.iter().find(|transaction| members.iter().any(|member| transaction.concerns(&member.spec.name)));
-        unsettled.map_or(Ok(()), |earlier| Err(earlier.conflict(ConflictOwner::Replacement)))?;
+        let is_concerned = |transaction: &Transaction| members.iter().any(|member| transaction.concerns(&member.spec.name));
+        if self.settle_each(&project, |transaction| is_concerned(transaction).then_some(Handover::Resume)).await?
+            && let Some(kept) = self.transactions(&project).await?.iter().find(|transaction| is_concerned(transaction))
+        {
+            return Err(kept.conflict(ConflictOwner::Replacement).into());
+        }
         let retention = *members.nonempty_iter().map(|member| &member.spec.retention).max();
         let transaction = transaction_id(&name, retention);
         let is_alone = members.len() == NonZero::<usize>::MIN;
@@ -187,15 +190,22 @@ fn inherit_storage(body: &mut ContainerCreateBody, declared: &[String], previous
 impl Docker {
     async fn perform(&self, replacement: &Replacement, abandoned: &CancellationToken) -> Result<Vec<String>, NEVec<DockerError>> {
         let Replacement { project, transaction, retention, .. } = replacement;
-        let settle = async |docker: &Self, handover| {
-            let performed = docker.read_transactions(project).await?.into_iter().find(|held| held.id == *transaction);
-            OptionFuture::from(performed.as_ref().map(|performed| docker.settled(project, performed, handover))).await.unwrap_or(Ok(()))
-        };
+        let performed = async || Ok::<_, DockerError>(self.read_transactions(project).await?.into_iter().find(|held| held.id == *transaction));
         match self.install(replacement, abandoned).await {
-            Ok(installed) if *retention == Retention::Remove => settle(self, Handover::Complete).await.map(|()| installed),
+            Ok(installed) if *retention == Retention::Remove => match performed().await? {
+                Some(performed) => self.settled(project, &performed, Handover::Complete).await.map(|()| installed),
+                None => Ok(installed),
+            },
             Ok(installed) => Ok(installed),
             Err(mut failures) => {
-                failures.extend(settle(&self.unfenced(), Handover::RollBack).await.err().into_iter().flatten());
+                let undoing = async {
+                    match performed().await? {
+                        Some(performed) if performed.phase() == Phase::Preparing => self.undo(project, performed).await,
+                        Some(performed) => self.settled(project, &performed, Handover::RollBack).await,
+                        None => Ok(()),
+                    }
+                };
+                failures.extend(undoing.await.err().into_iter().flatten());
                 if abandoned.is_cancelled() {
                     let causes = failures.iter().map(|failure| Report::new(failure).to_string()).collect::<Vec<_>>();
                     tracing::warn!(?causes, "went back to the earlier containers, as nobody waits for their replacement");
@@ -203,6 +213,16 @@ impl Docker {
                 Err(failures)
             }
         }
+    }
+
+    async fn undo(&self, project: &Project, mut performed: Transaction) -> Result<(), NEVec<DockerError>> {
+        let naming = performed.predecessors().map(async |Record { id, name, .. }| {
+            let is_taken = self.container(name).await?.is_some_and(|held| held.id.as_ref() != Some(id));
+            Ok::<_, DockerError>(is_taken.then(|| id.clone()))
+        });
+        let succeeded = future::join_all(naming).await.into_iter().filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
+        performed.records.retain(|record| !succeeded.contains(&record.id));
+        self.unfenced().restore(project, &performed).await
     }
 
     async fn install(&self, replacement: &Replacement, abandoned: &CancellationToken) -> Result<Vec<String>, NEVec<DockerError>> {
@@ -370,26 +390,30 @@ impl Docker {
     }
 
     pub async fn settle(&self, project: &Project, installed: &str, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        self.settle_each(project, |transaction| transaction.installed(installed).then_some(handover)).await
+        self.settle_each(project, |transaction| transaction.installed(installed).then_some(handover)).await.map(drop)
     }
 
     pub async fn withdraw(&self, project: &Project, installed: &str) -> Result<(), NEVec<DockerError>> {
-        if self.predecessors(project, installed).await?.is_empty() { Ok(self.stop_and_remove(installed).await?) } else { self.settle(project, installed, Handover::RollBack).await }
+        let is_settled = self.settle_each(project, |transaction| transaction.installed(installed).then_some(Handover::RollBack)).await?;
+        if is_settled { Ok(()) } else { Ok(self.stop_and_remove(installed).await?) }
     }
 
     pub async fn recover_replacements(&self, project: &Project, is_selected: impl Fn(&str) -> bool) -> Result<(), NEVec<DockerError>> {
         self.finished().await;
-        self.settle_each(project, |transaction| is_selected(transaction.name()).then_some(Handover::Resume)).await
+        self.settle_each(project, |transaction| is_selected(transaction.name()).then_some(Handover::Resume)).await.map(drop)
     }
 
-    pub(super) async fn settle_each(&self, project: &Project, asked: impl Fn(&Transaction) -> Option<Handover>) -> Result<(), NEVec<DockerError>> {
+    pub(super) async fn settle_each(&self, project: &Project, asked: impl Fn(&Transaction) -> Option<Handover>) -> Result<bool, NEVec<DockerError>> {
         let concerned = self.transactions(project).await?.into_iter().filter_map(|transaction| asked(&transaction).map(|handover| (transaction, handover))).collect::<Vec<_>>();
+        if concerned.is_empty() {
+            return Ok(false);
+        }
         let (docker, owner) = (self.clone(), project.clone());
         let settling = async move {
             let settled = concerned.iter().map(|(transaction, handover)| docker.settled(&owner, transaction, *handover));
             all(future::join_all(settled).await.into_iter().filter_map(Result::err).flatten().collect())
         };
-        self.finishing_for(project, Box::pin(settling)).await
+        self.finishing_for(project, Box::pin(settling)).await.map(|()| true)
     }
 
     async fn settled(&self, project: &Project, transaction: &Transaction, handover: Handover) -> Result<(), NEVec<DockerError>> {
@@ -475,7 +499,7 @@ impl Docker {
         }
         let mut failures = Vec::new();
         for (record, held) in &previous {
-            if self.container(&record.name).await?.is_some() {
+            if self.container(&record.name).await?.is_some_and(|holder| holder.id.as_ref() != Some(&record.id)) {
                 if transaction.keeps_predecessors() {
                     self.retain(project, &record.id).await?
                 } else {
