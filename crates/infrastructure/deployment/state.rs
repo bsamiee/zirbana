@@ -4,8 +4,8 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
@@ -17,7 +17,7 @@ use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::postgres::POOLER;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
-use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::execution::{Exposed, Outputs};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
@@ -25,7 +25,7 @@ use zirbana_state::{Scope, StateFailure};
 use crate::DeploymentError;
 use crate::development::checkouts::Checkout;
 use crate::ownership::unit;
-use crate::record::{self, Identified};
+use crate::record;
 use crate::storage::refused;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -63,20 +63,13 @@ pub struct DeploymentIdentity {
 pub struct Committed {
     pub release: DeploymentIdentity,
     pub at: Timestamp,
-    #[serde_as(as = "BTreeSet<Identified<{ Kind::App }>>")]
+    #[serde_as(as = "BTreeSet<TryFromInto<Id<{ Kind::App }>>>")]
     pub covers: BTreeSet<Name>,
-    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::App }>, _>")]
+    #[serde_as(as = "MapPreventDuplicates<TryFromInto<Id<{ Kind::App }>>, _>")]
     pub apps: BTreeMap<Name, Uuid>,
 }
 
 // --- [SNAPSHOTS]
-
-#[derive(Debug)]
-pub struct Exposed;
-
-impl SerializeAs<SecretString> for Exposed {
-    fn serialize_as<S: Serializer>(source: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(source.expose_secret()) }
-}
 
 #[serde_as]
 #[skip_serializing_none]
@@ -86,10 +79,10 @@ pub struct Snapshot {
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub records: BTreeMap<Address, Record<Address>>,
-    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::Machine }>, _>")]
+    #[serde_as(as = "MapPreventDuplicates<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<Name, String>,
-    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, Identified<{ Kind::Machine }>>")]
+    #[serde_as(as = "MapPreventDuplicates<DisplayFromStr, TryFromInto<Id<{ Kind::Machine }>>>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub volumes: BTreeMap<Name, Name>,
     #[serde(skip_serializing_if = "record::Record::is_empty")]

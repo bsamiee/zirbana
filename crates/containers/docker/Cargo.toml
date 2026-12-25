@@ -76,7 +76,6 @@ zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
-opentelemetry-proto.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tar.workspace = true

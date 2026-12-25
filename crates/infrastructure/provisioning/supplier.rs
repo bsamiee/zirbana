@@ -1,12 +1,11 @@
 use core::time::Duration;
 use std::error::Report;
 
-use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Identity, Lookup, Looks, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
 
 use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
 use crate::record::Record;
@@ -123,7 +122,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let is_passed = recorded.as_ref().is_some_and(|receipt| receipt.call > call);
         let mut receipt = recorded.filter(|receipt| receipt.call == call);
         let mut following = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref()?.operation.clone());
-        let (mut acted, mut failure, mut is_expired, mut is_forced, mut delays) = (None, None, false, false, delays());
+        let (mut acted, mut failure, mut is_expired, mut is_forced, mut looks) = (None, None, false, false, Looks::default());
         let mut halfway = self.deadline.map(|end| Instant::now() + end.saturating_duration_since(Instant::now()) / 2);
         loop {
             if halfway.take_if(|at| Instant::now() >= *at).is_some() && wanted.insist() {
@@ -132,7 +131,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             if let Some(operation) = following.take() {
                 match supplier.status(&operation).await.map_err(Failure::Effect)? {
                     Progress::Pending { after } => {
-                        self.pause(after.or_else(|| delays.next()).unwrap_or_default()).await?;
+                        self.pause(looks.after(after)).await?;
                         following = Some(operation);
                         continue;
                     }
@@ -140,7 +139,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     Progress::Failed { reason } => failure = Some(reason),
                     Progress::Expired if replay.is_some() => is_expired = true,
                     Progress::Expired => {
-                        self.pause(delays.next().unwrap_or_default()).await?;
+                        self.pause(looks.after(None)).await?;
                         acted = None;
                     }
                     Progress::Finished => (),
@@ -171,7 +170,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 }
             };
             if !is_due {
-                self.pause(delays.next().unwrap_or_default()).await?;
+                self.pause(looks.after(None)).await?;
                 continue;
             }
             self.remaining()?;
@@ -192,7 +191,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     self.submitted(submission.id.as_deref());
                     following.clone_from(&submission.operation);
                     receipt = Some(self.record(Receipt { call, sent, submission: Some(submission) }).await?);
-                    (acted, is_expired, delays) = (Some(found), false, self::delays());
+                    (acted, is_expired, looks) = (Some(found), false, Looks::default());
                 }
                 Err(error) => {
                     if error.rejected() && (is_first || replay.is_none()) {
@@ -236,5 +235,3 @@ impl<Address> Record<Address> {
         Ok(())
     }
 }
-
-fn delays() -> ExponentialBackoff { ExponentialBuilder::default().with_max_delay(Duration::from_secs(15)).with_jitter().without_max_times().build() }

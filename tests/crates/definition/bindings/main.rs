@@ -99,12 +99,16 @@ fn each_builder_writes_its_record_and_its_line_in_each_language(#[values(Languag
     let (found, sites) = language.evaluated(project.path())?;
     assert_eq!(found, document, "{text}");
 
-    let calls = program.calls.iter().zip(2_usize..).map(|(place, line)| (place, (language.file("backend"), line))).collect::<BTreeMap<_, _>>();
-    let nearest = |place: &Pointer| {
-        iter::successors(Some(&*place.0), |steps| steps.split_last().map(|(_, above)| above)).find_map(|steps| calls.iter().find(|(call, _)| &*call.0 == steps)).map(|(_, site)| site)
+    let lines = program.lines.iter().map(|(place, line)| (place, (language.file("backend"), *line))).collect::<BTreeMap<_, _>>();
+    assert_eq!(program.calls.iter().filter(|place| !sites.contains_key(*place)).collect::<Vec<_>>(), Vec::<&Pointer>::new(), "each builder call has a line");
+    let called = |place: &Pointer| {
+        let above = iter::successors(Some(&*place.0), |steps| steps.split_last().map(|(_, above)| above));
+        above.filter_map(|steps| program.calls.iter().find(|call| &*call.0 == steps)).find_map(|call| lines.get(call))
     };
-    assert_eq!(calls.keys().filter(|place| !sites.contains_key(**place)).collect::<Vec<_>>(), Vec::<&&Pointer>::new(), "each builder call has a line");
-    assert_eq!(sites.iter().filter(|(place, site)| nearest(place) != Some(site)).collect::<Vec<_>>(), Vec::new(), "each record stands at the line of its call");
+    let written = |place: &Pointer| if language == Language::Python { lines.get(place) } else { called(place) };
+    assert_eq!(sites.iter().filter(|(place, site)| written(place) != Some(site)).collect::<Vec<_>>(), Vec::new(), "each value stands at the line that writes it, in TypeScript at the line of its call");
+    let unplaced = lines.keys().filter(|place| language == Language::Python && !sites.contains_key(**place)).collect::<Vec<_>>();
+    assert_eq!(unplaced, Vec::<&&Pointer>::new(), "each argument and each key of a literal has a line in Python");
 
     let checked = language.checks(project.path(), &["backend"])?;
     assert!(checked.status.success(), "{}", printed(&checked));
@@ -137,7 +141,10 @@ fn a_definition_keeps_its_names_in_another_file_order_and_spelling(#[values(Lang
 }
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "import { app, backend, environment, node, route } from 'zirbana';\nconst api = app('api', node('api'));\nexport default backend('studio', api, environment('live', route(api)));\n")]
+#[case::typescript(
+    Language::TypeScript,
+    "import { app, backend, environment, node, route } from 'zirbana';\nconst api = app('api', node('api'));\nexport default backend('studio', api, environment('live', route(api)));\n"
+)]
 #[case::python(Language::Python, "from zirbana import app, backend, environment, node, route\napi = app('api', node('api'))\nproject = backend('studio', api, environment('live', route(api)))\n")]
 fn an_app_without_processes_stands_for_the_one_it_implies(#[case] language: Language, #[case] text: &str) -> Result<(), Failure> {
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
@@ -158,39 +165,42 @@ fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeSc
 #[case::several_processes(
     "const api = app('api', node('api'), { processes: { web: { port: 1 }, admin: { port: 2 } } });\nexport default backend('studio', api, environment('live', route(api)));",
     "api = app('api', node('api'), processes={'web': {'port': 1}, 'admin': {'port': 2}})\nproject = backend('studio', api, environment('live', route(api)))",
-    "app:api has several processes. Choose web or admin"
+    ["app:api has several processes. Choose web or admin"; 2]
 )]
 #[case::request_under_no_key(
     "export default backend('studio', app('api', node('api'), { resources: { jobs: queue({ database: postgres() }) } }));",
     "project = backend('studio', app('api', node('api'), resources={'jobs': queue(database=postgres())}))",
-    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares under no key"
+    ["`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares under no key", "backend.py:2: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares under no key"]
 )]
 #[case::request_under_two_keys(
     "const db = postgres();\nexport default backend('studio', app('api', node('api'), { resources: { db, copy: db, jobs: queue({ database: db }) } }));",
     "db = postgres()\nproject = backend('studio', app('api', node('api'), resources={'db': db, 'copy': db, 'jobs': queue(database=db)}))",
-    "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy"
+    ["`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy", "backend.py:3: the value at `apps[0].resources.jobs.queue.database` holds postgres(...), which app:api declares as db and copy"]
 )]
 #[case::record_no_builder_returned(
     "export default backend('studio', postgres() as never, app('web', node('web')));",
     "project = backend('studio', {'id': 'app:api'}, app('web', node('web')))",
-    "backend() takes app, environment, local, or telemetry as its builder returns it"
+    ["backend() takes app, environment, local, or telemetry as its builder returns it"; 2]
 )]
-#[case::second_of_a_single_part("export default backend('studio', local(), local());", "project = backend('studio', local(), local())", "backend() takes one local")]
+#[case::second_of_a_single_part("export default backend('studio', local(), local());", "project = backend('studio', local(), local())", ["backend() takes one local"; 2])]
 #[case::record_holding_itself(
     "const settings: Record<string, unknown> = {};\nsettings['loop'] = settings;\nexport default backend('studio', app('api', node('api'), { settings: settings as never }));",
     "settings = {}\nsettings['loop'] = settings\nproject = backend('studio', app('api', node('api'), settings=settings))",
-    "`['apps'][0]['settings']['loop']` holds itself"
+    ["`['apps'][0]['settings']['loop']` holds itself", "backend.py:4: the value at `apps[0].settings.loop` holds itself"]
 )]
 #[case::whole_number_past_what_javascript_holds(
     "export default backend('studio', app('api', node('api'), { settings: { limit: 9007199254740993 } }));",
     "project = backend('studio', app('api', node('api'), settings={'limit': float('inf')}))",
-    "declares a backend JSON cannot hold"
+    ["declares a backend JSON cannot hold", "backend.py:2: the value at `apps[0].settings.limit` holds inf"]
 )]
-fn what_no_document_can_say_is_refused_in_each_language_by_its_place(#[case] typescript: &str, #[case] python: &str, #[case] refusal: &str) -> Result<(), Failure> {
-    for (language, text) in [
+fn what_no_document_can_say_is_refused_in_each_language_by_its_place(#[case] typescript: &str, #[case] python: &str, #[case] refusals: [&str; 2]) -> Result<(), Failure> {
+    for ((language, text), refusal) in [
         (Language::TypeScript, format!("import {{ app, backend, environment, local, node, postgres, queue, route }} from 'zirbana';\n{typescript}\n")),
         (Language::Python, format!("from zirbana import app, backend, environment, local, node, postgres, queue, route\n{python}\n")),
-    ] {
+    ]
+    .into_iter()
+    .zip(refusals)
+    {
         let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
         fs_err::write(project.path().join(language.file("backend")), text)?;
         let printed = language.evaluated(project.path()).err().map(|error| error.to_string().replace('"', "'"));

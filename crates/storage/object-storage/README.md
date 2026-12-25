@@ -40,7 +40,14 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 
 ### [02.1]-[CHANGES]
 
-`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It reads the setting again and repeats until its part is there, so statements, rules and tags of others stay. S3 has no conditional write for them. When another writer read before this write and writes after it, one of both parts is lost until the next `change`.
+`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads again and repeats until its own part is there.
+
+S3 and R2 have no conditional write for these settings, so writers at the same moment can lose a part:
+
+- What another writer adds between the reading and the write is gone, and `change_bucket` reports success
+- When another writer read before the write and writes after the last reading, the part of `change_bucket` is gone until the next `change`
+
+B2 refuses a write over a newer revision, so both parts stay there.
 
 - When a statement of others already decides anonymous access, `public` is refused. A custom domain of R2 keeps a bucket public until it is disabled
 - Turning `public` on opens the public access block of the bucket, and turning it off closes the block again
