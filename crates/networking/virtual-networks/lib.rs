@@ -1,4 +1,5 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
+#![cfg_attr(feature = "google", feature(error_reporter))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
