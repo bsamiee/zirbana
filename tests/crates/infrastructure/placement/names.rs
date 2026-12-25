@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use proptest::collection::btree_map;
-use proptest::option;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq};
-use proptest::property_test;
 use proptest::sample::select;
+use proptest::{option, property_test};
 use rstest::rstest;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
@@ -54,7 +53,8 @@ fn accepted_names_are_distinct_and_legal_wherever_they_are_read(#[strategy = cro
     let Ok(document) = checked(&crowd)? else { return Ok(()) };
     let Ok(resources) = resolved(&document, Os::Linux, &NativeNames::default()) else { return Ok(()) };
     let instances = resources.instances.iter();
-    let containers = instances.clone().flat_map(|instance| [Some(instance.name.to_string()), (instance.category == ServiceKind::Resource(ResourceKind::Postgres)).then(|| format!("{}-pgbouncer", instance.name))]);
+    let containers =
+        instances.clone().flat_map(|instance| [Some(instance.name.to_string()), (instance.category == ServiceKind::Resource(ResourceKind::Postgres)).then(|| format!("{}-pgbouncer", instance.name))]);
     let containers = containers.flatten().map(|name| ("a container".to_owned(), name, 1..=63));
     let stored = instances.flat_map(|instance| {
         let (suffixes, limit) = match instance.category {
@@ -125,6 +125,8 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
     r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
+#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#, &["`app:shop/database:db`"])]
+#[case::a_database_whose_name_every_client_decodes(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]
 #[case::a_bucket_of_two_letters(&[app("shop", r#""files":{"bucket":{"name":"cv"}}"#)], "", &["`bucket:cv`"])]
 #[case::a_bucket_ending_as_an_access_point(&[app("shop", r#""S3Alias":{"bucket":{}}"#)], S3, &["`app:shop/bucket:S3Alias`"])]
@@ -150,6 +152,10 @@ fn published_names_never_change() -> Result<(), Failure> {
         ("app:photo-desk/kv:loginState", "kv-app-photo-desk-loginstate", "photo-desk_loginstate"),
         ("app:photo-desk/stream:orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
     ];
-    assert_eq!(shares.sorted_unstable().collect::<Vec<_>>(), want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)), "a derived name is recorded by every deployment that used it");
+    assert_eq!(
+        shares.sorted_unstable().collect::<Vec<_>>(),
+        want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)),
+        "a derived name is recorded by every deployment that used it"
+    );
     Ok(())
 }
