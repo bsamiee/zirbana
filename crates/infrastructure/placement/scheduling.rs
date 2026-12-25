@@ -1,24 +1,22 @@
-use core::iter;
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::SolveOptions;
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec};
-use zirbana::app::process::Trigger;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::Environment;
-use zirbana::errors::{Subject, grouped};
-use zirbana::hosting::Replicas;
+use zirbana::errors::Subject;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana::resource::postgres::Setting;
 use zirbana_postgres::installation::Installation;
 
-use self::model::{Demand, Model, Prerequisite, Workloads};
+use self::model::Model;
+use self::workloads::Demand;
 use crate::PlanError;
-use crate::catalog::{Routing, interface, memory_limit};
+use crate::catalog::{Routing, interface};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
@@ -31,10 +29,12 @@ use crate::services::{Hosting, Instance, InstancePlacement, ServicePlacement, co
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod evidence;
-pub(crate) mod model;
+mod model;
 mod solver;
+mod workloads;
 
 pub use evidence::{Compute, Evidence, FailureDomain, Limits, Price, Quota, Resource};
+pub(crate) use workloads::Workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -186,50 +186,6 @@ impl Placement<Candidates, Candidates> {
         candidates.dependencies.links.extend(extending);
         let paths = Routes::new(document, environment, &evidence);
         Schedule { candidates, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
-    }
-
-    fn demands(&self) -> impl Iterator<Item = Demand> {
-        let spread = |workload: Address, on: &Candidates, compute: Compute| {
-            let bounds = match on.replicas {
-                Replicas::Each => 1..=1,
-                Replicas::Count(_) => 0..=on.count(),
-            };
-            Demand { workload, copies: on.count(), machines: on.machines.iter().map(|machine| (machine.clone(), bounds.clone())).collect(), compute, .. }
-        };
-        let entered = self.routes.iter().filter_map(|routed| target(routed).filter(|_| self.ingress.is_some())).collect::<BTreeSet<_>>();
-        let processes = self.processes.iter().map(move |run| {
-            let demand = spread((&run.process).into(), &run.on, Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. });
-            Demand { port: run.published.filter(|_| !entered.contains(&demand.workload)), ..demand }
-        });
-        let containers = self.resources.containers.iter().map(move |container| {
-            let logs = container.logs.max_size.0.get().saturating_mul(container.logs.max_files.get().into());
-            spread((&container.id).into(), &container.on, Compute { disk_bytes: logs, .. })
-        });
-        let daemons = self.resources.daemons.iter().map(move |daemon| spread((&daemon.id).into(), &daemon.on, Compute { cpus: daemon.limits.cpus, memory: daemon.limits.memory, .. }));
-        let instances =
-            self.resources.instances.iter().filter_map(move |instance| Some(spread(instance.address(), instance.placed.machine()?, Compute { memory: memory_limit(instance.category), .. })));
-        processes.chain(containers).chain(daemons).chain(instances)
-    }
-
-    fn prerequisites(&self) -> BTreeSet<Prerequisite> {
-        let links = self.dependencies.links();
-        let served = links.iter().filter(|link| link.relation == Relation::Needs && link.from.kind() != Kind::App).map(|link| (&link.from, &link.to)).collect::<BTreeMap<_, _>>();
-        let host = |address| iter::successors(Some(address), |address| served.get(address).copied()).last().unwrap_or(address);
-        let runs = grouped::<_, _, Vec<_>>(self.processes.iter().map(|run| (Address::from(&run.process.app), [run])));
-        let edges = links.iter().filter(|link| matches!(link.relation, Relation::Needs | Relation::Uses)).flat_map(|link| {
-            let target = host(&link.to);
-            let run = |run: &&Run<Candidates>| {
-                let seeds = matches!(&run.trigger, Trigger::Seed(database) if link.to == Address::from(&run.process.app).child(Segment::Database(database.clone())));
-                Prerequisite { workload: (&run.process).into(), target: target.clone(), private: target.kind() == Kind::Instance && !seeds }
-            };
-            match link.from.kind() {
-                Kind::App => runs.get(&link.from).into_iter().flatten().map(run).collect_vec(),
-                _ => vec![Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false }],
-            }
-        });
-        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: target(routed)?, target: self.ingress.as_ref()?.into(), private: true }));
-        let hosted = self.demands().map(|demand| demand.workload).chain(self.ingress.iter().map(Address::from)).collect::<BTreeSet<_>>();
-        edges.chain(entries).filter(|edge| edge.workload != edge.target && hosted.contains(&edge.workload) && hosted.contains(&edge.target)).collect()
     }
 }
 

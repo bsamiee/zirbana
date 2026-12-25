@@ -1,10 +1,7 @@
-use core::borrow::Borrow;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use url::{Host, Url};
@@ -12,18 +9,24 @@ use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Subject;
 use zirbana::hosting::{HostedService, ServiceKind};
-use zirbana::names::{Key, Name, VariableName};
+use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Address, ProcessReference};
-use zirbana::resource::Request;
+use zirbana::reference::ProcessReference;
 use zirbana::resource::connection::{Property, properties};
-use zirbana::resource::queue::Role;
 
 use crate::PlanError;
-use crate::catalog::{REGION, Routing, ServiceEngine, interface, ports};
+use crate::catalog::{ServiceEngine, interface};
 use crate::errors::service;
-use crate::postgres::{EngineRole, POOLER, engine_role};
-use crate::services::{DeliveryMode, Instance, ServicePlacement, Share, owned, resource_name};
+use crate::postgres::{EngineRole, engine_role};
+use crate::services::ServicePlacement;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod bindings;
+mod endpoints;
+
+pub use bindings::{Binding, Bindings, ServiceBinding};
+pub use endpoints::{Access, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,173 +43,6 @@ pub enum Connection<'share> {
 pub enum Credential<'kept> {
     Password(&'kept SecretString),
     Key { id: &'kept SecretString, secret: &'kept SecretString },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Access<'network> {
-    Loopback,
-    Bridge { proxy: Option<&'network Name> },
-    Private { proxy: Option<&'network Name>, hosts: &'network BTreeMap<Name, IpAddr> },
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, derive_more::Display)]
-pub enum Tls {
-    #[default]
-    #[display("disable")]
-    Disabled,
-    #[display("require")]
-    Require,
-    #[display("verify-full")]
-    VerifyFull,
-}
-
-#[derive(Debug, Clone)]
-pub struct HostedEndpoint {
-    pub host: Host<String>,
-    pub port: NonZero<u16>,
-    pub pool: Option<PostgresPool>,
-    pub reader: Option<(Host<String>, NonZero<u16>)>,
-    pub region: Option<String>,
-    pub tls: Tls,
-}
-
-#[derive(Debug, Clone)]
-pub enum PostgresPool {
-    Shared { host: Host<String>, port: NonZero<u16> },
-    Named(BTreeMap<String, BTreeMap<String, NamedPool>>),
-}
-
-#[derive(Debug, Clone)]
-pub struct NamedPool {
-    pub host: Host<String>,
-    pub port: NonZero<u16>,
-    pub database: String,
-}
-
-impl PostgresPool {
-    fn endpoint<'pool>(&'pool self, database: &'pool str, user: &str) -> Option<(&'pool Host<String>, NonZero<u16>, &'pool str)> {
-        match self {
-            Self::Shared { host, port } => Some((host, *port, database)),
-            Self::Named(databases) => databases.get(database)?.get(user).map(|pool| (&pool.host, pool.port, pool.database.as_str())),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ServiceEndpoint<'kept> {
-    Machine(&'kept BTreeMap<NonZero<u16>, NonZero<u16>>),
-    Hosted(&'kept HostedEndpoint),
-}
-
-#[derive(Debug, Clone)]
-pub struct Serving<'kept> {
-    pub endpoint: ServiceEndpoint<'kept>,
-    pub credentials: BTreeMap<&'kept str, Credential<'kept>>,
-}
-
-#[derive(Debug)]
-pub enum Binding<'definition, P> {
-    Service(ServiceBinding<'definition, P>),
-    Process(&'definition ProcessReference),
-}
-
-#[derive(Debug)]
-pub struct ServiceBinding<'instance, P> {
-    pub instance: &'instance Instance<P>,
-    pub share: &'instance Share,
-    queue: Option<QueueBinding>,
-}
-
-impl<P> ServiceBinding<'_, P> {
-    #[must_use]
-    pub fn credential_name(&self) -> &str { self.queue.as_ref().and_then(|queue| queue.role.as_deref()).unwrap_or(&self.share.native_name) }
-
-    fn connection<'held>(&'held self, app: &'held App, request: &Request, credentials: &BTreeMap<&str, Credential<'held>>) -> Result<Connection<'held>, PlanError> {
-        let (login, native_name) = (self.credential_name(), self.share.native_name.as_str());
-        let absent = |role: &str| PlanError::unconnected(Subject::from(self.instance.address()), format!("holds no credential for `{role}`"));
-        let password = |role: &str| if let Some(Credential::Password(password)) = credentials.get(role) { Ok(*password) } else { Err(absent(role)) };
-        Ok(match (request, &self.queue) {
-            (Request::Postgres(_), _) => Connection::Database { native_name: self.share.object(), login, password: password(login)?, reader: password(&engine_role(login, EngineRole::Reader))? },
-            (Request::Cache(_) | Request::Kv(_), _) => Connection::Prefix { native_name, password: password(login)? },
-            (Request::Stream(_), _) => Connection::Stream { native_name, app: app.id.name(), password: password(login)? },
-            (_, Some(QueueBinding { name, .. })) => Connection::Queue { name, role: login, database: native_name, password: password(login)? },
-            _ if let Some(Credential::Key { id, secret }) = credentials.get(login) => Connection::Bucket { native_name: self.share.object(), id, secret },
-            _ => return Err(absent(login)),
-        })
-    }
-}
-
-#[derive(Debug)]
-struct QueueBinding {
-    name: String,
-    role: Option<String>,
-}
-
-#[derive(Debug)]
-pub struct Bindings<'definition, P> {
-    holders: BTreeMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
-    homes: BTreeMap<&'definition Address, (&'definition Instance<P>, &'definition Share)>,
-}
-
-impl<'definition, P> Bindings<'definition, P> {
-    #[must_use]
-    pub fn new<I: Borrow<Instance<P>>>(instances: &'definition [I]) -> Self {
-        let shares = instances.iter().map(Borrow::borrow).flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-        let stored = shares.clone().flat_map(|held @ (_, share)| {
-            let stored = share.kind.messages().filter(|message| matches!(message.delivery, DeliveryMode::Stored { .. }));
-            stored.map(move |message| (&message.name, held))
-        });
-        let homes = stored.collect();
-        Self { holders: shares.map(|held @ (_, share)| (&share.owner, held)).collect(), homes }
-    }
-
-    #[must_use]
-    pub fn work_database(&self, owner: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> { self.homes.get(owner).copied() }
-
-    #[must_use]
-    pub fn transfer_counts(&self) -> BTreeMap<&'definition Address, usize> {
-        let transfers = self.holders.values().flat_map(|(_, share)| {
-            let forwarded = share.kind.messages().filter(|message| matches!(message.delivery, DeliveryMode::Forwarded(_)));
-            forwarded.filter_map(|message| Some((&share.owner, &self.homes.get(&message.name)?.1.owner)))
-        });
-        let ends = transfers.sorted_unstable().dedup().flat_map(<[_; 2]>::from);
-        ends.sorted_unstable().dedup_with_count().map(|(count, owner)| (owner, count)).collect()
-    }
-
-    pub fn resolve(
-        &self,
-        app: &'definition App,
-    ) -> impl ExactSizeIterator<Item = (&'definition Key, zirbana::resource::connection::Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
-        app.connections().map(move |(key, need)| {
-            let binding = self.bind(app, key, need.request);
-            (key, need, binding)
-        })
-    }
-
-    pub fn get(&self, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> { app.resources.get(key).map(|request| self.bind(app, key, request)).transpose() }
-
-    fn bind(&self, app: &App, key: &Key, request: &'definition Request) -> Result<Binding<'definition, P>, PlanError> {
-        let owner = request.address(&app.id, key);
-        let (holder, queue) = match (request, request.queue_role()) {
-            (Request::Process(reference), _) => return Ok(Binding::Process(reference)),
-            (_, None) => (owner, None),
-            (_, Some(role)) => {
-                let absent = || PlanError::unconnected(Subject::from(owner.clone()), "has no home database in this plan");
-                let (_, home) = self.work_database(&owner).ok_or_else(absent)?;
-                let name = home.kind.messages().find(|message| message.name == owner).ok_or_else(absent)?.native_name.clone();
-                let outbox = (role == Role::Sender)
-                    .then(|| app.publishing_database(key))
-                    .transpose()
-                    .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
-                    .flatten()
-                    .and_then(|database| app.address(database));
-                let role = (role == Role::Sender && outbox.is_none()).then(|| resource_name(&owned(app, key, request), ServiceKind::RelationalDatabase));
-                (outbox.unwrap_or_else(|| home.owner.clone()), Some(QueueBinding { name, role }))
-            }
-        };
-        let &(instance, share) = self.holders.get(&holder).ok_or(PlanError::Unbound { owner: holder })?;
-        Ok(Binding::Service(ServiceBinding { instance, share, queue }))
-    }
 }
 
 impl<P: ServicePlacement> Bindings<'_, P> {
@@ -258,7 +94,7 @@ fn addressed<K>(
     let engine = offering.engine();
     let malformed = |reason: String| PlanError::unconnected(service(instance), reason);
     let absent = |property| PlanError::unconnected(service(instance), format!("supplies no {property} value for {category}"));
-    let endpoint = endpoint(category, instance, engine, target, access)?;
+    let endpoint = endpoints::endpoint(category, instance, engine, target, access)?;
     let (host, port, tls) = (&endpoint.host, endpoint.port, endpoint.tls != Tls::Disabled);
     let relational = match connection {
         Connection::Database { native_name, login, password, .. } => Some((login, password, native_name)),
@@ -336,46 +172,6 @@ fn process_values(
 }
 
 fn host_name(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
-
-const fn ip_host(address: IpAddr) -> Host<String> {
-    match address {
-        IpAddr::V4(address) => Host::Ipv4(address),
-        IpAddr::V6(address) => Host::Ipv6(address),
-    }
-}
-
-fn endpoint<'target>(category: ServiceKind, instance: &Name, engine: Option<ServiceEngine>, target: ServiceEndpoint<'target>, access: Access<'_>) -> Result<Cow<'target, HostedEndpoint>, PlanError> {
-    let refused = |reason: String| PlanError::unconnected(service(instance), reason);
-    let (published, engine) = match (target, engine) {
-        (ServiceEndpoint::Hosted(endpoint), _) => return Ok(Cow::Borrowed(endpoint)),
-        (ServiceEndpoint::Machine(published), Some(engine)) => (published, engine),
-        (ServiceEndpoint::Machine(_), None) => return Err(refused(format!("gives no connection value for {category}"))),
-    };
-    let (proxy, remote) = match access {
-        Access::Private { proxy, hosts } => (proxy, hosts.get(instance).copied().map(ip_host)),
-        Access::Bridge { proxy } => (proxy, None),
-        Access::Loopback => (None, Some(Host::Ipv4(Ipv4Addr::LOCALHOST))),
-    };
-    let bridge = remote.is_none() && interface(category).routing == Routing::Direct;
-    let host = match (remote, proxy) {
-        (Some(host), _) => host,
-        (None, _) if bridge => Host::Domain(instance.to_string()),
-        (None, Some(proxy)) => Host::Domain(proxy.to_string()),
-        (None, None) => return Err(refused("requires a proxy on this network".to_owned())),
-    };
-    let reached = ports(engine).iter().map(|port| if bridge { Ok(*port) } else { published.get(port).copied().ok_or(*port) });
-    let (reached, missing): (Vec<_>, Vec<_>) = reached.partition_result();
-    match (reached.as_slice(), missing.as_slice()) {
-        ([port, poolers @ ..], []) => {
-            let pooler = if bridge { Host::Domain(format!("{instance}-{POOLER}")) } else { host.clone() };
-            let pool = poolers.first().map(|&listening| PostgresPool::Shared { host: pooler, port: listening });
-            let region = (engine == ServiceEngine::Seaweedfs).then(|| REGION.to_owned());
-            Ok(Cow::Owned(HostedEndpoint { host, port: *port, pool, reader: None, region, tls: Tls::Disabled }))
-        }
-        ([], []) => Err(refused(format!("gives no connection value for {category}"))),
-        (_, missing) => Err(PlanError::unpublished(instance, missing)),
-    }
-}
 
 fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, user: &str, password: &SecretString, path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|source| source.to_string())?;

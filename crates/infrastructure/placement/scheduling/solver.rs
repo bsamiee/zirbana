@@ -13,7 +13,8 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 
 use super::evidence::{Limits, Resource};
-use super::model::{Demand, Eligible, Model};
+use super::model::{Eligible, Model};
+use super::workloads::Demand;
 use crate::PlanError;
 use crate::errors::{PlacementConflict, none};
 

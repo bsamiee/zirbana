@@ -22,7 +22,7 @@ use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, duplicate_hosted_services, processes};
-use crate::scheduling::model::Workloads;
+use crate::scheduling::Workloads;
 use crate::selection::Selection;
 use crate::services::{Instance, InstancePlacement, NativeNames, collisions, connection_copies, duplicate_self_hosted_services, instances};
 use crate::supervision::supervised;
