@@ -111,9 +111,9 @@ impl Client {
 
     pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url) }
 
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, false).await }
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, false).boxed().await }
 
-    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, true).await }
+    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, true).boxed().await }
 
     async fn sent(&self, unsent: RequestBuilder, is_query: bool) -> Result<Response, ProviderError> {
         let (client, request) = built(self.provider, unsent)?;
