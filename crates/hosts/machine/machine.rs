@@ -65,7 +65,7 @@ impl Machine {
     pub async fn with_sessions(&self, count: usize) -> Result<Self, MachineError> {
         match self {
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) if client.max_sessions().is_some_and(|held| held.get() < count) => self.reconnect().await,
+            Self::Ssh(client) if client.max_sessions().get() < count => self.reconnect().await,
             _ => Ok(self.clone()),
         }
     }

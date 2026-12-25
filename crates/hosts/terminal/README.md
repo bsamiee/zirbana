@@ -7,8 +7,7 @@ use std::process::Stdio;
 
 use tokio::process::Command;
 use zirbana_terminal::TerminalError;
-use zirbana_terminal::process::ExitStatus;
-use zirbana_terminal::pty::run;
+use zirbana_terminal::process::{ExitStatus, run};
 
 async fn list() -> Result<ExitStatus, TerminalError> {
     let mut command = Command::new("ls");
@@ -22,7 +21,7 @@ async fn list() -> Result<ExitStatus, TerminalError> {
 
 ## [01]-[STREAMS]
 
-`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and terminals use Tokio readiness, so a read or write can be cancelled. Regular files, unpollable devices and named pipes on macOS read on the blocking pool, where a started read finishes after cancellation, and files take a write directly. Other processes that share a socket, a terminal or, on Linux, a pipe keep their blocking status. Other shared descriptors, and sockets written on macOS, return to it when the last adapter of the same file drops, or when a panic aborts the process. `SIGKILL` can leave them changed.
+`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and terminals use Tokio readiness, so a read or write can be cancelled. Regular files, unpollable devices and named pipes on macOS read on the blocking pool, where a started read finishes after cancellation, and files take a write directly. Other processes that share a descriptor keep its blocking status. When another process takes the bytes of a shared pipe between the readiness check and the read, that read blocks its thread until more arrive.
 
 `capture::Capture` is a writer that keeps the first and the last 512 KiB of long output, or another limit for each end.
 
@@ -34,9 +33,9 @@ async fn list() -> Result<ExitStatus, TerminalError> {
 
 ## [03]-[PSEUDOTERMINALS]
 
-`pty::run` gives a command a pseudoterminal for each output that is a terminal here, sized like it, and hands on files and pipes as they are. It forwards `INT`, `TERM`, `HUP` and `QUIT` that reach this process alone. Under `nohup` a hang-up reaches neither of them. When a caller's future completes, or `run` is dropped, the command ends at once with every process below it. Processes of another user are reported and keep running, and one whose parent has already ended is no longer found. After a command that a signal ended, the terminal gets its settings back. `pty::Pty::open` returns the controller and peer for sessions driven by hand, and `Pty::relay` copies output until its future `exited` completes or every process has closed the terminal, following window changes.
+`pty::Pty::open` returns the controller and peer of a pseudoterminal in raw mode for sessions driven by hand. `Pty::resize` sets its size, `standard_streams::Writer::from_fd` over the controller writes its input, and `Pty::relay` copies output until its future `exited` completes or every process has closed the terminal.
 
-Queued bytes are drained at exit, even when a descendant holds the peer open. A child that starts its own process group arranges its own resize notification.
+Queued bytes are drained at exit, even when a descendant holds the peer open.
 
 ## [04]-[PROCESSES]
 
@@ -44,7 +43,9 @@ Queued bytes are drained at exit, even when a descendant holds the peer open. A 
 
 `process::line` quotes the words of a command for a message, and `process::is_closed` tells whether an error only means that the other side has gone.
 
-`process::Group` runs a command in its own process group. `Group::spawn` and `Group::wait` leave its streams as the caller set them. `Group::capture` copies its output into two writers and returns its status or, like `pty::run`, the reason it was interrupted. An interruption sends `TERM` to the group and kills what still runs or holds the output after the grace period. `process::detach` and `process::raise_file_limit` prepare a daemon, and `process::wait_for_signal` completes on the first of the signals it is given.
+`process::run` runs a command in the foreground with the standard streams of this process. It forwards `TERM` and `HUP` that reach this process alone, and a command under `nohup` keeps ignoring `HUP`. In the foreground, an `INT` or `QUIT` counts as typed, which the terminal has sent to the command too, so send `TERM` from another shell. When a caller's future completes, or `run` is dropped, the command ends at once with every process below it. Processes of another user are reported and keep running, and one whose parent has already ended is no longer found. After a command that a signal ended, the terminal gets its settings back.
+
+`process::Group` runs a command in its own process group. `Group::spawn` and `Group::wait` leave its streams as the caller set them. `Group::capture` copies its output into two writers and returns its status or, like `process::run`, the reason it was interrupted. An interruption sends `TERM` to the group and kills what still runs or holds the output after the grace period. `process::detach` and `process::raise_file_limit` prepare a daemon, and `process::wait_for_signal` completes on the first of the signals it is given.
 
 ## [05]-[PROGRAMS]
 

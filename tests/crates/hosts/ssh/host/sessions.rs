@@ -78,7 +78,7 @@ async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<
 async fn a_dropped_client_call_gives_its_session_back_at_every_await() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     container.configure("MaxSessions 1", "")?;
-    let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
+    let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
     let work = async {
         for polls in 0.. {
             let is_done = abandoned(polls, client.exec(["sh", "-c", "trap 'sleep 0.3; exit' TERM; sleep 0.01 & wait"], empty())).await.transpose()?.is_some();

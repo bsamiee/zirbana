@@ -90,9 +90,7 @@ fn found(file: &Path, host: &str, port: u16) -> Result<BTreeSet<(&'static str, S
         return listed(file, host);
     }
     let (exact, plain) = (listed(file, &format!("[{host}]:{port}"))?, listed(file, host)?);
-    let has_authority = exact.iter().any(|(marker, _)| *marker == "@cert-authority");
-    let general = plain.into_iter().filter(|(marker, _)| *marker == "@revoked" || *marker == "@cert-authority" && !has_authority);
-    Ok(exact.iter().cloned().chain(general).collect())
+    Ok(exact.into_iter().chain(plain.into_iter().filter(|(marker, _)| !marker.is_empty())).collect())
 }
 
 async fn presenting(identities: Vec<(PrivateKey, Option<Certificate>)>) -> Result<NonZero<u16>, Box<dyn Error>> {
@@ -170,7 +168,7 @@ async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(#[case] is
     match Client::open(options(port, policy)).await {
         Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(PRESENTED).key_data())),
         Err(refused) => {
-            assert_matches!(refused, SshError::HostIdentity { .. });
+            assert_matches!(refused, SshError::HostKey { .. });
             assert!(!accepted, "{refused:?}");
         }
     }
@@ -185,6 +183,6 @@ async fn a_host_seen_once_is_known_by_that_key_from_then_on(#[case] policy: Host
     let port = presenting([PRESENTED, PRESENTED, AUTHORITY].map(|seed| (key(seed), None)).into()).await?;
     let first = Client::open(options(port, HostKeyPolicy { accepts_new: true, ..policy })).await?;
     let again = first.reconnect().await?;
-    assert_matches!(again.reconnect().await, Err(SshError::HostKey { expected, .. }) if expected == [key(PRESENTED).fingerprint(HashAlg::Sha256)]);
+    assert_matches!(again.reconnect().await, Err(SshError::HostKey { presented, .. }) if *presented == key(AUTHORITY).fingerprint(HashAlg::Sha256));
     Ok(())
 }

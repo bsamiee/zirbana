@@ -23,7 +23,7 @@ const DEADLINE: Duration = Duration::from_hours(1);
 const LIMIT: NonZero<usize> = const { NonZero::new(4096).unwrap() };
 const BUSY: &str = "the catalog is restoring";
 
-const fn shared<R>(request: R) -> LeaseRequest<R> { LeaseRequest::new(request, Isolation::Shared) }
+const fn shared<R>(request: R) -> LeaseRequest<R> { LeaseRequest { request, instance: Isolation::Shared, ttl_ms: None } }
 
 fn decode(bytes: &[u8]) -> Result<LeaseRequest<String>, String> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|error| error.path().to_string()) }
 
@@ -46,7 +46,7 @@ async fn each_request_waits_for_its_turn_and_gets_its_own_answer() -> Result<(),
         released.borrow_mut().push(resource.clone());
         Ok(())
     };
-    let serving = Exclusive { concurrency, frame_limit: LIMIT, max_pending: NonZero::<usize>::MIN }.serve(far, &key, pending(), decode, acquire, release);
+    let serving = Exclusive { concurrency, frame_limit: LIMIT, .. }.serve(far, &key, pending(), decode, acquire, release);
     let calling = async {
         let (mut client, attached) = Client::attach(near, LIMIT).await?;
         let answers = client.acquire::<_, String>((0..BATCH).map(|request| shared(request.to_string()))).await?;
@@ -63,12 +63,12 @@ async fn each_request_waits_for_its_turn_and_gets_its_own_answer() -> Result<(),
         assert_matches!(client.return_lease(first).await, Err(LeaseError::Refused(refusal)) if refusal.code == -32602);
         Ok::<_, Box<dyn Error>>(())
     };
-    let (outcome, called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
+    let ((served, unreleased), called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
     called?;
-    outcome.result?;
+    served?;
     let mut returned = released.take().iter().map(|resource| resource.parse()).collect::<Result<Vec<u64>, _>>()?;
     returned.sort_unstable();
-    assert_eq!((outcome.unreleased.len(), most.get(), returned), (0, concurrency.get(), (0..BATCH).filter(|request| *request != 7).collect()));
+    assert_eq!((unreleased.len(), most.get(), returned), (0, concurrency.get(), (0..BATCH).filter(|request| *request != 7).collect()));
     Ok(())
 }
 
@@ -93,7 +93,7 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         sleep(Duration::from_secs(61)).await;
         LeaseError::Closed
     };
-    let serving = Exclusive { concurrency: NonZero::<usize>::MIN, max_pending: NonZero::<usize>::MIN, .. }.serve(far, &key, lost, decode, acquire, release);
+    let serving = Exclusive { concurrency: NonZero::<usize>::MIN, .. }.serve(far, &key, lost, decode, acquire, release);
     let calling = async {
         let mut call = async |id: u64, method: &str, params: Value| {
             writer.write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).as_bytes()).await?;
@@ -119,10 +119,10 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         assert_eq!(cancelled, BTreeSet::from([4, 6, 7]));
         Ok::<_, Box<dyn Error>>(writer.write_all(&b"{}\n".repeat(1_000)).await?)
     };
-    let (outcome, called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
+    let ((served, unreleased), called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
     called?;
-    assert_matches!(outcome.result, Err(LeaseError::LeaseLost(cause)) if matches!(*cause, LeaseError::Closed));
-    assert_eq!(outcome.unreleased.into_iter().map(|(_, resource, error)| (resource, error.kind())).collect::<Vec<_>>(), [("slow".to_owned(), ErrorKind::ResourceBusy)]);
+    assert_matches!(served, Err(LeaseError::LeaseLost(cause)) if matches!(*cause, LeaseError::Closed));
+    assert_eq!(unreleased.into_iter().map(|(resource, error)| (resource, error.kind())).collect::<Vec<_>>(), [("slow".to_owned(), ErrorKind::ResourceBusy)]);
     let mut returned = released.take();
     returned.sort_unstable();
     assert_eq!(returned, [(0, "returned"), (30, "timed"), (60, "slow"), (61, "kept"), (61, "slow")].map(|(at, resource)| (at, resource.to_owned())));
@@ -162,14 +162,14 @@ async fn a_call_dropped_at_any_await_leaves_its_connection_in_use_and_no_resourc
         }
         Ok::<_, Box<dyn Error>>(())
     };
-    let (outcome, called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
+    let ((served, unreleased), called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
     called?;
-    outcome.result?;
+    served?;
     let [taken, returned] = [acquired, released].map(|names| {
         let mut names = names.into_inner();
         names.sort_unstable();
         names
     });
-    assert_eq!((outcome.unreleased.len(), returned), (0, taken));
+    assert_eq!((unreleased.len(), returned), (0, taken));
     Ok(())
 }

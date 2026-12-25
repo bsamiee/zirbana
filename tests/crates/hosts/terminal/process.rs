@@ -113,7 +113,7 @@ async fn input_that_breaks_off_is_the_failure_of_the_command() -> Result<(), Box
 
 #[tokio::test]
 async fn a_pseudoterminal_returns_what_was_queued_when_its_command_exits() -> Result<(), Box<dyn Error>> {
-    let (pty, peer) = Pty::open(None)?;
+    let (pty, peer) = Pty::open()?;
     let mut child = shell("test -t 1 && seq 1 2000").stdout(peer).kill_on_drop(true).spawn()?;
     let mut output = Vec::new();
     let exited = async { drop(child.wait().await) };

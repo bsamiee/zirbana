@@ -113,7 +113,7 @@ impl<'environment> Connections<'environment> {
         let options = ClientConfig {
             timeout: Some((*timeout).into()),
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
-            max_sessions: sessions.map(Into::into).or(opened.max_sessions),
+            max_sessions: sessions.map_or(opened.max_sessions, Into::into),
             preferred: preferred(machine, algorithms)?,
             ..opened
         };
@@ -122,7 +122,7 @@ impl<'environment> Connections<'environment> {
             _ => DeploymentError::foreign(cause.class(), cause),
         })?;
         Client::open(ClientConfig { jump, ..options }).await.map_err(|error| match error {
-            SshError::HostKey { .. } | SshError::HostIdentity { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
+            SshError::HostKey { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
             error => error.into(),
         })
     }

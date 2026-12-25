@@ -16,7 +16,6 @@ use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_terminal::process::{ExitStatus, Group};
-use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
 use crate::development::{Lifetime, LocalEnvironment, Session};
@@ -42,7 +41,7 @@ impl requests::Command for Exec {
                     Either::Right((cancel, _)) => lifetime.ended(cancel),
                 }
             };
-            let ended = Box::pin(pty::run(command, interrupted)).await;
+            let ended = Box::pin(zirbana_terminal::process::run(command, interrupted)).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
         .await

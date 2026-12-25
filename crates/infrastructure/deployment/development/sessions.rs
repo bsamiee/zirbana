@@ -65,16 +65,16 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
         Ok::<_, DeploymentError>((fixture, values.into_iter().map(|(name, value)| (name.to_string(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>()))
     };
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
-    let server = Exclusive { concurrency: bound, .. };
-    let outcome = server.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
-    let ended = outcome.result.map_err(|source| {
+    let (served, unreleased) = Exclusive { concurrency: bound, .. }
+        .serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
+    let ended = served.map_err(|source| {
         let exchange = match source {
             LeaseError::LeaseLost(_) => Exchange::Hold,
             _ => Exchange::Fixture,
         };
         DeploymentError::Session { exchange, source }
     });
-    DeploymentError::all(ended.err().into_iter().chain(outcome.unreleased.into_iter().map(|(_, _, failure)| failure)))
+    DeploymentError::all(ended.err().into_iter().chain(unreleased.into_iter().map(|(_, failure)| failure)))
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
@@ -117,12 +117,9 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
             Some(lost) = reaping => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
         }
     };
-    let (outcome, guard) = listener.serve(policy, clean, stopped).await;
-    let ended = match guard {
-        Ok(_guard) => docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from),
-        Err(source) => Err(failed(source)),
-    };
-    DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(outcome.failed_cleanups.into_values()).chain(ended.err()))
+    let (outcome, _claim) = listener.serve(policy, clean, stopped).await;
+    let ended = docker.remove_scope(removable(&identity, engine, None), bound).await.map_err(DeploymentError::from);
+    DeploymentError::all(outcome.failed_cleanups.into_values().chain(ended.err()))
 }
 
 async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), DeploymentError> {

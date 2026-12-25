@@ -11,8 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, duplex};
 use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::time::timeout;
-use zirbana_terminal::process::ExitStatus;
-use zirbana_terminal::pty::{Pty, run};
+use zirbana_terminal::process::{ExitStatus, run};
+use zirbana_terminal::pty::Pty;
 
 use super::process::shell;
 
@@ -46,12 +46,12 @@ async fn until(lines: &mut (impl AsyncBufReadExt + Unpin), wanted: &str) -> Resu
 #[case::interrupt(Signal::INT, "INT")]
 #[case::quit(Signal::QUIT, "QUIT")]
 #[tokio::test]
-async fn a_command_gets_a_terminal_of_the_callers_size_and_its_signals(#[case] signal: Signal, #[case] name: &str) -> Result<(), Box<dyn Error>> {
+async fn a_command_gets_the_terminal_of_its_caller_and_its_signals(#[case] signal: Signal, #[case] name: &str) -> Result<(), Box<dyn Error>> {
     if let Ok(script) = env::var(SCRIPT) {
         assert_eq!(run(shell(&script), pending::<()>()).await?, Ok(ExitStatus::Exited(3)));
         return Ok(());
     }
-    let (pty, peer) = Pty::open(None)?;
+    let (pty, peer) = Pty::open()?;
     pty.resize(Winsize { ws_row: 31, ws_col: 97, ws_xpixel: 0, ws_ypixel: 0 })?;
     let script = r#"for name in TERM HUP INT QUIT; do trap "kill \$!; echo $name; exit 3" $name; done; sleep 60 & stty size <&1; wait"#;
     let mut child = caller(script)?.stdout(peer).spawn()?;

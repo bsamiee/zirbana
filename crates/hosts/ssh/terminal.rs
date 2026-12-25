@@ -1,4 +1,3 @@
-use core::future::pending;
 use core::iter;
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -44,10 +43,8 @@ impl Client {
             async |output| session.relay(output).await.map_err(failed)?.map_err(|reason| session.unended(label, reason, &[])),
             async |window| {
                 let [cols, rows, width, height] = dimensions(window);
-                match write.window_change(cols, rows, width, height).await {
-                    Ok(()) => Ok(()),
-                    Err(_) => pending().await,
-                }
+                drop(write.window_change(cols, rows, width, height).await);
+                Ok(())
             },
             failed,
         );

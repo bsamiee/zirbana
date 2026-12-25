@@ -25,7 +25,7 @@ const fn is_oversized(answer: &Result<(), LeaseError>) -> bool { matches!(answer
 async fn answers(frame: Vec<u8>) -> Result<[(Option<Value>, Option<i64>); 2], Box<dyn Error>> {
     let (mut peer, stream) = duplex(4096);
     let policy = Policy { grace: Duration::ZERO, frame_limit: LIMIT, .. };
-    let serving = serve(stream::iter([Ok(stream)]), policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), async || Ok(()), pending());
+    let serving = serve(stream::iter([Ok(stream)]), policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), || false, pending());
     let asking = async move {
         peer.write_all(&[frame.as_slice(), b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n"].concat()).await?;
         let mut lines = BufReader::new(peer).lines();

@@ -59,7 +59,7 @@ fn service() -> impl Strategy<Value = Service> {
 #[tokio::test]
 async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
-    let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
+    let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
     let services = manager(Machine::from(client)).await?;
     let mut runner = TestRunner::deterministic();
     let drawn = proptest::collection::vec(service(), 40).new_tree(&mut runner).map_err(|reason| reason.to_string())?.current();

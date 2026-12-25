@@ -116,7 +116,7 @@ async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Resu
     endless.as_file().set_len(1 << 40)?;
     let work = async {
         for privilege in LOGINS {
-            let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
+            let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
             let (writer, root) = (Machine::from(client.clone()), home.path().join(format!("{privilege:?}")));
             let (path, bytes) = (root.join("unit"), vec![b'n'; 200_000]);
             let (_, later) = placed(&Machine::Local, &root, &[("unit", file(bytes.clone(), 0o604))], Privilege::User).await?;

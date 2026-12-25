@@ -54,9 +54,7 @@ async fn act(role: &str) -> Result<(), Box<dyn Error>> {
     if role == SERVER {
         let listener = endpoint.claim()?.bind()?;
         report_ready(io::stderr(), Ok(()))?;
-        let (outcome, locks) = listener.serve(POLICY, async |key: &LeaseKey| tell(&format!("cleaned {key}")).await, pending()).await;
-        outcome.stop?;
-        drop(locks?);
+        listener.serve(POLICY, async |key: &LeaseKey| tell(&format!("cleaned {key}")).await, pending()).await;
         return Ok(());
     }
     let _held = endpoint.hold_or_start(&LeaseKey::try_new(role)?, DEADLINE, async |_| Err(ErrorKind::AlreadyExists.into())).await?;
@@ -150,11 +148,11 @@ async fn an_idle_server_stays_for_a_client_on_its_way_and_keeps_its_place_until_
         sleep(DEADLINE).await;
         Ok::<_, Box<dyn Error>>(client.ping().await?)
     };
-    let ((outcome, locks), called) = timeout(DEADLINE * 4, async { tokio::join!(serving, calling) }).await?;
+    let ((outcome, claim), called) = timeout(DEADLINE * 4, async { tokio::join!(serving, calling) }).await?;
     called?;
-    assert_eq!(outcome.stop?, Stop::Idle);
+    assert_eq!(outcome.stop, Stop::Idle);
     assert_matches!(endpoint.try_reclaim(), Ok(None), "the stopped server still owns its endpoint");
-    drop(locks?);
+    drop(claim);
     assert!(!fs_err::exists(&endpoint.socket)?, "a stopped server takes its socket with it");
     assert_matches!(endpoint.try_reclaim(), Ok(Some(_)));
     Ok(())

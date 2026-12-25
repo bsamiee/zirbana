@@ -28,15 +28,12 @@ pub enum NoExitStatus {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("`{host}` presented host key {presented}, which is none of the keys known for it")]
-    HostKey { host: String, expected: Vec<Fingerprint>, presented: Box<Fingerprint> },
-    #[error("`{host}` presented no identity its host key policy accepts")]
-    HostIdentity { host: String, source: Option<Box<russh::keys::ssh_key::Error>> },
+    #[error("`{host}` presented host key {presented}, which its host key policy does not accept")]
+    HostKey { host: String, presented: Box<Fingerprint>, source: Option<Box<russh::keys::ssh_key::Error>> },
     #[error("`{host}` refused login as `{user}`")]
     Login {
         host: String,
         user: String,
-        remaining: russh::MethodSet,
         partial: bool,
         #[source]
         source: Option<Arc<Self>>,
@@ -51,8 +48,6 @@ pub enum SshError {
     CallerStream { host: String },
     #[error("`{host}` refused the SSH forward at {address}")]
     Forward { host: String, address: SocketAddr },
-    #[error("`{host}` returned port {port} for the SSH forward at {address}")]
-    ForwardPort { host: String, address: SocketAddr, port: u32 },
     #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
     ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
     #[error("could not listen locally at {address} for SSH on `{host}`")]
