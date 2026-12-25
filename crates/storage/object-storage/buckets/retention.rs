@@ -2,13 +2,12 @@ use core::future::ready;
 use core::time::Duration;
 use std::time::SystemTime;
 
-use aws_sdk_s3::error::{BuildError, ProvideErrorMetadata};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{
-    DefaultRetention, EventHoldDuration, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockEventHold, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging,
+    DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging,
 };
-use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use futures::{TryStreamExt, stream};
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
@@ -67,9 +66,9 @@ impl Retained {
         let default = days.map_or_else(
             || held.filter(|_| is_foreign).cloned(),
             |days| {
-                let mode = held.and_then(DefaultRetention::mode).unwrap_or(&ObjectLockRetentionMode::Governance);
-                let stated = DefaultRetention::builder().mode(mode.clone()).days(i32::try_from(days).unwrap_or(i32::MAX));
-                Some(stated.set_default_event_hold(held.and_then(DefaultRetention::default_event_hold).cloned()).build())
+                let mut stated = held.cloned().unwrap_or_else(|| DefaultRetention::builder().mode(ObjectLockRetentionMode::Governance).build());
+                (stated.days, stated.years) = (i32::try_from(days).ok(), None);
+                Some(stated)
             },
         );
         let next = Self { default_days: days.filter(|_| !is_foreign), days: self.days.min(held.map(period)).min(days), uploads_until: None };
@@ -89,9 +88,7 @@ pub(super) fn enabled(retention: Option<DefaultRetention>) -> ObjectLockConfigur
 pub(super) fn default_retention(lock: Option<&ObjectLockConfiguration>) -> Option<&DefaultRetention> { lock?.rule()?.default_retention() }
 
 fn period(default: &DefaultRetention) -> u32 {
-    let hold = default.default_event_hold();
-    let years = default.years().max(hold.and_then(EventHoldDuration::years)).map(|years| years.saturating_mul(365));
-    default.days().max(hold.and_then(EventHoldDuration::days)).max(years).and_then(|days| u32::try_from(days).ok()).unwrap_or_default()
+    default.days().max(default.years().map(|years| years.saturating_mul(365))).and_then(|days| u32::try_from(days).ok()).unwrap_or_default()
 }
 
 impl ObjectStorage {
@@ -135,7 +132,8 @@ impl ObjectStorage {
             let value = |key: &str| held.iter().find(|tag| tag.key() == key).map(Tag::value);
             let is_settled = stated.iter().all(|(key, wanted)| value(key) == wanted.as_deref());
             let others = held.iter().filter(|tag| stated.iter().all(|(key, _)| tag.key() != *key)).cloned().map(Ok);
-            (!is_settled).then(|| others.chain(stated.iter().filter_map(tagged)).collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(self.provider, WRITE))).transpose()
+            let marks = stated.iter().filter_map(|(key, wanted)| Some(Tag::builder().key(*key).value(wanted.as_deref()?).build()));
+            (!is_settled).then(|| others.chain(marks).collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(self.provider, WRITE))).transpose()
         };
         let write = async |tags: Vec<Tag>| {
             if tags.is_empty() {
@@ -153,16 +151,14 @@ impl ObjectStorage {
     pub(super) async fn retain_versions<Recording>(&self, bucket: &str, days: u32, held: Retained, record: impl Fn(Retained) -> Recording) -> Result<(), ProviderError>
     where Recording: Future<Output = Result<(), ProviderError>> {
         let open = self.uploads(bucket, held.uploads_until).await?;
-        self.hold_versions(bucket, "", days).await?;
-        let uploads_until = held.uploads_until.or(open.iter().map(|(_, begun)| *begun).max());
-        let left = if open.is_empty() { Vec::new() } else { self.uploads(bucket, uploads_until).await? };
-        if let Some((key, _)) = left.first() {
-            record(Retained { uploads_until, ..held }).await?;
-            return Err(self.provider.refuse(format_args!("{bucket}/{key}"), Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first")));
+        self.hold_versions(bucket, days).await?;
+        match open.into_iter().max_by_key(|(_, begun)| *begun) {
+            None => record(Retained { days: Some(days), uploads_until: None, ..held }).await,
+            Some((key, begun)) => {
+                record(Retained { uploads_until: held.uploads_until.or(Some(begun)), ..held }).await?;
+                Err(self.provider.refuse(format_args!("{bucket}/{key}"), Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first")))
+            }
         }
-        let ended = stream::iter(open.into_iter().map(|(key, _)| key).unique()).map(async |key: String| self.hold_versions(bucket, &key, days).await);
-        ended.buffer_unordered(CONCURRENT_HOLDS).try_collect::<()>().await?;
-        record(Retained { days: Some(days), uploads_until: None, ..held }).await
     }
 
     async fn uploads(&self, bucket: &str, until: Option<i64>) -> Result<Vec<(String, i64)>, ProviderError> {
@@ -173,11 +169,11 @@ impl ObjectStorage {
         uploads.try_filter(|(_, begun)| ready(until.is_none_or(|until| *begun <= until))).try_collect().await
     }
 
-    async fn hold_versions(&self, bucket: &str, prefix: &str, days: u32) -> Result<(), ProviderError> {
+    async fn hold_versions(&self, bucket: &str, days: u32) -> Result<(), ProviderError> {
         const LIST: &str = "list the bucket's object versions";
         let period = Duration::from_hours(24 * u64::from(days));
         let listed = pages(self.provider, (None::<String>, None::<String>), async |(key, version)| {
-            let request = self.s3.list_object_versions().bucket(bucket).prefix(prefix).set_key_marker(key).set_version_id_marker(version);
+            let request = self.s3.list_object_versions().bucket(bucket).set_key_marker(key).set_version_id_marker(version);
             let page = request.send().await.map_err(self.read_error(LIST))?;
             let marker = page.next_key_marker.filter(|marker| !marker.is_empty()).map(|marker| (Some(marker), page.next_version_id_marker));
             Ok((page.versions.unwrap_or_default(), self.next(LIST, page.is_truncated, marker)))
@@ -216,15 +212,9 @@ impl ObjectStorage {
 
 pub(super) fn pairs(tags: &[Tag]) -> impl Iterator<Item = (&str, &str)> { tags.iter().map(|tag| (tag.key(), tag.value())) }
 
-pub(super) fn tagged((key, value): &(&str, Option<String>)) -> Option<Result<Tag, BuildError>> { Some(Tag::builder().key(*key).value(value.as_deref()?).build()) }
-
 fn extended(held: Option<&ObjectLockRetention>, until: DateTime, mode: &ObjectLockRetentionMode) -> Option<ObjectLockRetention> {
-    let end = held.and_then(ObjectLockRetention::retain_until_date).copied();
-    let event = held.filter(|held| held.event_hold() == Some(&ObjectLockEventHold::On));
-    let held_mode = held.and_then(ObjectLockRetention::mode);
-    let strongest = held_mode.filter(|current| **current == ObjectLockRetentionMode::Compliance).unwrap_or(mode);
-    let is_held = end >= Some(until) && held_mode == Some(strongest);
-    let stated = ObjectLockRetention::builder().mode(strongest.clone()).set_retain_until_date(end.max(Some(until)));
-    let stated = stated.set_event_hold(event.and_then(ObjectLockRetention::event_hold).cloned()).set_event_hold_duration(event.and_then(ObjectLockRetention::event_hold_duration).cloned());
-    (!is_held).then(|| stated.build())
+    let mut stated = held.cloned().unwrap_or_else(|| ObjectLockRetention::builder().build());
+    stated.mode = stated.mode.filter(|current| *current == ObjectLockRetentionMode::Compliance).or_else(|| Some(mode.clone()));
+    stated.retain_until_date = stated.retain_until_date.max(Some(until));
+    (held != Some(&stated)).then_some(stated)
 }
