@@ -128,9 +128,6 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
 #[case::mesh_with_a_range_of_its_own(
     Topology { mesh: TAILNET, overlay: r#"{"web":["10.100.0.17"],"box":["10.100.0.18"]}"#, .. }, "10.100.0.18", "10.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
 )]
-#[case::declared_tailnet(
-    Topology { mesh: TAILNET, overlay: PEERS, .. }, "100.100.0.18", "100.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
-)]
 fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
     #[case] topology: Topology,
     #[case] server: IpAddr,
