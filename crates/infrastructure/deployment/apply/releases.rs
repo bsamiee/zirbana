@@ -255,8 +255,7 @@ impl<'run> Deploying<'run> {
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
-        let state = self.claim.state();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device, instances: &host.target.instances, record: &state.services };
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
         Box::pin(task.run(ready(identity), prepare, step)).await

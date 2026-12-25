@@ -38,7 +38,7 @@ pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(),
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let is_wanted = |user: &str| requests.iter().any(|request| request.share.native_name == user);
-    let users = target.shares(requests.iter().map(|request| request.share.native_name.as_str())).into_iter().map(|user| {
+    let users = target.shares(requests).into_iter().map(|user| {
         let password = is_wanted(user).then(|| target.stored.credential(user, Generated::Password)).transpose()?;
         Ok::<_, RecordError>((user, password.into_iter().collect::<Vec<_>>()))
     });

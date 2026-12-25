@@ -28,10 +28,10 @@ use zirbana_ssh::forwarding::Forward;
 use super::Deploying;
 use super::graph::{Assignment, Planning};
 use crate::application::image::is_built_for;
-use crate::application::seeds::Contents;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::ContainerHost;
+use crate::hosted::{Shared, share};
 use crate::ingress::{ContainerScope, Gateway, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
@@ -282,10 +282,8 @@ impl<'run> Deploying<'run> {
         let host = self.host(on)?;
         let (services, refused) = self.resolved(host);
         refused.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
-        let apps = self.placement.runs_on(&host.machine.id).map(|(placed, _)| placed.process.app.clone()).collect::<BTreeSet<_>>();
         let services = services.contents(instance, |owner| self.includes(owner));
-        let (docker, instances, assigned) = (&host.ready()?.docker, host.target.instances.as_slice(), Some((apps, &host.machine.id)));
-        Contents { docker, document: self.operator.document, instances, assigned, proxies: &host.proxies, claim: self.claim }.reconcile(&services, retires, settled).await
+        services.reconcile(self.operator.document, &host.ready()?.docker, &host.proxies, self.claim, retires, settled).await
     }
 
     // --- [DATABASES]
@@ -298,10 +296,10 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, &|owner| self.includes(owner), self.bound)).await?;
+        let Shared { endpoint, databases, failures } = Box::pin(share(change, instance, &self.operator, self.claim, &|owner| self.includes(owner), self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
-        failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
-        Ok(())
+        databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
+        DeploymentError::all(failures)
     }
 
     pub(super) async fn release_shares(&self, address: &Address) -> Result<(), DeploymentError> {

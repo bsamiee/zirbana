@@ -23,7 +23,6 @@ pub(crate) mod configuration;
 pub(crate) mod container;
 pub(crate) mod image;
 pub(crate) mod process;
-pub(crate) mod seeds;
 pub(crate) mod task;
 
 // --- [TYPES] ---------------------------------------------------------------------------

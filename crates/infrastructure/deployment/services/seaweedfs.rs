@@ -82,7 +82,7 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
     connected(target, async |server| {
-        let logins = target.shares(wanted.keys().copied());
+        let logins = target.shares(requests);
         let tenancies = logins.into_iter().map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
         let planned = server.observe(tenancies, target.bound).await.into_iter().map(|(tenancy, observed)| {
             let (held, stated) = (observed?, wanted.get(tenancy.user));
