@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::sync::Arc;
@@ -5,9 +6,12 @@ use std::sync::Arc;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Credentials, Region};
-use jiff::{SignedDuration, Timestamp};
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
+use aws_sdk_s3::types::{MultipartUpload, Part};
+use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana_backup::{Capture, Repository, RepositoryError, S3};
+use zirbana_accounts::Refusal;
+use zirbana_backup::{Capture, Hold, Repository, RepositoryError, S3};
 use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, contents, file, opened, subject};
 use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, Line, sweep, wire};
@@ -38,13 +42,28 @@ async fn started() -> Result<(String, S3), Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_backup_cut_at_any_request_keeps_what_it_reports_and_leaves_no_parts() -> Result<(), Box<dyn Error>> {
+async fn a_backup_cut_at_any_request_keeps_what_it_reports_and_no_upload_but_a_live_one() -> Result<(), Box<dyn Error>> {
     let (endpoint, whole) = started().await?;
     for fault in [Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter] {
         sweep(fault, 4, async |line| a_cut_backup_keeps_what_it_reports(line, &format!("{}/", Uuid::new_v4()), Arc::new(whole.clone()), Arc::new(over(&endpoint, line))).await).await?;
     }
-    let left = whole.storage.s3().list_multipart_uploads().bucket(BUCKET).send().await?;
-    assert_eq!(left.uploads(), [], "parts of interrupted uploads stay behind");
+
+    let (s3, orders) = (whole.storage.s3(), subject("orders"));
+    let repository = Repository::new(Arc::new(whole.clone()), "open/".to_owned(), FORMAT);
+    let [idle, live] = [1, 2].map(|id| repository.key(&orders, Uuid::from_u128(id)));
+    s3.create_multipart_upload().bucket(BUCKET).key(idle).send().await?;
+    let upload = s3.create_multipart_upload().bucket(BUCKET).key(&live).send().await?.upload_id;
+    let listed = async || s3.list_multipart_uploads().bucket(BUCKET).send().await;
+    let begun = listed().await?.uploads().iter().filter_map(MultipartUpload::initiated).map(DateTime::secs).max();
+    let mut received = begun;
+    while received <= begun {
+        s3.upload_part().bucket(BUCKET).key(&live).set_upload_id(upload.clone()).part_number(1).body(ByteStream::from_static(b"part")).send().await?;
+        let parts = s3.list_parts().bucket(BUCKET).key(&live).set_upload_id(upload.clone()).send().await?;
+        received = parts.parts().iter().filter_map(Part::last_modified).map(DateTime::secs).max();
+    }
+    repository.discard_unfinished(&orders, |_, last| Some(last.as_second()) <= begun).await?;
+    let left = listed().await?;
+    assert_eq!(left.uploads().iter().filter_map(MultipartUpload::key).collect::<Vec<_>>(), [live.as_str()], "interrupted uploads go, and one that still receives parts stays");
     Ok(())
 }
 
@@ -67,20 +86,26 @@ async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<
         assert!(opened(&repository, reported).await? == *sent, "the archive is not the one that was reported");
     }
 
-    let (id, source, now) = (Uuid::new_v4(), file(b"archive")?, Timestamp::now());
-    let mut locked = Vec::new();
-    for days in [None, Some(30), Some(7)] {
-        let retain_until = days.map(|days| now.checked_add(SignedDuration::from_hours(24 * days))).transpose()?;
+    let instant = |seconds: i64| Timestamp::from_second(Timestamp::now().as_second() + seconds);
+    let (id, source, one) = (Uuid::new_v4(), file(b"archive")?, NonZero::<usize>::MIN);
+    let [week, month] = [instant(7 * 86_400)?, instant(30 * 86_400)?];
+    for (retain_until, held) in [(None, None), (Some(month), Some(Hold::Until(month))), (Some(week), Some(Hold::Until(month)))] {
         repository.save(Capture { retain_until, ..capture(&orders, id, source.path()) }).await?;
-        let held = whole.storage.head_object(BUCKET, &repository.key(&orders, id)).await?.and_then(|held| held.object_lock_retain_until_date);
-        locked.push(held.map(|until| (until.secs() - now.as_second() + 60) / 86_400));
+        assert_eq!(repository.find(&orders, id).await?.and_then(|archive| archive.hold), held, "the lock after a save until {retain_until:?}");
     }
-    assert_eq!(locked, [None, Some(30), Some(30)], "days the archive is locked after each save");
 
-    let newest = repository.save(Capture { captured: now, ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
-    let removed = repository.retain(&orders, NonZero::<usize>::MIN, NonZero::<usize>::MIN).await?;
-    assert_eq!(removed.len(), 2, "both archives without a lock go");
-    let kept = repository.list(Some(&orders), NonZero::<usize>::MIN).await?.into_iter().map(|archive| archive.id).collect::<Vec<_>>();
-    assert_eq!(kept, [newest.id, id], "the locked archive outlives its turn");
+    let newest = repository.save(Capture { captured: instant(0)?, ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
+    let soon = instant(3)?;
+    repository.save(Capture { retain_until: Some(soon), ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
+    let mut removed = Vec::new();
+    while Timestamp::now() <= soon {
+        removed.extend(repository.retain(&orders, one, one).await?);
+    }
+    removed.extend(repository.retain(&orders, one, one).await?);
+    assert_eq!(removed.len(), 3, "both archives without a lock go, and the third once its lock has ended");
+    let kept = repository.list(Some(&orders), one).await?;
+    assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [newest.id, id], "the locked archive outlives its turn");
+    let refused = repository.remove(&kept, one).await;
+    assert_matches!(refused, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "a lock is named as what keeps an archive");
     Ok(())
 }

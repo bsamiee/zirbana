@@ -72,8 +72,8 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
 }
 
 pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn Store>) -> Result<(), RepositoryError> {
-    let (repository, orders) = (Repository::new(store, prefix.to_owned(), FORMAT), subject("orders"));
-    for length in [0, 1, 200_001] {
+    let (repository, orders, copy) = (Repository::new(store, prefix.to_owned(), FORMAT), subject("orders"), NamedTempFile::new()?);
+    for length in [200_001, 1, 0] {
         let (id, original) = (Uuid::new_v4(), contents(length));
         let (source, longer) = (file(&original)?, file(&contents(length + 1))?);
         let changed = original.split_last().map(|(last, rest)| file(&[rest, &[last ^ 1]].concat())).transpose()?;
@@ -86,7 +86,11 @@ pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn St
             let stated = format!("{other:?}");
             assert_matches!(repository.save(other).await, Err(RepositoryError::Conflict { id: refused, .. }) if refused == id, "{stated} over {length} bytes");
         }
-        assert!(opened(&repository, &saved).await? == original, "{length} bytes changed");
+        let damaged = Archive { sha256: String::new(), ..saved.clone() };
+        let refused = repository.open(&damaged, copy.as_file().try_clone()?).await;
+        assert_matches!(refused, Err(RepositoryError::Damaged { id: named, .. }) if named == id, "{length} bytes that differ from their digest");
+        repository.open(&saved, copy.as_file().try_clone()?).await?;
+        assert!(fs_err::read(copy.path())? == original, "{length} bytes changed, or the file holds more than the archive");
     }
     Ok(())
 }
