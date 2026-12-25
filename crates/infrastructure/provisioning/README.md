@@ -146,7 +146,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 - Nothing stands: `Create`, with the basis of the record. An open order for the same work is continued by this
 - It stands as wanted: `Keep`. Its recorded outputs go to the changes that need them
 - It stands and differs: `Update`, `Replace` or `Remove`, with the ID from its outputs, which `Step::standing` returns
-- Failed order left its object there: `Record::basis` is set and `Record::outputs` is empty. Remove or replace the object, as it can cost money
+- Failed request left an object there: `Record::left` returns the request. Remove the object or take it over, as it can cost money
 
 `Create` for something that stands orders a second one. The library cannot tell this from a wish for another object, because `basis` says that you saw the first.
 
@@ -212,19 +212,21 @@ Creation is the one call that can buy twice. The others read the object first, a
 
 ## [05]-[DECISIONS]
 
-| [INDEX] | [FAULT]      | [MEANING]                                               | [NEXT]                                     |
-| :-----: | :----------- | :------------------------------------------------------ | :----------------------------------------- |
-|  [01]   | `Unresolved` | No reply, no object, and a second order could buy twice | Look at the supplier, then decide          |
-|  [02]   | `Open`       | Order for something else is not finished                | Run the former plan again, or decide       |
-|  [03]   | `Unfinished` | Stopped, out of time, or waiting for somebody           | Run again                                  |
-|  [04]   | `Stale`      | Record or object changed since the plan                 | Plan again                                 |
-|  [05]   | `Rejected`   | Supplier accepted the order and then failed it          | Correct the change, look for a left object |
-|  [06]   | `Unrecorded` | State cannot be written, or the claim ended             | Claim again, then run again                |
-|  [07]   | `Unusable`   | Input, output or receipt is missing or has another type | Correct the program                        |
+| [INDEX] | [FAULT]      | [MEANING]                                               | [NEXT]                                 |
+| :-----: | :----------- | :------------------------------------------------------ | :------------------------------------- |
+|  [01]   | `Unresolved` | No reply, no object, and a second order could buy twice | Look at the supplier, then decide      |
+|  [02]   | `Open`       | Order for something else is not finished                | Run the former plan again, or decide   |
+|  [03]   | `Unfinished` | Stopped, out of time, or waiting for somebody           | Run again                              |
+|  [04]   | `Stale`      | Record or object changed since the plan                 | Plan again                             |
+|  [05]   | `Rejected`   | Supplier accepted the order and then failed it          | Correct the change, clear what it left |
+|  [06]   | `Unrecorded` | State cannot be written, or the claim ended             | Claim again, then run again            |
+|  [07]   | `Unusable`   | Input, output or receipt is missing or has another type | Correct the program                    |
 
 What the supplier itself refuses arrives as `Failure::Effect` with its `ProviderError`. If it refused the order, the next run sends a new one. After a timeout or a server error the order stays open, and the next run looks for the object.
 
-If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
+When the supplier fails an order, or refuses a later call of its change, the request ends and its object stays recorded. What stood before stays recorded too: `Record::outputs` and `Step::standing` still return it. Nothing is removed on its own. Plan again from the new basis, as the former plan gets `Stale`.
+
+`Step::take_left` hands the left objects to your change. Pass each one to `remove`, or keep it in your outputs. Once the change is complete, the record forgets the objects you took. If it fails, or you never took them, they stay in `Record::left`.
 
 `Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
@@ -254,7 +256,7 @@ After a removal, the record stays and says that it is done, so an interrupted pl
 
 No feature is on by default.
 
-- `suppliers` adds the calls of [04](#04-suppliers) and `Record::decide`
+- `suppliers` adds the calls of [04](#04-suppliers), `Step::take_left`, `Request::owned` and `Record::decide`
 - `state` lets a claim of `zirbana-state` keep the records. For another store, implement `Ledger`, which must refuse a writer that lost its claim
 
 [Releases](../../../docs/design/releases.md#03-interruption) describes what a Zirbana deployment does with this package.

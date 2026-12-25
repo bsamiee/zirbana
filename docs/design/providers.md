@@ -109,6 +109,7 @@ At Hostinger, a server whose order lost its reply can wait for setup in hPanel. 
 `--absent` is the one way to pay twice. It lets `apply` order again. If the first order did succeed, you own both objects, and the engine knows only the second.
 
 - Orders that the supplier refused made nothing, and the next `apply` sends a new one
+- Orders that failed later can leave an object that costs money, and `state inspect` prints its ID. The next `apply` uses it, or asks you to delete it
 - Other changes, such as a new size or an attachment, need no decision. The next `apply` reads the object and sends what is missing
 
 ## [05]-[COSTS]

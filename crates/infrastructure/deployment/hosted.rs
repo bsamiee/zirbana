@@ -298,7 +298,7 @@ pub(crate) async fn major<Machine>(
 }
 
 pub(crate) fn is_managed(state: &Snapshot, address: &Address) -> bool {
-    state.record(address).is_some_and(|record| record.standing.iter().chain(&record.latest).any(|request| request.work.get("provider").is_some()))
+    state.record(address).is_some_and(|record| record.requests().any(|request| request.work.get("provider").is_some()))
 }
 
 pub(crate) fn configuration(state: &Snapshot, address: &Address) -> Result<Option<Configuration>, DeploymentError> {

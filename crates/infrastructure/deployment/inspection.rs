@@ -66,6 +66,10 @@ impl fmt::Display for Inspection {
         for (address, record) in &contents.records {
             record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             contents.held(address).ok().flatten().iter().try_for_each(|held| writeln!(out, "{address} is {}", held.identity.id))?;
+            record.left().try_for_each(|request| {
+                let left = request.owned().map_or_else(|fault| fault.to_string(), |owned| owned.iter().map(|held| &held.identity.id).join(", "));
+                writeln!(out, "{address} still has what the failed request {} left: {left}", request.id)
+            })?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
                 writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)

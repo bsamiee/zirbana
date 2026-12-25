@@ -198,10 +198,10 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
             Ok(_) => Ok(known),
             Err(repeated) => Err(Invalid::Repeated(repeated.value.address)),
         })?;
-        let standing = records.into_iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?))).collect::<BTreeMap<_, _>>();
-        let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && standing.get(&change.address).is_some_and(|held| held.protected));
+        let records = records.into_iter().collect::<BTreeMap<_, _>>();
+        let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && records.get(&change.address).is_some_and(|record| record.is_protected()));
         disposed.map_or(Ok(()), |change| Err(Invalid::Protected(change.address.clone())))?;
-        let consumers = standing.into_iter().flat_map(|(consumer, held)| held.dependencies.iter().map(move |needed| (needed, consumer)));
+        let consumers = records.into_iter().flat_map(|(consumer, record)| record.held().flat_map(|held| &held.dependencies).map(move |needed| (needed, consumer)));
         let released = consumers.filter(|&(needed, _)| known.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match known.get(consumer) {
             Some(change) if change.action == Action::Remove || !change.needs().contains(removed) => Ok((removed, consumer)),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone() }),

@@ -147,7 +147,7 @@ impl Fleet {
                         outcome: Some(Ok(outputs)),
                         ended: None,
                     };
-                    state.records.insert(machine.into(), Record { standing: Some(created), latest: None });
+                    state.records.insert(machine.into(), Record { standing: Some(created), ..Record::default() });
                     state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
                     Ok::<_, Box<dyn Error>>(id)
                 };

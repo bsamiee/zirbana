@@ -290,13 +290,14 @@ impl<'deployment> Topology<'deployment> {
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
             return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?);
         }
+        let is_ordered = !step.take_left()?.is_empty();
         let is_created = acquired.is_none()
             && origin == Some(&Origin::Create)
             && supplier.read(Lookup::Owner(step.request.id)).await?.is_none_or(|found| step.request.receipt.is_some() && !found.observed.is_default());
         let created = if is_created { Some(step.create(&self.group(native, address, Goal::Usable)? as &dyn Supplier<Members>, ()).await?.identity) } else { None };
         let held = group.recorded(created.map(|identity| Recorded { identity, owner: None }).or(acquired), step.request.id);
         let made = Recorded { identity: step.change(supplier, &held, (), None).await?.identity, ..held };
-        let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
+        let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created && !is_ordered);
         Ok(object(&made, stated)?.with(ADOPTED, &is_adopted)?)
     }
 
@@ -330,7 +331,8 @@ impl<'deployment> Topology<'deployment> {
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address.clone();
         let group = self.group(native, address, Goal::Absent)?;
-        step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.held(address)?, step.request.id)).await?;
+        let held = state.held(address)?.or(step.take_left()?.into_iter().next());
+        step.remove(&group as &dyn Supplier<Members>, &group.recorded(held, step.request.id)).await?;
         Ok(Outputs::default())
     }
 

@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::fmt::{self, Debug, Display};
+use core::mem;
 use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::pin::pin;
@@ -197,7 +198,8 @@ struct Scheduler<'run, Address, E> {
 pub struct Step<'run, Address, E> {
     pub change: &'run Change<Address>,
     pub request: Request<Address>,
-    pub(crate) standing: Option<Request<Address>>,
+    pub(crate) left: Vec<Request<Address>>,
+    record: Record<Address>,
     #[debug(skip)]
     scheduler: &'run Scheduler<'run, Address, E>,
     pub(crate) deadline: Option<Instant>,
@@ -274,21 +276,22 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub(crate) fn refused(&self, fault: Fault) -> ChangeError<Address> { ChangeError { address: self.change.address.clone(), request: Some(self.request.id), fault } }
 
-    pub(crate) async fn save(&self, record: Record<Address>) -> Result<(), ChangeError<Address>> {
+    async fn save(&self) -> Result<(), ChangeError<Address>> {
         match self.scheduler.ledger(self.change) {
-            Some(ledger) => ledger.write(&self.change.address, record).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
+            Some(ledger) => ledger.write(&self.change.address, self.record.clone()).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
             None => Ok(()),
         }
     }
 
     #[must_use]
-    pub fn standing(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
+    pub fn standing(&self) -> Option<&Outputs> { self.record.outputs() }
 
     pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> { self.decoded("receipt", self.request.receipt.as_ref()) }
 
     pub async fn submit(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
         self.request.receipt = Some(serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?);
-        self.proceed().await
+        self.record.latest = self.request.outcome.is_none().then(|| self.request.clone()).or_else(|| self.record.latest.take());
+        self.save().await
     }
 
     fn is_unchanged(&self, outputs: &Outputs) -> bool {
@@ -296,17 +299,20 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let is_same = |held: &Request<Address>| {
             (&held.work, &held.dependencies, &held.scope, held.protected) == (work, dependencies, scope, *protected) && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
         };
-        receipt.is_none() && *action != Action::Remove && self.standing.as_ref().is_some_and(is_same)
+        receipt.is_none() && *action != Action::Remove && self.record.beside.len() == self.left.len() && self.record.standing.as_ref().is_some_and(is_same)
     }
 
-    async fn proceed(&self) -> Result<(), ChangeError<Address>> { self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await }
-
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
-        let is_removed = outcome.is_ok() && !stands;
+        if self.request.outcome.is_some() {
+            return Ok(());
+        }
+        let Record { standing, beside, .. } = mem::take(&mut self.record);
+        let kept = if outcome.is_ok() { mem::take(&mut self.left) } else { standing.into_iter().chain(beside).collect() };
         self.request.settle(outcome);
-        let request = self.request.clone();
-        let record = if stands { Record { standing: Some(request), latest: None } } else { Record { standing: self.standing.clone().filter(|_| !is_removed), latest: Some(request) } };
-        self.save(record).await
+        let (made, latest) = if stands { (Some(self.request.clone()), None) } else { (None, Some(self.request.clone())) };
+        let mut held = made.into_iter().chain(kept);
+        self.record = Record { standing: held.next(), beside: held.collect(), latest };
+        self.save().await
     }
 }
 
@@ -398,8 +404,7 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         let inputs = Outputs { values, secrets };
         let record = self.ledger(change).and_then(|ledger| ledger.read(&change.address)).unwrap_or_default();
         if change.action == Action::Keep {
-            let outputs = record.standing.and_then(|standing| standing.outcome?.ok());
-            return Ok(ControlFlow::Break(Some(outputs.unwrap_or_default())));
+            return Ok(ControlFlow::Break(Some(record.outputs().cloned().unwrap_or_default())));
         }
         let held = record.answer(change, &work, Some(&inputs)).map_err(refused)?.cloned();
         if let Some(Request { outcome: Some(Ok(outputs)), .. }) = &held {
@@ -423,7 +428,8 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         let step = Step {
             change,
             request,
-            standing: record.standing,
+            left: record.left().cloned().collect(),
+            record,
             scheduler: self,
             deadline: change.within.and_then(|within| Instant::now().checked_add(within.unsigned_abs())),
             permit,
@@ -444,12 +450,12 @@ impl<Address: Clone + Ord, E: From<ChangeError<Address>>> Step<'_, Address, E> {
             Some(name) => Err(self.missing(name).into()),
             None => Ok(outputs),
         });
-        match (&result, &self.request) {
-            (Ok(outputs), Request { outcome: None, action, .. }) if !self.is_unchanged(outputs) => {
-                let stands = *action != Action::Remove;
+        match (&result, &self.request.receipt) {
+            (Ok(outputs), _) if !self.is_unchanged(outputs) => {
+                let stands = self.request.action != Action::Remove;
                 self.settle(Ok(outputs.clone()), stands).await?;
             }
-            (Err(failure), Request { outcome: None, receipt: None, .. }) => {
+            (Err(failure), None) => {
                 drop(self.settle(Err(describe.map_or_default(|describe| describe(failure))), false).await);
             }
             _ => (),

@@ -1,12 +1,12 @@
 use core::future::pending;
 use std::collections::BTreeMap;
 
-use futures::future::OptionFuture;
+use futures::future::join_all;
 use serde_json::Value;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Lookup, Observation, Recorded, Standing, Supplier, is_same};
+use zirbana_accounts::{Lookup, Observation, Recorded, Refusal, Standing, Supplier, is_same};
 use zirbana_docker::Docker;
 use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
@@ -80,16 +80,24 @@ pub(crate) async fn obtain<T: Native>(
 ) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let request = Some(step.request.id);
-    let earlier = step.change.basis.filter(|_| held.is_none() && step.standing().is_none());
-    let left = OptionFuture::from(earlier.map(|earlier| supplier.read(Lookup::Owner(earlier)))).await.transpose()?.flatten();
-    let left = left.filter(|left| T::removal(left) != Standing::Settled).map(|Observation { identity, failure, .. }| {
+    let left = if held.is_none() { step.take_left()? } else { Vec::new() };
+    let looking = left.into_iter().map(async |recorded| {
+        let found = match supplier.require(&recorded).await {
+            Err(error) if matches!(error.refusal(), Some(Refusal::Absent | Refusal::Replaced | Refusal::Foreign)) => None,
+            found => Some(found?),
+        };
+        Ok::<_, DeploymentError>(found.filter(|found| T::removal(found) != Standing::Settled).map(|found| (recorded, found)))
+    });
+    let usable = join_all(looking).await.into_iter().filter_map(Result::transpose).map(|seen| {
+        let (recorded, Observation { identity, failure, .. }) = seen?;
         let is_stated = origin.id().is_none_or(|id| [&identity.id, &identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match failure.or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
-            None => Ok(Recorded { identity, owner: earlier }),
-            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", identity.id))),
+            None => Ok(recorded),
+            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it or take its owner mark away at its supplier first", identity.id))),
         }
     });
-    let (found, owner) = match (origin, held.or(left.transpose()?)) {
+    let left = supplier.provider().unique(address, usable.collect::<Result<Vec<_>, DeploymentError>>()?)?;
+    let (found, owner) = match (origin, held.or(left)) {
         (Origin::Existing(id), _) if step.request.receipt.is_some() => {
             let fault = Fault::Unresolved(format!("it was sent under another declaration than `existing` of {id}"));
             Err(DeploymentError::from(ChangeError { address: address.clone(), request, fault }))

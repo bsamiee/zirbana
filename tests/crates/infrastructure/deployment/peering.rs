@@ -62,7 +62,7 @@ impl Request {
             outcome,
             ended: None,
         };
-        if self == Self::Confirmed { Record { standing: Some(request), latest: None } } else { Record { standing: None, latest: Some(request) } }
+        if self == Self::Confirmed { Record { standing: Some(request), ..Record::default() } } else { Record { latest: Some(request), ..Record::default() } }
     }
 }
 

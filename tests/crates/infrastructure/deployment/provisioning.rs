@@ -98,6 +98,7 @@ struct Incus {
     volume: Reply,
     status: Reply,
     operation: Option<Uuid>,
+    is_full: bool,
     sought: BTreeSet<String>,
     writes: Vec<(Method, Uri, Bytes)>,
 }
@@ -123,7 +124,7 @@ impl Incus {
             (change, _) => {
                 let receipt = self.operation.filter(|_| self.writes.is_empty());
                 self.writes.push((change, uri, body));
-                incus::submitted(receipt)
+                if self.is_full { incus::refused(StatusCode::BAD_REQUEST, "No space left") } else { incus::submitted(receipt) }
             }
         }
     }
@@ -216,7 +217,7 @@ impl Studio {
     }
 
     async fn recorded(&self) -> Result<Request<Address>, Box<dyn Error>> {
-        let Record { standing, latest } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
+        let Record { standing, latest, .. } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
         Ok(latest.or(standing).ok_or("missing disk request")?)
     }
 
@@ -243,6 +244,11 @@ impl Studio {
         assert_eq!(mem::take(&mut peer.sought), BTreeSet::from([volume.name.clone()]), "request {} looks for the disk it orders", request.id);
         Ok((request, volume))
     }
+}
+
+fn ledger(owner: Option<Uuid>) -> Reply {
+    let config = owner.map_or_else(|| json!({"size": "20GiB"}), |owner| json!({"size": "20GiB", "user.owning-request": owner}));
+    Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
 }
 
 #[track_caller]
@@ -417,13 +423,9 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
 async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
     let declaring = |disk: Option<Value>| Studio::declaring(&studio.host.home, disk.as_ref());
-    let shown = |owner: Option<Uuid>| {
-        let config = owner.map_or_else(|| json!({"size": "20GiB"}), |owner| json!({"size": "20GiB", "user.owning-request": owner}));
-        Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
-    };
     let owner = async || -> Result<Option<Uuid>, Box<dyn Error>> { Ok(studio.state().await?.held(&studio.disk)?.ok_or("the disk is not recorded")?.owner) };
     let elsewhere = Uuid::from_u128(7);
-    studio.peer().volume = shown(Some(elsewhere));
+    studio.peer().volume = ledger(Some(elsewhere));
 
     let refused = studio.apply(&declaring(Some(json!({"adopt": "fast/ledger", "size": "30GiB"})))?).await?;
     let plan = refused.plan.to_string();
@@ -435,11 +437,11 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     drop(studio.apply(&read).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (None, 0), "reading records the disk of another owner and changes nothing");
 
-    studio.peer().volume = shown(None);
+    studio.peer().volume = ledger(None);
     unconfirmed(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await, &studio.disk)?;
     let request = studio.recorded().await?;
     assert_matches!(studio.peer().writes.as_slice(), [(Method::PUT, at, _)] if at == format!("{VOLUMES}/ledger?project=studio").as_str());
-    studio.peer().volume = shown(Some(request.id));
+    studio.peer().volume = ledger(Some(request.id));
     drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
 
@@ -450,5 +452,23 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     let absent = studio.apply(&declaring(None)?).await?;
     assert!(absent.plan.to_string().contains("undeclared: disk:data stays at its provider"), "{}", absent.plan);
     assert_eq!(studio.peer().writes.len(), 1, "nothing removes a disk the environment only read");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_adopted_disk_that_could_not_grow_stays_on_record_and_grows_with_a_later_apply() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let growing = Studio::declaring(&studio.host.home, Some(&json!({"adopt": "fast/ledger", "size": "30GiB"})))?;
+    studio.peer().volume = ledger(None);
+    unconfirmed(studio.apply(&growing).await, &studio.disk)?;
+    let adopted = studio.recorded().await?;
+    (studio.peer().volume, studio.peer().is_full) = (ledger(Some(adopted.id)), true);
+    assert_matches!(refusal(studio.apply(&growing).await, &studio.disk)?, DeploymentError::Account(AccountError::Provider(ProviderError::Answered { status: StatusCode::BAD_REQUEST, .. })));
+    let record = studio.state().await?.record(&studio.disk).cloned().ok_or("missing disk request")?;
+    assert_eq!((record.basis(), record.open().is_none(), record.left().count()), (Some(adopted.id), true, 1), "{record:?}");
+
+    studio.peer().is_full = false;
+    unconfirmed(studio.apply(&growing).await, &studio.disk)?;
+    assert_matches!(studio.peer().writes.as_slice(), [_, (Method::PUT, _, refused), (Method::PUT, _, sent)] if refused == sent, "the growth goes out again to the disk that carries the first mark");
     Ok(())
 }
