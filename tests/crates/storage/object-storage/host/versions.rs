@@ -1,7 +1,7 @@
+use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use aws_sdk_s3::config::interceptors::BeforeTransmitInterceptorContextMut;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
@@ -38,7 +38,8 @@ impl Intercept for SmallPages {
     fn modify_before_signing(&self, context: &mut BeforeTransmitInterceptorContextMut<'_>, _: &RuntimeComponents, _: &mut ConfigBag) -> Result<(), BoxError> {
         let request = context.request_mut();
         let paged = request.uri().contains("?versions").then(|| format!("{}&max-keys=2", request.uri()));
-        Ok(paged.map(|uri| request.set_uri(uri)).transpose()?.unwrap_or_default())
+        paged.map(|uri| request.set_uri(uri)).transpose()?;
+        Ok(())
     }
 }
 
@@ -92,8 +93,8 @@ async fn hold(s3: &aws_sdk_s3::Client, name: &str, id: &str, written: &DateTime)
 #[case::as_amazon_answers(Store::Seaweedfs, "NoSuchObjectLockConfiguration")]
 #[tokio::test]
 async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_shortens_no_hold(#[case] kind: Store, #[case] absent: &'static str) -> Result<(), Failure> {
-    let [id, secret] = LOGIN;
-    let endpoint = store(kind, id, secret)?;
+    let [login, secret] = LOGIN;
+    let endpoint = store(kind, login, secret)?;
     let whole = storage(&endpoint, absent, &intact());
     let s3 = whole.s3();
     let before = [None, Some((Governance, 10)), Some((Governance, 50)), Some((Compliance, 5)), Some((Compliance, 90))];
@@ -111,7 +112,7 @@ async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_
             versions.push((id, written));
         }
         let upload = s3.create_multipart_upload().bucket(&name).key("open").send().await?.upload_id.ok_or("an open upload")?;
-        let early = locked(&whole, &name, 1).await.map_err(|failure| failure.downcast::<ProviderError>());
+        let early = locked(&whole, &name, 1).await.map_err(<dyn Error + Send + Sync>::downcast::<ProviderError>);
         assert!(matches!(&early, Err(Ok(refused)) if matches!(refused.refusal(), Some(Refusal::State(_)))), "an upload that is open would escape the lock, found {early:?}");
         s3.abort_multipart_upload().bucket(&name).key("open").upload_id(upload).send().await?;
 
@@ -134,7 +135,8 @@ async fn a_lock_cut_at_any_request_holds_older_versions_for_the_stated_days_and_
     let written = s3.put_object().bucket(&name).key(KEY).body(ByteStream::from_static(b"row")).send().await?.version_id.ok_or("a versioned bucket")?;
     whole.change_bucket(&name, &BucketChange::PutObjectLock { retention_days: Some(30) }).await?;
     locked(&whole, &name, 30).await?;
-    let (_, days) = hold(s3, &name, &written, &DateTime::from(SystemTime::now())).await?;
+    let begun = s3.head_object().bucket(&name).key(KEY).version_id(&written).send().await?.last_modified.ok_or("a written object")?;
+    let (_, days) = hold(s3, &name, &written, &begun).await?;
     assert_eq!(days, 30, "a version written while the rule was shorter is extended by the run that finishes the change");
     Ok(())
 }

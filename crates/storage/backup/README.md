@@ -1,6 +1,6 @@
 # [ARCHIVE_REPOSITORY]
 
-`zirbana-backup` keeps dated archives with application metadata in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage.
+`zirbana-backup` keeps dated archives with a description of their data in an S3-compatible bucket, Google Cloud Storage or Azure Blob Storage.
 
 ## [01]-[USE]
 
@@ -9,27 +9,34 @@ use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana_backup::{ArchiveFormat, Repository, RepositoryError, S3, Subject};
+use zirbana_backup::{ArchiveFormat, Capture, Repository, RepositoryError, S3, Subject};
 use zirbana_object_storage::ObjectStorage;
 
-async fn save_orders(storage: ObjectStorage, id: Uuid, file: &Path) -> Result<(), RepositoryError> {
+async fn save_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, file: &Path) -> Result<(), RepositoryError> {
     let format = ArchiveFormat { content_type: "application/x-tar", metadata_name: "source" };
-    let repository = Repository::<String>::new(Arc::new(S3 { storage, bucket: "backups".into() }), "production/".into(), format);
+    let repository = Repository::new(Arc::new(S3 { storage, bucket: "backups".into() }), "production/".into(), format);
     let orders = Subject { service: "postgres".into(), name: "orders".into() };
-    repository.save(&orders, id, &"primary".to_owned(), file, None).await?;
-    repository.retain(&orders, NonZero::new(14).unwrap(), NonZero::<usize>::MIN).await
+    repository.save(Capture { subject: &orders, id, captured, description: "primary", file, retain_until: None }).await?;
+    repository.retain(&orders, NonZero::new(14).unwrap(), NonZero::new(8).unwrap()).await.map(drop)
 }
 ```
 
-Keep the source file unchanged until `save` returns. `save` stores the SHA-256 of the file beside the metadata. After a lost reply it compares the size, digest and metadata of the stored archive with the request, without downloading it.
+Keep the source file unchanged until `save` returns. An archive holds the SHA-256 of its file, the moment its data was captured and a description of any serializable type.
 
-- `save` creates an archive only when its key is free. Repeating the same request returns the existing archive, and another content returns `Conflict`
-- `save` takes the time until which the store must keep the archive. An archive already stored takes it too, and no save shortens a lock
-- `open` downloads into a file open for reading and writing, returns the metadata and refuses content that differs from the digest
-- `discard_unfinished` clears the parts of interrupted uploads selected by archive ID and start time
+- `save` creates an archive when its key is free, with a login that may only create
+- When the key is held or the reply was lost, the stored size, digest, capture time and description decide
+- Repeating the same request returns the existing archive, and another content returns `Conflict`
+- `retain_until` asks the store to keep the archive until then. A repeated `save` extends an earlier end and never shortens one
+- `list` returns archives with the newest capture first. A backup that started earlier and finished later does not count as newest
+- `open` replaces the contents of a file open for reading and writing. `Damaged` says that they differ from the saved digest, so open the next archive
+- `read_description` decodes the description into a type of the caller and names the archive and field that differ
+- No other operation decodes it, so archives of other program versions are still listed, counted and removed
+- `retain` removes all but the newest archives of a subject and returns what it removed. A held archive stays until a later run after its hold ends
+- `remove` deletes the archives a caller names, such as those of a customer who leaves
+- `discard_unfinished` clears the parts of interrupted uploads, selected by archive ID and the moment the last part arrived
 - `ArchiveFormat::metadata_name` holds letters, digits and underscores, as Azure accepts no other name
-- `retain` keeps the newest complete archives for a subject, ordered by storage time and then archive ID
 
 ## [02]-[STORES]
 
@@ -38,8 +45,11 @@ Keep the source file unchanged until `save` returns. `save` stores the SHA-256 o
 | [INDEX] | [GUARANTEE]                 | [S3]                                | [OBJECTS]                                   |
 | :-----: | :-------------------------- | :---------------------------------- | :------------------------------------------ |
 |  [01]   | Stores                      | Buckets of `zirbana-object-storage` | Any `object_store`, such as Google or Azure |
-|  [02]   | Concurrent saves of one ID  | Refused after the first             | Last one can replace the first              |
+|  [02]   | Concurrent saves of one ID  | One is stored, except on B2         | One is stored, except large files on Google |
 |  [03]   | Lock on a single archive    | Object Lock                         | Refused, set a retention policy instead     |
 |  [04]   | Parts of interrupted upload | Removed by `discard_unfinished`     | Removed by expiry rules of the store        |
 
-`Objects` looks for the key before it uploads, so give each archive an ID of its own. Azure drops unfinished parts after a week. Google Cloud Storage keeps them until a lifecycle rule with `AbortIncompleteMultipartUpload` removes them.
+- Give each archive an ID of its own. B2 judges no conditional write, and Google Cloud Storage none for files over 16 MiB
+- Saves of one ID that end at the same moment can both be stored there
+- `retain` fails when a retention policy of a Google or Azure bucket refuses a deletion, as neither names the hold. It removes all it can first
+- Azure drops unfinished parts after a week. Google Cloud Storage keeps them until a lifecycle rule with `AbortIncompleteMultipartUpload` removes them

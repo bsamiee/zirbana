@@ -246,10 +246,10 @@ impl DeploymentError {
             Self::Repository(RepositoryError::Storage(source)) => class::provider(source),
             Self::Retirement(error) => class::removal(error),
             Self::Postgres(error) => class::postgres(error),
+            Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::IncompleteBackup
             | Self::PartialPlan(_)
-            | Self::Queues { .. }
             | Self::Regroup
             | Self::Reported(_)
             | Self::Repository(_)

@@ -133,6 +133,9 @@ pub(crate) fn refused(failures: NEVec<ServiceError>, prefix: &str, environment: 
         let at = Site::from(Segment::Daemon(service.strip_prefix(prefix)?.parse().ok()?));
         let at = match field {
             zirbana_service_manager::Field::WorkingDirectory => at.key("cwd"),
+            zirbana_service_manager::Field::User => at.key("user"),
+            zirbana_service_manager::Field::Environment => at.key("env"),
+            zirbana_service_manager::Field::After => at.key("after"),
             zirbana_service_manager::Field::OpenFiles => at.keys(&["limits", "files"]),
             _ => return None,
         };

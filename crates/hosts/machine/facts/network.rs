@@ -83,13 +83,7 @@ impl Interface {
         let settled = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
             matches!(self.state, LinkState::Up | LinkState::Unknown) && matches!(scope, Some(Scope::Global | Scope::Site)) && !(*temporary || *deprecated || *tentative || *failed)
         });
-        settled.map(|address| address.network.addr()).filter(|address| {
-            let local = match address {
-                IpAddr::V4(ip) => ip.is_link_local() || ip.is_broadcast() || matches!(ip.octets(), [0, ..]),
-                IpAddr::V6(ip) => ip.is_unicast_link_local(),
-            };
-            !(local || address.is_loopback() || address.is_unspecified() || address.is_multicast())
-        })
+        settled.map(|address| address.network.addr()).filter(|address| !(address.is_multicast() || matches!(address, IpAddr::V4(ip) if ip.is_link_local())))
     }
 
     pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
@@ -113,15 +107,26 @@ pub struct Route {
     pub gateway: Option<IpAddr>,
     #[serde(rename(deserialize = "dev"))]
     pub interface: String,
-    #[serde(rename(deserialize = "prefsrc"), alias = "src")]
+    #[serde(rename(deserialize = "prefsrc"))]
     pub source: Option<IpAddr>,
 }
 
 impl Route {
     pub async fn to(machine: &Machine, destination: IpAddr) -> Result<Self, MachineError> {
+        #[derive(Deserialize)]
+        struct Via {
+            host: IpAddr,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(flatten)]
+            route: Route,
+            via: Option<Via>,
+        }
         let target = destination.to_string();
         let reply = machine.exec(["ip", "-json", "route", "get", &target], &[], Privilege::User).await?;
-        machine.decode::<[Self; 1]>(&format!("kernel route to {target}"), &reply).map(|[route]| route)
+        let [Reply { route, via }] = machine.decode(&format!("kernel route to {target}"), &reply)?;
+        Ok(Self { gateway: route.gateway.or(via.map(|via| via.host)), ..route })
     }
 }
 

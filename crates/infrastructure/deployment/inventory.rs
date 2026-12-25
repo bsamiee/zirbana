@@ -300,7 +300,7 @@ async fn bucket(accounts: &Accounts, offering: &HostedService, share: &Share, po
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(None) };
     let name = share.native_name.clone();
     let found = Box::pin(storage.bucket(&name)).await?.ok_or_else(|| zirbana_accounts::Scope::provider(&storage).refuse(&name, zirbana_accounts::Refusal::Absent))?;
-    let expires = found.observed.expiration_days().0.into_iter().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
+    let expires = found.observed.expiration_days().into_iter().map(u64::from).eq(policy.expire.map(|days| days.0.get()));
     let notes = [
         policy.lock.then_some("Version retention alone cannot prevent a new upload or delete marker from hiding an object"),
         policy.public.then_some("Bucket policy status alone cannot establish anonymous object reads"),
@@ -434,7 +434,7 @@ impl Inventory {
         let ordered = |name: &Name| self.managed.get(name).is_none_or(|change| change.action != Action::Keep);
         let databases = self.databases.iter().filter(move |(name, offer)| !offer.warnings.is_empty() && ordered(name));
         let databases = databases.map(|(name, offer)| (self.instances.get(name).cloned(), format!("its offer is uncertain: {}", offer.warnings.iter().format(", "))));
-        let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unread().next().is_some() || !evidence.bucket.expiration_days().1.is_empty());
+        let buckets = self.buckets.iter().filter(|evidence| !evidence.notes.is_empty() || evidence.bucket.unresolved().next().is_some());
         let buckets = buckets.map(|evidence| (Some(evidence.owner.clone()), "the settings of its bucket are unresolved".to_owned()));
         let machines =
             self.machines.iter().filter(|(name, _)| !self.outside.contains(*name)).filter(|(_, machine)| machine.server.is_none() || machine.provision == Some(Provision::Resize)).filter_map(

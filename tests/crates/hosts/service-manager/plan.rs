@@ -9,7 +9,7 @@ use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_machine::files::Entry;
 use zirbana_service_manager::plan::{Action, Change, Plan};
-use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
+use zirbana_service_manager::supervision::{Attempts, Check, Limits, Scope, Signal, Start, Stop};
 use zirbana_service_manager::{ActiveState, Field, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
 use zirbana_terminal::process::ExitStatus;
 
@@ -270,6 +270,22 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
     Ok(())
 }
 
+#[rstest]
+#[case::drop_in("/etc/systemd/system/example.export.timer.d/10-operator.conf", None)]
+#[case::mask("/etc/systemd/system/example.export.timer", Some("/dev/null"))]
+fn an_override_of_a_timer_blocks_its_service(#[case] path: &str, #[case] masked: Option<&str>) -> Result<(), NEVec<ServiceError>> {
+    let timer = Service { schedule: Some(Schedule::Interval(Duration::from_hours(1))), ..service("export", Scope::System, &["/opt/export"]) };
+    let path = PathBuf::from(path);
+    let status = ServiceStatus { drop_ins: if masked.is_none() { vec![path.clone()] } else { Vec::new() }, ..ServiceStatus::default() };
+    let observed = Observation {
+        files: masked.map(|target| (path.clone(), Entry::Link(PathBuf::from(target)))).into_iter().collect(),
+        services: BTreeMap::from([(timer.id.clone(), status)]),
+        ..Observation::default()
+    };
+    assert_eq!(changes(Manager::Systemd, slice::from_ref(&timer), &observed)?, [change(timer.id, Action::Overridden(nev![path]))]);
+    Ok(())
+}
+
 // --- [CONVERGENCE]
 
 #[rstest]
@@ -278,8 +294,10 @@ fn overrides_block_replacement_and_retirement_without_blocking_other_units() -> 
 #[case::manual_agent_after_an_edit(Manager::Launchd, manual(), Action::Install, _, "/Users/dev/.example/services/example.sync.plist")]
 #[case::edited_variables(Manager::Systemd, sync(), Action::Restart, shown(RUNNING), VARIABLES)]
 #[case::failed_unit(Manager::Systemd, sync(), Action::Start, active(ProcessState::Ended(ExitStatus::Exited(1)), ActiveState::Failed, true))]
-#[case::finished_unit_without_restart(
-    Manager::Systemd, Service { restart: Restart::Never, ..sync() }, |_| Action::Unchanged, active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Inactive, true)
+#[case::finished_unit(Manager::Systemd, sync(), |_| Action::Unchanged, ServiceStatus { finished: true, ..active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Inactive, true) })]
+#[case::stopped_unit(Manager::Systemd, sync(), Action::Start, active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Inactive, true))]
+#[case::finished_manual_unit_after_an_edit(
+    Manager::Systemd, manual(), Action::Install, ServiceStatus { finished: true, ..active(ProcessState::Ended(ExitStatus::Exited(0)), ActiveState::Inactive, false) }, VARIABLES
 )]
 #[case::running_but_disabled(Manager::Systemd, sync(), Action::Start, active(RUNNING, ActiveState::Active, false))]
 #[case::disabled_and_edited(Manager::Systemd, sync(), Action::Restart, active(RUNNING, ActiveState::Active, false), VARIABLES)]
@@ -327,6 +345,26 @@ fn a_changed_or_missing_program_restarts_with_the_installed_copy_and_its_readine
     assert_eq!(running(BTreeMap::from([(copy.clone(), original), (source.clone(), original)]))?, [change(stated.id.clone(), Action::Unchanged)]);
     assert_eq!(running(BTreeMap::from([(copy.clone(), original), (source.clone(), updated)]))?, [loads(Action::Restart(files.clone()))], "source changed");
     assert_eq!(running(BTreeMap::from([(source.clone(), original)]))?, [loads(Action::Restart(files))], "installed copy missing");
+    Ok(())
+}
+
+#[rstest]
+#[case::launchd(Manager::Launchd)]
+#[case::systemd(Manager::Systemd)]
+fn an_uploaded_program_stays_until_its_service_runs_another(#[case] manager: Manager) -> Result<(), NEVec<ServiceError>> {
+    let native = supervisor(manager);
+    let (source, folder) = (PathBuf::from("./bin/syncd"), Path::new(home(manager)).join(".example/programs/example.sync"));
+    let held = Service { program: "syncd".to_owned(), upload: Some(source.clone()), ..sync() };
+    let digests = [folder.join("syncd"), folder.join("relayd"), source.clone()].map(|path| (path, [0x5A; 32])).into();
+    let observed = Observation { digests, ..installed(manager, &[&held])? };
+    let edited = Service { environment: BTreeMap::from([("REGION".to_owned(), "west".to_owned())]), ..held.clone() };
+    let renamed = Service { program: "relayd".to_owned(), ..held.clone() };
+    let native_program = Service { upload: None, ..sync() };
+    let restart = |stated: &Service| native.files(stated).map(|files| change(stated.id.clone(), Action::Restart(files)));
+    let emptied = change(held.id, Action::Remove(BTreeSet::from([folder.clone()])));
+    assert_eq!(changes(manager, slice::from_ref(&edited), &observed)?, [restart(&edited)?]);
+    assert_eq!(changes(manager, slice::from_ref(&renamed), &observed)?, [emptied.clone(), Change { upload: Some((folder.join("relayd"), source)), ..restart(&renamed)? }]);
+    assert_eq!(changes(manager, slice::from_ref(&native_program), &observed)?, [emptied, restart(&native_program)?]);
     Ok(())
 }
 
@@ -407,6 +445,28 @@ fn launchd_reports_every_unsupported_setting_for_the_service() {
             (SYNC, Field::StopSignal, "SIGHUP"),
         ],
     );
+}
+
+#[test]
+fn an_unstated_dependency_is_refused_inside_the_prefix_and_left_to_its_owner_outside() {
+    let stated = Service { after: ["example.absent", "postgresql"].map(str::to_owned).into(), ..sync() };
+    assert_unsupported(Manager::Systemd, &[stated], &Observation::default(), &[(SYNC, Field::After, "example.absent")]);
+}
+
+#[rstest]
+#[case::launchd(Manager::Launchd)]
+#[case::systemd(Manager::Systemd)]
+fn a_login_in_user_scope_and_a_variable_no_program_can_read_are_refused(#[case] manager: Manager) {
+    let environment = [("", "a"), ("1ST", "b"), ("LOG-LEVEL", "c"), ("REGION", "we\0st"), ("_ZONE2", "d")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
+    let stated = Service { user: Some("backup".to_owned()), environment, ..sync() };
+    let expected = [
+        (SYNC, Field::User, "backup"),
+        (SYNC, Field::Environment, ""),
+        (SYNC, Field::Environment, "1ST"),
+        (SYNC, Field::Environment, "LOG-LEVEL"),
+        (SYNC, Field::Environment, "REGION, whose value holds NUL"),
+    ];
+    assert_unsupported(manager, &[stated], &Observation::default(), &expected);
 }
 
 #[rstest]
