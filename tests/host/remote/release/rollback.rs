@@ -78,9 +78,9 @@ async fn a_rollback_runs_no_task_again_that_its_release_finished() -> Result<(),
     let second = app(json!({ "serve": serve("two") }));
     Box::pin(prepared("return-finished", (first.clone(), json!([]), None), async |trial| {
         let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
-        let run = async |trial: &mut Trial, arguments: &[&str]| -> Result<usize, Box<dyn Error>> {
-            succeeded(timeout(WITHIN, trial.command(&trial.author, arguments).output()).await??)?;
-            Ok(trial.machine.written().iter().filter(|write| creates_application(write) && write.contains(".app.web.migrate")).count())
+        let run = async |held: &mut Trial, arguments: &[&str]| -> Result<usize, Box<dyn Error>> {
+            succeeded(timeout(WITHIN, held.command(&held.author, arguments).output()).await??)?;
+            Ok(held.machine.written().iter().filter(|write| creates_application(write) && write.contains(".app.web.migrate")).count())
         };
         assert_eq!(run(trial, &["apply", &environment]).await?, 1, "the first release migrates");
         fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(&first.to_string(), &second.to_string()))?;
