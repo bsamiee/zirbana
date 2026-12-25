@@ -88,7 +88,7 @@ State records what the engine made, which releases an environment had and who ch
 |  [07]   | `state move --to <store>`            | Moves the state of all environments and closes the old store               |
 |  [08]   | `state share <file>`                 | Replaces the list of keys that open the state                              |
 
-Only `state repair` touches containers. None of these commands touches your data.
+Only `state repair` touches containers. None of these commands touches your data. `state inspect local` and `state unlock local` concern the state of this checkout, which lies in `~/.zirbana/checkouts`.
 
 ### [01.5]-[BACKUPS]
 
@@ -118,21 +118,21 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 
 ### [01.7]-[PROGRAMS_AND_AGENTS]
 
-`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `telemetry serve`. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
+`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `telemetry serve`. There, `up` answers once the apps run, and they stay until `down`, the next `up` or the end of the server. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
 
 ## [02]-[OPTIONS]
 
-| [INDEX] | [OPTION]               | [DEFAULT]              | [EFFECT]                                                          |
-| :-----: | :--------------------- | :--------------------- | :---------------------------------------------------------------- |
-|  [01]   | `-C <folder>`          | Current folder         | Selects another project, as `ZIRBANA_DIR` does                    |
-|  [02]   | `--timeout <duration>` | `timeout` you declared | Stops the command as Ctrl+C does. Shorter of both counts          |
-|  [03]   | `-v`, `-q`             | Warnings               | `-v` prints each change as it starts and ends, `-q` errors alone  |
-|  [04]   | `--json`               | Text                   | Prints the report as one line of JSON                             |
-|  [05]   | `--parallel <number>`  | Your processors        | Limits how many changes of an `apply` run at once on each machine |
+| [INDEX] | [OPTION]               | [DEFAULT]              | [EFFECT]                                                            |
+| :-----: | :--------------------- | :--------------------- | :------------------------------------------------------------------ |
+|  [01]   | `-C <folder>`          | Current folder         | Selects another project, as `ZIRBANA_DIR` does                      |
+|  [02]   | `--timeout <duration>` | `timeout` you declared | Stops the command as Ctrl+C does. Shorter of both counts            |
+|  [03]   | `-v`, `-q`             | Warnings               | `-v` prints each change as it starts and ends, `-q` errors alone    |
+|  [04]   | `--json`               | Text                   | Prints the report as one line of JSON                               |
+|  [05]   | `--parallel <number>`  | Your processors        | Limits steps at once on each machine, but not apps released at once |
 
-`up`, `logs --follow` and `telemetry probe --watch` run until you stop them. Open `connect` and `exec` sessions outlast both, as a limit bounds their start.
+Both time limits bound only the start of `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`. After that, these run until they end or you stop them. `prune` reads no definition, so `--timeout` alone limits it.
 
-Without an activated virtual environment, an engine installed in one still runs `backend.py` with that environment's Python. To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`:
+Installed in a Python virtual environment, `zirbana` runs `backend.py` with that environment's Python, also before you activate it. To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`:
 
 ```sh
 source <(ZIRBANA_COMPLETE=bash zirbana)
@@ -150,6 +150,7 @@ Commands read credentials from their environment, and `plan` names each one that
 |  [04]   | `DOCKER_AUTH_CONFIG`           | Registry logins, in place of those that `docker login` saved            |
 |  [05]   | `DOPPLER_TOKEN`                | Access to Doppler, where the definition selects it for the other values |
 |  [06]   | `GITHUB_TOKEN`                 | Access of `delivery` to the repository                                  |
+|  [07]   | `TMPDIR`                       | Folder for dumps, layers and clones, `/var/tmp` on Linux without it     |
 
 [Providers](../docs/design/providers.md#01-accounts) and [stores](../docs/design/definition.md#05-stores) list the names for accounts and buckets.
 
@@ -177,7 +178,7 @@ Repeat the same command, also after Ctrl+C, a timeout or a lost connection. It c
 
 - One app failed -> it serves its former version, and the others are released. Correct it and apply again
 - `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
-- You want to go back -> `rollback production --apply` returns to the last release that completed
+- You want to go back -> `rollback production --apply`. If it refuses because a `release` task ran, restore the former definition and apply it
 
 `release` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. Look at what it did to your data. To run it again without a change to the app, find its request with `state inspect production` and declare it undone:
 
