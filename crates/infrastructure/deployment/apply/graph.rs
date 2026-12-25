@@ -7,12 +7,12 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
-use zirbana::environment::AddressedRoute;
 use zirbana::errors::grouped;
-use zirbana::machine::{Asset, Capacity};
+use zirbana::machine::Capacity;
+use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
-use zirbana::route::{Route, Visibility};
+use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_placement::catalog::ServiceEngine;
@@ -334,7 +334,7 @@ impl<'plan> Planning<'plan> {
 
 struct Relations<'plan> {
     planning: &'plan Planning<'plan>,
-    routes: BTreeMap<Address, Vec<&'plan AddressedRoute>>,
+    routes: BTreeMap<Address, Vec<&'plan Addressed>>,
     withdrawn: BTreeSet<Address>,
     running: BTreeMap<Name, BTreeSet<Name>>,
     callers: BTreeMap<&'plan Name, BTreeSet<&'plan Name>>,

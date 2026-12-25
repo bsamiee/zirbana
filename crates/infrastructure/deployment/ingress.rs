@@ -19,7 +19,7 @@ use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::placement::{AddressedRoute, Placement};
+use zirbana_placement::placement::{Addressed, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
@@ -59,7 +59,7 @@ pub(crate) struct Backend {
 }
 
 struct Upstreams<'route> {
-    route: &'route AddressedRoute,
+    route: &'route Addressed,
     endpoints: NEBTreeSet<SocketAddr>,
     containers: Vec<(Name, String)>,
 }
@@ -109,7 +109,7 @@ impl ContainerScope<'_> {
 
 // --- [PLANNING]
 
-pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&AddressedRoute>> {
+pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>> {
     grouped(placement.routes.iter().filter_map(|route| match &route.route.target {
         Target::Declared(address) => Some((address.segments().first().cloned()?.into(), [route])),
         Target::Identity => None,
@@ -119,7 +119,7 @@ pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&AddressedR
 pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> Vec<(Subject, DeploymentError)> {
     let owner = placement.ingress.as_ref().filter(|owner| environment.machines.iter().any(|machine| machine.id == **owner));
     let is_reachable = |machine: &Id<{ Kind::Machine }>| owner.is_some_and(|owner| machine == owner || placement.path(owner, machine).is_some());
-    let refused_route = |route: &AddressedRoute| {
+    let refused_route = |route: &Addressed| {
         let Target::Declared(address) = &route.route.target else {
             return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory")));
         };
@@ -204,7 +204,7 @@ impl<'deployment> Ingress<'deployment> {
     pub(crate) async fn publish(
         &self,
         file: &str,
-        routes: &[&'deployment AddressedRoute],
+        routes: &[&'deployment Addressed],
         engines: impl Fn(&Name) -> Result<(&'deployment Docker, Option<IpAddr>), DeploymentError>,
         backends: &[(Name, Backend)],
         Published { standing, open }: Published,
@@ -233,7 +233,7 @@ impl<'deployment> Ingress<'deployment> {
         switched.map(|()| publication)
     }
 
-    fn drains(&self, route: &AddressedRoute) -> Option<Duration> {
+    fn drains(&self, route: &Addressed) -> Option<Duration> {
         let Target::Declared(address) = &route.route.target else { return None };
         let process = self.placement.processes.iter().find(|run| Address::from(&run.process) == *address).map(|run| run.keep.stop.within);
         let container = || self.placement.resources.containers.iter().find(|container| Address::from(&container.id) == *address).map(|container| container.keep.stop.within);
@@ -242,7 +242,7 @@ impl<'deployment> Ingress<'deployment> {
 
     async fn upstream(
         &self,
-        route: &'deployment AddressedRoute,
+        route: &'deployment Addressed,
         engines: &impl Fn(&Name) -> Result<(&'deployment Docker, Option<IpAddr>), DeploymentError>,
         backends: &[(Name, Backend)],
     ) -> Result<Upstreams<'deployment>, DeploymentError> {
@@ -297,7 +297,7 @@ impl<'deployment> Ingress<'deployment> {
 }
 
 fn configured(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Result<Routes, DeploymentError> {
-    let routes = upstreams.iter().map(|Upstreams { route: AddressedRoute { route, address }, endpoints, .. }| {
+    let routes = upstreams.iter().map(|Upstreams { route: Addressed { route, address }, endpoints, .. }| {
         let listener = match (route.visibility, route.edge.as_ref(), certificates) {
             (Visibility::Private, _, _) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },
