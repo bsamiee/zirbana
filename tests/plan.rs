@@ -1,5 +1,5 @@
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 use bollard::models::VolumeCreateRequest;
@@ -149,7 +149,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 #[case::removal_beside_smaller_changes(
     [
         plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
-        plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
+        plan::Change::Settle { name: "web".to_owned(), transactions: BTreeMap::from([("web-1".to_owned(), Handover::Complete)]) },
         plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
     ].iter().flat_map(Effect::of).collect(),
     Reason::Requested,
