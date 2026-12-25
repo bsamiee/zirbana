@@ -185,6 +185,7 @@ impl<'run> Deploying<'run> {
         let scopes = host.target.engine_scopes(id, &self.placement.resources.daemons, is_supervised);
         let installing = OptionFuture::from((!scopes.is_empty()).then(async || {
             let destination = destination(&connection.clone().into(), name).await?;
+            self.claim.admit().await?;
             let version = install_remote(&connection, name, &destination, &self.host.engine, &self.checksums, &scopes).await?;
             Ok::<_, DeploymentError>(version.map(|version| (destination, version)))
         }));
@@ -359,6 +360,7 @@ impl<'run> Deploying<'run> {
         };
         let prefix = service_prefix(project);
         let services = here.iter().chain(&relay).map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
+        self.claim.admit().await?;
         let supervised = supervise(&manager(machine, &destination.home), &prefix, Some(target), &services, &is_included, self.bound).await;
         DeploymentError::all([unrelayed, unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }

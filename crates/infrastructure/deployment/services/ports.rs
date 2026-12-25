@@ -7,7 +7,7 @@ use itertools::Itertools;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_docker::projects::plan::{self, Change, Plan, Progress, Run};
+use zirbana_docker::projects::plan::{Plan, Progress};
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_postgres::docker;
 use zirbana_postgres::installation::Installation;
@@ -80,10 +80,6 @@ pub(crate) async fn start(
     step: &Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let prepared = prepare(refused, None).await?;
-    let is_changing = |action: &plan::Step| !matches!(action.change, Change::Keep { update: None, run: None | Some(Run::Probe), .. });
-    if prepared.plan.steps.iter().any(is_changing) {
-        claim.require_current().await?;
-    }
     let started = join_all(prepared.separated().into_iter().map(async |(owners, mut operations)| {
         let mut taken = refused.clone();
         let Progress { failed, withheld, .. } = loop {

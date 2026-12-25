@@ -382,6 +382,10 @@ converted! {
     serde_json::Error => |value| Self::foreign(FailureClass::Defect, value).during("write a value as JSON"),
     serde_path_to_error::Error<serde_json::Error> => |value| Self::foreign(FailureClass::Refused, value).during("read the recorded JSON value"),
     DefinitionError => |value| Self::Definition(Box::new(value)),
+    DockerError => |value| match value {
+        DockerError::Cleanup { failure, cleanup } => Self::from(*failure).cleanup(*cleanup),
+        value => Self::foreign(class::docker(&value), value),
+    },
     DnsError => |value| AccountError::from(value).into(),
     Failure<Address, ProviderError> => |value| match value {
         Failure::Change(error) => error.into(),
@@ -413,7 +417,6 @@ foreign! {
     CheckoutError => CheckoutError::class,
     ReconcileError => class::delivery,
     Invalid<Address> => |_| FailureClass::Refused,
-    DockerError => class::docker,
     LimaError => class::lima,
     MachineError => class::machine,
     ProjectError => |error: &_| match error {

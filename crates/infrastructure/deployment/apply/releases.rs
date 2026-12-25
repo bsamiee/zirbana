@@ -176,7 +176,7 @@ impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| refused(&Segment::App(name.clone()).into(), "has no part in this release")) }
 
     fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
-        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, document: self.operator.document, environment: Some(self.named), bound: self.bound }
+        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, document: self.operator.document, environment: Some(self.named), bound: self.bound, claim: self.claim.id() }
     }
 
     // --- [ARTIFACTS]
@@ -461,10 +461,9 @@ impl<'run> Deploying<'run> {
         }
         let is_serving = self.running_apps().contains_key(app.id.name());
         let wanted = self.wanted().filter(|(process, ..)| process.app == app.id).collect::<Vec<_>>();
-        let launched = held.launched.lock().await;
         let restoring = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
             let units = wanted.iter().filter(|(_, machine, _)| machine.name() == on).map(|(.., unit)| unit.as_str()).collect::<BTreeSet<_>>();
-            self.apps_on(runtime, &runtime.docker(within)).withdraw(&here(&launched, on), &units, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
+            self.apps_on(runtime, &runtime.docker(within)).withdraw(&units, is_serving).await.map_err(|error| error.at(Segment::Machine(on.clone())))
         });
         DeploymentError::all(join_all(restoring).await.into_iter().filter_map(Result::err))?;
         let processes = wanted.into_iter().map(|(process, ..)| Address::from(process)).collect::<BTreeSet<_>>();

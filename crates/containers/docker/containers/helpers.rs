@@ -69,7 +69,7 @@ impl HelperContainer {
         DockerError::cleaned(done, self.close().await)
     }
 
-    pub async fn close(self) -> Result<(), DockerError> { self.docker.remove(self.id()).await }
+    pub async fn close(self) -> Result<(), DockerError> { self.docker.unfenced().remove(self.id()).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -79,7 +79,7 @@ impl Docker {
         let host = HostConfig { auto_remove: Some(true), ..body.host_config.unwrap_or_default() };
         let body =
             ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
-        let docker = self.clone();
+        let (docker, own) = (self.clone(), self.unfenced());
         let starting = async move {
             let image = body.image.clone().unwrap_or_default();
             loop {
@@ -93,8 +93,8 @@ impl Docker {
                 };
                 match started.await {
                     Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
-                    Err(failure) if was_removed(&id, &failure) => docker.remove(&id).await?,
-                    Err(failure) => break DockerError::cleaned(Err(failure), docker.remove(&id).await),
+                    Err(failure) if was_removed(&id, &failure) => own.remove(&id).await?,
+                    Err(failure) => break DockerError::cleaned(Err(failure), own.remove(&id).await),
                 }
             }
         };

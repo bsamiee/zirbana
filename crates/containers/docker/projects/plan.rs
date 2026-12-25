@@ -19,7 +19,7 @@ use crate::containers::comparison::{Comparison, Difference};
 use crate::containers::{ContainerSpec, id_of, instant, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
-use crate::projects::replacement::{Handover, Member, Named, Occupancy, Phase, Record, Transaction, inherit_storage};
+use crate::projects::replacement::{Handover, Member, Named, Occupancy, Phase, Retention, Transaction, inherit_storage};
 use crate::projects::{Label, Observation, Project};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -232,10 +232,12 @@ impl<'plan> Index<'plan> {
     fn step(&self, spec: &ContainerSpec, settlements: &[(&Transaction, Handover)]) -> Result<Step, DockerError> {
         let settling = settlements.iter().filter(|(transaction, _)| spec.names().any(|name| transaction.concerns(name))).collect::<Vec<_>>();
         let named = |name: &String| {
-            let holder = settling.iter().find_map(|(transaction, handover)| transaction.holder(name, *handover));
             let is_recorded = settling.iter().flat_map(|(transaction, _)| &transaction.records).any(|record| record.address == *name);
-            let address = holder.map(|record| &record.address).or((!is_recorded).then_some(name))?;
-            Some((*self.ours.get(address.as_str())?, holder.is_some_and(Record::was_running)))
+            let standing = self.ours.get(name.as_str()).filter(|_| !is_recorded).map(|held| (*held, false));
+            standing.or_else(|| {
+                let holder = settling.iter().find_map(|(transaction, handover)| transaction.holder(name, *handover))?;
+                Some((*self.ours.get(holder.address.as_str())?, holder.was_running()))
+            })
         };
         let current = named(&spec.name);
         let change = match current.or_else(|| named(spec.replaces.as_ref()?)) {
@@ -526,7 +528,7 @@ impl Docker {
             }
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
             Change::Install(members) => match members.as_ref().as_slice() {
-                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
+                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() && spec.retention != Retention::Keep => {
                     let (body, storage) = self.container_body(spec).await?;
                     let id = self.create_named(spec, &spec.name, inherit_storage(spec, body, &storage, &[])?).await?;
                     self.start(spec, &id).await?;

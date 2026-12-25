@@ -8,7 +8,6 @@ use bollard::models::ContainerSummary;
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use oci_spec::image::Digest;
-use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::containers::{is_running, labels, names, ports};
@@ -85,9 +84,9 @@ impl AppHost<'_> {
     }
 
     async fn replace(self, ProcessContainer { reference, replica, mut spec, port }: ProcessContainer) -> Result<Launch, DeploymentError> {
-        let Self { docker, project, observed, bound, .. } = self;
-        let launch = Uuid::new_v4().to_string();
-        spec.provenance.labels.insert(NAMESPACE.key(WorkloadLabel::Launch), launch.clone());
+        let Self { docker, project, observed, bound, claim, .. } = self;
+        let claim = claim.to_string();
+        spec.provenance.labels.insert(NAMESPACE.key(WorkloadLabel::Claim), claim.clone());
         let name = spec.name.as_str();
         let plan = Plan::new(project, slice::from_ref(&*spec), &[], observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
@@ -95,7 +94,7 @@ impl AppHost<'_> {
             Ok(applied) => applied,
             Err(failures) => {
                 let removing = async {
-                    let made = docker.container(name).await?.filter(|held| labelled(labels(held), WorkloadLabel::Launch) == Some(&launch));
+                    let made = docker.container(name).await?.filter(|held| labelled(labels(held), WorkloadLabel::Claim) == Some(&claim));
                     OptionFuture::from(made.and_then(|held| held.id).map(async |id| docker.stop_and_remove(&id).await)).await.transpose().map(drop)
                 };
                 return DeploymentError::cleaned(Err(failures.into()), removing.await.map_err(DeploymentError::from));

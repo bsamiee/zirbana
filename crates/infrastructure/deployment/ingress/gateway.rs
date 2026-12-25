@@ -136,20 +136,26 @@ impl<'deployment> Gateway<'deployment> {
         keeps: bool,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
         let standing = self.held(observed).filter(|held| keeps && is_running(held)).and_then(|held| held.id.clone());
-        let proxy = match standing {
-            Some(running) => running,
-            None => Box::pin(self.container(observed, exposure, public)).await?,
+        let converged = match standing {
+            Some(running) => Ok(running),
+            None => Box::pin(self.container(observed, exposure, public)).await,
         };
+        let current = converged.as_ref().ok().or_else(|| self.held(observed)?.id.as_ref()).cloned();
         let answered = async {
+            let proxy = converged?;
             if let Some(account) = account.filter(|_| public.is_some_and(|public| public.certificates.is_some())) {
                 self.adopt(&proxy, account).await?;
             }
-            serving(self.docker, &proxy).answering(LOADS_WITHIN).await
+            let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
+            Ok((proxy, loaded))
         };
         match Box::pin(answered).await {
-            Ok(loaded) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
-            Ok(loaded) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
-            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &proxy, Handover::RollBack)).await.map_err(DeploymentError::from)),
+            Ok((proxy, loaded)) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
+            Ok((proxy, loaded)) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
+            Err(error) => {
+                let undone = OptionFuture::from(current.as_deref().map(|id| Box::pin(self.docker.settle(self.project, id, Handover::RollBack)))).await.transpose();
+                DeploymentError::cleaned(Err(error), undone.map(drop).map_err(DeploymentError::from))
+            }
         }
     }
 

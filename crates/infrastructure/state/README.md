@@ -73,7 +73,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 
 `take_over` ends the claims in a scope at once. Use it when you know that the holder has stopped. Nothing tells a holder that it lost its claim: it learns so from `StateFailure::Ended` at its next write.
 
-Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible.
+Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible. `fence` asks the same for clients that ask before each request, such as `Docker::fenced`. While the store does not answer, it lets requests pass until `lease` is over since the last renewal.
 
 An `update` that changes nothing writes nothing, and fails too once the claim ended.
 

@@ -15,7 +15,8 @@ use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_faults::{Line, interleaved, order, paused};
+use tokio::time::sleep;
+use zirbana_faults::{Fault, Line, interleaved, order, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
@@ -190,5 +191,20 @@ async fn a_change_costs_its_own_size_and_one_read_whatever_stands() -> Result<()
         largest = largest.max(memory.read(&entry).await?.map_or(0, |stored| stored.bytes.len()));
     }
     assert!((256..512).contains(&largest), "the largest entry holds {largest} bytes");
+    Ok(())
+}
+
+#[test]
+fn a_claim_whose_store_stops_answering_passes_its_fence_until_its_lease_is_over() -> Result<(), Box<dyn Error>> {
+    let answers = paused(async {
+        let opening = Arc::new(Line::intact());
+        drop(over(Memory::default().behind(&opening)).claim::<String, String>(Scope::everything(), &holder("ann")).await?);
+        let environment = over(Memory::default().behind(&Arc::new(Line::new(Fault::KilledBefore, opening.met()))));
+        let fence = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.fence();
+        let young = fence().await;
+        sleep(environment.lease).await;
+        Ok::<_, StateFailure>((young, fence().await))
+    })??;
+    assert_matches!(answers, (Ok(()), Err(StateFailure::Ended { .. })));
     Ok(())
 }
