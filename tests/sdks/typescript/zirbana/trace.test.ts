@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { context as contexts, createContextKey, propagation, ROOT_CONTEXT, type Context } from '@opentelemetry/api';
@@ -39,3 +40,24 @@ await test('a job carries the trace of its sender to its handler, and a stated h
     });
     assert.deepEqual(observed, ['order']);
 });
+
+await Promise.all([
+    { api: 'absent', resolved: "next(specifier, { ...context, parentURL: 'file:///absent.js' })", warned: [] },
+    {
+        api: 'broken',
+        resolved: "{ shortCircuit: true, format: 'module', url: 'data:text/javascript,throw new Error(%22no global scope%22)' }",
+        warned: ['@opentelemetry/api is installed and does not load, so jobs carry no trace: no global scope'],
+    },
+].map(({ api, resolved, warned }) => test(`jobs are sent without a trace where the tracing API is ${api}, and a broken one is named once`, { timeout: 10_000 }, () => {
+    const program = `
+        import { registerHooks } from 'node:module';
+        registerHooks({ resolve: (specifier, context, next) => (specifier === '@opentelemetry/api' ? ${resolved} : next(specifier, context)) });
+        process.on('warning', ({ message }) => { console.log(message); });
+        const { send } = await import('zirbana/jobs');
+        const transaction = { query: (_text, parameters) => Promise.resolve({ rows: [{ id: parameters.at(-1) }] }) };
+        const sent = await Promise.all([1, 2].map(() => send(transaction, { name: 'mail', role: 'sender' }, null)));
+        process.on('exit', () => { console.log(...sent.map(({ id }) => id)); });
+    `;
+    const { status, stdout } = spawnSync(process.execPath, ['--input-type=module', '--eval', program], { cwd: import.meta.dirname, encoding: 'utf8' });
+    assert.deepEqual([status, stdout.trimEnd().split('\n')], [0, [...warned, '{} {}']]);
+})));
