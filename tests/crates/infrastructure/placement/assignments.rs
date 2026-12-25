@@ -9,7 +9,7 @@ use nonempty_collections::{NEBTreeSet, nebts};
 use proptest::array::{uniform2, uniform3};
 use proptest::bool::weighted;
 use proptest::collection::vec;
-use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq};
+use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::sample::select;
 use proptest::{option, property_test};
 use rstest::rstest;
@@ -253,9 +253,9 @@ fn packings() -> impl Strategy<Value = Fleet> {
         let cost = Some(Price { currency: "EUR".to_owned(), per_second: rate.into() });
         Limits { available: true, cpus: Some(cpus), memory_bytes: Some(u64::from(gibibytes) << 30), cost, ..Limits::default() }
     });
-    let work = (uniform2(1_u64..=4), 0_usize..=8).prop_map(|([cpus, gibibytes], runs)| {
+    let work = (uniform2(1_u64..=4), 0_usize..=8, weighted(0.8)).prop_map(|([cpus, gibibytes], runs, is_chosen)| {
         let running = (0..4).map(|at| usize::from(at == runs)).collect();
-        Work { demand: [cpus, gibibytes, 0], port: None, copies: Some(1), on: vec![0, 1, 2, 3], calls: Vec::new(), running, limit: None, is_chosen: true }
+        Work { demand: [cpus, gibibytes, 0], port: None, copies: Some(1), on: vec![0, 1, 2, 3], calls: Vec::new(), running, limit: None, is_chosen }
     });
     (vec(host, 4), vec(work, 4..=5)).prop_map(|(hosts, work)| Fleet { hosts, work })
 }
@@ -263,7 +263,7 @@ fn packings() -> impl Strategy<Value = Fleet> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn an_answer_keeps_every_limit_with_unread_amounts_taken_for_none_and_no_better_one_exists(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
+fn an_answer_keeps_every_limit_with_unread_amounts_taken_for_none_and_no_better_one_exists(#[strategy = prop_oneof![2 => fleets().prop_map(|(fleet, _)| fleet), 1 => packings()]] fleet: Fleet) {
     let placement = fleet.placement()?;
     let placed = placement.as_ref().map_or_default(|placement| fleet.placed(placement));
     let solved = placed.keys().copied().collect();
