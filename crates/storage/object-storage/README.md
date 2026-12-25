@@ -40,10 +40,9 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 
 ### [02.1]-[CHANGES]
 
-`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads again and repeats until its own part is there.
+`Bucket::changes` lists what differs from a `BucketSpec`, and `change_bucket` merges one change into the live setting. It writes directly after reading, so statements, rules and tags that others set before stay. It then reads once more, and writes again when another writer took its part out.
 
 S3 and R2 have no conditional write for these settings, so writers at the same moment can lose a part:
-
 - What another writer adds between the reading and the write is gone, and `change_bucket` reports success
 - When another writer read before the write and writes after the last reading, the part of `change_bucket` is gone until the next `change`
 
@@ -60,8 +59,9 @@ B2 refuses a write over a newer revision, so both parts stay there.
 ## [03]-[OBJECTS]
 
 - `list_objects` streams the objects under a prefix, and `head_object` reads one
-- `delete_objects` returns each failure with its objects, and `Refusal::State` marks an object that a hold keeps
-- Deletion goes one by one where a store has no batches
+- `delete_object` deletes one object or version, and an object that is gone is no failure
+- `delete_objects` returns each failure with its objects, and goes one by one where a store has no batches
+- `Refusal::State` marks an object that a lock rule of R2 keeps. Other stores answer 403 for a held version, so read its hold with `head_object`
 - `retain_until` holds one version until a time. It extends a shorter hold and keeps a longer one
 - `s3` returns the client of the SDK for every other call, such as signed requests
 
@@ -70,7 +70,7 @@ Feature `transfers` adds `upload`, `download` and `abort_uploads` for large file
 - `Upload::create_only` sends nothing when an object holds the key and returns `Uploaded::Held`
 - B2 judges no conditional write, so uploads of one key at the same moment can both be stored there
 - `Upload::lock` holds the new version until a time, in governance or compliance mode
-- `abort_uploads` selects unfinished uploads by key and by the moment the last part arrived
+- `abort_uploads` selects unfinished uploads by key and by the moment the last part arrived, and `list_uploads` streams them
 - Cancelling `upload` leaves its parts in the bucket until `abort_uploads` or an expiry rule removes them
 
 ## [04]-[SEAWEEDFS]

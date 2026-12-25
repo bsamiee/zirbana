@@ -9671,6 +9671,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
  "serde",

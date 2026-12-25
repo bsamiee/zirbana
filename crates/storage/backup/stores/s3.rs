@@ -14,10 +14,6 @@ use zirbana_object_storage::transfers::{Upload, Uploaded};
 
 use super::{Contents, Hold, Object, Store};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CONCURRENT_UPLOADS: NonZero<usize> = NonZero::new(8).unwrap();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -28,7 +24,13 @@ pub struct S3 {
 
 #[async_trait]
 impl Store for S3 {
-    async fn list(&self, prefix: &str) -> Result<Vec<String>, ProviderError> { self.storage.list_objects(&self.bucket, prefix).try_filter_map(async |object| Ok(object.key)).try_collect().await }
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError> {
+        let listed = self.storage.list_objects(&self.bucket, prefix).try_filter_map(async |object| {
+            let saved = object.last_modified.and_then(|saved| saved.to_jiff().ok()).unwrap_or(Timestamp::MAX);
+            Ok(object.key.map(|key| (key, saved)))
+        });
+        listed.try_collect().await
+    }
 
     async fn find(&self, key: &str) -> Result<Option<Object>, ProviderError> {
         let found = self.storage.head_object(&self.bucket, key).await?;
@@ -38,7 +40,7 @@ impl Store for S3 {
                 Some(ObjectLockLegalHoldStatus::On) => Some(Hold::Indefinite),
                 _ => object_lock_retain_until_date.map(|until| until.to_jiff().map_or(Hold::Indefinite, Hold::Until)),
             };
-            Ok(Object { key: key.to_owned(), version: version_id, bytes, content_type, metadata: metadata.unwrap_or_default(), hold })
+            Ok(Object { version: version_id, bytes, content_type, metadata: metadata.unwrap_or_default(), hold })
         });
         read.transpose()
     }
@@ -48,22 +50,27 @@ impl Store for S3 {
         self.storage.upload(&self.bucket, key, file, Upload { content_type, metadata, create_only: true, lock }).await
     }
 
-    async fn retain_until(&self, Object { key, version, .. }: &Object, until: Timestamp) -> Result<(), ProviderError> {
-        let version = version.as_deref().ok_or_else(|| self.storage.provider().refuse(key, Refusal::Unsupported("its bucket keeps no versions to lock")))?;
+    async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError> {
+        let version = version.ok_or_else(|| self.storage.provider().refuse(key, Refusal::Unsupported("its bucket keeps no versions to lock")))?;
         self.storage.retain_until(&self.bucket, key, version, DateTime::from_jiff(until), &ObjectLockRetentionMode::Governance).await
     }
 
-    async fn download(&self, key: &str, file: File) -> Result<bool, ProviderError> { self.storage.download(&self.bucket, key, file).await.map(|written| written.is_some()) }
+    async fn download(&self, key: &str, _: u64, file: File) -> Result<bool, ProviderError> { self.storage.download(&self.bucket, key, file).await.map(|written| written.is_some()) }
 
-    async fn discard_unfinished(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync)) -> Result<(), ProviderError> {
+    async fn discard_unfinished(
+        &self,
+        prefix: &str,
+        select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync),
+        concurrency: NonZero<usize>,
+    ) -> Result<Vec<(String, ProviderError)>, ProviderError> {
         let is_selected = |key: &str, received: DateTime| received.to_jiff().is_ok_and(|received| select(key, received));
-        let failed = self.storage.abort_uploads(&self.bucket, prefix, is_selected, CONCURRENT_UPLOADS).await?;
-        failed.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))
+        let failed = self.storage.abort_uploads(&self.bucket, prefix, is_selected, concurrency).await?;
+        Ok(failed.into_iter().map(|(upload, error)| (upload.key.unwrap_or_default(), error)).collect())
     }
 
-    async fn remove(&self, objects: &[Object], concurrency: NonZero<usize>) -> Result<(), ProviderError> {
-        let versions = objects.iter().map(|Object { key, version, .. }| ObjectIdentifier::builder().key(key).set_version_id(version.clone()).build());
-        let versions = versions.collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(self.storage.provider(), "name the archives to delete"))?;
-        self.storage.delete_objects(&self.bucket, &versions, concurrency).await.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        let object = ObjectIdentifier::builder().key(key).set_version_id(version.map(str::to_owned)).build();
+        let object = object.map_err(ProviderError::sdk(self.storage.provider(), "name the archive to delete"))?;
+        self.storage.delete_object(&self.bucket, &object).await
     }
 }

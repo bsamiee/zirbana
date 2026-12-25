@@ -1,5 +1,6 @@
 use core::iter;
-use std::collections::BTreeMap;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -9,10 +10,10 @@ use aws_sdk_s3::types::{
     ObjectLockConfiguration, ObjectLockRetentionMode,
 };
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
-use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::{Method, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -21,14 +22,16 @@ use zirbana_accounts::http::{self, Response};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
 use super::access::Access;
-use super::lifecycle::{RULE, expiring};
+use super::lifecycle::{ABANDONED_UPLOAD_DAYS, RULE};
 use super::retention::{default_retention, enabled};
-use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, is_made};
-use crate::client::{AccessKey, AddressingStyle, ObjectStorage, settled};
+use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn, is_made};
+use crate::client::{AccessKey, AddressingStyle, ObjectStorage};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Backblaze;
+
+const EXPIRATION: &str = "expiration-rule";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -118,6 +121,7 @@ struct Granted {
 enum Code {
     BadAuthToken,
     BadBucketId,
+    DuplicateBucketName,
     ExpiredAuthToken,
 }
 
@@ -136,7 +140,7 @@ impl Code {
 
 // --- [BUCKET]
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Native {
     bucket_id: String,
@@ -147,11 +151,11 @@ struct Native {
     #[serde(default)]
     lifecycle_rules: Vec<NativeRule>,
     file_lock_configuration: Protected<FileLock>,
-    default_server_side_encryption: Protected<Encryption>,
+    default_server_side_encryption: Protected<Value>,
     revision: u64,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Deserialize)]
 struct Protected<T> {
     value: Option<T>,
 }
@@ -160,26 +164,34 @@ impl<T> Protected<T> {
     fn read(&self, bucket: &str) -> Result<&T, ProviderError> { self.value.as_ref().ok_or_else(|| PROVIDER.refuse(bucket, Refusal::State("the application key may not read the setting"))) }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-struct Encryption {
-    algorithm: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileLock {
     is_file_lock_enabled: bool,
     default_retention: NativeRetention,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct NativeRetention {
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    period: Option<Period>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "unit", content = "duration", rename_all = "lowercase")]
+enum Period {
+    Days(i32),
+    Years(i32),
+}
+
 impl FileLock {
     fn configuration(&self) -> Option<ObjectLockConfiguration> {
-        let NativeRetention { mode, period } = &self.default_retention;
-        let retention = mode.as_deref().zip(period.as_ref()).map(|(mode, Period { duration, unit })| {
+        let retention = self.default_retention.mode.as_deref().zip(self.default_retention.period).map(|(mode, period)| {
             let retention = DefaultRetention::builder().mode(ObjectLockRetentionMode::from(&*mode.to_ascii_uppercase()));
-            match unit {
-                Unit::Days => retention.days(*duration),
-                Unit::Years => retention.years(*duration),
+            match period {
+                Period::Days(days) => retention.days(days),
+                Period::Years(years) => retention.years(years),
             }
             .build()
         });
@@ -187,106 +199,88 @@ impl FileLock {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-struct NativeRetention {
-    mode: Option<String>,
-    period: Option<Period>,
-}
-
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-struct Period {
-    duration: i32,
-    unit: Unit,
-}
-
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Unit {
-    Days,
-    Years,
-}
-
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeRule {
     file_name_prefix: String,
-    days_from_uploading_to_hiding: Option<i32>,
-    days_from_hiding_to_deleting: Option<i32>,
+    days_from_uploading_to_hiding: Option<NonZero<u32>>,
+    days_from_hiding_to_deleting: Option<NonZero<u32>>,
     days_from_starting_to_canceling_unfinished_large_files: Option<i32>,
     #[serde(flatten)]
     others: Map<String, Value>,
 }
 
 impl NativeRule {
-    fn expires_bucket(&self) -> bool { self.file_name_prefix.is_empty() && self.days_from_uploading_to_hiding.or(self.days_from_hiding_to_deleting).is_some() }
-
-    fn read(&self) -> Result<LifecycleRule, ProviderError> {
-        let expiration = self.days_from_uploading_to_hiding.map(|days| LifecycleExpiration::builder().days(days).build());
-        let replaced = self.days_from_hiding_to_deleting.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days).build());
+    fn read(&self, is_owned: bool) -> Result<LifecycleRule, ProviderError> {
+        let expiration = self.days_from_uploading_to_hiding.map(|days| LifecycleExpiration::builder().days(days.get().cast_signed()).build());
+        let replaced = self.days_from_hiding_to_deleting.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days.get().cast_signed()).build());
         let abandoned = self.days_from_starting_to_canceling_unfinished_large_files.map(|days| AbortIncompleteMultipartUpload::builder().days_after_initiation(days).build());
-        let rule = LifecycleRule::builder().set_id(self.expires_bucket().then(|| RULE.to_owned())).status(ExpirationStatus::Enabled);
+        let rule = LifecycleRule::builder().set_id(is_owned.then(|| RULE.to_owned())).status(ExpirationStatus::Enabled);
         let rule = rule.filter(LifecycleRuleFilter::builder().prefix(&self.file_name_prefix).build()).set_expiration(expiration).set_noncurrent_version_expiration(replaced);
         rule.set_abort_incomplete_multipart_upload(abandoned).build().map_err(ProviderError::sdk(PROVIDER, "read the bucket's lifecycle rules"))
-    }
-
-    fn of(rule: &LifecycleRule) -> Self {
-        Self {
-            file_name_prefix: rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(),
-            days_from_uploading_to_hiding: rule.expiration().and_then(LifecycleExpiration::days),
-            days_from_hiding_to_deleting: rule.noncurrent_version_expiration().and_then(NoncurrentVersionExpiration::noncurrent_days),
-            days_from_starting_to_canceling_unfinished_large_files: rule.abort_incomplete_multipart_upload().and_then(AbortIncompleteMultipartUpload::days_after_initiation),
-            others: Map::new(),
-        }
     }
 }
 
 impl Native {
-    fn is_public(&self) -> bool { self.bucket_type == "allPublic" }
-
     fn marks(&self) -> impl Iterator<Item = (&str, &str)> { self.bucket_info.iter().map(|(key, value)| (key.as_str(), value.as_str())) }
 
-    fn owner(&self) -> Option<Owner> { Owner::among(self.marks()) }
+    fn marked(self, stated: impl IntoIterator<Item = (&'static str, Option<String>)>) -> Self {
+        let held = self.bucket_info.into_iter().map(|(key, value)| (key, Some(value)));
+        let marks = held.chain(stated.into_iter().map(|(key, value)| (key.to_owned(), value))).collect::<BTreeMap<_, _>>();
+        Self { bucket_info: marks.into_iter().filter_map(|(key, value)| Some((key, value?))).collect(), ..self }
+    }
+
+    fn owns(&self, rule: &NativeRule) -> bool {
+        let recorded = self.bucket_info.get(EXPIRATION).and_then(|text| http::parse::<NativeRule>(text.as_bytes()).ok());
+        recorded == Some(NativeRule { others: Map::new(), ..rule.clone() })
+    }
 
     fn lifecycle(&self) -> Result<Option<GetBucketLifecycleConfigurationOutput>, ProviderError> {
-        let rules = self.lifecycle_rules.iter().map(NativeRule::read).collect::<Result<Vec<_>, _>>()?;
+        let rules = self.lifecycle_rules.iter().map(|rule| rule.read(self.owns(rule))).collect::<Result<Vec<_>, _>>()?;
         Ok((!rules.is_empty()).then(|| GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(rules)).build()))
     }
 
-    fn marked(&self, stated: &[(&str, Option<String>)]) -> Vec<(&'static str, Value)> {
-        let is_held = stated.iter().all(|(key, value)| self.bucket_info.get(*key) == value.as_ref());
-        let others = self.marks().filter(|(held, _)| stated.iter().all(|(key, _)| held != key));
-        let info = || others.chain(stated.iter().filter_map(|(key, value)| Some((*key, value.as_deref()?)))).collect();
-        (!is_held).then(|| ("bucketInfo", info())).into_iter().collect()
+    fn settings(&self) -> [(&'static str, Value); 5] {
+        let lock = self.file_lock_configuration.value.as_ref();
+        [
+            ("bucketType", json!(self.bucket_type)),
+            ("bucketInfo", json!(self.bucket_info)),
+            ("lifecycleRules", json!(self.lifecycle_rules)),
+            ("fileLockEnabled", json!(lock.map(|lock| lock.is_file_lock_enabled))),
+            ("defaultRetention", json!(lock.map(|lock| &lock.default_retention))),
+        ]
     }
 
-    fn merged(&self, change: &BucketChange) -> Result<Vec<(&'static str, Value)>, ProviderError> {
+    fn merged(self, change: &BucketChange) -> Result<Self, ProviderError> {
         match change {
-            BucketChange::SetPublic(is_public) => {
-                let bucket_type = if *is_public { "allPublic" } else { "allPrivate" };
-                Ok((*is_public != self.is_public()).then(|| ("bucketType", json!(bucket_type))).into_iter().collect())
-            }
+            BucketChange::SetPublic(is_public) => Ok(Self { bucket_type: if *is_public { "allPublic" } else { "allPrivate" }.to_owned(), ..self }),
             BucketChange::PutObjectLock { retention_days } => {
                 let held = self.file_lock_configuration.read(&self.bucket_name)?;
                 let lock = held.configuration();
-                let restated = Retained::read(PROVIDER, self.marks())?.restated(lock.as_ref(), *retention_days);
-                let stated = restated.map(|(default, retained)| {
-                    let enabling = (retention_days.is_some() && !held.is_file_lock_enabled).then_some(("fileLockEnabled", json!(true)));
-                    let mode = held.default_retention.mode.as_deref().unwrap_or("governance");
-                    let retention = retention_days.map_or_else(|| json!({ "mode": null }), |days| json!({ "mode": mode, "period": { "duration": days, "unit": "days" } }));
-                    let changed = (default.as_ref() != default_retention(lock.as_ref())).then_some(("defaultRetention", retention));
-                    iter::chain(enabling, changed).chain(self.marked(&retained.marks()))
-                });
-                Ok(stated.into_iter().flatten().collect())
+                let Some((default, retained)) = Retained::read(PROVIDER, self.marks())?.restated(lock.as_ref(), *retention_days) else { return Ok(self) };
+                let default_retention = match default {
+                    kept if kept.as_ref() == default_retention(lock.as_ref()) => held.default_retention.clone(),
+                    stated => {
+                        let mode = stated.as_ref().map(|_| held.default_retention.mode.clone().unwrap_or_else(|| "governance".to_owned()));
+                        NativeRetention { mode, period: stated.and_then(|stated| stated.days()).map(Period::Days) }
+                    }
+                };
+                let value = Some(FileLock { is_file_lock_enabled: held.is_file_lock_enabled || retention_days.is_some(), default_retention });
+                Ok(Self { file_lock_configuration: Protected { value }, ..self }.marked(retained.marks()))
             }
             BucketChange::Expire { days, replaced_days } => {
-                let stated = expiring(self.lifecycle()?.as_ref(), *days, *replaced_days, PROVIDER)?.map(|stated| {
-                    let owned = stated.rules().iter().filter(|rule| rule.id() == Some(RULE)).map(NativeRule::of);
-                    json!(self.lifecycle_rules.iter().filter(|rule| !rule.expires_bucket()).cloned().chain(owned).collect::<Vec<_>>())
+                let stated = days.or(*replaced_days).map(|_| NativeRule {
+                    file_name_prefix: String::new(),
+                    days_from_uploading_to_hiding: *days,
+                    days_from_hiding_to_deleting: *replaced_days,
+                    days_from_starting_to_canceling_unfinished_large_files: Some(ABANDONED_UPLOAD_DAYS),
+                    others: Map::new(),
                 });
-                Ok(stated.map(|rules| ("lifecycleRules", rules)).into_iter().collect())
+                let mark = stated.as_ref().map(|rule| json!(rule).to_string());
+                let lifecycle_rules = self.lifecycle_rules.iter().filter(|rule| !self.owns(rule)).cloned().chain(stated).collect();
+                Ok(Self { lifecycle_rules, ..self }.marked([(EXPIRATION, mark)]))
             }
-            BucketChange::RetainVersions { .. } => Ok(Vec::new()),
-            BucketChange::PutVersioning(_) => Err(PROVIDER.refuse(&self.bucket_name, Refusal::Unsupported("B2 keeps the versions of every bucket"))),
+            BucketChange::RetainVersions { .. } | BucketChange::PutVersioning(_) => Ok(self),
         }
     }
 }
@@ -297,34 +291,35 @@ impl Buckets {
     fn observe(&self, native: Native) -> Observation<Bucket> {
         let name = &native.bucket_name;
         let observed = Bucket {
-            access: Ok(Access::Switch(native.is_public())),
+            access: Ok(Access::Switch(native.bucket_type == "allPublic")),
             versioning: Ok(Some(BucketVersioningStatus::Enabled)),
             lifecycle: native.lifecycle(),
             object_lock: native.file_lock_configuration.read(name).map(FileLock::configuration),
             retained: Retained::read(PROVIDER, native.marks()),
-            encryption: native.default_server_side_encryption.read(name).map(|held| held.algorithm.iter().cloned().collect()),
+            encryption: native.default_server_side_encryption.read(name).map(|held| held.get("algorithm").and_then(Value::as_str).map(str::to_owned).into_iter().collect()),
             ..
         };
-        let found = Observation::new(name, &native.bucket_id, native.owner(), true, observed);
+        let found = Observation::new(name, &native.bucket_id, Owner::among(native.marks()), true, observed);
         Observation { location: self.storage.location().clone(), revision: Some(native.revision.to_string()), name: Some(native.bucket_name), ..found }
     }
 
-    async fn update(&self, id: &str, stated: impl Fn(&Native) -> Result<Vec<(&'static str, Value)>, ProviderError>) -> Result<(), ProviderError> {
-        settled(
-            async || self.native(id).await.map(|native| (native, Vec::new())),
-            |(native, _): &(Native, Vec<(&'static str, Value)>)| {
-                let fields = stated(native)?;
-                Ok((!fields.is_empty()).then(|| (native.clone(), fields)))
-            },
-            async |(native, fields)| {
-                let guard = [("accountId", json!(self.account)), ("bucketId", json!(id)), ("ifRevisionIs", json!(native.revision))];
-                self.call("b2_update_bucket", false, &iter::chain(guard, fields).collect::<Value>()).await.map(drop)
-            },
-        )
-        .await
+    async fn update(&self, id: &str, wanted: impl Fn(Native) -> Result<Native, ProviderError>) -> Result<Native, ProviderError> {
+        let mut refused = BTreeSet::new();
+        loop {
+            let held = self.natives(None, Some(id)).await?.pop().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+            let (revision, standing) = (held.revision, held.settings());
+            let stated = wanted(held)?;
+            let fields = iter::zip(stated.settings(), standing).filter(|(field, before)| field != before).map(|(field, _)| field).collect::<Vec<_>>();
+            if fields.is_empty() {
+                return Ok(stated);
+            }
+            let guard = [("accountId", json!(self.account)), ("bucketId", json!(id)), ("ifRevisionIs", json!(revision))];
+            match self.call("b2_update_bucket", false, &iter::chain(guard, fields).collect()).await {
+                Err(error) if error.status() == Some(StatusCode::CONFLICT) && refused.insert(revision) => {}
+                answer => return answer,
+            }
+        }
     }
-
-    async fn native(&self, id: &str) -> Result<Native, ProviderError> { self.natives(None, Some(id)).await?.pop().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent)) }
 
     async fn natives(&self, name: Option<&str>, id: Option<&str>) -> Result<Vec<Native>, ProviderError> {
         #[derive(Deserialize)]
@@ -332,16 +327,17 @@ impl Buckets {
             buckets: Vec<Native>,
         }
         let body = http::stated(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
-        match self.call("b2_list_buckets", true, &body).await.and_then(Response::decode::<Listing>) {
+        match self.call::<Listing>("b2_list_buckets", true, &body).await {
             Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(Vec::new()),
             listing => listing.map(|listing| listing.buckets),
         }
     }
 
-    async fn call(&self, operation: &str, is_read: bool, body: &Value) -> Result<Response, ProviderError> {
+    async fn call<T>(&self, operation: &str, is_read: bool, body: &Value) -> Result<T, ProviderError>
+    where T: DeserializeOwned {
         let attempt = async |token: HeaderValue| {
             let request = self.api.request(Method::POST, [operation])?.header(AUTHORIZATION, token).json(body);
-            if is_read { self.api.query(request).await?.accepted() } else { self.api.send(request).await.and_then(Response::accepted).map_err(ProviderError::mutation) }
+            if is_read { self.api.query(request).await?.decode() } else { self.api.send(request).await.and_then(Response::decode).map_err(ProviderError::mutation) }
         };
         let held = self.token().clone();
         match attempt(held).await {
@@ -383,39 +379,37 @@ impl Supplier<Bucket> for Buckets {
     async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): (&str, BucketSpec), owner: Uuid) -> Result<Submission, ProviderError> {
-        if !is_made(self, name, owner).await? {
-            let info = json!({ (Owner::KEY): owner });
-            let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
-            self.call("b2_create_bucket", false, &body).await?;
+        let info = json!({ (Owner::KEY): owner });
+        let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.append_only });
+        match self.call::<IgnoredAny>("b2_create_bucket", false, &body).await {
+            Err(error) if Code::of(&error) == Some(Code::DuplicateBucketName) && is_made(self, name, owner).await? => Ok(Submission::new(name, None)),
+            answer => answer.map(|_| Submission::new(name, None)),
         }
-        Ok(Submission::new(name, None))
     }
 
     async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let stated = |native: &Native| match native.owner() {
-            held if held == found.owner || held == Some(Owner::Request(owner)) => Ok(native.marked(&[(Owner::KEY, Some(owner.to_string()))])),
+        let wanted = |native: Native| match Owner::among(native.marks()) {
+            held if held == found.owner || held == Some(Owner::Request(owner)) => Ok(native.marked([(Owner::KEY, Some(owner.to_string()))])),
             _ => Err(PROVIDER.refuse(&found.identity.id, Refusal::Foreign)),
         };
-        self.update(&found.identity.immutable, stated).await.map(|()| None)
+        self.update(&found.identity.immutable, wanted).await.map(|_| None)
     }
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (name, id) = (&found.identity.id, &found.identity.immutable);
         let changes = found.observed.required(name, *spec, PROVIDER)?;
-        self.update(id, |native| changes.iter().map(|change| native.merged(change)).flatten_ok().collect()).await?;
-        for change in &changes {
-            if let BucketChange::RetainVersions { days } = change {
-                let held = Retained::read(PROVIDER, self.native(id).await?.marks())?;
-                let record = async |retained: Retained| self.update(id, |native| Ok(native.marked(&retained.marks()))).await;
-                self.storage.retain_versions(name, *days, held, record).await?;
-            }
-        }
-        Ok(None)
+        let native = self.update(id, |live| changes.iter().try_fold(live, Native::merged)).await?;
+        let record = async |retained: Retained| self.update(id, |live| Ok(live.marked(retained.marks()))).await.map(drop);
+        let sweep = async |change: &BucketChange| match change {
+            BucketChange::RetainVersions { days } => self.storage.retain_versions(name, *days, Retained::read(PROVIDER, native.marks())?, &record).await,
+            _ => Ok(()),
+        };
+        in_turn(&changes, sweep).await.map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let body = json!({ "accountId": self.account, "bucketId": found.identity.immutable });
-        match self.call("b2_delete_bucket", false, &body).await {
+        match self.call::<IgnoredAny>("b2_delete_bucket", false, &body).await {
             Err(error) if Code::of(&error) == Some(Code::BadBucketId) => Ok(None),
             answer => answer.map(|_| None),
         }
