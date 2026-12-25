@@ -12,7 +12,7 @@ use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment};
 use zirbana::machine::{Capacity, Machine, Retirement};
-use zirbana::network::{Endpoint, HttpsEndpoint};
+use zirbana::names::{Endpoint, HttpsEndpoint};
 use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store, incus};
 use zirbana::reference::Address;
 use zirbana::route::{Acme, Ingress};
@@ -154,7 +154,8 @@ disclosing! {
     Retirement => capacity;
     Scrape => endpoint;
     Telemetry => endpoint, metrics, logs, traces;
-    incus::Machine => endpoint, remote;
+    incus::Launch => remote;
+    incus::Machine => endpoint, launch;
 }
 
 impl Disclose for Record<Address> {
