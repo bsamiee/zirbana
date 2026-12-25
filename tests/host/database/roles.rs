@@ -41,7 +41,7 @@ async fn remaining(shared: &Shared, gone: &[&Declared<'_>]) -> Result<Vec<String
 }
 
 async fn retired(declared: &Declared<'_>) -> Result<(), PostgresError> {
-    let recorded = BTreeMap::from([(declared.name.clone(), declared.roles.clone())]);
+    let recorded = [(declared.name.clone(), declared.roles.clone())];
     declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded }, &declared.credentials).await.map(drop)
 }
 
@@ -81,7 +81,7 @@ async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_la
     taken.reconcile(taken.spec()).await?;
     let databases = [taken.spec(), DatabaseSpec { acquisition: Acquisition::Adopt, ..adopted.spec() }, DatabaseSpec { acquisition: Acquisition::Read, ..read.spec() }, sound.spec()];
     let credentials = [&adopted, &read, &sound].into_iter().flat_map(|declared| declared.credentials.clone()).collect();
-    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &BTreeMap::new() }, &credentials).await;
+    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &[] }, &credentials).await;
     let failure = failed.err().map_or_default(|failure| failure.to_string());
     assert_eq!([&taken, &adopted, &read, &sound].map(|declared| failure.contains(&declared.name)), [true, true, true, false], "databases named in `{failure}`");
     assert_eq!(remaining(&shared, &[&adopted, &read]).await?, [""; 0], "what the refused requests made");
@@ -267,7 +267,7 @@ async fn a_retired_app_loses_its_sessions_and_keeps_its_rows_while_its_neighbor_
         case.apply(resources, services::shared(ResourceKind::Postgres, &[])).await
     };
     applied(&["portfolio", "shop"]).await?;
-    let record = case.stored(ServiceKind::RelationalDatabase).await?;
+    let record = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = services::endpoints(&record)?;
     let (direct, pooled) = (address.server, address.pooler.ok_or("no pooler port")?);
     let enter = async |name: &str, port| login(port, name, services::credential(&record, name, Generated::Password)?, name).await;
@@ -382,6 +382,7 @@ async fn rows_written_while_a_table_is_repacked_are_kept(#[values(None, Some("vi
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
+    Acquire(Acquisition),
     Retire,
     Drop,
 }
@@ -391,10 +392,14 @@ const THEM: Option<&str> = Some("them");
 const OWNERS: [Option<&str>; 3] = [US, THEM, None];
 
 impl Operation {
-    const ALL: [Self; 2] = [Self::Retire, Self::Drop];
+    const ALL: [Self; 5] = [Self::Acquire(Acquisition::Create), Self::Acquire(Acquisition::Adopt), Self::Acquire(Acquisition::Read), Self::Retire, Self::Drop];
 
-    fn is_barred(self, database: Option<&str>, roles: [Option<&str>; 2]) -> bool {
+    fn is_barred(self, database: Option<&str>, roles: [Option<&str>; 2], is_password_known: bool) -> bool {
+        let is_usable = roles.iter().all(|role| *role == US || role.is_none() && is_password_known);
         match self {
+            Self::Acquire(Acquisition::Create) => database == THEM || !is_usable,
+            Self::Acquire(Acquisition::Adopt) => database == THEM || roles.contains(&THEM),
+            Self::Acquire(Acquisition::Read) => !is_usable,
             Self::Retire => !roles.contains(&US),
             Self::Drop => database == THEM || roles != [US; 2],
         }
@@ -402,6 +407,7 @@ impl Operation {
 
     async fn run(self, declared: &Declared<'_>) -> Result<(), PostgresError> {
         match self {
+            Self::Acquire(acquisition) => declared.reconcile(DatabaseSpec { acquisition, ..declared.spec() }).await,
             Self::Retire => retired(declared).await,
             Self::Drop => declared.dropped().await,
         }
@@ -431,7 +437,7 @@ async fn no_operation_changes_what_another_owner_or_nobody_marked(#[values(US, T
             shared.administered(format!("COMMENT ON {object} IS {mark}")).await?;
         }
         let before = catalog().await?;
-        for operation in Operation::ALL.into_iter().filter(|operation| operation.is_barred(database, [writing, reading])) {
+        for operation in Operation::ALL.into_iter().filter(|operation| operation.is_barred(database, [writing, reading], is_password_known)) {
             let outcome = operation.run(&rival).await;
             let is_harmless = outcome.as_ref().map_or_else(|failure| failure.query().is_none(), |()| operation == Operation::Retire);
             assert!(is_harmless, "{operation:?} answers {outcome:?} where the writer is of {writing:?} and the reader of {reading:?}");
@@ -440,4 +446,26 @@ async fn no_operation_changes_what_another_owner_or_nobody_marked(#[values(US, T
     }
     shared.administered(format!("DROP DATABASE {name} WITH (FORCE)")).await?;
     Ok(shared.administered(format!("DROP ROLE {writer}, {reader}")).await?)
+}
+
+#[tokio::test]
+async fn an_adopted_database_leaves_its_former_owner_no_large_object_statistics_or_collation() -> Result<(), Box<dyn Error>> {
+    let objects = "SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM \"C\"";
+    adopted_from_an_owner_who_can_leave(objects).await
+}
+
+#[tokio::test]
+async fn an_app_given_the_role_of_another_app_by_hand_loses_it_at_its_next_reconcile() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [host, guest] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
+    for declared in [&host, &guest] {
+        declared.reconcile(declared.spec()).await?;
+    }
+    let is_admitted = async || permitted(login(shared.port, &guest.roles.writer, &password, &host.name).await);
+    shared.administered(format!("GRANT {} TO {}", host.roles.writer, guest.roles.writer)).await?;
+    let before = is_admitted().await?;
+    guest.reconcile(guest.spec()).await?;
+    assert_eq!([before, is_admitted().await?], [true, false], "an app enters the database of its neighbor, before and after");
+    host.dropped().await?;
+    Ok(guest.dropped().await?)
 }

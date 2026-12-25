@@ -123,7 +123,7 @@ SELECT run_version, count(*) FROM jobs.job WHERE queue = 'receipts' AND finished
 
 ## [03]-[STREAMS]
 
-Queues defined with `StreamStorage` are streams. `Postgres::stream` opens a worker for a consumer group, and its `from` position counts when the group is new. `StreamStorage::max_bytes` deletes full partitions before their `retention` ends. Groups that lag behind [lose records](../../../docs/design/jobs-and-streams.md#07-streams) without an error, and `Schema::statistics` counts them in `dropped`.
+Queues defined with `StreamStorage` are streams. `Postgres::stream` opens a worker for a consumer group, and its `from` position counts when the group is new. `StreamStorage::max_bytes` deletes full partitions before their `retention` ends. Groups read one partition beyond their oldest unfinished record, and then stop for every key until it ends. Groups that lag behind [lose records](../../../docs/design/jobs-and-streams.md#07-streams) without an error, and `Schema::statistics` counts them in `dropped`.
 
 ## [04]-[POSTGRESQL]
 

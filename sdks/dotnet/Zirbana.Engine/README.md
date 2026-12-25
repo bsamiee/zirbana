@@ -44,13 +44,12 @@ internal sealed class Receipts(Engine engine, ILogger<Receipts> logger) : Backgr
 }
 ```
 
-Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries and dead letters. C# has none of its steps, sleeps, waits, schedules and stream readers.
+Jobs run at least once. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries and dead letters. C# has none of its steps, sleeps, waits, schedules and stream readers.
 
 - Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
 - Return `Outcome.Retry(delay)` to choose the wait, or `Outcome.Failed(reason)` to keep the job as a dead letter without another attempt
 - Handlers that can return one of these return `Outcome.Completed` for a job that is done
 - `cancelled` fires when the `Timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
-- State a `Timeout`. Without one, a handler that hangs keeps its slot forever
 - When `stopping` is cancelled, running handlers have 8 seconds to finish, which `GracePeriod` changes. `WorkAsync` then returns
 - Hosts wait 30 seconds for that. For a longer `GracePeriod`, raise `HostOptions.ShutdownTimeout` with it
 - `WorkAsync` throws `EngineException` when the database refuses it or its engine ends, which stops the host. Its container then starts again
@@ -82,7 +81,7 @@ await using Fixture db = await new Engine().FixtureAsync(search);
 Console.WriteLine(db.Connection.Database);
 ```
 
-Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains.
+[Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
 - Fixtures hold no rows and no queue, so `SendAsync` fails in them. Run such a test under `zirbana exec app:shop -- <command>`
 - `dedicated: true` starts a server for one fixture, to count connections or change logins

@@ -1,20 +1,23 @@
+use core::convert::identity;
 use core::iter;
+use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, io};
 
 use jiff::Timestamp;
+use rustix::fs::Access;
 use secrecy::SecretString;
 use tracing_subscriber::filter::LevelFilter;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Engine, Host, Run, STARTED};
+use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::requests::{self, Request};
 use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
 
 use crate::arguments::{Arguments, Command, Project, Report, Requested};
-use crate::errors::CliError;
+use crate::errors::{CliError, Failed};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -26,21 +29,25 @@ pub(crate) mod serve;
 impl Project {
     fn host(self) -> Result<Host, CliError> {
         let credential = |name| env::var(name).ok().filter(|value| !value.is_empty()).map(SecretString::from);
+        let (home, engine) = (self.home()?, engine()?);
         Ok(Host {
             root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(CliError::during("resolve the project directory"))?,
-            home: self.home.ok_or(CliError::MissingHome)?.components().collect(),
-            path: self.path,
-            engine: engine()?,
+            home,
+            path: programs(&engine),
+            engine,
             auth_config: credential(zirbana_registry::AuthConfig::VARIABLE),
             doppler_token: credential(zirbana_deployment::accounts::credentials::DOPPLER_TOKEN),
-            started: self.started.unwrap_or_else(Timestamp::now),
+            started: self.started,
         })
     }
+
+    #[expect(clippy::disallowed_methods, reason = "A system service and a container can start without `HOME`, and the user record still names the folder")]
+    fn home(&self) -> Result<PathBuf, CliError> { Ok(self.home.clone().or_else(env::home_dir).ok_or(CliError::MissingHome)?.components().collect()) }
 
     fn run(self, command: &'static str, operation: impl AsyncFnOnce(&Run, &Host) -> Result<ExitCode, DeploymentError>) -> Result<ExitCode, CliError> {
         let within = self.within;
         let host = self.host()?;
-        blocked(async {
+        blocked(Runtime::Current, async {
             let run = Run::new(command, host.started).with_signals()?.within(within);
             Ok(Box::pin(operation(&run, &host)).await?)
         })
@@ -53,42 +60,50 @@ impl Project {
     pub(crate) fn attach<C: requests::Command>(self, command: C) -> Result<ExitCode, CliError> { self.run(C::NAME, async |run, host| command.attach(run, host).await.map(Into::into)) }
 }
 
-pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, CliError> {
+pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, Failed> {
     let level = verbosity.tracing_level_filter();
     let own = format!("{}={level}", env!("CARGO_BIN_NAME"));
-    log(level.min(LevelFilter::WARN), Some(directives.as_deref().unwrap_or(&own)))?;
-    stage_on_disk();
-    let started = project.started.unwrap_or_else(Timestamp::now);
-    match dispatch(command, Project { started: Some(started), ..project }) {
-        Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::during("restart under the Docker group")(regroup(started))),
-        finished => finished,
-    }
+    let (directory, started) = (project.directory.clone(), project.started);
+    log(level.min(LevelFilter::WARN), Some(directives.as_deref().unwrap_or(&own)))
+        .map_err(CliError::from)
+        .and_then(|()| {
+            stage_on_disk();
+            match command {
+                Command::Request(Requested(request)) => request(project),
+                Command::Mcp => serve::mcp(project),
+                Command::Internal(command) => internal::execute(&project, command),
+            }
+        })
+        .map_err(|error| match error {
+            CliError::Deployment(failure) if failure.needs_group() => CliError::during("restart under the Docker group")(regroup(started)),
+            error => error,
+        })
+        .map_err(|error| Failed { error: Box::new(error), directory })
 }
 
 fn stage_on_disk() {
     const DISK: &str = "/var/tmp";
     let is_memory = cfg!(target_os = "linux") && env::var_os("TMPDIR").is_none();
-    Some(Path::new(DISK)).filter(|disk| is_memory && fs_err::metadata(disk).is_ok_and(|held| held.is_dir())).into_iter().for_each(|disk| drop(tempfile::env::override_temp_dir(disk)));
+    (is_memory && rustix::fs::access(DISK, Access::WRITE_OK | Access::EXEC_OK).is_ok()).then(|| drop(tempfile::env::override_temp_dir(DISK.as_ref())));
 }
 
-fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
-    match command {
-        Command::Request(Requested(request)) => request(project),
-        Command::Mcp => serve::mcp(project),
-        Command::Prune { system } => internal::prune(project, system),
-        Command::Internal(command) => internal::execute(project, command),
-    }
-}
+fn blocked<T>(runtime: Runtime, work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { runtime.block_on(work).map_err(CliError::during("start a runtime"))? }
 
-fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(CliError::during("start a runtime"))? }
+fn programs(engine: &Engine) -> OsString {
+    let stated = env::var_os("PATH").unwrap_or_default();
+    let installed = fs_err::canonicalize(&engine.path).ok().and_then(|engine| engine.parent().map(PathBuf::from));
+    let is_active = env::var_os("VIRTUAL_ENV").is_some_and(|environment| !environment.is_empty());
+    let own = installed.filter(|folder| !is_active && fs_err::exists(folder.with_file_name("pyvenv.cfg")).unwrap_or_default());
+    env::join_paths(iter::chain(own, env::split_paths(&stated))).unwrap_or(stated)
+}
 
 fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(CliError::during("locate the engine executable")) }
 
 #[expect(clippy::disallowed_methods, reason = "The process restarts with the arguments it was given")]
 fn regroup(started: Timestamp) -> io::Error {
     let grouped = env::current_exe().and_then(|engine| {
-        let invocation = iter::chain([engine.into_os_string()], env::args_os().skip(1));
+        let invocation = iter::chain([OsString::from(engine), format!("--started={started}").into()], env::args_os().skip(1));
         with_group(GROUP, env::var_os("PATH").as_deref(), invocation).map_err(io::Error::other)
     });
-    grouped.map_or_else(core::convert::identity, |mut command| command.env(STARTED, started.to_string()).exec())
+    grouped.map_or_else(identity, |mut command| command.exec())
 }

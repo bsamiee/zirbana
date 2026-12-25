@@ -51,7 +51,7 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 
 After a failure, independent steps still finish. `apply_plan` returns the failures alone, and `advance_plan` also what completed. Observe and plan again to continue.
 
-Nothing locks a project. A second caller takes a running replacement for an interrupted one and can undo it, so let one change it at a time.
+Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time. If you keep a lock or lease for that, pass a closure that asks for it to `Docker::fenced`. It is asked before each write, and its error stops that write as `DockerError::Fenced`. Reads pass, and a replacement that fails is still undone.
 
 ## [02]-[REPLACEMENT]
 
@@ -81,11 +81,11 @@ What an interruption leaves:
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
 
-Await `Docker::finished` before your process ends or plans again, as a dropped replacement goes on in the runtime. `recover_replacements` does what the next plan would do.
+A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
-`Retention::Keep` leaves the old container until `Docker::settle` decides. `KeepRunning` refuses a replacement that would have to stop it.
+`Retention::Keep` leaves the old container until `Docker::settle` decides. It takes the ID of the new container, so a version that somebody installed since stays as it is. `KeepRunning` refuses a replacement that would have to stop it.
 
 - `Complete` drains and removes the old container, and `RollBack` returns to it and removes the new one
 - `Archive` drains and stops it, and renames it to `<namespace>.retained.<id>`. `Docker::launch` starts it again, with its aliases
@@ -124,12 +124,11 @@ Removing a container for good also deletes its anonymous volumes, those its imag
 
 ### [04.2]-[IMAGES]
 
-`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. An image goes with its last name, and one without a name is asked about by its ID. `keep` answers for the listed image, and again for its present names before one is removed. A pattern limits the images, not the names of each.
+`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. `keep` answers for the listed image, and again for its present names before one is removed.
 
 ## [05]-[FILES_AND_IMAGES]
 
 - `ContainerSpec::uploads` are written before the start. New content replaces the container, unless `UploadChange::Keep` leaves it to `replace_file`
-- Uploads into storage that the old version still uses are refused as `DockerError::SharedUpload`
 - `export_image` writes an image to the [temporary folder](../registry/README.md#05-limits), and `import_image` gives it to another engine with its names
 - Engines behind SSH pull the layers they lack, or get the whole image where the server forwards no port
 

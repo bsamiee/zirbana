@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use uuid::Uuid;
 use zirbana_faults::{Fault, sweep, wire};
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{ConflictResolution, OutboxRelay, RelayGroup};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, WorkerConfig};
 
@@ -91,6 +91,38 @@ async fn a_committed_send_arrives_once_whichever_answer_its_relay_loses(#[values
 }
 
 #[tokio::test]
+async fn a_queue_keeps_its_destination_while_a_message_may_have_reached_it_and_takes_another_once_it_is_forgotten() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let upstream = format!("127.0.0.1:{}", server.port);
+    let destination = RemoteQueue { app: "post".to_owned(), database: None };
+    let moved = QueueDefinition { location: QueueLocation::Remote { destination, is_stream: false }, ..remote(MAIL) };
+    let swept = sweep(Fault::KilledAfter, 8, async |line| {
+        let (source, former) = pair(&server).await?;
+        let next = installed(&server, "next", &[local(MAIL)]).await?;
+        send(&source, MAIL, "receipt").await?;
+        let (port, proxy) = wire::postgres(upstream.clone(), line).await?;
+        let mut relays = RelayGroup::default();
+        relays.start("source", relay(&source, &former, port)?).await;
+        line.until_killed(until(&source, DELIVERED)).await.transpose()?;
+        drop((relays.close().await, proxy));
+        let refused = schema.define(&source, &moved).await;
+        assert_eq!(refused.as_ref().err().and_then(JobsError::code), Some(ErrorCode::WrongQueueKind), "{refused:?} while the former destination may hold the message, {line}");
+        relayed(&source, &former).await?;
+        send(&source, MAIL, "waiting").await?;
+        schema.forget_destination(&source, MAIL).await?;
+        schema.define(&source, &moved).await?;
+        relayed(&source, &next).await?;
+        assert_eq!([received(&former).await?, received(&next).await?], [["receipt"], ["waiting"]], "the former and the next destination, {line}");
+        for pool in [&source, &former, &next] {
+            server.dropped(pool).await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    });
+    swept.await.map_err(|broken| broken.to_string())?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_takes_over() -> Result<(), Box<dyn Error>> {
     const TEXTS: &str = "texts";
     let server = shared::postgres().await?;
@@ -124,24 +156,6 @@ async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_ta
         server.dropped(pool).await?;
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn a_message_its_destination_never_took_goes_to_the_next_one_once_the_former_is_forgotten() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (shared::postgres().await?, Schema::default());
-    let (source, target) = pair(&server).await?;
-    send(&source, MAIL, "left").await?;
-    let home = RemoteDatabase { instance: "main".to_owned(), name: "next".to_owned() };
-    let destination = RemoteQueue { app: MAIL.to_owned(), database: Some(home) };
-    let next = QueueDefinition { location: QueueLocation::Remote { destination, is_stream: false }, ..remote(MAIL) };
-    let refused = schema.define(&source, &next).await;
-    assert_eq!(refused.err().and_then(|refusal| refusal.code()), Some(ErrorCode::WrongQueueKind), "a relay of the former destination can still deliver the message");
-    schema.forget_destination(&source, MAIL).await?;
-    schema.define(&source, &next).await?;
-    relayed(&source, &target).await?;
-    assert_eq!(received(&target).await?, ["left"]);
-    server.dropped(&source).await?;
-    Ok(server.dropped(&target).await?)
 }
 
 // --- [RESTORES]
