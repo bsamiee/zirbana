@@ -14,7 +14,7 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Project, Version};
 use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, owner_tag};
-use zirbana_accounts_tests::{Objects, Outcome, Shelf, connected};
+use zirbana_accounts_tests::{Outcome, Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::plan::{Apps, Proposal};
