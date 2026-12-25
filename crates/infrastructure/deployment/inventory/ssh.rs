@@ -139,7 +139,7 @@ impl Observation {
             cpus: docker.map_or(cpus, |docker| Some(docker.cpus?.get().min(cpus.unwrap_or(u32::MAX)))),
             memory_bytes: memory.into_iter().chain(docker.and_then(|docker| docker.memory_bytes)).min(),
             gpus: self.accelerators.as_ref().and_then(|observed| Some(observed.as_ref().ok()?.assignable)),
-            disk_bytes: docker.and_then(|docker| docker.filesystem.0.as_ref().ok()?.writable_bytes()),
+            disk_bytes: docker.and_then(|docker| Some(docker.filesystem.0.as_ref().ok()?.writable_bytes())),
             ..Limits::default()
         }
     }
@@ -160,10 +160,7 @@ impl fmt::Display for Observation {
         known(out, "Docker", docker, |out, Docker { name, version, filesystem, containers, .. }| {
             write!(out, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
             name.iter().try_for_each(|name| write!(out, " on {name}"))?;
-            known(out, "Docker storage", &filesystem.0, |out, filesystem| match filesystem.writable_bytes() {
-                Some(bytes) => write!(out, ", {} available storage", ByteSize(bytes)),
-                None => known(out, "Docker storage", &filesystem.mount.0, |out, _| out.write_str(", Docker storage writability unknown")),
-            })?;
+            known(out, "Docker storage", &filesystem.0, |out, filesystem| write!(out, ", {} available storage", ByteSize(filesystem.writable_bytes())))?;
             known(out, "containers of this project", containers, |_, _| Ok(()))
         })?;
         if *bootstrap {
