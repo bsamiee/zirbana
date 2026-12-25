@@ -152,9 +152,8 @@ impl Schedule {
         let standing = standing.collect::<BTreeMap<_, _>>();
         let neighbors = evidence.hosts().into_iter().filter(|(workload, _)| !covered.contains_key(workload));
         let held = neighbors.map(|(workload, hosts)| {
-            let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. });
-            let compute = evidence.compute.get(&workload).copied().unwrap_or(Compute { disk_bytes: 0, ..demand.compute });
-            (workload, Demand { compute, ..demand }.assigned(hosts))
+            let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. }).observed(evidence);
+            (workload, Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts))
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
