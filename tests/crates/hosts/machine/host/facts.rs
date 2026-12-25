@@ -27,8 +27,8 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
             echo "$name/sentBytes $(cat "$link/tx_bytes")"; echo "$name/sendErrors $(cat "$link/tx_errors")"
         done
         for disk in /sys/class/block/*; do
-            awk '$1 + $5 {printf "%s/reads %.0f\n%s/writes %.0f\n%s/writtenBytes %.0f\n", at, $1, at, $5, at, $7 * 512}' \
-                "at=/activity/disks/${disk##*/}" "$disk/stat"
+            awk '$1 + $5 {printf "%s/number %s\n%s/reads %.0f\n%s/writtenBytes %.0f\n", at, number, at, $1, at, $7 * 512}' \
+                "at=/activity/disks/${disk##*/}" "number=$(cat "$disk/dev")" "$disk/stat"
         done"#;
     const ROUNDING: f64 = 0.006;
     let (container, _) = Container::start().await?;
