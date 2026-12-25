@@ -101,6 +101,7 @@ Workloads outside the change keep the machines `Evidence` finds them on, with th
 - Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
 - `Ingress::machine` keeps port 80 for public routes, and port 443 when `Ingress::certificates` is stated
 - Changed apps have to reach what they call, and stay reachable for their callers
+- Servers that pass messages between their databases need one machine, because an outbox relay reaches only the databases beside it
 
 Running copies are kept first. Copies then spread over failure domains and machines, and the cheapest machines win. Prices decide nothing while one is unknown or in another currency.
 
