@@ -2,19 +2,23 @@ use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_with::{TryFromInto, serde_as};
-use validated::Validated;
+use uuid::Uuid;
+use zirbana::app::process::Stop;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Docker, Project};
-use zirbana_reverse_proxy::traefik::proxy::{HandOverError, Switch};
+use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
 use zirbana_reverse_proxy::traefik::{Proxy, Routes};
 
-use super::gateway::{ProxyContainer, retained_proxy, serving};
-use super::{LEAVES_WITHIN, LOADS_WITHIN};
+use super::LOADS_WITHIN;
+use super::gateway::{ProxyContainer, running_proxy};
 use crate::DeploymentError;
+use crate::errors::both;
+use crate::host::processors;
 use crate::release::{Running, evidence};
 use crate::state::Snapshot;
 
@@ -52,41 +56,39 @@ pub(crate) struct Published {
 
 pub(super) async fn handed_over(serving: &Proxy<ProxyContainer<'_>>, change: &Switch, routes: &Routes, drain_for: Duration) -> Result<(), DeploymentError> {
     match serving.hand_over(change, routes, LOADS_WITHIN, drain_for).await {
-        Ok(drain) => {
-            if !drain.connected.is_empty() {
-                tracing::warn!(backends = ?drain.connected, "the drain deadline passed and retiring backends can close");
+        Ok(Drain { routed, connected }) => {
+            if !(routed.is_empty() && connected.is_empty()) {
+                tracing::warn!(file = change.file, ?routed, ?connected, within = ?drain_for, "backends close although another file routes to them or they still hold connections");
             }
             Ok(())
         }
-        Err(HandOverError::Unobserved(failure) | HandOverError::Returned { failure, .. }) => Err(failure),
+        Err(HandOverError::Unobserved(failure)) => Err(failure.during("see which connections the previous backends still hold, while the new routes serve")),
+        Err(HandOverError::Returned { failure, drain }) => DeploymentError::cleaned(Err(failure), drain.map(drop)),
         Err(HandOverError::Unrestored { failure, restoring }) => DeploymentError::cleaned(Err(failure), Err(restoring)),
     }
 }
 
 pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {
-    let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
-    let (serving, emptied) = (serving(docker, &proxy), Routes::default());
-    let loaded = serving.loaded().await?;
+    let Some(proxy) = running_proxy(docker, project).await? else { return Ok(()) };
+    let (loaded, emptied) = (proxy.loaded().await?, Routes::default());
     let files = publications(state)?.into_iter().filter(|(_, held)| held.gateway == *machine && !held.is_empty()).map(|(_, held)| held.change.file).collect::<BTreeSet<_>>();
-    for file in files {
-        handed_over(&serving, &serving.prepare(&file, &emptied, &loaded, None).await?, &emptied, LEAVES_WITHIN).await?;
-    }
-    Ok(())
+    let emptying = stream::iter(files).map(async |file| handed_over(&proxy, &proxy.prepare(&file, &emptied, &loaded, None).await?, &emptied, Stop::within().into()).await);
+    DeploymentError::all(emptying.buffer_unordered(processors().get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
 }
 
 pub(crate) fn file(owner: &Address, published: &[(Address, Publication)]) -> String {
-    let current = published.iter().find(|(held, _)| held == owner).map(|(_, held)| held.change.file.clone());
     let stem = owner.to_string().replace([':', '/'], "-");
-    current.unwrap_or_else(|| {
-        let taken = published.iter().map(|(_, held)| held.change.file.as_str()).collect::<BTreeSet<_>>();
-        (1..=taken.len()).rev().map(|index| format!("{stem}-{index}")).chain([stem.clone()]).rfind(|name| !taken.contains(name.as_str())).unwrap_or(stem)
-    })
+    match published.iter().find(|(held, _)| held == owner) {
+        Some((_, held)) => held.change.file.clone(),
+        None if published.iter().any(|(_, held)| held.change.file == stem) => format!("{stem}-{}", Uuid::new_v4().simple()),
+        None => stem,
+    }
 }
 
 // --- [RECORDS]
 
 pub(crate) fn publications(state: &Snapshot) -> Result<Vec<(Address, Publication)>, DeploymentError> {
-    let held = state.records.iter().flat_map(|(address, record)| record.standing.iter().chain(record.open()).map(move |request| (address, request)));
+    let held = state.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request)));
     let held = held.map(|(address, request)| {
         let publication = match address.segments() {
             [Segment::App(_), Segment::Release] => Running::read(request)?.and_then(|running| running.routes),
@@ -105,9 +107,8 @@ pub(crate) fn occupied(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Res
 }
 
 pub(crate) async fn live_backends(docker: &Docker, project: &Project) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
-    let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(BTreeSet::new()) };
-    let observing = serving(docker, &proxy);
-    let (routes, sockets) = tokio::join!(observing.loaded(), docker.tcp_peers(&proxy));
-    let sockets = Validated::from(sockets.map_err(DeploymentError::from));
-    sockets.map2(Validated::from(routes), |sockets, routes| sockets.into_iter().chain(routes.upstreams()).collect()).ok().map_err(DeploymentError::from)
+    let Some(proxy) = running_proxy(docker, project).await? else { return Ok(BTreeSet::new()) };
+    let (loaded, connected) = tokio::join!(proxy.loaded(), docker.tcp_peers(&proxy.host.container));
+    let (loaded, connected) = both(loaded, connected.map_err(DeploymentError::from))?;
+    Ok(loaded.upstreams().chain(connected).collect())
 }

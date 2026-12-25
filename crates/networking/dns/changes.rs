@@ -1,7 +1,8 @@
+use core::cmp::Ordering;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(any(feature = "aws", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+#[cfg(any(feature = "aws", feature = "cloudflare", feature = "google"))]
 use hickory_resolver::proto::rr::Name;
 #[cfg(any(feature = "cloudflare", feature = "digitalocean"))]
 use hickory_resolver::proto::rr::RData;
@@ -54,8 +55,7 @@ impl Capabilities {
         let key = set.key();
         match set.ttl() {
             _ if self.unsupported.contains(&key.kind) => Err(DnsError::unsupported(key)),
-            _ if set.is_proxied() && !self.proxies => Err(DnsError::refused(key, "the provider proxies no records")),
-            Ttl::Automatic if !self.proxies => Err(DnsError::refused(key, "the provider needs its TTL in seconds")),
+            Ttl::Automatic if !self.proxies => Err(DnsError::refused(key, "the provider needs its TTL in seconds and proxies no records")),
             Ttl::Seconds(seconds) if seconds < self.minimum_ttl => Err(DnsError::refused(key, "its TTL is below what the provider serves")),
             Ttl::Automatic | Ttl::Seconds(_) => Ok(()),
         }
@@ -65,14 +65,13 @@ impl Capabilities {
         let (apex, keys) = (publication.zone.observed.apex()?, publication.keys());
         let wanted = publication.desired.iter().map(|set| (set.key(), Some(set)));
         let others = rows.iter().map(|row| (&row.observed.key, row.observed.value.as_ref())).filter(|(key, _)| !keys.contains(*key));
-        let standing = others.chain(wanted.clone()).into_group_map_by(|(key, _)| &key.name);
-        let excludes = |(alias, set): (&RecordKey, Option<&RecordSet>), other: &RecordKey| match (alias.kind, other.kind) {
-            (RecordType::CNAME, RecordType::A | RecordType::AAAA) => true,
-            (RecordType::CNAME, kind) if kind != RecordType::CNAME => !self.proxies || alias.name != apex && !set.is_some_and(RecordSet::is_proxied),
-            _ => false,
+        let standing = wanted.clone().chain(others).collect::<Vec<_>>();
+        let crowds = |(alias, set): (&RecordKey, Option<&RecordSet>), other: &RecordKey| {
+            let is_flattened = self.proxies && (alias.name == apex || set.is_some_and(RecordSet::is_proxied));
+            let is_beside = alias.name == other.name && alias.kind == RecordType::CNAME && other.kind != RecordType::CNAME;
+            is_beside && (!is_flattened || matches!(other.kind, RecordType::A | RecordType::AAAA))
         };
-        let mut beside = wanted.flat_map(|own| standing.get(&own.0.name).into_iter().flatten().map(move |other| (own, *other)));
-        let crowded = beside.find(|&(own, other)| excludes(own, other.0) || excludes(other, own.0));
+        let crowded = wanted.cartesian_product(&standing).find(|(own, other)| crowds(*own, other.0) || crowds(**other, own.0));
         crowded.map_or(Ok(()), |((own, _), (other, _))| Err(DnsError::refused(format_args!("{own} beside {other}"), "a CNAME leaves no room for other records of its name")))
     }
 }
@@ -105,7 +104,7 @@ impl RecordChange {
     #[must_use]
     pub const fn previous(&self) -> Option<&RecordSet> {
         match self {
-            Self::Update { previous: set, .. } | Self::Delete(set) => Some(set),
+            Self::Delete(set) | Self::Update { previous: set, .. } => Some(set),
             Self::Create(_) => None,
         }
     }
@@ -119,8 +118,20 @@ impl RecordChange {
     }
 
     fn concerns(&self, row: &Observation<Record>) -> bool {
-        let states = |found: &RecordSet| [self.previous(), self.desired()].into_iter().flatten().any(|set| found.is_part_of(set));
-        row.observed.key == *self.key() && row.observed.value.as_ref().is_some_and(states)
+        let is_part = |found: &RecordSet| match self {
+            Self::Create(set) | Self::Delete(set) => found.is_part_of(set),
+            Self::Update { previous, desired } => found.is_part_of(previous) || found.is_part_of(desired),
+        };
+        row.observed.key == *self.key() && row.observed.value.as_ref().is_some_and(is_part)
+    }
+
+    fn turn(&self, all: &[Self]) -> Ordering {
+        let needs_room = |other: &Self| other.desired().is_some() && other.key().name == self.key().name && [other.key().kind, self.key().kind].contains(&RecordType::CNAME);
+        match self {
+            Self::Create(_) | Self::Update { .. } => Ordering::Equal,
+            Self::Delete(_) if all.iter().any(needs_room) => Ordering::Less,
+            Self::Delete(_) => Ordering::Greater,
+        }
     }
 }
 
@@ -138,22 +149,6 @@ impl RecordPlan {
     pub const fn publication(&self) -> &Publication { &self.publication }
     #[must_use]
     pub fn changes(&self) -> &[RecordChange] { &self.changes }
-
-    fn outcome(&self, remaining: &BTreeMap<RecordKey, Result<Option<RecordChange>, DnsError>>, moved: &RecordKey, failure: DnsError) -> Result<Vec<Operation>, DnsError> {
-        let remaining = self.changes.iter().filter_map(|change| Some((change, remaining.get(change.key())?))).collect::<Vec<_>>();
-        let completed = remaining.iter().filter(|(_, left)| matches!(left, Ok(None))).count();
-        let has_progressed = remaining.iter().any(|(change, left)| matches!(left, Ok(left) if left.as_ref() != Some(*change)));
-        let disputed = remaining.iter().find(|(_, left)| left.is_err()).map(|(change, _)| change.key());
-        let (operations, source) = match failure {
-            DnsError::Partial { operations, source, .. } => (operations, source),
-            failure => (Vec::new(), Box::new(failure)),
-        };
-        match disputed {
-            None if completed == self.changes.len() => Ok(operations),
-            disputed if !has_progressed => Err(DnsError::Stale(disputed.unwrap_or(moved).to_string())),
-            disputed => Err(DnsError::Partial { completed, operations, source: disputed.map_or(source, |key| Box::new(DnsError::Stale(key.to_string()))) }),
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -163,35 +158,28 @@ impl RecordPlan {
 impl Publication {
     fn keys(&self) -> BTreeSet<RecordKey> { iter::chain(&self.previous, &self.desired).map(RecordSet::key).cloned().collect() }
 
-    fn remaining(&self, capabilities: Capabilities, rows: &[Observation<Record>], accepted: &[Observation<Record>], resumed: bool) -> BTreeMap<RecordKey, Result<Option<RecordChange>, DnsError>> {
+    fn remaining(&self, capabilities: Capabilities, rows: &[Observation<Record>], accepted: &[Observation<Record>], resumed: bool) -> Result<Vec<RecordChange>, DnsError> {
         let [previous, desired] = [&self.previous, &self.desired].map(|sets| sets.iter().map(|set| (set.key(), set)).collect::<BTreeMap<_, _>>());
         let rows = rows.iter().into_group_map_by(|row| &row.observed.key);
-        let is_anothers = |row: &Observation<Record>| row.owner.is_some() && !row.is_owned_by(self.owner) && accepted.iter().all(|earlier| earlier.owner != row.owner);
-        let is_written = |row: &Observation<Record>| row.is_owned_by(self.owner) || resumed && !capabilities.marks_records;
         let is_part = |found: &RecordSet, set: Option<&RecordSet>| set.is_some_and(|set| found.is_part_of(set));
-        let change = |key: &RecordKey| -> Result<Option<RecordChange>, DnsError> {
-            let (previous, desired) = (previous.get(key).copied(), desired.get(key).copied());
-            let own = rows.get(key).into_iter().flatten().map(|row| {
-                let found = readable(row)?;
-                let is_ours = !is_anothers(row) && (is_part(found, previous) || is_part(found, desired) && is_written(row));
-                is_ours.then_some(found).ok_or_else(|| foreign(key))
+        let change = |key: RecordKey| {
+            let (before, after) = (previous.get(&key).copied(), desired.get(&key).copied());
+            let own = rows.get(&key).into_iter().flatten().map(|row| {
+                let (found, is_marked) = (readable(row)?, row.is_owned_by(self.owner));
+                let is_accepted = row.owner.is_none() || is_marked || accepted.iter().any(|earlier| earlier.owner == row.owner);
+                let is_written = is_part(found, after) && (is_marked || resumed && !capabilities.marks_records);
+                (is_accepted && (is_written || is_part(found, before))).then_some(found).ok_or_else(|| foreign(&key))
             });
             let found = own.collect::<Result<Vec<_>, _>>()?;
             let holds = |set: &RecordSet| found.iter().all(|part| part.is_part_of(set)) && found.iter().flat_map(|part| part.values()).sorted().eq(set.values());
-            match desired {
-                Some(desired) if holds(desired) => Ok(None),
-                desired if resumed || found.is_empty() || previous.is_some_and(holds) => {
-                    let replaced_first = found.iter().copied().sorted_by_key(|part| is_part(part, desired));
-                    Ok(RecordChange::between(whole(replaced_first), desired.cloned()))
-                }
-                _ => Err(foreign(key)),
+            match after {
+                Some(set) if holds(set) => Ok(None),
+                _ if resumed || found.is_empty() || before.is_some_and(holds) => Ok(RecordChange::between(whole(found.iter().copied().sorted_by_key(|part| is_part(part, after))), after.cloned())),
+                _ => Err(foreign(&key)),
             }
         };
-        let keyed = self.keys().into_iter().map(|key| {
-            let left = change(&key);
-            (key, left)
-        });
-        keyed.collect()
+        let changes = self.keys().into_iter().filter_map(|key| change(key).transpose()).collect::<Result<Vec<_>, _>>()?;
+        Ok(changes.iter().sorted_by_key(|each| each.turn(&changes)).cloned().collect())
     }
 }
 
@@ -201,8 +189,7 @@ impl ZoneClient {
         let Some(provider) = &self.provider else { return Ok(RecordPlan { publication: publication.clone(), expected: Vec::new(), changes: Vec::new() }) };
         let (expected, capabilities) = (self.surveyed(publication).await?, provider.capabilities());
         capabilities.fit(publication, &expected)?;
-        let remaining = publication.remaining(capabilities, &expected, &[], resumed).into_values();
-        let changes = remaining.filter_map(Result::transpose).collect::<Result<_, _>>()?;
+        let changes = publication.remaining(capabilities, &expected, &[], resumed)?;
         Ok(RecordPlan { publication: publication.clone(), expected, changes })
     }
 
@@ -210,25 +197,26 @@ impl ZoneClient {
         self.serves(&plan.publication)?;
         let [_, ..] = plan.changes.as_slice() else { return Ok(Vec::new()) };
         let held = self.records(Some(&plan.publication.keys())).await?;
-        differing(&plan.expected, &held).map_or(Ok(()), |key| Err(DnsError::Stale(key.to_string())))?;
+        moved(&plan.expected, &held).map_or(Ok(()), |key| Err(DnsError::Stale(key.to_string())))?;
         self.send(plan).await
     }
 
-    pub(crate) async fn send(&self, plan: &RecordPlan) -> Result<Vec<Operation>, DnsError> {
-        let RecordPlan { publication, expected, changes } = plan;
+    pub(crate) async fn send(&self, RecordPlan { publication, expected, changes }: &RecordPlan) -> Result<Vec<Operation>, DnsError> {
         let [_, ..] = changes.as_slice() else { return Ok(Vec::new()) };
-        let provider = self.managed()?;
+        let (provider, keys) = (self.managed()?, publication.keys());
         let (claimed, others): (Vec<_>, Vec<_>) = expected.iter().cloned().partition(|row| changes.iter().any(|change| change.concerns(row)));
-        match provider.change(&self.zone, changes, &claimed, publication.owner).await {
-            Ok(operations) => Ok(operations),
-            Err(failure) => {
-                let Ok(now) = self.records(Some(&publication.keys())).await else { return Err(failure) };
-                let now = now.into_iter().filter(|row| !others.contains(row)).collect::<Vec<_>>();
-                match differing(&claimed, &now) {
-                    None => Err(failure),
-                    Some(moved) => plan.outcome(&publication.remaining(provider.capabilities(), &now, &claimed, true), moved, failure),
-                }
-            }
+        let failure = match provider.change(&self.zone, changes, &claimed, publication.owner).await {
+            Ok(operations) => return Ok(operations),
+            Err(failure) => failure,
+        };
+        let Ok(mut now) = self.records(Some(&keys)).await else { return Err(failure) };
+        now.retain(|row| !others.contains(row));
+        let Some(moved) = moved(&claimed, &now) else { return Err(failure) };
+        let (operations, source) = if let DnsError::Partial { operations, source, .. } = failure { (operations, source) } else { (Vec::new(), Box::new(failure)) };
+        match publication.remaining(provider.capabilities(), &now, &claimed, true) {
+            Ok(left) if left.is_empty() => Ok(operations),
+            Ok(left) if left != *changes => Err(DnsError::Partial { completed: changes.len() - left.len(), operations, source }),
+            _ => Err(DnsError::Stale(moved.to_string())),
         }
     }
 
@@ -251,11 +239,10 @@ impl ZoneClient {
 impl ZoneClient {
     pub async fn present_challenge(&self, owner: Uuid, proof: &RecordSet, resumed: bool) -> Result<RecordPlan, DnsError> {
         let present = |held: &[&RecordSet]| {
-            let proven = held.iter().flat_map(|set| set.values()).collect::<BTreeSet<_>>();
-            let missing = proof.values().iter().filter(|value| !proven.contains(value));
             let joined = held.first().and_then(|first| whole(held.iter().copied().filter(|set| set.ttl() == first.ttl())));
-            let values = joined.iter().flat_map(RecordSet::values).chain(missing).cloned().collect();
-            let desired = joined.as_ref().unwrap_or(proof).with_values(values);
+            let beside = joined.as_ref().unwrap_or(proof);
+            let missing = proof.values().iter().filter(|value| !held.iter().any(|set| set.values().contains(value)));
+            let desired = beside.with_values(beside.values().iter().chain(missing).cloned().collect());
             (joined, Some(desired))
         };
         self.challenge(owner, proof, resumed, present).await
@@ -264,8 +251,7 @@ impl ZoneClient {
     pub async fn clean_up_challenge(&self, owner: Uuid, proof: &RecordSet) -> Result<RecordPlan, DnsError> {
         let clean_up = |held: &[&RecordSet]| {
             let proven = whole(held.iter().copied().filter(|set| !set.values().is_disjoint(proof.values())));
-            let left = proven.as_ref().map(|set| (set, set.values() - proof.values())).filter(|(_, values)| !values.is_empty());
-            let left = left.map(|(set, values)| set.with_values(values));
+            let left = proven.as_ref().map(|set| set.with_values(set.values() - proof.values())).filter(|set| !set.values().is_empty());
             (proven, left)
         };
         self.challenge(owner, proof, true, clean_up).await
@@ -292,9 +278,14 @@ fn foreign(key: &RecordKey) -> DnsError { DnsError::refused(key, "another owner 
 fn readable(row: &Observation<Record>) -> Result<&RecordSet, DnsError> {
     let key = &row.observed.key;
     row.observed.value.as_ref().ok_or_else(|| match &row.failure {
-        Some(reason) => DnsError::protocol(format!("read {key}"))(reason.clone()),
+        Some(reason) => DnsError::protocol(format_args!("read {key}"))(reason.clone()),
         None => DnsError::refused(key, "it holds an alias or a routing policy of the provider, which a record set does not state"),
     })
+}
+
+fn moved<'rows>(before: &'rows [Observation<Record>], now: &'rows [Observation<Record>]) -> Option<&'rows RecordKey> {
+    let gone = before.iter().find(|row| !now.contains(row));
+    gone.or_else(|| now.iter().find(|row| !before.contains(row))).map(|row| &row.observed.key)
 }
 
 fn whole<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Option<RecordSet> {
@@ -303,55 +294,55 @@ fn whole<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Option<Recor
     Some(first.with_values(parts.flat_map(RecordSet::values).cloned().collect()))
 }
 
-fn differing<'rows>(before: &'rows [Observation<Record>], now: &'rows [Observation<Record>]) -> Option<&'rows RecordKey> {
-    let gone = before.iter().find(|row| !now.contains(row));
-    gone.or_else(|| now.iter().find(|row| !before.contains(row))).map(|row| &row.observed.key)
-}
-
 // --- [REQUESTS]
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
 pub(crate) async fn sequence(requests: Vec<impl Future<Output = Result<Option<Operation>, DnsError>>>) -> Result<Vec<Operation>, DnsError> {
-    let mut operations = Vec::new();
-    for (completed, request) in requests.into_iter().enumerate() {
-        match request.await {
-            Ok(operation) => operations.extend(operation),
-            Err(source) if completed == 0 => return Err(source),
-            Err(source) => return Err(DnsError::Partial { completed, operations, source: Box::new(source) }),
+    let mut outcomes = Vec::new();
+    for request in requests {
+        outcomes.push(request.await);
+        if outcomes.last().is_some_and(Result::is_err) {
+            break;
         }
     }
-    Ok(operations)
+    concluded(outcomes)
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
+pub(crate) fn concluded(outcomes: Vec<Result<Option<Operation>, DnsError>>) -> Result<Vec<Operation>, DnsError> {
+    let (made, failures): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
+    let (completed, operations) = (made.len(), made.into_iter().flatten().collect());
+    match failures.into_iter().next() {
+        None => Ok(operations),
+        Some(source) if completed == 0 => Err(source),
+        Some(source) => Err(DnsError::Partial { completed, operations, source: Box::new(source) }),
+    }
 }
 
 #[cfg(any(feature = "aws", feature = "cloudflare", feature = "google"))]
-pub(crate) fn batched<T>(changes: impl IntoIterator<Item = (Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> Result<impl Iterator<Item = Vec<T>>, DnsError> {
-    let groups = changes.into_iter().into_group_map().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    let groups = groups.map(|(name, group)| fits(&[], &group).then_some(group).ok_or_else(|| DnsError::refused(name, "its changes exceed one provider batch")));
-    Ok(groups.collect::<Result<Vec<_>, _>>()?.into_iter().coalesce(move |mut batch, group| {
+pub(crate) fn batched<T>(rows: impl IntoIterator<Item = (Name, T)>, fits: impl Fn(&[T], &[T]) -> bool) -> impl Iterator<Item = Vec<T>> {
+    let groups = rows.into_iter().into_group_map().into_iter().sorted_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    groups.map(|(_, group)| group).coalesce(move |mut batch, group| {
         if fits(&batch, &group) {
             batch.extend(group);
             Ok(batch)
         } else {
             Err((batch, group))
         }
-    }))
+    })
 }
 
 #[cfg(any(feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) fn row_changes<'plan>(
-    changes: &'plan [RecordChange],
-    held: &'plan [Observation<Record>],
-) -> Vec<(&'plan RecordKey, EitherOrBoth<&'plan Observation<Record>, (&'plan RecordSet, &'plan RData)>)> {
+pub(crate) fn row_changes<'plan>(changes: &'plan [RecordChange], held: &'plan [Observation<Record>]) -> Vec<EitherOrBoth<&'plan Observation<Record>, (&'plan RecordSet, &'plan RData)>> {
     let at_key = |change: &'plan RecordChange| {
         let is_kept = |row: &Observation<Record>| row.observed.value.as_ref().zip(change.desired()).is_some_and(|(found, set)| found.is_part_of(set));
         let data = |row: &'plan Observation<Record>| row.observed.value.as_ref().and_then(|found| found.values().first());
         let wanted = change.desired().into_iter().flat_map(|set| set.values().iter().map(move |value| (set, value)));
         let rows = held.iter().filter(|row| row.observed.key == *change.key()).sorted_by_key(|row| (data(row), !is_kept(row)));
-        let (matched, single): (Vec<_>, Vec<_>) = rows.merge_join_by(wanted, |row, (_, wanted)| data(row).cmp(&Some(*wanted))).partition(EitherOrBoth::is_both);
-        let spare = single.iter().copied().filter_map(EitherOrBoth::left);
-        let missing = single.iter().copied().filter_map(EitherOrBoth::right);
-        let rewritten = matched.into_iter().filter(|pair| pair.left().is_some_and(|row| !is_kept(row)));
-        rewritten.chain(spare.zip_longest(missing)).map(|pair| (change.key(), pair)).collect::<Vec<_>>()
+        let (alike, single): (Vec<_>, Vec<_>) = rows.merge_join_by(wanted, |row, (_, wanted)| data(row).cmp(&Some(*wanted))).partition(EitherOrBoth::is_both);
+        let (spare, missing): (Vec<_>, Vec<_>) = single.into_iter().map(EitherOrBoth::left_and_right).unzip();
+        let rewritten = alike.into_iter().filter(|pair| pair.left().is_some_and(|row| !is_kept(row)));
+        rewritten.chain(spare.into_iter().flatten().zip_longest(missing.into_iter().flatten())).collect::<Vec<_>>()
     };
     changes.iter().flat_map(at_key).collect()
 }
