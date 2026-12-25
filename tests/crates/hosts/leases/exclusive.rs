@@ -4,6 +4,7 @@ use core::error::Error;
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 
 use serde_json::{Value, json};
@@ -45,10 +46,10 @@ async fn each_request_waits_for_its_turn_and_gets_its_own_answer() -> Result<(),
         released.borrow_mut().push(resource.clone());
         Ok(())
     };
-    let serving = Exclusive { concurrency, max_pending: NonZero::<usize>::MIN, .. }.serve(far, &key, pending(), decode, acquire, release);
+    let serving = Exclusive { concurrency, frame_limit: LIMIT, max_pending: NonZero::<usize>::MIN }.serve(far, &key, pending(), decode, acquire, release);
     let calling = async {
         let (mut client, attached) = Client::attach(near, LIMIT).await?;
-        let answers = client.acquire::<_, String>((0..BATCH).map(|request| shared(request.to_string()))).await;
+        let answers = client.acquire::<_, String>((0..BATCH).map(|request| shared(request.to_string()))).await?;
         let first = answers.first().and_then(|answer| answer.as_ref().ok()).ok_or("the first request has a lease")?.handle;
         let given = answers.into_iter().map(|answer| match answer {
             Ok(lease) => Ok(lease.values),
@@ -92,7 +93,7 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         sleep(Duration::from_secs(61)).await;
         LeaseError::Closed
     };
-    let serving = Exclusive { concurrency: NonZero::<usize>::MIN, .. }.serve(far, &key, lost, decode, acquire, release);
+    let serving = Exclusive { concurrency: NonZero::<usize>::MIN, max_pending: NonZero::<usize>::MIN, .. }.serve(far, &key, lost, decode, acquire, release);
     let calling = async {
         let mut call = async |id: u64, method: &str, params: Value| {
             writer.write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).as_bytes()).await?;
@@ -106,9 +107,16 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         }
         slow.notified().await;
         assert_eq!(call(5, "release", json!({"handle": handle})).await?, json!({"jsonrpc": "2.0", "id": 5, "result": null}));
-        writer.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel\",\"params\":{\"id\":4}}\n").await?;
-        let cancelled = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
-        assert_eq!((cancelled.get("id"), cancelled.pointer("/error/code"), started.elapsed()), (Some(&json!(4)), Some(&json!(-32800)), Duration::ZERO));
+        let behind = [6, 7].map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "fixture", "params": {"request": "behind"}}));
+        let cancellations = [7, 6, 4].map(|id| json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}}));
+        writer.write_all(behind.iter().chain(&cancellations).map(|line| format!("{line}\n")).collect::<Vec<_>>().concat().as_bytes()).await?;
+        let mut cancelled = BTreeSet::new();
+        for _ in &cancellations {
+            let answer = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
+            assert_eq!((answer.pointer("/error/code"), started.elapsed()), (Some(&json!(-32800)), Duration::ZERO));
+            cancelled.extend(answer.get("id").and_then(Value::as_u64));
+        }
+        assert_eq!(cancelled, BTreeSet::from([4, 6, 7]));
         Ok::<_, Box<dyn Error>>(writer.write_all(&b"{}\n".repeat(1_000)).await?)
     };
     let (outcome, called) = timeout(DEADLINE, async { tokio::join!(serving, calling) }).await?;
@@ -145,7 +153,7 @@ async fn a_call_dropped_at_any_await_leaves_its_connection_in_use_and_no_resourc
             if is_done {
                 assert_matches!(timeout(Duration::from_secs(1), client.acquire::<_, String>([shared("endless")])).await, Err(_));
             }
-            let next = client.acquire::<_, String>([shared(polls.to_string())]).await.pop().ok_or("one request has one answer")??;
+            let next = client.acquire::<_, String>([shared(polls.to_string())]).await?.pop().ok_or("one request has one answer")??;
             assert_eq!(next.values, polls.to_string(), "after a call dropped at {polls} polls");
             client.return_lease(next.handle).await?;
             if is_done {
