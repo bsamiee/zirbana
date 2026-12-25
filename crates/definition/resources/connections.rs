@@ -1,244 +1,417 @@
-use core::marker::PhantomData;
+// Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`.
+
 use core::num::NonZero;
-use core::ops::Deref;
-use core::{error, fmt};
-use std::env;
-use std::ffi::OsString;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+use crate::reading::{Secret, Value, Variables};
 
-// --- [READING]
-
-pub trait Value: Sized {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self>;
-}
-
-#[derive(Debug)]
-pub struct Resource<T> {
-    app: &'static str,
-    variable: &'static str,
-    value: PhantomData<fn() -> T>,
-}
-
-impl<T: Value> Resource<T> {
-    #[must_use]
-    pub const fn new(app: &'static str, variable: &'static str) -> Self { Self { app, variable, value: PhantomData } }
-
-    pub fn read(&self) -> Result<T, Unset> { self.read_from(|name| env::var_os(name)) }
-
-    pub fn read_from<S: Into<OsString>>(&self, source: impl Fn(&str) -> Option<S>) -> Result<T, Unset> {
-        let mut variables = Variables { source: &|name| source(name).map(Into::into), faults: Vec::new() };
-        let found = self.find(&mut variables);
-        found.ok_or(Unset { app: self.app, faults: variables.faults })
-    }
-
-    pub fn find(&self, variables: &mut Variables<'_>) -> Option<T> { T::read(variables, self.variable) }
-}
-
-pub struct Variables<'source> {
-    source: &'source dyn Fn(&str) -> Option<OsString>,
-    faults: Vec<Fault>,
-}
-
-impl fmt::Debug for Variables<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Variables").field("faults", &self.faults).finish_non_exhaustive() }
-}
-
-impl Variables<'_> {
-    pub fn property<T: Value>(&mut self, name: &str, property: &str) -> Option<T> { T::read(self, &format!("{name}_{}", property.to_ascii_uppercase())) }
-
-    fn text(&mut self, name: &str) -> Option<String> {
-        let fault = match (self.source)(name).map(OsString::into_string) {
-            Some(Ok(text)) => return Some(text),
-            Some(Err(_)) => Fault::NotUnicode { variable: name.to_owned() },
-            None => Fault::Missing { variable: name.to_owned() },
-        };
-        self.faults.push(fault);
-        None
-    }
-
-    fn parsed<T>(&mut self, name: &str, expected: &'static str, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
-        let value = self.text(name)?;
-        let parsed = parse(&value);
-        self.faults.extend(parsed.is_none().then(|| Fault::Malformed { variable: name.to_owned(), value, expected }));
-        parsed
-    }
-}
-
-// --- [FAILURES]
-
+/// PostgreSQL database.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Fault {
-    Missing { variable: String },
-    NotUnicode { variable: String },
-    Malformed { variable: String, value: String, expected: &'static str },
+pub struct RelationalDatabase {
+    pub host: String,
+    pub port: NonZero<u16>,
+    pub user: String,
+    pub password: Secret,
+    pub database: String,
+    /// Direct connection, for session state, `LISTEN` and advisory locks.
+    pub url: Secret,
+    /// Connection through the transaction pool, for request handlers and workers.
+    pub pool_url: Secret,
+    /// Connection of a role that only reads, to the reader endpoint or the primary.
+    pub read_url: Secret,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
 }
 
-impl fmt::Display for Fault {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing { variable } => write!(formatter, "{variable} is not set"),
-            Self::NotUnicode { variable } => write!(formatter, "{variable} is not UTF-8 text"),
-            Self::Malformed { variable, value, expected } => write!(formatter, "{variable} holds \"{}\", not {expected}", value.escape_debug()),
-        }
+impl Value for RelationalDatabase {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let host = variables.property("HOST");
+        let port = variables.property("PORT");
+        let user = variables.property("USER");
+        let password = variables.property("PASSWORD");
+        let database = variables.property("DATABASE");
+        let url = variables.property("URL");
+        let pool_url = variables.property("POOL_URL");
+        let read_url = variables.property("READ_URL");
+        let tls = variables.property("TLS");
+        Some(Self {
+            host: host?,
+            port: port?,
+            user: user?,
+            password: password?,
+            database: database?,
+            url: url?,
+            pool_url: pool_url?,
+            read_url: read_url?,
+            tls: tls?,
+        })
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct Unset {
-    pub app: &'static str,
-    pub faults: Vec<Fault>,
+/// Bucket behind the S3 API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStorage {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key_id: String,
+    pub secret_access_key: Secret,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+    /// Whether the bucket is named in the path of a URL in place of its host.
+    pub force_path_style: bool,
+    /// When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`.
+    pub request_checksum_calculation: String,
 }
 
-impl fmt::Display for Unset {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { app, faults } = self;
-        write!(formatter, "app {app} cannot read its resources: ")?;
-        faults.iter().enumerate().try_for_each(|(index, fault)| write!(formatter, "{}{fault}", if index == 0 { "" } else { ", " }))?;
-        write!(formatter, ": start it with `zirbana exec app:{app} -- <command>`")
+impl Value for ObjectStorage {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let endpoint = variables.property("ENDPOINT");
+        let region = variables.property("REGION");
+        let bucket = variables.property("BUCKET");
+        let access_key_id = variables.property("ACCESS_KEY_ID");
+        let secret_access_key = variables.property("SECRET_ACCESS_KEY");
+        let tls = variables.property("TLS");
+        let force_path_style = variables.property("FORCE_PATH_STYLE");
+        let request_checksum_calculation = variables.property("REQUEST_CHECKSUM_CALCULATION");
+        Some(Self {
+            endpoint: endpoint?,
+            region: region?,
+            bucket: bucket?,
+            access_key_id: access_key_id?,
+            secret_access_key: secret_access_key?,
+            tls: tls?,
+            force_path_style: force_path_style?,
+            request_checksum_calculation: request_checksum_calculation?,
+        })
     }
 }
 
-impl fmt::Debug for Unset {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, formatter) }
+/// Keys and channels of a cache, which can evict them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cache {
+    pub host: String,
+    pub port: NonZero<u16>,
+    pub user: String,
+    pub password: Secret,
+    /// Start of every key and channel this app can use.
+    pub prefix: String,
+    pub url: Secret,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
 }
 
-impl error::Error for Unset {}
-
-// --- [VALUES]
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
-
-impl Deref for Secret {
-    type Target = str;
-
-    fn deref(&self) -> &str { &self.0 }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("<hidden>") }
-}
-
-impl Value for Secret {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.text(name).map(Self) }
-}
-
-impl Value for String {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.text(name) }
-}
-
-impl Value for NonZero<u16> {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a port from 1 to 65535", |text| text.parse().ok().filter(|port: &Self| port.to_string() == text)) }
-}
-
-impl Value for i64 {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "a whole number", |text| text.parse().ok().filter(|integer: &Self| integer.to_string() == text)) }
-}
-
-impl Value for bool {
-    fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> { variables.parsed(name, "true or false", |text| text.parse().ok()) }
-}
-
-// --- [CONNECTIONS]
-
-macro_rules! connection {
-    ($connection:ident { $($field:ident: $type:ty),+ $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub struct $connection {
-            $(pub $field: $type,)+
-        }
-
-        impl Value for $connection {
-            fn read(variables: &mut Variables<'_>, name: &str) -> Option<Self> {
-                let ($($field,)+) = ($(variables.property(name, stringify!($field)),)+);
-                Some(Self { $($field: $field?,)+ })
-            }
-        }
-    };
-}
-
-macro_rules! connections {
-    ($([$($connection:ident),+] $fields:tt)+) => {$($(connection! { $connection $fields })+)+};
-}
-
-connections! {
-    [RelationalDatabase] {
-        host: String,
-        port: NonZero<u16>,
-        user: String,
-        password: Secret,
-        database: String,
-        url: Secret,
-        pool_url: Secret,
-        read_url: Secret,
-        tls: bool,
+impl Value for Cache {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let host = variables.property("HOST");
+        let port = variables.property("PORT");
+        let user = variables.property("USER");
+        let password = variables.property("PASSWORD");
+        let prefix = variables.property("PREFIX");
+        let url = variables.property("URL");
+        let tls = variables.property("TLS");
+        Some(Self {
+            host: host?,
+            port: port?,
+            user: user?,
+            password: password?,
+            prefix: prefix?,
+            url: url?,
+            tls: tls?,
+        })
     }
-    [ObjectStorage] {
-        endpoint: String,
-        region: String,
-        bucket: String,
-        access_key_id: String,
-        secret_access_key: Secret,
-        tls: bool,
-        force_path_style: bool,
-        request_checksum_calculation: String,
+}
+
+/// Keys and channels that stay until they are deleted or expire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyValue {
+    pub host: String,
+    pub port: NonZero<u16>,
+    pub user: String,
+    pub password: Secret,
+    /// Start of every key and channel this app can use.
+    pub prefix: String,
+    pub url: Secret,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for KeyValue {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let host = variables.property("HOST");
+        let port = variables.property("PORT");
+        let user = variables.property("USER");
+        let password = variables.property("PASSWORD");
+        let prefix = variables.property("PREFIX");
+        let url = variables.property("URL");
+        let tls = variables.property("TLS");
+        Some(Self {
+            host: host?,
+            port: port?,
+            user: user?,
+            password: password?,
+            prefix: prefix?,
+            url: url?,
+            tls: tls?,
+        })
     }
-    [Cache, KeyValue] {
-        host: String,
-        port: NonZero<u16>,
-        user: String,
-        password: Secret,
-        prefix: String,
-        url: Secret,
-        tls: bool,
+}
+
+/// Queue of this app alone, which sends and receives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queue {
+    /// Service that holds the messages, such as `postgres`.
+    pub store: String,
+    /// Direct connection, for session state, `LISTEN` and advisory locks.
+    pub url: Secret,
+    /// Connection through the transaction pool, for request handlers and workers.
+    pub pool_url: Secret,
+    pub name: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for Queue {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let store = variables.property("STORE");
+        let url = variables.property("URL");
+        let pool_url = variables.property("POOL_URL");
+        let name = variables.property("NAME");
+        let tls = variables.property("TLS");
+        Some(Self {
+            store: store?,
+            url: url?,
+            pool_url: pool_url?,
+            name: name?,
+            tls: tls?,
+        })
     }
-    [Queue, QueueSender, QueueReceiver] {
-        store: String,
-        url: Secret,
-        pool_url: Secret,
-        name: String,
-        tls: bool,
+}
+
+/// Queue this app sends to and another app receives from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueSender {
+    /// Service that holds the messages, such as `postgres`.
+    pub store: String,
+    /// Direct connection, for session state, `LISTEN` and advisory locks.
+    pub url: Secret,
+    /// Connection through the transaction pool, for request handlers and workers.
+    pub pool_url: Secret,
+    pub name: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for QueueSender {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let store = variables.property("STORE");
+        let url = variables.property("URL");
+        let pool_url = variables.property("POOL_URL");
+        let name = variables.property("NAME");
+        let tls = variables.property("TLS");
+        Some(Self {
+            store: store?,
+            url: url?,
+            pool_url: pool_url?,
+            name: name?,
+            tls: tls?,
+        })
     }
-    [Stream] {
-        store: String,
-        url: Secret,
-        pool_url: Secret,
-        name: String,
-        app: String,
-        tls: bool,
+}
+
+/// Queue this app receives from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueReceiver {
+    /// Service that holds the messages, such as `postgres`.
+    pub store: String,
+    /// Direct connection, for session state, `LISTEN` and advisory locks.
+    pub url: Secret,
+    /// Connection through the transaction pool, for request handlers and workers.
+    pub pool_url: Secret,
+    pub name: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for QueueReceiver {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let store = variables.property("STORE");
+        let url = variables.property("URL");
+        let pool_url = variables.property("POOL_URL");
+        let name = variables.property("NAME");
+        let tls = variables.property("TLS");
+        Some(Self {
+            store: store?,
+            url: url?,
+            pool_url: pool_url?,
+            name: name?,
+            tls: tls?,
+        })
     }
-    [Identity] {
-        issuer: String,
-        discovery_url: String,
-        jwks_url: String,
-        audience: String,
-        tls: bool,
+}
+
+/// Event stream this app publishes and subscribes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stream {
+    /// Service that holds the messages, such as `postgres`.
+    pub store: String,
+    /// Direct connection, for session state, `LISTEN` and advisory locks.
+    pub url: Secret,
+    /// Connection through the transaction pool, for request handlers and workers.
+    pub pool_url: Secret,
+    pub name: String,
+    /// Name of this app, which starts the name of each of its subscriptions.
+    pub app: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for Stream {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let store = variables.property("STORE");
+        let url = variables.property("URL");
+        let pool_url = variables.property("POOL_URL");
+        let name = variables.property("NAME");
+        let app = variables.property("APP");
+        let tls = variables.property("TLS");
+        Some(Self {
+            store: store?,
+            url: url?,
+            pool_url: pool_url?,
+            name: name?,
+            app: app?,
+            tls: tls?,
+        })
     }
-    [IdentityPublicClient] {
-        issuer: String,
-        discovery_url: String,
-        jwks_url: String,
-        audience: String,
-        tls: bool,
-        client_id: String,
-        callback: String,
+}
+
+/// Identity provider whose tokens this app verifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub issuer: String,
+    pub discovery_url: String,
+    /// Address of the keys that sign tokens.
+    pub jwks_url: String,
+    /// Value the `aud` claim of a token must hold.
+    pub audience: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+}
+
+impl Value for Identity {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let issuer = variables.property("ISSUER");
+        let discovery_url = variables.property("DISCOVERY_URL");
+        let jwks_url = variables.property("JWKS_URL");
+        let audience = variables.property("AUDIENCE");
+        let tls = variables.property("TLS");
+        Some(Self {
+            issuer: issuer?,
+            discovery_url: discovery_url?,
+            jwks_url: jwks_url?,
+            audience: audience?,
+            tls: tls?,
+        })
     }
-    [IdentityConfidentialClient] {
-        issuer: String,
-        discovery_url: String,
-        jwks_url: String,
-        audience: String,
-        tls: bool,
-        client_id: String,
-        client_secret: Secret,
-        callback: String,
-        scopes: String,
+}
+
+/// Identity provider that signs users in to this app, which holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityPublicClient {
+    pub issuer: String,
+    pub discovery_url: String,
+    /// Address of the keys that sign tokens.
+    pub jwks_url: String,
+    /// Value the `aud` claim of a token must hold.
+    pub audience: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+    pub client_id: String,
+    /// Address the provider returns a user to after sign-in.
+    pub callback: String,
+}
+
+impl Value for IdentityPublicClient {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let issuer = variables.property("ISSUER");
+        let discovery_url = variables.property("DISCOVERY_URL");
+        let jwks_url = variables.property("JWKS_URL");
+        let audience = variables.property("AUDIENCE");
+        let tls = variables.property("TLS");
+        let client_id = variables.property("CLIENT_ID");
+        let callback = variables.property("CALLBACK");
+        Some(Self {
+            issuer: issuer?,
+            discovery_url: discovery_url?,
+            jwks_url: jwks_url?,
+            audience: audience?,
+            tls: tls?,
+            client_id: client_id?,
+            callback: callback?,
+        })
     }
-    [Process] {
-        host: String,
-        port: NonZero<u16>,
-        url: String,
+}
+
+/// Identity provider that signs users in to this app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityConfidentialClient {
+    pub issuer: String,
+    pub discovery_url: String,
+    /// Address of the keys that sign tokens.
+    pub jwks_url: String,
+    /// Value the `aud` claim of a token must hold.
+    pub audience: String,
+    /// Whether the server proves its name with a certificate.
+    pub tls: bool,
+    pub client_id: String,
+    pub client_secret: Secret,
+    /// Address the provider returns a user to after sign-in.
+    pub callback: String,
+    /// Scopes to request, separated by spaces.
+    pub scopes: String,
+}
+
+impl Value for IdentityConfidentialClient {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let issuer = variables.property("ISSUER");
+        let discovery_url = variables.property("DISCOVERY_URL");
+        let jwks_url = variables.property("JWKS_URL");
+        let audience = variables.property("AUDIENCE");
+        let tls = variables.property("TLS");
+        let client_id = variables.property("CLIENT_ID");
+        let client_secret = variables.property("CLIENT_SECRET");
+        let callback = variables.property("CALLBACK");
+        let scopes = variables.property("SCOPES");
+        Some(Self {
+            issuer: issuer?,
+            discovery_url: discovery_url?,
+            jwks_url: jwks_url?,
+            audience: audience?,
+            tls: tls?,
+            client_id: client_id?,
+            client_secret: client_secret?,
+            callback: callback?,
+            scopes: scopes?,
+        })
+    }
+}
+
+/// Process of another app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub host: String,
+    pub port: NonZero<u16>,
+    pub url: String,
+}
+
+impl Value for Process {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let host = variables.property("HOST");
+        let port = variables.property("PORT");
+        let url = variables.property("URL");
+        Some(Self {
+            host: host?,
+            port: port?,
+            url: url?,
+        })
     }
 }

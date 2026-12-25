@@ -24,19 +24,22 @@ use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
+use zirbana_docker::devices::DeviceError;
 use zirbana_jobs::JobsError;
 use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
-use zirbana_machine::docker::GROUP;
+use zirbana_machine::docker::{GROUP, PreparationError};
 use zirbana_placement::PlanError;
 use zirbana_postgres::PostgresError;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
+use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
+use zirbana_telemetry::export::DeliveryError;
 use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 use zirbana_valkey::ValkeyError;
@@ -118,8 +121,8 @@ pub enum DeploymentError {
     During { operation: Cow<'static, str>, source: Box<Self> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Failed(NEVec<Self>),
-    #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
-    Cleanup { source: Box<Self>, cleanup: Box<Self> },
+    #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
+    Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
     Foreign(Foreign),
     #[error("{}", refusals.iter().format("\n"))]
@@ -193,7 +196,7 @@ impl DeploymentError {
     fn leaves(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
         match self {
             Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
-            Self::Cleanup { source, cleanup } => Box::new(source.leaves().chain(cleanup.leaves())),
+            Self::Cleanup { failure, cleanup } => Box::new(failure.leaves().chain(cleanup.leaves())),
             Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.leaves(),
             leaf => Box::new(iter::once(leaf)),
         }
@@ -204,12 +207,12 @@ impl DeploymentError {
 
     #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
-        if let Self::At { subject: Subject::Declared(address), source } = self
-            && let [Segment::Environment(name)] = address.segments()
-        {
-            return source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref()))));
-        }
-        self.leaves().find_map(|leaf| match leaf {
+        match self {
+            Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() =>
+                source.recovery().map(|(recovery, environment)| (recovery, environment.or(Some(name.as_ref())))),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.recovery(),
+            Self::Failed(failures) => failures.iter().find_map(Self::recovery),
+            Self::Cleanup { failure, cleanup } => failure.recovery().or_else(|| cleanup.recovery()),
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
@@ -224,14 +227,17 @@ impl DeploymentError {
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
             Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
-        })
+        }
     }
+
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
 
     #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
             Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
-            Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } => source.class(),
+            Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
             Self::Terminal(TerminalError { source, .. }) => source.into(),
             Self::Store(error) => class::state(error),
@@ -276,7 +282,13 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn at(self, subject: impl Into<Subject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+    pub fn at(self, subject: impl Into<Subject>) -> Self {
+        match (subject.into(), self) {
+            (Subject::Declared(address), Self::Change(error)) if address == error.address => error.into(),
+            (subject, Self::Failed(failures)) => Self::Failed(failures.into_nonempty_iter().map(|failure| failure.at(subject.clone())).collect()),
+            (subject, source) => Self::At { subject, source: Box::new(source) },
+        }
+    }
 
     #[must_use]
     pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
@@ -295,7 +307,7 @@ impl DeploymentError {
         }
     }
 
-    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { source: Box::new(self), cleanup: Box::new(cleanup.into()) } }
+    pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { Self::Cleanup { failure: Box::new(self), cleanup: Box::new(cleanup.into()) } }
 
     pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
         match (result, cleanup) {
@@ -371,25 +383,26 @@ converted! {
 foreign! {
     io::Error => FailureClass::from,
     std::sync::Arc<PathError> => |_| FailureClass::Unavailable,
-    zirbana_docker::devices::DeviceError => |_| FailureClass::Unavailable,
-    zirbana_machine::docker::PreparationError => |_| FailureClass::Unavailable,
+    DeviceError => class::device,
+    PreparationError => |error: &PreparationError| class::machine(&error.source),
     zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
-    zirbana_telemetry::export::DeliveryError => |_| FailureClass::Unavailable,
+    DeliveryError => class::export,
     BuildError => class::build,
     CheckoutError => CheckoutError::class,
     ReconcileError => class::delivery,
+    Invalid<Address> => |_| FailureClass::Refused,
     DockerError => class::docker,
-    LimaError => |_| FailureClass::Unavailable,
+    LimaError => class::lima,
     MachineError => class::machine,
     ProjectError => |error: &_| match error {
-        ProjectError::Unread { source, .. } => source.as_ref().into(),
+        ProjectError::Inaccessible { source, .. } => source.as_ref().into(),
         ProjectError::Unavailable { .. } => FailureClass::Unavailable,
         _ => FailureClass::Refused,
     },
     RecordError => |_| FailureClass::Refused,
     RegistryError => class::registry,
     RouteError => |_| FailureClass::Unavailable,
-    ServiceError => |_| FailureClass::Unavailable,
+    ServiceError => class::service,
     StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
     ValkeyError => |_| FailureClass::Unavailable,
 }

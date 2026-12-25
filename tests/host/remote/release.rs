@@ -68,7 +68,8 @@ const WITHIN: Duration = Duration::from_mins(2);
 
 struct Machine {
     writes: UnboundedReceiver<String>,
-    holding: watch::Sender<bool>,
+    holding: watch::Sender<fn(&str) -> bool>,
+    cutting: watch::Sender<fn(&str) -> bool>,
     port: u16,
 }
 
@@ -87,18 +88,18 @@ impl Machine {
         let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
         native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
         let (seen, writes) = unbounded_channel();
-        let (holding, held) = watch::channel(false);
+        let [(holding, held), (cutting, cut)] = [(); 2].map(|()| watch::channel::<fn(&str) -> bool>(|_| false));
         let (port, container, endpoint) = (ssh.local_addr()?.port(), container.to_owned(), docker_host()?);
         let serve = async move {
             let mut sessions = JoinSet::new();
             loop {
                 tokio::select! {
-                    incoming = api.accept() => sessions.spawn(relay(incoming?.0, engine.clone(), held.clone(), seen.clone())),
+                    incoming = api.accept() => sessions.spawn(relay(incoming?.0, engine.clone(), [held.clone(), cut.clone()], seen.clone())),
                     incoming = ssh.accept() => sessions.spawn(login_session(incoming?.0, container.clone(), endpoint.clone())),
                 };
             }
         };
-        Ok((Self { writes, holding, port }, serve))
+        Ok((Self { writes, holding, cutting, port }, serve))
     }
 
     async fn application_create(&mut self) -> Result<(), Box<dyn Error>> {
@@ -111,7 +112,7 @@ impl Machine {
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
 
-async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<bool>, seen: UnboundedSender<String>) -> io::Result<()> {
+async fn relay(client: UnixStream, engine: PathBuf, [holding, cutting]: [watch::Receiver<fn(&str) -> bool>; 2], seen: UnboundedSender<String>) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -123,10 +124,13 @@ async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<boo
     let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
     let request = String::from_utf8_lossy(head.split(|&byte| byte == b'\r').next().unwrap_or_default()).into_owned();
     let observes = request.starts_with("GET ") || request.starts_with("HEAD ") || request.contains("/exec");
-    let withheld = *holding.borrow() && creates_application(&request);
+    let [withheld, is_cut] = [holding, cutting].map(|rule| rule.borrow()(&request));
     let is_stream = text.contains("\r\nupgrade:") || request == "PRI * HTTP/2.0";
     if !observes {
         seen.send(request).map_err(io::Error::other)?;
+    }
+    if is_cut {
+        return Ok(());
     }
     if withheld {
         return pending().await;
@@ -587,7 +591,7 @@ async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checko
 #[tokio::test]
 async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created() -> Result<(), Box<dyn Error>> {
     staged("release-resume", async |trial| {
-        trial.machine.holding.send_replace(true);
+        trial.machine.holding.send_replace(creates_application);
         let mut controller = trial.applying(&trial.author).spawn()?;
         tokio::select! {
             created = timeout(WITHIN, trial.machine.application_create()) => created??,
@@ -595,7 +599,7 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         }
         let cluster = trial.insert().await?;
         controller.kill().await?;
-        trial.machine.holding.send_replace(false);
+        trial.machine.holding.send_replace(|_| false);
         let state = trial.state().await?;
         let pending = state.pending().ok_or("the interrupted release is not pending")?;
         let database = assigned(&state)?;

@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -43,8 +42,7 @@ pub(crate) struct Sources {
     evaluator: Evaluator,
     local: OnceCell<(Docker, Daemon)>,
     view: TempDir,
-    located: BTreeMap<Name, (GeneratedFile, OnceCell<(String, String)>)>,
-    failed: Mutex<BTreeMap<Name, ProjectError>>,
+    located: BTreeMap<Name, (Result<GeneratedFile, ProjectError>, OnceCell<(String, String)>)>,
 }
 
 impl Sources {
@@ -71,16 +69,8 @@ impl Sources {
                 fs_err::tokio::symlink(&installed, &destination).await?;
             }
         }
-        let locating = crate::configuration::source_tree(host, view_root, bound);
-        let (located, failed) = match locating.locate_all(apps.iter().copied()).await {
-            Ok(located) => (located, BTreeMap::new()),
-            Err(errors) => {
-                let failed = errors.into_iter().collect::<BTreeMap<_, _>>();
-                (locating.locate_all(apps.iter().copied().filter(|app| !failed.contains_key(app.id.name()))).await?, failed)
-            }
-        };
+        let located = crate::configuration::source_tree(host, view_root, bound).locate(apps.iter().copied()).await?;
         let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
-        let failed = failed.into_iter().map(|(name, error)| (name, located_at(error, view_root, canonical_root))).collect();
         Ok(Self {
             host: host.clone(),
             working,
@@ -88,16 +78,14 @@ impl Sources {
             local: OnceCell::new(),
             view,
             located,
-            failed: Mutex::new(failed),
         })
     }
 
     async fn generated(&self, app: &App) -> Result<Option<&(String, String)>, DeploymentError> {
         let name = app.id.name();
-        let failed = self.failed.lock().remove(name);
-        failed.map_or(Ok(()), |error| Err(DeploymentError::from((name.clone(), error))))?;
         let rendering = self.located.get(name).map(|(file, generated)| {
             generated.get_or_try_init(async || {
+                let file = file.as_ref().map_err(|error| (name.clone(), error.clone()))?;
                 let text = Box::pin(crate::configuration::render(&self.host, self.view.path(), vec![(app, file.clone())])).await?.into_iter().map(|(.., text)| text).collect();
                 let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
                 Ok::<_, DeploymentError>((path.to_owned(), text))
@@ -307,17 +295,6 @@ impl From<Image> for Runnable {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn located_at(error: ProjectError, from: &Path, to: &Path) -> ProjectError {
-    let path = |path: PathBuf| path.strip_prefix(from).map(|rest| to.join(rest)).unwrap_or(path);
-    let text = |text: String| from.to_str().zip(to.to_str()).map_or_else(|| text.clone(), |(from, to)| text.replace(from, to));
-    match error {
-        ProjectError::Refused { project, reason } => ProjectError::Refused { project: path(project), reason: text(reason) },
-        ProjectError::Unavailable { tool, project, reason } => ProjectError::Unavailable { tool, project: path(project), reason: text(reason) },
-        ProjectError::Taken { target, holder } => ProjectError::Taken { target: path(target), holder: text(holder) },
-        ProjectError::Unread { project, source } => ProjectError::Unread { project: path(project), source },
-    }
-}
 
 fn missing(subject: &impl ToString) -> DockerError { DockerError::Missing { subject: subject.to_string() } }
 

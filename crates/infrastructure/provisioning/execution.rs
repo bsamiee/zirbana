@@ -3,11 +3,12 @@ use core::fmt::{self, Debug, Display};
 use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 use futures::StreamExt;
-use futures::future::{BoxFuture, join, join_all, select};
+use futures::future::{BoxFuture, OptionFuture, join, join_all, select};
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
@@ -15,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use tokio::sync::{Semaphore, SemaphorePermit, SetOnce};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -60,6 +61,18 @@ fn exposed<S: Serializer>(secrets: &BTreeMap<String, SecretString>, out: S) -> R
 
 // --- [ERRORS]
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Pending {
+    #[display("the run stopped")]
+    Stopped,
+    #[display("its time limit passed")]
+    Expired,
+    #[display("nothing shows its result yet")]
+    Unobserved,
+    #[display("{_0}")]
+    Awaiting(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {
     #[error("changed after the plan was made")]
@@ -67,7 +80,7 @@ pub enum Fault {
     #[error("has another order that may exist at its supplier. Finish or settle it first")]
     Open,
     #[error("is unfinished: {0}")]
-    Unfinished(String),
+    Unfinished(Pending),
     #[error("has an unknown outcome: {0}. Settle the request as absent, or name its object, before ordering again")]
     Unresolved(String),
     #[error("was rejected: {0}")]
@@ -134,7 +147,7 @@ pub enum Event<'event, Address, E> {
     Started { request: Uuid, resumed: bool },
     Submitted { object: Option<&'event str> },
     Completed(&'event Outputs),
-    Failed(&'event Failure<Address, E>),
+    Failed(&'event E),
     Withheld { needs: &'event BTreeSet<Address> },
 }
 
@@ -155,7 +168,7 @@ impl<Address, E> Debug for Run<'_, Address, E> {
 #[derive(Debug)]
 pub struct Execution<Address, E> {
     pub completed: BTreeMap<Address, Outputs>,
-    pub failed: BTreeMap<Address, Failure<Address, E>>,
+    pub failed: BTreeMap<Address, E>,
     pub withheld: BTreeMap<Address, BTreeSet<Address>>,
 }
 
@@ -208,8 +221,23 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         }
     }
 
+    pub fn remaining(&self) -> Result<Duration, ChangeError<Address>> {
+        let left = self.deadline.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()));
+        match (self.scheduler.settles, self.scheduler.stop.is_cancelled(), left) {
+            (true, ..) => Err(self.unfinished(Pending::Unobserved)),
+            (_, true, _) => Err(self.unfinished(Pending::Stopped)),
+            (.., Duration::ZERO) => Err(self.unfinished(Pending::Expired)),
+            _ => Ok(left),
+        }
+    }
+
+    pub async fn pause(&mut self, wait: Duration) -> Result<(), ChangeError<Address>> {
+        let wait = self.remaining()?.min(wait);
+        self.idle(sleep(wait)).await
+    }
+
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
-        (!self.scheduler.settles).ok_or_else(|| self.refused(Fault::Unfinished("nothing shows its result yet".to_owned())))?;
+        self.remaining()?;
         self.permit = None;
         let waited = self.bounded(waiting).await?;
         self.permit = self.scheduler.place(self.change).await;
@@ -217,13 +245,16 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     pub async fn bounded<T>(&self, work: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
-        let waiting = self.scheduler.stop.run_until_cancelled(work);
-        let waited = match self.deadline {
-            Some(deadline) => timeout_at(deadline, waiting).await.map_err(|_| "its time limit passed"),
-            None => Ok(waiting.await),
-        };
-        waited.and_then(|waited| waited.ok_or("the run stopped")).map_err(|reason| self.refused(Fault::Unfinished(reason.to_owned())))
+        let expired = OptionFuture::from(self.deadline.map(sleep_until));
+        tokio::select! {
+            biased;
+            worked = work => Ok(worked),
+            () = self.scheduler.stop.cancelled() => Err(self.unfinished(Pending::Stopped)),
+            Some(()) = expired => Err(self.unfinished(Pending::Expired)),
+        }
     }
+
+    pub(crate) fn unfinished(&self, pending: Pending) -> ChangeError<Address> { self.refused(Fault::Unfinished(pending)) }
 
     #[cfg(feature = "suppliers")]
     pub(crate) fn submitted(&self, object: Option<&str>) { (self.scheduler.submitted)(&self.change.address, object); }
@@ -272,7 +303,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Work> {
-    pub async fn execute<E>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
+    pub async fn execute<E: From<ChangeError<Address>>>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
         let split = |change: Change<Address, Work>| {
             let work = change.work;
             (Change { work: (), ..change }, work)
@@ -397,9 +428,9 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
     async fn place(&self, change: &Change<Address>) -> Option<SemaphorePermit<'_>> { self.places.get(&change.scope)?.acquire().await.ok() }
 }
 
-impl<Address: Clone + Ord, E> Step<'_, Address, E> {
-    async fn conclude(mut self, result: Result<Outputs, E>, describe: Option<fn(&E) -> String>) -> Result<Outputs, Failure<Address, E>> {
-        let result = result.map_err(Failure::Effect).and_then(|outputs| match self.change.outputs.keys().find(|name| outputs.get(name).is_none()) {
+impl<Address: Clone + Ord, E: From<ChangeError<Address>>> Step<'_, Address, E> {
+    async fn conclude(mut self, result: Result<Outputs, E>, describe: Option<fn(&E) -> String>) -> Result<Outputs, E> {
+        let result = result.and_then(|outputs| match self.change.outputs.keys().find(|name| outputs.get(name).is_none()) {
             Some(name) => Err(self.missing(name).into()),
             None => Ok(outputs),
         });
@@ -409,11 +440,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 self.settle(Ok(outputs.clone()), stands).await?;
             }
             (Err(failure), Request { outcome: None, receipt: None, .. }) => {
-                let reason = match failure {
-                    Failure::Change(ChangeError { fault, .. }) => fault.to_string(),
-                    Failure::Effect(error) => describe.map_or_default(|describe| describe(error)),
-                };
-                drop(self.settle(Err(reason), false).await);
+                drop(self.settle(Err(describe.map_or_default(|describe| describe(failure))), false).await);
             }
             _ => (),
         }
