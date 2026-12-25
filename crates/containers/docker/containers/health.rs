@@ -1,5 +1,6 @@
 use core::iter;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeSet;
