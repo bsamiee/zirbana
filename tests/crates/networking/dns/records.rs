@@ -80,12 +80,12 @@ impl ZoneProvider for Authority {
         Ok(self.held().clone().into_iter().map(observe).collect())
     }
 
-    async fn change(&self, _: &Observation<Zone>, changes: &[RecordChange], _: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
+    async fn change(&self, _: &Observation<Zone>, changes: &[RecordChange], claimed: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError> {
         let mut held = self.held().clone();
         let (mut written, mut writes) = (self.written.iter().copied().chain(repeat(true)), Vec::new());
         for change in changes {
             let wanted = rows(self.capabilities, change.desired(), Some(owner))?;
-            let found = held.keys().filter(|row| row.key() == change.key()).cloned().collect::<BTreeSet<_>>();
+            let found = claimed.iter().filter_map(|row| row.observed.value.clone()).filter(|row| row.key() == change.key()).collect::<BTreeSet<_>>();
             let whole = self.capabilities.conditional.then(|| written.next()).flatten();
             writes.extend(found.symmetric_difference(&wanted.keys().cloned().collect()).filter_map(|row| whole.or_else(|| written.next())?.then(|| (row.clone(), wanted.get(row).copied()))));
         }
@@ -103,7 +103,7 @@ impl ZoneProvider for Authority {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn broken(source: impl Into<Box<dyn Error + Send + Sync>>) -> DnsError { DnsError::Protocol { operation: "prepare the case", source: source.into() } }
+fn broken(source: impl Into<Box<dyn Error + Send + Sync>>) -> DnsError { DnsError::Protocol { operation: "prepare the case".into(), source: source.into() } }
 
 fn decoded<T: DeserializeOwned>(document: Value) -> Result<T, DnsError> { serde_json::from_value(document).map_err(broken) }
 
@@ -166,6 +166,9 @@ fn contents(empty: u32) -> impl Strategy<Value = Vec<RecordSet>> {
 #[case::text(RecordType::TXT, r#"Plain "a b""#, r#""Plain" "a b""#)]
 #[case::binding_at_its_owner(RecordType::HTTPS, "1 . alpn=h2,h3 port=8443", "1 . alpn=h2,h3 port=8443")]
 #[case::binding_with_hints(RecordType::SVCB, "7 @ ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1", "7 @ ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1")]
+#[case::binding_in_any_order(RecordType::SVCB, "16 @ alpn=h2 mandatory=ipv4hint,alpn ipv4hint=192.0.2.1", "16 @ mandatory=alpn,ipv4hint alpn=h2 ipv4hint=192.0.2.1")]
+#[case::binding_with_an_unregistered_key(RecordType::SVCB, "1 @ key667=hello", "1 @ key667=hello")]
+#[case::binding_with_a_key_alone(RecordType::HTTPS, "1 @ alpn=h2 no-default-alpn", "1 @ alpn=h2 no-default-alpn")]
 fn a_set_is_read_and_stored_as_the_distinct_octets_of_its_values(#[case] kind: RecordType, #[case] loose: &str, #[case] exact: &str) -> Result<(), Box<dyn Error>> {
     let targets = NAMES.iter().take(match kind {
         RecordType::CNAME => 1,
@@ -197,6 +200,13 @@ fn text_keeps_every_octet_and_the_bounds_of_its_strings(#[strategy = vec(vec(any
     let set = RecordSet::new(Name::from_ascii(OWNER)?, Ttl::Automatic, [RData::TXT(TXT::try_new(strings.into_iter())?)])?;
     prop_assert_eq!(&RecordSet::parse(OWNER, "TXT", Ttl::Automatic, [text.as_str()])?, &set);
     prop_assert_eq!(decoded::<RecordSet>(json!(set))?, set);
+}
+
+#[test]
+fn a_unicode_name_keeps_an_underscore_inside_a_label() -> Result<(), DnsError> {
+    let set = RecordSet::parse("k1_a._domainkey.bücher.example", "TXT", TTL, ["proof"])?;
+    assert_eq!(set.key().to_string(), "k1_a._domainkey.xn--bcher-kva.example. TXT", "a DKIM selector on an IDN domain");
+    Ok(())
 }
 
 #[test]
@@ -245,7 +255,7 @@ fn a_plan_replaces_our_sets_alone_or_refuses_a_key_another_holds(
     let taken = previous.iter().chain(&desired).map(RecordSet::key).filter(is_taken).map(ToString::to_string).collect::<BTreeSet<_>>();
 
     match left(capabilities, &before, &[], async |zone| zone.plan(SHOP, &previous, &desired, false).await) {
-        Err(DnsError::Refused { subject, .. }) => prop_assert!(taken.contains(&subject), "{subject} is refused, others hold {taken:?}"),
+        Err(DnsError::Refused { subject, .. }) => prop_assert!(taken.iter().any(|key| subject.starts_with(key)), "{subject} is refused, others hold {taken:?}"),
         whole => {
             prop_assert_eq!(taken, BTreeSet::new());
             let want = values(rows(capabilities, foreign.into_iter().chain(&desired), None)?);

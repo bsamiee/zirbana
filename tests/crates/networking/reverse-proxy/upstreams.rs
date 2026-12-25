@@ -21,6 +21,7 @@ fn routes(urls: [String; 2]) -> Result<Routes, serde_path_to_error::Error<serde_
 #[case::address_alone("http", "")]
 #[case::query_at_the_root("http", "/?part=2")]
 #[case::path_and_query("https", "/upload/chunk%2Ftwo?part=2")]
+#[case::http2_without_tls("h2c", "/upload")]
 fn every_upstream_moves_to_its_assigned_address_and_keeps_the_rest_of_its_url(#[case] scheme: &str, #[case] target: &str) -> Result<(), Box<dyn Error>> {
     let old: [SocketAddr; 2] = ["192.0.2.12:8080".parse()?, "[2001:db8::51]:443".parse()?];
     let new: [SocketAddr; 2] = ["[2001:db8::67]:8443".parse()?, "127.0.0.1:49202".parse()?];
