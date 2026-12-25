@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, empty, repeat};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh::{Client, ClientConfig, SshError};
@@ -131,6 +131,20 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
     let Err(SshError::Command { host, source: CommandError { status: ended, diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
     assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let cutting = async {
+        sleep(Duration::from_secs(1)).await;
+        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
+    };
+    let command = client.exec(["sh", "-c", "echo part; sleep 60 & exit 0"], empty());
+    let (ended, cut) = timeout(DEADLINE, async { tokio::join!(command, cutting) }).await?;
+    cut?;
+    assert_matches!(ended, Err(SshError::NoExitStatus { .. }));
     Ok(())
 }
 
