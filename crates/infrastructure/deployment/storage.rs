@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::machine::assets::{AddressFamily, Asset, DiskPlacement, DiskSlot, DiskSnapshot, SnapshotSource};
+use zirbana::quantities::Size;
 use zirbana::reference::{self, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Supplier, is_same};
 use zirbana_compute::addresses::{self, Address};
@@ -158,11 +159,12 @@ impl<'definition> AssetWork<'definition> {
 
     pub(crate) async fn acquire(&self, step: &mut Step<'_, reference::Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let source = || self.source.as_ref().ok_or_else(|| self.refuse("its source is not ready"));
+        let ordered = step.request.work.get("size").map(serde_path_to_error::deserialize::<_, Size>).transpose()?;
         let (held, found) = match self.asset {
             Asset::Disk(disk) => {
                 let disks = self.provider.storage::<Disk>()?;
                 let create = async |ordering: &mut Step<'_, _, _>| {
-                    let bytes = disk.size.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
+                    let bytes = ordered.ok_or_else(|| self.refuse("a new disk needs a size"))?.0;
                     let snapshot = disk.snapshot.as_ref().map(|_| source()).transpose()?.map(|held| &held.identity);
                     Ok(ordering.create(disks, disks::Request { bytes, kind: None, snapshot }).await?)
                 };
@@ -194,10 +196,10 @@ impl<'definition> AssetWork<'definition> {
         };
         let origin = self.asset.origin();
         let is_ordered = self.held.is_none() && origin.id().is_none();
-        let found = match (origin, self.size().filter(|_| !is_ordered)) {
+        let found = match (origin, ordered.filter(|_| !is_ordered)) {
             (Origin::Existing(_), _) => self.usable(found)?,
             (_, Some(_)) if matches!(found.observed, AssetDetails::Disk(Disk { bytes: None, .. })) => return Err(self.refuse("the provider did not report the recorded disk's capacity")),
-            (_, Some(bytes)) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
+            (_, Some(Size(bytes))) => step.change(self.provider.storage::<Disk>()?, &held, disks::Change::Grow(bytes), None).await?.map(AssetDetails::from),
             (_, None) => found,
         };
         Ok(state::object(&held, origin)?.with("observed", &found.observed)?)

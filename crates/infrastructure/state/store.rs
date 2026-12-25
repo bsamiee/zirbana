@@ -55,7 +55,7 @@ impl<T: ObjectStore> Store for T {
                 let modified = Timestamp::from_millisecond(found.meta.last_modified.timestamp_millis()).map_err(|source| failed("object", source))?;
                 Ok(Some(Stored { version, modified, bytes: found.bytes().await? }))
             }
-            Err(Error::NotFound { .. }) => Ok(None),
+            Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(lacks_container) => Ok(None),
             Err(source) => Err(source),
         }
     }
@@ -86,12 +86,15 @@ impl<T: ObjectStore> Store for T {
 pub(crate) async fn put(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
     let refused = match store.write(key, at, bytes.clone()).await {
         Ok(Some(version)) => return Ok(Some(version)),
-        refused => refused,
+        Ok(None) => None,
+        Err(source) => Some(source),
     };
-    match (store.read(key).await?, refused) {
-        (Some(found), _) if found.bytes == *bytes => Ok(Some(found.version)),
-        (found, Err(source)) if found.as_ref().map(|found| &found.version) == at => Err(source),
-        _ => Ok(None),
+    match store.read(key).await {
+        Ok(found) if found.as_ref().map(|found| &found.version) != at => Ok(found.filter(|found| found.bytes == *bytes).map(|found| found.version)),
+        unchanged => Err(refused.or(unchanged.err()).unwrap_or_else(|| {
+            let source = "the store refused this write, and nobody else changed the record. Look for a lock, a lease or a retention rule on it".into();
+            Error::Precondition { path: key.to_string(), source }
+        })),
     }
 }
 
@@ -100,3 +103,8 @@ pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: 
 }
 
 fn failed(store: &'static str, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Error { Error::Generic { store, source: source.into() } }
+
+fn lacks_container(answer: &RetryError) -> bool {
+    let body = answer.body().unwrap_or_default();
+    ["<Code>NoSuchBucket</Code>", "<Code>ContainerNotFound</Code>"].iter().any(|code| body.contains(code))
+}
