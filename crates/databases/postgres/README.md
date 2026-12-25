@@ -174,6 +174,7 @@ Archives, declared schemas and settings of the server need a container and are r
 - `Endpoints::reconnect_pooler` renews the pool's connections and returns `false` if transactions outlasted the time you gave
 - `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
 - `schema::installation::reconcile` installs or repairs the schema of a library. Its `rows` run each time and must bear that
+- `schema::installation::install` refuses a schema of another version with `SchemaChanged`. Run `reconcile` as its owner after an update
 - It repairs options changed by hand, and refuses a schema it did not install, a function, index, column or constraint somebody added, and lost data
 
 ## [05]-[DECLARED_SCHEMAS]
