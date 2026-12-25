@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
 
 use crate::duration::PositiveDuration;
@@ -104,6 +105,14 @@ pub struct QueueWork {
     pub publishing: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed {
+    Absent,
+    Foreign,
+    Behind,
+    Current(RelayWork),
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Default for Schema {
@@ -127,26 +136,35 @@ impl Schema {
         Definition { name: Arc::clone(&self.0), objects, indexes, routines, rows }
     }
 
-    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> {
-        installation::install(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
-    }
+    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { installation::install(connection, &self.definition().schema_objects()).await.map_err(self.failed()) }
 
     pub async fn reconcile(&self, connection: &mut PgConnection) -> Result<SchemaChange, JobsError> {
-        installation::reconcile(connection, &self.definition().schema_objects()).await.map_err(|source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) })
+        installation::reconcile(connection, &self.definition().schema_objects()).await.map_err(self.failed())
     }
 
-    pub async fn is_installed(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
-                JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
-                WHERE n.nspname = $1 AND c.relname = 'installation' AND c.relkind = 'r' AND a.attname = 'origin' AND a.atttypid = 'uuid'::regtype
-            )",
-        )
-        .bind(&*self.0)
-        .fetch_one(executor)
-        .await?)
+    pub async fn reconcile_owned(&self, connection: &mut PgConnection, owner: &str) -> Result<SchemaChange, JobsError> {
+        installation::reconcile_owned(connection, owner, &self.definition().schema_objects()).await.map_err(self.failed())
     }
+
+    pub async fn installed(&self, connection: &mut PgConnection) -> Result<Installed, JobsError> {
+        match installation::is_current(&mut *connection, &self.definition().schema_objects()).await {
+            Ok(None) => Ok(Installed::Absent),
+            Err(PostgresError::UnmanagedSchema { .. }) => Ok(Installed::Foreign),
+            Ok(Some(false)) => Ok(Installed::Behind),
+            Ok(Some(true)) => self.relay_work(connection).await.map(Installed::Current),
+            Err(source) => Err(self.failed()(source)),
+        }
+    }
+
+    pub async fn upgraded_work(&self, connection: &mut PgConnection, owner: &str) -> Result<RelayWork, JobsError> {
+        let mut transaction = connection.begin().await?;
+        self.reconcile_owned(&mut transaction, owner).await?;
+        let work = self.relay_work(&mut *transaction).await?;
+        transaction.rollback().await?;
+        Ok(work)
+    }
+
+    fn failed(&self) -> impl Fn(PostgresError) -> JobsError { |source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) } }
 
     pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<Vec<QueueDefinition>, JobsError> {
         let Json(queues) = sqlx::query_scalar(self.sql(
