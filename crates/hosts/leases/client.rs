@@ -1,17 +1,17 @@
 use core::iter;
+use core::mem::DropGuard;
 use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
-use std::collections::{BTreeMap, VecDeque};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::{SinkExt, StreamExt};
-use jsonrpsee_types::Id;
+use futures::{FutureExt, SinkExt, StreamExt, stream};
+use jsonrpsee_types::{Id, Notification};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
 use tokio_util::codec::Framed;
 
 use crate::LeaseError;
@@ -23,7 +23,7 @@ use crate::protocol::{self, Frame, Method};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::AsRef, derive_more::Display, serde_with::DeserializeFromStr, serde_with::SerializeDisplay)]
 #[as_ref(str)]
-pub struct LeaseKey(pub(crate) Arc<str>);
+pub struct LeaseKey(Arc<str>);
 
 impl LeaseKey {
     pub fn try_new(text: impl AsRef<str>) -> Result<Self, LeaseError> {
@@ -60,7 +60,7 @@ pub enum LeaseState {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Hold {
     pub(crate) key: LeaseKey,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ttl_ms: Option<NonZero<u64>>,
 }
 
@@ -84,7 +84,6 @@ pub enum ReleaseMode {
 // --- [EXCLUSIVE_LEASES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
-#[serde(transparent)]
 pub struct Handle(pub(crate) NonZero<u64>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -102,7 +101,7 @@ pub struct LeaseRequest<R> {
     pub request: R,
     #[serde(default)]
     pub instance: Isolation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<NonZero<u64>>,
 }
 
@@ -137,10 +136,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, Frame::new(protocol::FRAME_LIMIT)), limit: protocol::FRAME_LIMIT, next: 0 } }
 
     pub async fn attach(transport: T, limit: NonZero<usize>) -> Result<(Self, LeaseKey), LeaseError> {
-        let mut stream = Framed::new(transport, Frame::new(limit));
-        let key = protocol::answer_to(&Id::Number(0), &mut stream).await?;
-        Ok((Self { stream, limit, next: 1 }, key))
+        let mut client = Self { next: 1, ..Self::new(transport).with_frame_limit(limit) };
+        let key = protocol::answer_to(&Id::Number(0), &mut client.stream).await?;
+        Ok((client, key))
     }
+
+    #[must_use]
+    pub fn with_frame_limit(self, limit: NonZero<usize>) -> Self { Self { stream: self.stream.map_codec(|_| Frame::new(limit)), limit, ..self } }
 
     pub async fn hold(&mut self, key: &LeaseKey, ttl: Option<Duration>) -> Result<(), LeaseError> {
         self.call::<IgnoredAny>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms: ttl.map(millis).transpose()? })).await.map(drop)
@@ -172,42 +174,48 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     async fn exchange<R: DeserializeOwned>(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Vec<Result<R, LeaseError>> {
-        let (mut answers, mut frames, first) = (BTreeMap::new(), VecDeque::new(), self.next);
-        for params in requests {
-            let encoded = protocol::request(self.next, method, params.as_ref(), self.limit).map(|frame| frames.push_back(frame));
-            answers.insert(self.next, encoded.err().map(Err));
-            self.next = self.next.wrapping_add(1);
-        }
-        let (count, window) = (frames.len(), Semaphore::new(protocol::PENDING.get()));
-        let (mut sink, mut lines) = (&mut self.stream).split();
-        let sending = async {
-            for frame in frames {
-                window.acquire().await.map_err(io::Error::other)?.forget();
-                sink.send(frame).await?;
-            }
-            Ok::<_, LeaseError>(())
-        };
+        let (mut answers, mut refused, first) = (BTreeMap::new(), Vec::new(), self.next);
+        let (awaited, frames): (BTreeSet<_>, Vec<_>) = (first..)
+            .zip(requests)
+            .filter_map(|(id, params)| match protocol::request(id, method, params.as_ref(), self.limit) {
+                Ok(frame) => Some((id, Ok(frame))),
+                Err(unencoded) => {
+                    answers.insert(id, Err(unencoded));
+                    None
+                }
+            })
+            .unzip();
+        self.next = awaited.last().map_or(first, |last| last + 1);
+        let mut frames = stream::iter(frames);
+        let mut asked = DropGuard::new((&mut self.stream, awaited), |(transport, abandoned)| {
+            drop(transport.send_all(&mut stream::iter(abandoned.into_iter().map(cancellation))).now_or_never());
+        });
+        let (transport, waiting) = &mut *asked;
+        let (mut sink, mut lines) = transport.split();
         let receiving = async {
-            for _ in 0..count {
+            for _ in 0..waiting.len() {
                 match protocol::answer(&mut lines, first).await? {
-                    (Id::Number(id), reply) if let Some(awaited @ None) = answers.get_mut(&id) => *awaited = Some(reply),
-                    (Id::Null, Err(error)) => return Err(error),
+                    (Id::Number(id), answer) if waiting.remove(&id) => drop(answers.insert(id, answer)),
+                    (Id::Null, Err(error)) => refused.push(error),
                     _ => return Err(unsolicited()),
                 }
-                window.add_permits(1);
             }
             Ok(())
         };
-        let mut failure = tokio::select! {
+        let failure = tokio::select! {
             biased;
             received = receiving => received.err(),
-            Err(unsent) = sending => Some(unsent),
+            Err(unsent) = sink.send_all(&mut frames) => Some(unsent),
         };
-        answers.into_values().map(|answer| answer.unwrap_or_else(|| Err(failure.take().unwrap_or(LeaseError::Closed)))).collect()
+        let causes = refused.into_iter().chain(failure).chain(iter::repeat_with(|| LeaseError::Closed));
+        answers.extend(waiting.iter().copied().zip(causes.map(Err)));
+        answers.into_values().collect()
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn cancellation(id: u64) -> Result<String, LeaseError> { Ok(serde_json::to_string(&Notification::new(<&str>::from(Method::Cancel).into(), json!({ "id": id })))?) }
 
 fn unsolicited() -> LeaseError { LeaseError::protocol("an unsolicited response") }
 

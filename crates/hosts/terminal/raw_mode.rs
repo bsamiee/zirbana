@@ -1,13 +1,16 @@
+use core::cell::RefCell;
+use core::iter;
+use core::mem::DropGuard;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::nonpoison::Mutex;
-use std::sync::{Arc, Weak};
+use std::panic::update_hook;
+use std::sync::{Arc, Once, ReentrantLock};
 
-use rustix::fs::{Dev, fstat};
-use rustix::io::retry_on_intr;
+use rustix::fs::{Dev, OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::io::{Errno, retry_on_intr, write};
 use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetsid, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::SignalKind;
@@ -18,7 +21,18 @@ use crate::standard_streams::{descriptor_error, duplicate};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-static SAVED_SETTINGS: Mutex<BTreeMap<Identity, Weak<Termios>>> = Mutex::new(BTreeMap::new());
+static HELD: ReentrantLock<RefCell<BTreeMap<Identity, (Device, usize)>>> = ReentrantLock::new(RefCell::new(BTreeMap::new()));
+
+const MODES_ENDED: &str = concat!(
+    "\x1b\\\x1b[?2026l",
+    "\x1b[=0u\x1b7\x1b[?1049l\x1b8\x1b[=0u\x1b[>4m",
+    "\x1b[?9;1000;1001;1002;1003;1005;1006;1015;1016l",
+    "\x1b[?1004;2031;2048l\x1b[?2004l",
+    "\x1b[?1l\x1b>",
+    "\x1b[4l\x1b[?7;25h",
+    "\x0f\x1b(B\x1b[m",
+    "\x1b7\x1b[r\x1b8",
+);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,24 +40,17 @@ static SAVED_SETTINGS: Mutex<BTreeMap<Identity, Weak<Termios>>> = Mutex::new(BTr
 pub struct Terminal {
     input: Device,
     output: Device,
-    settings: Termios,
 }
 
 impl Terminal {
     pub fn open(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> Result<Option<Self>, TerminalError> {
-        (isatty(input) && isatty(output))
-            .then(|| {
-                let (input, output) = (Device::open(input)?, Device::open(output)?);
-                let settings = input.original(&SAVED_SETTINGS.lock()).map(Arc::unwrap_or_clone)?;
-                Ok(Self { input, output, settings })
-            })
-            .transpose()
+        (isatty(input) && isatty(output)).then(|| Ok(Self { input: Device::open(input)?, output: Device::open(output)? })).transpose()
     }
 
     pub fn size(&self) -> Result<Winsize, TerminalError> { size(&self.output.fd) }
 
     #[must_use]
-    pub const fn settings(&self) -> &Termios { &self.settings }
+    pub const fn settings(&self) -> &Termios { &self.input.settings }
 
     #[must_use]
     pub fn special_code(&self, index: SpecialCodeIndex) -> Option<u8> {
@@ -51,54 +58,69 @@ impl Terminal {
             target_os = "linux" => 0,
             _ => u8::MAX,
         };
-        Some(self.settings.special_codes[index]).filter(|code| *code != disabled)
+        Some(self.settings().special_codes[index]).filter(|code| *code != disabled)
     }
 
     pub fn raw(&self) -> Result<RawGuard<'_>, TerminalError> {
-        let mut guard = RawGuard { held: [&self.input, &self.output].map(|device| (device, None)), size: None };
-        for (device, original) in &mut guard.held {
-            if !device.is_foreground() {
-                let source = io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
-                return Err(Operation::Control("set terminal mode").failure(source));
-            }
-            let mut originals = SAVED_SETTINGS.lock();
-            let saved = device.original(&originals)?;
-            originals.insert(device.identity, Arc::downgrade(&saved));
-            *original = Some(saved);
-        }
-        apply(&guard.held)?;
+        recover_before_abort();
+        self.hold()?;
+        let guard = RawGuard { held: DropGuard::new(self, |terminal| terminal.release(Device::recover).unwrap_or_else(unrestored)), size: None };
+        self.make_raw()?;
         Ok(guard)
+    }
+
+    pub(crate) fn recover(&self) -> Result<(), TerminalError> { self.devices().map(Device::recover).reduce(Result::and).unwrap_or(Ok(())) }
+
+    fn devices(&self) -> impl Iterator<Item = &Device> { iter::chain([&self.output], Some(&self.input).filter(|input| input.identity != self.output.identity)) }
+
+    fn make_raw(&self) -> Result<(), TerminalError> {
+        self.devices().try_for_each(|device| {
+            device.in_foreground(|| {
+                let mut settings = attributes(&device.fd)?;
+                settings.make_raw();
+                set(&device.fd, &settings)
+            })
+        })
+    }
+
+    fn hold(&self) -> Result<(), TerminalError> {
+        let table = HELD.lock();
+        let mut table = table.borrow_mut();
+        let held = self.devices().map(|device| {
+            let settings = original(&device.fd, device.identity, &table)?;
+            device.is_foreground().ok_or_else(|| {
+                let source = io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
+                Operation::Control("set terminal mode").failure(source)
+            })?;
+            Ok(Device { fd: device.fd.clone(), identity: device.identity, settings })
+        });
+        let held = held.collect::<Result<Vec<_>, TerminalError>>()?;
+        held.into_iter().for_each(|device| table.entry(device.identity).or_insert((device, 0)).1 += 1);
+        Ok(())
+    }
+
+    fn release(&self, give_back: fn(&Device) -> Result<(), TerminalError>) -> Result<(), TerminalError> {
+        let table = HELD.lock();
+        let mut table = table.borrow_mut();
+        self.devices().for_each(|device| _ = table.entry(device.identity).and_modify(|(_, holders)| *holders -= 1));
+        table.extract_if(.., |_, (_, holders)| *holders == 0).map(|(_, (device, _))| give_back(&device)).reduce(Result::and).unwrap_or(Ok(()))
     }
 }
 
 #[derive(Debug)]
 #[must_use = "the guard holds the terminal in raw mode"]
 pub struct RawGuard<'terminal> {
-    held: [(&'terminal Device, Option<Arc<Termios>>); 2],
+    held: DropGuard<&'terminal Terminal, fn(&'terminal Terminal)>,
     size: Option<Winsize>,
-}
-
-impl Drop for RawGuard<'_> {
-    fn drop(&mut self) { self.release().unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not restore terminal settings")); }
 }
 
 impl RawGuard<'_> {
     pub async fn resized(&mut self) -> Result<Winsize, TerminalError> {
-        let Self { held, size } = self;
-        let held = &*held;
-        let [_, (output, _)] = held;
-        resized(&output.fd, size, || apply(held)).await
+        let terminal = *self.held;
+        resized(&terminal.output.fd, &mut self.size, || terminal.make_raw()).await
     }
 
-    pub fn restore(mut self) -> Result<(), TerminalError> { self.release() }
-
-    fn release(&mut self) -> Result<(), TerminalError> {
-        let mut originals = SAVED_SETTINGS.lock();
-        self.held.iter_mut().filter_map(|(device, original)| Some((device, Arc::into_inner(original.take()?)?))).try_for_each(|(device, original)| {
-            originals.remove(&device.identity);
-            device.set(&original)
-        })
-    }
+    pub fn restore(self) -> Result<(), TerminalError> { DropGuard::dismiss(self.held).release(Device::restore) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,8 +131,9 @@ enum Identity {
 
 #[derive(Debug)]
 struct Device {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
     identity: Identity,
+    settings: Termios,
 }
 
 impl Device {
@@ -118,29 +141,61 @@ impl Device {
         let opened = duplicate(fd).and_then(|fd| {
             let session = tcgetsid(&fd).map(|session| Identity::Controlling(session.as_raw_nonzero()));
             let identity = session.or_else(|_| fstat(&fd).map(|status| Identity::Device(status.st_dev, status.st_ino)))?;
-            Ok(Self { fd, identity })
+            Ok((Arc::new(fd), identity))
         });
-        opened.map_err(descriptor_error)
+        let (held, identity) = opened.map_err(descriptor_error)?;
+        let settings = original(&held, identity, &HELD.lock().borrow())?;
+        Ok(Self { fd: held, identity, settings })
     }
 
-    fn is_foreground(&self) -> bool { tcgetpgrp(&self.fd).map_or(true, |group| group == getpgrp()) }
+    fn restore(&self) -> Result<(), TerminalError> { self.in_foreground(|| set(&self.fd, &self.settings)) }
 
-    fn original(&self, originals: &BTreeMap<Identity, Weak<Termios>>) -> Result<Arc<Termios>, TerminalError> {
-        originals.get(&self.identity).and_then(Weak::upgrade).map_or_else(|| attributes(&self.fd).map(Arc::new), Ok)
+    fn recover(&self) -> Result<(), TerminalError> {
+        self.in_foreground(|| {
+            let restored = set(&self.fd, &self.settings);
+            end_modes(&self.fd);
+            restored
+        })
     }
 
-    fn set(&self, settings: &Termios) -> Result<(), TerminalError> { if self.is_foreground() { set(&self.fd, settings) } else { Ok(()) } }
+    fn in_foreground(&self, act: impl FnOnce() -> Result<(), TerminalError>) -> Result<(), TerminalError> { if self.is_foreground() { act() } else { Ok(()) } }
+
+    fn is_foreground(&self) -> bool { tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn apply(held: &[(&Device, Option<Arc<Termios>>)]) -> Result<(), TerminalError> {
-    held.iter().filter_map(|(device, original)| Some((device, original.as_deref()?))).try_for_each(|(device, original)| {
-        let mut raw = original.clone();
-        raw.make_raw();
-        device.set(&raw)
-    })
+// --- [RECOVERY]
+
+fn original(fd: impl AsFd, identity: Identity, held: &BTreeMap<Identity, (Device, usize)>) -> Result<Termios, TerminalError> {
+    held.get(&identity).map_or_else(|| attributes(fd), |(device, _)| Ok(device.settings.clone()))
 }
+
+fn recover_before_abort() {
+    static INSTALLED: Once = Once::new();
+    let install = || {
+        update_hook(|print, panic| {
+            drop(HELD.lock().try_borrow().map(|held| held.values().for_each(|(device, _)| drop(device.recover()))));
+            print(panic);
+        });
+    };
+    cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
+}
+
+fn end_modes(fd: impl AsFd) {
+    let written = fcntl_getfl(&fd).and_then(|flags| {
+        fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
+        let written = retry_on_intr(|| write(&fd, MODES_ENDED.as_bytes()));
+        fcntl_setfl(&fd, flags).and(written)
+    });
+    _ = written;
+}
+
+pub(crate) fn unrestored(error: TerminalError) {
+    tracing::warn!(error = %Report::new(error), "could not restore terminal settings");
+}
+
+// --- [CONTROL]
 
 pub(crate) fn attributes(fd: impl AsFd) -> Result<Termios, TerminalError> { tcgetattr(fd).map_err(|source| Operation::Control("read terminal settings").failure(source)) }
 

@@ -12,7 +12,7 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use walkdir::WalkDir;
 
 use self::changes::{Catalog, Changes, HazardKind, Lock};
-use crate::connection::{LOCK_TIMEOUT, MAINTENANCE_SETTINGS};
+use crate::connection::LOCK_TIMEOUT;
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
@@ -95,8 +95,6 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
     hex::encode(digest.finalize())
 }
 
-pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
-
 // --- [RECONCILIATION]
 
 impl Catalog {
@@ -151,8 +149,7 @@ impl Server<'_> {
             }
         };
         let Changes { before, together, online, .. } = self.catalog(database).await?.changes(wanted, database, allowed_hazards)?;
-        let options = self.endpoints.login(owner, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied());
-        let options = options.options([("lock_timeout", format!("{}ms", milliseconds(*lock_timeout))), ("check_function_bodies", "off".to_owned())]);
+        let options = self.endpoints.maintaining(owner, password, (database, *lock_timeout))?.options([("check_function_bodies", "off")]);
         let applied = self.endpoints.opened((self.endpoints.server, options), (owner, database), async |connection| {
             let run = async |held: &mut PgConnection, statement: &String| {
                 let ran = sqlx::raw_sql(AssertSqlSafe(statement.as_str())).execute(held).await;

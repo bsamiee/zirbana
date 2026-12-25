@@ -57,7 +57,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 
 ## [02]-[RECOVERY]
 
-`dump` writes a tar archive and returns the `Snapshot` that describes it. Keep both. The archive holds the data, planner statistics, extension versions, database settings and grants, and the roles the database uses without their passwords.
+`dump` writes a tar archive and returns the `Snapshot` that describes it. Keep both. The transaction on the server ends before the archive is transferred. The archive holds the data, planner statistics, extension versions, database settings and grants, and the roles the database uses without their passwords.
 
 - `rehearse` restores into an isolated server started with the captured settings, compares the inventory and runs `pg_amcheck`
 - `recover` restores beside the original. The copy takes its name after its rows, large objects, sequences and locale match
@@ -86,13 +86,15 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `DatabaseSpec::acquisition` creates, adopts or reads a database. Adopting and reading refuse a missing one
 - `Adopt` gives every object to the owner role and resets the logins in `roles`. It refuses a database another owner marked
 - `Read` grants `roles` access to the present objects and changes nothing else
-- `Server::drop_database` drops a database with its roles
+- `Server::drop_database` drops a database with its roles. It refuses both without the owner's mark, and repeating it finishes an interrupted drop
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
-- `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order
+- `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order, and drops what an interrupted rebuild left
 - `ServerSpec::pooled_connections` returns how many connections each database leaves to a provider's pool
 - `Endpoints::reconnect_pooler` retires server connections and returns whether they drained in time
 - `schema::installation` installs and repairs the schema of a library from its statements
-- `Server::repack` rewrites a table while it serves traffic. `Server::vacuum_priorities` lists the tables autovacuum will visit first
+- `Server::repack` rewrites a table while it serves traffic. `lock_timeout` bounds the wait for the exclusive lock that ends it
+- `Server::vacuum_priorities` lists the tables autovacuum will visit first
+- `Endpoints::with_session` waits up to 30 seconds for a connection and 3 seconds for a lock. PostgreSQL cancels a statement within seconds of losing its client
 - `roles::privileges::grant_schema` gives roles their stated privileges in one schema and revokes the rest
 - `statistics` samples the server and `pgbouncer::PoolerSample` its pools. The `opentelemetry` feature maps both to metrics
 

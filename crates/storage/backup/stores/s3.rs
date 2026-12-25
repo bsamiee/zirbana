@@ -3,9 +3,9 @@ use std::fs::File;
 
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::MultipartUpload;
+use aws_sdk_s3::types::{MultipartUpload, ObjectLockRetentionMode};
 use jiff::Timestamp;
-use zirbana_accounts::{ProviderError, Scope};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::objects::ObjectVersion;
 use zirbana_object_storage::transfers::{DownloadedObject, Upload};
@@ -41,8 +41,13 @@ impl Store for S3 {
     }
 
     async fn create(&self, key: &str, Contents { file, content_type, metadata, retain_until }: Contents<'_>) -> Result<(), ProviderError> {
-        let retain_until = retain_until.map(|at| DateTime::from_nanos(at.as_nanosecond()).unwrap_or_else(|_| DateTime::from_secs(at.as_second())));
+        let retain_until = retain_until.map(date);
         self.storage.upload(&self.bucket, key, file, Upload { content_type, metadata, create_only: true, retain_until }).await
+    }
+
+    async fn retain_until(&self, ObjectVersion { key, version }: &ObjectVersion, until: Timestamp) -> Result<(), ProviderError> {
+        let version = version.as_deref().ok_or_else(|| self.storage.provider().refuse(key, Refusal::Unsupported("its bucket keeps no versions to lock")))?;
+        self.storage.retain_until(&self.bucket, key, version, date(until), &ObjectLockRetentionMode::Governance).await
     }
 
     async fn download(&self, key: &str, file: File) -> Result<Option<DownloadedObject>, ProviderError> { self.storage.download(&self.bucket, key, file).await }
@@ -60,3 +65,5 @@ impl Store for S3 {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn timestamp(date: &DateTime) -> Option<Timestamp> { Timestamp::new(date.secs(), date.subsec_nanos().cast_signed()).ok() }
+
+fn date(at: Timestamp) -> DateTime { DateTime::from_nanos(at.as_nanosecond()).unwrap_or_else(|_| DateTime::from_secs(at.as_second())) }

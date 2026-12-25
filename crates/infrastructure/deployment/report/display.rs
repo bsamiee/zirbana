@@ -53,8 +53,9 @@ impl fmt::Display for Plan {
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(f, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, routes, images, inventory, basis, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
+        if let Scope::Named { scheduling, choices, routes, images, inventory, basis, ingress, private_paths, backup, backup_coverage, .. } = &self.scope {
             writeln!(f, "Scheduling {scheduling}")?;
+            choices.iter().try_for_each(|(workload, choice)| write!(f, "{workload} {choice}"))?;
             basis.iter().try_for_each(|basis| writeln!(f, "State revision {basis}"))?;
             ingress.iter().try_for_each(|ingress| writeln!(f, "Ingress on {ingress}"))?;
             private_paths.iter().try_for_each(|(from, to, path)| writeln!(f, "Private route from {from} to {to}, {path}"))?;

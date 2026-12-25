@@ -1,18 +1,21 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
+use std::io;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::QueryScalar;
-use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres};
+use tokio::time::timeout;
 use validated::Validated;
 
 #[cfg(feature = "docker")]
 use crate::docker::Container;
 use crate::errors::PostgresError;
+use crate::installation::IDLE_IN_TRANSACTION;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,14 +25,20 @@ pub(crate) const MAINTENANCE_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
     ("lock_timeout", "0"),
     ("transaction_timeout", "0"),
-    ("idle_in_transaction_session_timeout", "0"),
+    IDLE_IN_TRANSACTION,
     ("idle_session_timeout", "0"),
+    ("client_connection_check_interval", "5s"),
+    ("tcp_keepalives_idle", "30"),
+    ("tcp_keepalives_interval", "10"),
+    ("tcp_keepalives_count", "3"),
     ("default_transaction_read_only", "off"),
     ("local_preload_libraries", ""),
     ("search_path", "public,pg_temp"),
 ];
 
 pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,7 +60,7 @@ pub struct Endpoints<'record> {
 impl Endpoints<'_> {
     pub fn options(self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let preloaded = self.superuser.then_some(("session_preload_libraries", ""));
-        self.login(self.administrator, self.password, database).map(|options| options.options(MAINTENANCE_SETTINGS.iter().copied().chain(preloaded)))
+        self.maintaining(self.administrator, self.password, (database, LOCK_TIMEOUT)).map(|options| options.options(preloaded))
     }
 
     pub async fn with_session<T>(self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
@@ -60,6 +69,11 @@ impl Endpoints<'_> {
 
     pub async fn verify_login(self, role: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> {
         self.opened((self.server, self.login(role, password, database)?), (role, database), async |_| Ok(())).await
+    }
+
+    pub(crate) fn maintaining(self, role: &str, password: &SecretString, (database, lock_timeout): (&str, Duration)) -> Result<PgConnectOptions, PostgresError> {
+        let options = self.login(role, password, database)?.options(MAINTENANCE_SETTINGS.iter().copied());
+        Ok(options.options([("lock_timeout", format_args!("{}ms", milliseconds(lock_timeout)))]))
     }
 
     pub(crate) fn login(self, role: &str, password: &SecretString, database: &str) -> Result<PgConnectOptions, PostgresError> {
@@ -101,17 +115,23 @@ impl Endpoints<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn connect(options: PgConnectOptions) -> BoxFuture<'static, Result<PgConnection, sqlx::Error>> { async move { PgConnection::connect_with(&options).await }.boxed() }
+fn connect(options: PgConnectOptions) -> BoxFuture<'static, Result<PgConnection, sqlx::Error>> {
+    async move { timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options)).await.unwrap_or_else(|elapsed| Err(io::Error::from(elapsed).into())) }.boxed()
+}
 
 fn close(connection: PgConnection) -> BoxFuture<'static, Result<(), sqlx::Error>> { connection.close().boxed() }
+
+pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
 
 pub(crate) fn identifier(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
 
 pub(crate) fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
 
+pub(crate) async fn execute(connection: &mut PgConnection, statement: String) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop) }
+
 pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), sqlx::Error> {
     match statement.fetch_optional(&mut *connection).await? {
-        Some(written) => connection.execute(sqlx::raw_sql(AssertSqlSafe(written))).await.map(drop),
+        Some(written) => execute(connection, written).await,
         None => Ok(()),
     }
 }
