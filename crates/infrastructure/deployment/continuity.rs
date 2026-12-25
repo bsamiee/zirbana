@@ -81,7 +81,9 @@ impl Database {
 
     fn subject(&self) -> Subject { Subject { service: self.instance.to_string(), name: self.name.clone() } }
 
-    fn unmanaged(&self) -> DeploymentError { DeploymentError::Destination { name: self.to_string(), reason: "no machine of the environment runs a PostgreSQL database or key-value store with this name".to_owned() } }
+    fn unmanaged(&self) -> DeploymentError {
+        DeploymentError::Destination { name: self.to_string(), reason: "no machine of the environment runs a PostgreSQL database or key-value store with this name".to_owned() }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -237,8 +239,10 @@ impl fmt::Display for Recovery {
                 )?;
                 changed.iter().try_for_each(|difference| writeln!(out, "{difference}"))
             }
-            Rehearsal::Valkey { source: Dataset { engine, captured, .. }, keys } =>
-                writeln!(out, "Restored `{database}` as captured on {engine} at {captured}{place}. The checksum of the copy matches, and the server loaded {keys} keys. Their number at the source is unknown, as apps went on writing."),
+            Rehearsal::Valkey { source: Dataset { engine, captured, .. }, keys } => writeln!(
+                out,
+                "Restored `{database}` as captured on {engine} at {captured}{place}. The checksum of the copy matches, and the server loaded {keys} keys. Their number at the source is unknown, as apps went on writing."
+            ),
         }
     }
 }

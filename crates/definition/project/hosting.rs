@@ -128,9 +128,8 @@ impl HostedService {
     #[must_use]
     pub const fn admits(&self) -> &[Admission] {
         match self {
-            Self::AzurePostgres(azure::FlexibleServer { admits, .. })
-            | Self::GoogleCloudSql(google::CloudSql { admits, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { admits, .. }) => admits.as_slice(),
+            Self::AzurePostgres(azure::FlexibleServer { admits, .. }) | Self::GoogleCloudSql(google::CloudSql { admits, .. }) | Self::DigitaloceanPostgres(digitalocean::Postgres { admits, .. }) =>
+                admits.as_slice(),
             Self::AwsRds(_) | Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} | Self::DopplerProject {} => &[],
         }
     }

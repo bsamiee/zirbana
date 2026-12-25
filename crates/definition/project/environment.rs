@@ -19,7 +19,7 @@ use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
 use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
-use crate::reference::{Adoption, Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Address, Adoption, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Addressed, Edge, Ingress, Route};
