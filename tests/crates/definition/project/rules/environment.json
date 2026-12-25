@@ -46,6 +46,7 @@
                 { "id": "machine:near", "capacity": { "ssh": { "host": "near.internal" } }, "connection": { "jump": { "refused": "machine:far" } } },
                 { "id": "machine:far", "capacity": { "ssh": { "host": "far.internal" } }, "connection": { "jump": { "refused": "machine:near" } } }
             ],
+            "backup": { "store": { "aws.s3": { "bucket": "archives" } }, "schedule": { "every": "1d", "keep": 7, "within": { "refused": "25h" } } },
             "retireMachines": [
                 { "machine": { "refused": "machine:web" }, "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1" },
                 { "machine": "machine:old", "capacity": { "refused": { "ssh": { "host": "old.internal" } } }, "providerId": "2" },
