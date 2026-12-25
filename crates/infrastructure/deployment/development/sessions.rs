@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use zirbana::app::process::Ready;
 use zirbana::resource::Request;
-use zirbana_docker::Docker;
+use zirbana_docker::{Docker, Project};
 use zirbana_docker::projects::Owner;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_filesystem::existing;
@@ -23,7 +23,7 @@ use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
 use crate::application::task::settle_interrupted;
-use crate::development::checkouts::reclaimed;
+use crate::development::checkouts::{discard_images, locked, reclaimed, registered};
 use crate::development::{cleanup, fixtures, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
@@ -88,6 +88,11 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let clean = async |key: &LeaseKey| {
         settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did"));
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await?;
+        let discarding = registered(folder, key.as_ref()).await?.map(async |_| {
+            let holding = locked(folder, key.as_ref()).await?;
+            Ok::<_, DeploymentError>(discard_images(&docker, &Project::new(NAMESPACE, key.as_ref()), &holding, bound).await?)
+        });
+        OptionFuture::from(discarding).await.transpose()?;
         existing(fs_err::tokio::remove_file(fixtures::lock(home, &engine.version, key.as_ref())).await)?;
         tracing::info!(%key, "removed its objects");
         Ok::<_, DeploymentError>(())

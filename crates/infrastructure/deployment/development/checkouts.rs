@@ -4,15 +4,17 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::labels;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, Host as Endpoint, Label, Project};
+use zirbana_docker::{Docker, DockerError, Host as Endpoint, Label, Project};
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::replacement::{Content, Placement, place};
@@ -166,11 +168,16 @@ pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZe
     Ok((removed.into_iter().flatten().collect(), failures))
 }
 
+pub(super) async fn discard_images(docker: &Docker, project: &Project, _holding: &Lock, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
+    docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await.map(drop)
+}
+
 async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
     let Some(holding) = vacant(EngineHome::User(folder).path(Location::CheckoutLock { project: &project.name })).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
     if !checkout.is_gone().await? {
-        return Ok(None);
+        let discarding = docker.filter(|_| checkout.docker.is_some()).map(|docker| discard_images(docker, project, &holding, bound));
+        return Ok(OptionFuture::from(discarding).await.transpose().map(|_| None)?);
     }
     let root = PathBuf::from(&checkout.folder);
     let incomplete =
@@ -192,7 +199,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
     if let Some((reached, observed)) = observed? {
         let removing = async {
             reached.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            reached.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await?;
+            discard_images(reached, project, &holding, bound).await?;
             Ok::<_, DeploymentError>(())
         };
         removing.await.map_err(incomplete)?;

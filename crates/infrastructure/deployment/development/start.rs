@@ -7,6 +7,7 @@ use bollard::models::{ContainerSummary, Network};
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::nev;
+use oci_spec::image::Digest;
 use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
@@ -51,12 +52,12 @@ struct Engine {
 
 struct LocalApp<'run> {
     app: &'run App,
-    image: OnceCell<Runnable> = OnceCell::const_new(),
+    image: OnceCell<(Runnable, Digest)> = OnceCell::const_new(),
     configuration: OnceCell<Configuration> = OnceCell::const_new(),
 }
 
 impl LocalApp<'_> {
-    fn image(&self) -> Result<&Runnable, DeploymentError> { self.image.get().ok_or_else(|| missing(&self.app.id)) }
+    fn image(&self) -> Result<&(Runnable, Digest), DeploymentError> { self.image.get().ok_or_else(|| missing(&self.app.id)) }
 }
 
 pub(super) struct Starting<'run> {
@@ -137,7 +138,7 @@ impl<'run> Starting<'run> {
             let LocalApp { app, image, .. } = self.apps.get(reference.app.name())?;
             app.processes().find(|(name, process)| **name == reference.process && matches!(process.run, Trigger::Release))?;
             let name = process_name(&self.project, app.id.name(), &reference.process, None);
-            Some(Launch::completed(reference, name, image.get()?.reference.digest.clone()))
+            Some(Launch::completed(reference, name, image.get()?.0.reference.digest.clone()))
         });
         let launched = session.processes.into_iter().sorted_by(|left, right| left.reference.cmp(&right.reference));
         Session { processes: released.chain(launched).collect(), ports, record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
@@ -260,7 +261,10 @@ impl<'run> Starting<'run> {
                     Some(sources.capture(&self.project, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
                 }
             };
-            image((docker, daemon), host, (&self.project, app), capture, *bound).await
+            let source = capture.as_ref().map(|capture| capture.definition().digest());
+            let image = image((docker, daemon), host, (&self.project, app), capture, *bound).await?;
+            let source = source.unwrap_or_else(|| image.reference.digest.clone());
+            Ok((image, source))
         };
         let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
         let (acquired, ()) = both(acquired, settled)?;
@@ -271,7 +275,7 @@ impl<'run> Starting<'run> {
     async fn configured<'held>(&'held self, held: &'held LocalApp<'run>) -> Result<(&'held Runnable, &'held Configuration), DeploymentError> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let configuring = held.configuration.get_or_try_init(async || configuration::local((document, &self.project), held.app, &resources.instances, &self.claim.state().services));
-        Ok((held.image()?, configuring.await?))
+        Ok((&held.image()?.0, configuring.await?))
     }
 
     async fn launch(&self, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<(), DeploymentError> {
@@ -294,7 +298,7 @@ impl<'run> Starting<'run> {
         let (docker, state) = (Some(&self.engine()?.docker), self.claim.state());
         let shares = data(&resources.dependencies(document), &resources.instances, &held.app.id).into_iter().map(|(instance, share)| (instance.name(), share, docker));
         let key = state.key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
-        let contents = sealed(&key, &(process, settings, &held.image()?.reference.digest))?;
+        let contents = sealed(&key, &(process, settings, &held.image()?.1))?;
         Ok(Purpose::Release { contents, data: data_identity(&state.services, project, shares).await? })
     }
 
@@ -313,7 +317,7 @@ impl<'run> Starting<'run> {
             }
             Lifetime::Session | Lifetime::Command => {
                 let retired = self.retire(|owner| self.apps.values().all(|held| held.app.names().all(|known| known != owner))).await;
-                let is_current = |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.image.get().is_none_or(|current| held.has_digest(&current.reference.digest)));
+                let is_current = |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.image.get().is_none_or(|(current, _)| held.has_digest(&current.reference.digest)));
                 let is_needed = |held: &Image, image: &str| built_app(&self.project, image).is_none_or(|app| is_current(held, &app));
                 let pruned = self.engine()?.docker.prune_images(Some(&built(&self.project)), is_needed, *bound).await;
                 DeploymentError::cleaned(retired, pruned.map(drop).map_err(DeploymentError::from))
