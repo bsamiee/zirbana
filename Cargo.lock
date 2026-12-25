@@ -10270,6 +10270,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "zirbana-faults",
  "zirbana-jobs",
 ]
