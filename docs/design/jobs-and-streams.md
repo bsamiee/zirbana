@@ -60,7 +60,7 @@ In Python, import `work` from `zirbana.jobs` and pass an async handler to `await
 
 Pass `slots` to `work` to run that many handlers at once in Python or TypeScript. One delivery runs at a time unless stated. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
 
-In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay)` or `Outcome.Failed`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay, reason)` or `Outcome.Failed(reason)`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there. Relays retry a failing database and keep delivering for the others.
 
@@ -71,6 +71,8 @@ Unnamed queues belong to one app. Named queues have one receiver and any number 
 For a queue in the same database, PostgreSQL reuses the waiting job's ID for the same key. Across databases, the relay retries with the same source and delivery identity. The receiver retains receipts through the source's recovery window. A retry with different content requires reconciliation.
 
 ## [02]-[DELIVERY]
+
+Jobs run at least once. A handler has to stand a repeat after a retry, a lost worker, an outage, a restore or an upgrade of the queue's schema. Rows that commit with the completion are written once, recorded steps are read back, and an idempotency key names an outside effect alike on every attempt.
 
 Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. A lease whose reply was lost is asked for again by its token. Retry, failure and dead lettering retain cause, reason and identity for inspection or replay.
 
