@@ -143,9 +143,9 @@ impl Machine {
                     gpus: known().find_map(|held| held.gpus),
                     disk_bytes: match (self.provision, offer.and_then(|offer| offer.storage)) {
                         (Some(Provision::Allocate | Provision::Initialize), Some(Storage::Included(bytes))) => Some(bytes),
-                        _ => reached.and_then(|reached| reached.disk_bytes),
+                        _ => reached.as_ref().and_then(|reached| reached.disk_bytes),
                     },
-                    ..Limits::default()
+                    ..reached.unwrap_or_default()
                 }
             }
         };
@@ -204,6 +204,7 @@ impl Inventory {
             overlay_addresses: observed.overlay_addresses,
             allocating: starting,
             quotas,
+            reviewed: planner.review.saved().map_or_default(|saved| saved.placed.clone()),
             ..recorded
         };
         self.notes.extend(notes);

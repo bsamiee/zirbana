@@ -45,6 +45,7 @@ use crate::plan::works::{owned, service_image};
 use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
+use crate::rollback::needed;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::state::{Claim, DeploymentIdentity, Progress, Snapshot, covered, covers, environment};
 use crate::suppliers::Suppliers;
@@ -75,15 +76,16 @@ struct Deploying<'run> {
 // --- [ACCESS]
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
-    let Opening { planner: Planner { operator, named, .. }, basis } = opening;
+    let Opening { planner: Planner { operator, named, .. }, state: planned } = opening;
     let topology = operator.topology(named);
     let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
     let excluded = networks
         .filter_map(|(name, network)| Some((Address::from(Segment::Network(name.clone())).child(Segment::Ingress), network.internet_access.as_ref().filter(|access| !access.admits_operators())?)));
     let excluded = excluded.collect::<BTreeMap<_, _>>();
     let scope = Scope::write(excluded.keys()).reading([environment()]);
+    let basis = planned.parts(&scope)?;
     let admitting = operator.claimed(run, scope, format!("apply {}", named.id.name()), async |claim| {
-        claim.require_basis(promotion.and_then(|promotion| promotion.expected).unwrap_or(*basis)).await?;
+        claim.require_basis(promotion.and_then(|promotion| promotion.expected), &basis).await?;
         let state = claim.state();
         let changes = excluded.keys().map(|address| change(&state, address.clone(), Action::Update, Value::Null));
         let graph = Graph::new(changes, &state.records)?;
@@ -106,10 +108,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
     let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
-        if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
-            claim.require_basis(expected).await?;
-        }
-        claim.require_parts(&deployment.basis).await?;
+        claim.require_basis(promotion.and_then(|promotion| promotion.expected), &deployment.basis).await?;
         let state = claim.state();
         if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())
             && (state.pending().is_none() || matches!(state.progress(reviewed), Progress::Applied(_)))
@@ -319,6 +318,9 @@ impl Deploying<'_> {
         let held = held.map(|(address, units)| Ok((address, serde_json::to_value(units.iter().filter_map(|unit| running.get_key_value(unit)).collect::<BTreeMap<_, _>>())?)));
         let held = held.collect::<Result<Vec<_>, serde_json::Error>>()?;
         let is_released = unfinished.iter().all(|address| !self.apps.is_empty() && !matches!(address.segments(), [Segment::App(_), ..]));
+        let engines = self.hosts.iter().map(|(&name, host)| (name, host.runtime.get().map(|runtime| (runtime.docker(within), &runtime.daemon.platform)))).collect();
+        let (recorded, builds) = (self.claim.state(), &self.deployment.artifacts.builds);
+        let needed = OptionFuture::from(is_released.then(|| Box::pin(needed(&recorded, builds, &engines, self.bound)))).await.transpose()?;
         let concluding = self.claim.update(|state| {
             for (address, containers) in held {
                 let outcome = state.records.get_mut(address).and_then(Record::outputs_mut);
@@ -334,9 +336,10 @@ impl Deploying<'_> {
             if unfinished.is_empty() {
                 state.prune(|address| covers(covered, address) && self.claim.writes(address));
             }
-            if is_released {
+            if let Some(needed) = &needed {
                 state.begin_release(&self.release, covered)?;
                 state.commit_release(covered)?;
+                state.forget_releases(needed, |address| self.claim.writes(address));
             }
             Ok::<_, StateFailure>(())
         });

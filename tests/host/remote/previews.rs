@@ -383,19 +383,36 @@ fn a_closed_preview_takes_its_protected_data_with_it_and_names_each_volume() -> 
 }
 
 #[test]
-fn the_schedule_ends_the_previews_of_a_production_that_left_the_definition() -> Result<(), Box<dyn Error>> {
-    delivering("previews-orphaned", None, &json!({}), async |delivery| {
-        let head = delivery.push("next", "next")?;
-        delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
+fn a_preview_runs_on_under_the_next_name_of_its_production_and_ends_with_its_pull_request() -> Result<(), Box<dyn Error>> {
+    delivering("previews-renamed", None, &json!({}), async |delivery| {
+        let under = async |held: &Delivery<'_>, production: &str, event: &str, number: Option<u64>| {
+            let Output { stderr, .. } = timeout(WITHIN, held.command(event, number)?.env("ZIRBANA_DELIVERY_ENVIRONMENT", production).output()).await??;
+            Ok::<_, Box<dyn Error>>((held.served().await?, String::from_utf8(stderr)?))
+        };
+        let environments = |served: &Served| served.keys().filter_map(|unit| Some(unit.split_once('/')?.0.to_owned())).collect::<BTreeSet<_>>();
+        let (first, second) = (delivery.push("first", "first")?, delivery.push("second", "second")?);
+        delivery.states(7, [(&first, Some(REPOSITORY), json!({}))]);
         delivery.delivered(PULL, Some(7)).await?;
-        assert_eq!(delivery.pages("pr-7-").await?, vec!["next".to_owned(); 2]);
+        let begun = delivery.served().await?;
+        assert_eq!(delivery.pages("pr-7-").await?, vec!["first".to_owned(); 2]);
+
+        delivery.states(7, [(&first, Some(REPOSITORY), json!({ "state": "closed" }))]);
+        let beside = under(delivery, "staging", "schedule", None).await?;
+        assert_eq!(beside.0, begun, "a delivery beside the one of the preview: {}", beside.1);
 
         let shop = delivery.hosts.repository("acme/shop");
         git(&shop, &["checkout", "--quiet", "main"])?;
-        let renamed = delivery.without_template.replace("environment:production", "environment:live");
+        let renamed = fs_err::read_to_string(shop.join("backend.ts"))?.replace("environment:production", "environment:live");
         committed(&shop, &[("backend.ts", &renamed)], &[])?;
-        let Output { stderr, .. } = timeout(WITHIN, delivery.command("schedule", None)?.env("ZIRBANA_DELIVERY_ENVIRONMENT", "live").output()).await??;
-        assert_eq!(delivery.served().await?, BTreeMap::new(), "the preview of the former production: {}", String::from_utf8_lossy(&stderr));
+        delivery.states(7, [(&second, Some(REPOSITORY), json!({}))]);
+        let scheduled = under(delivery, "live", "schedule", None).await?;
+        assert_eq!(scheduled.0, begun, "the schedule after the rename: {}", scheduled.1);
+        let updated = under(delivery, "live", PULL, Some(7)).await?;
+        assert_eq!((delivery.pages("pr-7-").await?, environments(&updated.0)), (vec!["second".to_owned(); 2], environments(&begun)), "the next commit after the rename: {}", updated.1);
+
+        delivery.states(7, [(&second, Some(REPOSITORY), json!({ "state": "closed" }))]);
+        let closed = under(delivery, "live", "schedule", None).await?;
+        assert_eq!(closed.0, BTreeMap::new(), "the pull request is closed: {}", closed.1);
         Ok(())
     })
 }

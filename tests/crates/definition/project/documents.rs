@@ -64,7 +64,8 @@ fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Re
             if seen.insert((option(place), value.is_string())) {
                 let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
                 let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-                iter::once(json!(-0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
+                let listed = value.is_object().then(|| json!([]));
+                iter::once(json!(-0.5)).chain(listed).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
             }
         }
     }
@@ -90,10 +91,12 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, "apps[0].processes.web.port: found text, expected a whole number from 1 to 65535")]
 #[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, "apps[0].processes.web.port: found integer `70000`, expected a whole number from 1 to 65535")]
 #[case::count_of_none(
-    r#""environments":[{"id":"environment:live","backup":{"store":{"aws.s3":{"bucket":"b"}},"schedule":{"every":"1d","keep":0}}}]"#,
-    "environments[0].backup.schedule.keep: found integer `0`, expected a whole number from 1 to 18446744073709551615"
+    r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"hostinger.vps":{"plan":"kvm-1","dataCenter":0}}}]}]"#,
+    "environments[0].machines[0].capacity.hostinger.vps.dataCenter: found integer `0`, expected a whole number from 1 to 18446744073709551615"
 )]
 #[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, "apps[0].processes.web.entry: the list is empty. State one item at least")]
+#[case::list_in_place_of_a_record(r#""local":[]"#, "local: found a list, expected an object")]
+#[case::fields_of_a_record_in_order(r#""apps":[{"id":"app:web","source":{"node":["./web"]}}]"#, "apps[0].source.node: found a list, expected an object")]
 #[case::kind_without_options(r#""state":"aws.s3""#, "state.aws.s3: this kind takes options. Write an object with the kind as its one key")]
 #[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, "state: found an object, expected an object with one key, which names its kind")]
 #[case::unknown_word(r#""state":"aws.s4""#, "state: unknown word `aws.s4`, expected one of `aws.s3`, ")]
@@ -116,6 +119,10 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
     "environments[0].machines[0].capacity.ssh.user: the value is not a user name"
 )]
 #[case::login_in_a_folder(r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#, "apps[0].source.dotnet.path: the value is not a path")]
+#[case::value_beside_the_name_of_a_build_secret(
+    r#""apps":[{"id":"app:web","source":{"python":{"path":"web","secrets":["TOKEN=hush"]}}}]"#,
+    "apps[0].source.python.secrets[0]: the value is not a variable name"
+)]
 #[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, "state.aws.s3.credential: the value is not a variable name")]
 #[case::value_in_the_name_of_a_variable(
     r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#,

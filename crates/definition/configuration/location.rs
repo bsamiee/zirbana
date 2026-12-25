@@ -52,7 +52,7 @@ impl SourceTree<'_> {
                     fs_err::tokio::read_dir(&folder).await.map_err(unread(&folder)).map(|_| typescript::script(&folder, true))
                 }
                 Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => match base {
-                    Base::Node(package) => typescript::locate(workspace, &at(package)).await,
+                    Base::Node(node) => typescript::locate(workspace, &at(&node.package)).await,
                     Base::Python(package) => python::locate(at(package)).await,
                     Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
                     Base::Dotnet(package) => dotnet::locate(workspace, &at(package)).await,

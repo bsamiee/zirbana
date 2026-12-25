@@ -1,3 +1,4 @@
+use crate::hosting::Admission;
 use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::{VariableName, text};
 use crate::provider::ProviderName;
@@ -55,7 +56,7 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "google.CloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.")]
+#[schemars(rename = "google.CloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.")]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
     pub project: ProviderName,
@@ -63,6 +64,9 @@ pub struct CloudSql {
     pub region: ProviderName,
     #[schemars(description = "The Cloud SQL instance tier.")]
     pub tier: ProviderName,
+    #[schemars(description = "Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admits: Vec<Admission> = Vec::new(),
     pub credential: Option<VariableName> = None,
 }
 

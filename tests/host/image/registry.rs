@@ -102,7 +102,7 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
         command: Some(nev!["sh".to_owned(), "-c".to_owned(), script]),
         arguments: BTreeMap::from([("VISIBLE".parse()?, argument.clone())]),
         secrets: ["TOKEN".parse()?].into(),
-        ..application(Ecosystem::Node { folder: "./".into() })
+        ..application(Ecosystem::Node { folder: "./".into(), .. })
     };
     let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;
     let (repository, registry, builders) = (named(&host, "apps"), client(), [Builder::docker(&docker).await?]);

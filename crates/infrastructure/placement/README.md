@@ -68,8 +68,11 @@ instance:main on machine:web (1)
 |  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
 |  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
 |  [10]   | `allocating`, `quotas`           | Machines to order, limits and orders      | Machine exists, order has no limit             |
+|  [11]   | `reviewed`                       | Machines and copies of an earlier review  | Every allowed machine is considered            |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
+
+What other projects and programs hold on a machine goes into `Limits`: `reserved_bytes` is taken off `memory_bytes`, and `listeners` are the TCP sockets they listen on. Leave out the sockets and memory of your own workloads, or a running one is refused beside itself.
 
 Pass the names that servers and databases already have as `NativeNames`. The library derives missing names from addresses, so a renamed app would get a new, empty server while its data stays on the old one.
 
@@ -111,6 +114,8 @@ Machines change between observing and acting. Read them again and call `Placemen
 ## [05]-[CONNECTIONS]
 
 Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
+
+Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
 
 Self-hosted servers run the images pinned in [`images.toml`](images.toml). `postgres::image` and `postgres::parameters` return image and settings for the extensions its databases request.
 

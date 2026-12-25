@@ -19,10 +19,11 @@ use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
+use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine, interface, ports, requirements};
 use zirbana_placement::connection::{Bindings, Credential, ServiceEndpoint, Serving};
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_placement::services::{Instance, Share, ShareKind};
+use zirbana_placement::services::{BucketPolicy, Instance, Share, ShareKind};
 use zirbana_postgres::docker;
 use zirbana_postgres::installation::Installation;
 use zirbana_registry::PinnedImage;
@@ -342,7 +343,7 @@ impl<'definition> Services<'definition> {
         let state = claim.state();
         let proxy = self.target(docker, state.services.stored(proxy.source.name())?);
         let overwritable = self.instances.iter().flat_map(|instance| {
-            let shares = instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Bucket(policy) if !policy.lock));
+            let shares = instance.shares.iter().filter(|share| matches!(&share.kind, ShareKind::Bucket(policy) if !policy.lock));
             shares.map(|share| (instance.name().clone(), share.object().to_owned()))
         });
         let overwritable = overwritable.collect::<Vec<_>>();
@@ -383,6 +384,10 @@ impl<'definition> Services<'definition> {
         };
         Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| others(vec![error])))
     }
+}
+
+pub(crate) fn bucket_spec(BucketPolicy { public, expire, lock, origins }: &BucketPolicy) -> BucketSpec {
+    BucketSpec { public: *public, expiration_days: expire.map(|days| days.0.into()), append_only: *lock, origins: origins.iter().map(ToString::to_string).collect(), ..BucketSpec::default() }
 }
 
 // --- [RECORDS]

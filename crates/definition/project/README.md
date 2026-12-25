@@ -62,6 +62,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ## [03]-[COMPARE_WITH_RECORDS]
 
-If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier.
+If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier. To name an object that another backend recorded, store a `reference::RecordedAddress`, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. It ends with the ID of the revision. No definition takes one.
 
 Addresses change when somebody renames a declaration and states the old one in `aliases`. Apply `Document::renames` to your records before you compare them with a new document. Otherwise a renamed database looks like a removed one beside a new, empty one, and your program could delete its data. `Renames::current` translates one address, and `Renames::rewritten` each address in a JSON value.

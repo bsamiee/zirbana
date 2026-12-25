@@ -6,9 +6,9 @@ use google_cloud_compute_v1::model::{self, AccessConfig, access_config, address,
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, current, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
-use super::{Address, AddressFamily, Change, Request, finished, selected};
+use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::google::Attachable;
 use crate::machines::google::PROVIDER;
 
@@ -52,7 +52,7 @@ impl Kind<Project> for Address {
                 let (_, reserved) = reserved?;
                 other?.is_none().ok_or_else(|| PROVIDER.refuse(machine, Refusal::State("its network interface holds another reserved address, which must be unassigned first")))?;
                 if let Some(config) = config {
-                    finished(project, &release(config).await?, "release the interface's ephemeral address").await?;
+                    project.finish(&release(config).await?, "release the interface's ephemeral address").await?;
                 }
                 let tier = reserved.network_tier.as_ref().and_then(address::NetworkTier::name).map(access_config::NetworkTier::from);
                 let wanted = AccessConfig::new().set_type(access_config::Type::OneToOneNat).set_nat_ip(ip).set_or_clear_network_tier(tier);

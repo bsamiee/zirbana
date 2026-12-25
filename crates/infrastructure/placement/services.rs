@@ -59,6 +59,7 @@ impl Instance<InstancePlacement<Candidates>> {
         let hosting = match self.placed.hosting {
             Hosting::Provider(offering) => Hosting::Provider(offering),
             Hosting::Machine { engine, .. } => Hosting::Machine { engine, on: machine(&address)? },
+            Hosting::Unserved(engine) => Hosting::Unserved(engine),
         };
         Some(Instance { placed: InstancePlacement { hosting, ..self.placed }, ..self })
     }
@@ -76,14 +77,20 @@ pub struct InstancePlacement<Machine = Id<{ Kind::Machine }>> {
 pub enum Hosting<Machine = Id<{ Kind::Machine }>> {
     Machine { engine: ServiceEngine, on: Machine },
     Provider(HostedService),
+    Unserved(ServiceEngine),
+}
+
+impl<Machine> Hosting<Machine> {
+    #[must_use]
+    pub fn run_by(engine: ServiceEngine, on: Machine) -> Self { if engine.is_runnable() { Self::Machine { engine, on } } else { Self::Unserved(engine) } }
 }
 
 impl<Machine> InstancePlacement<Machine> {
     #[must_use]
     pub const fn machine(&self) -> Option<&Machine> {
         match &self.hosting {
-            Hosting::Machine { engine, on } if engine.is_runnable() => Some(on),
-            Hosting::Machine { .. } | Hosting::Provider(_) => None,
+            Hosting::Machine { on, .. } => Some(on),
+            Hosting::Provider(_) | Hosting::Unserved(_) => None,
         }
     }
 }
@@ -101,14 +108,14 @@ impl ServicePlacement for ServiceEngine {
 impl<Machine> ServicePlacement for InstancePlacement<Machine> {
     fn engine(&self) -> Option<ServiceEngine> {
         match self.hosting {
-            Hosting::Machine { engine, .. } => Some(engine),
+            Hosting::Machine { engine, .. } | Hosting::Unserved(engine) => Some(engine),
             Hosting::Provider(_) => None,
         }
     }
 
     fn provider(&self) -> Option<&HostedService> {
         match &self.hosting {
-            Hosting::Machine { .. } => None,
+            Hosting::Machine { .. } | Hosting::Unserved(_) => None,
             Hosting::Provider(offering) => Some(offering),
         }
     }

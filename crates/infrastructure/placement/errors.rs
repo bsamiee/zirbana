@@ -69,13 +69,16 @@ pub enum PlacementConflict {
             None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted}{shares}"),
             Some(amount) => {
                 let (taken, holders) = (resource.amount(held.values().sum()), resource.shares(held));
-                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount((*amount).into()))
+                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount((*amount).into()))?;
+                others.iter().try_for_each(|&bytes| write!(out, " beside {} of other projects and programs", resource.amount(bytes.into())))
             }
         }
     }))]
-    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64> },
+    Capacity { machine: Name, resource: Resource, needed: BTreeMap<Address, u128>, held: BTreeMap<Address, u128>, observed: Option<u64>, others: Option<u64> },
     #[display("{machine} has TCP port {port} once, and each of these takes it: {}", claims.iter().format(", "))]
     Port { machine: Name, port: NonZero<u16>, claims: NEVec<Site> },
+    #[display("{claim} needs TCP port {port} of {machine}, where another project or a program of the host listens on it")]
+    Taken { machine: Name, port: NonZero<u16>, claim: Site },
     #[display("quota {name} in {scope} has {remaining} left, and the orders need {required}")]
     Quota { scope: String, name: String, required: u128, remaining: u64 },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
@@ -89,7 +92,7 @@ impl PlacementConflict {
     pub const fn machine(&self) -> Option<&Name> {
         match self {
             Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) | Self::Untried(_) => None,
-            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } => Some(machine),
+            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } | Self::Taken { machine, .. } => Some(machine),
         }
     }
 }

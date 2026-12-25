@@ -9,7 +9,7 @@ from zirbana._values import Children, Declaration, build, copied, linked, sole
 import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
-lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
 lazy from typing import Literal
 lazy from zirbana._lists import ListOf
 
@@ -17,6 +17,8 @@ __all__ = [
     "Acme",
     "Address",
     "AddressFamily",
+    "Alert",
+    "Admission",
     "App",
     "Attempts",
     "Backend",
@@ -101,6 +103,8 @@ __all__ = [
     "ReadyHttp",
     "ReadyTcp",
     "Receive",
+    "RegistryConnection",
+    "RegistryConnectionAuthority",
     "Replicas",
     "Request",
     "RequestProcess",
@@ -141,6 +145,7 @@ __all__ = [
     "Vpc",
     "Zone",
     "acme",
+    "alert",
     "app",
     "aws",
     "azure",
@@ -211,6 +216,10 @@ type Address = str
 
 
 type AddressFamily = Literal["ipv4", "ipv6"]
+
+
+type Admission = Literal["runner"] | IpNet
+"""An IPv4 range, or `runner` for the public address of the computer that applies."""
 
 
 type Attempts = Literal["unlimited"] | int
@@ -322,6 +331,10 @@ type Ready = Literal["notify"] | ReadyHttp | ReadyTcp | ReadyExec
 """When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
 
 
+type RegistryConnection = Literal["http"] | RegistryConnectionAuthority
+"""How the engine and the Docker of each machine connect to an image registry."""
+
+
 type Replicas = Literal["each"] | int
 """Number of copies, or `each` for one on every eligible machine."""
 
@@ -417,6 +430,24 @@ def acme(email: str, /, *, directory: str | None = None) -> Acme:
     return build(Acme, {"email": email, "directory": directory})
 
 
+class Alert(Declaration):
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric."""
+
+    __slots__ = ()
+
+
+def alert(rule: str, metric: str, /, *, rate: bool | None = None, service: str | None = None) -> Alert:
+    """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+
+    Args:
+        rule: Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+        metric: Name of the metric whose series the rule judges.
+        rate: Judge the growth of a counter per second in place of its value.
+        service: Service whose series the rule judges. Defaults to every service of the environment.
+    """
+    return build(Alert, {"rule": rule, "metric": metric, "rate": rate, "service": service})
+
+
 class App(Declaration):
     """Deployable application with a source, processes, resource requests, and settings."""
 
@@ -479,6 +510,7 @@ def backend(
     delivery: Delivery | None = None,
     hosted: ListOf[HostedService] | None = None,
     network: Mesh | None = None,
+    registries: Mapping[str, RegistryConnection] | None = None,
     registry: ImageRepository | None = None,
     state: Store | None = None,
     timeout: Duration | None = None,
@@ -490,6 +522,7 @@ def backend(
         delivery: How a code host promotes revisions and manages previews for this backend.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
         network: Private connectivity shared across machines and CI.
+        registries: Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them.
         registry: Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.
         state: Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
@@ -501,6 +534,7 @@ def backend(
             "delivery": delivery,
             "hosted": hosted,
             "network": network,
+            "registries": registries,
             "registry": registry,
             "state": state,
             "timeout": timeout,
@@ -513,13 +547,13 @@ def backend(
 
 
 class Backups(Declaration):
-    """Bucket and schedule for database recovery copies."""
+    """Bucket and schedule for recovery copies of databases and key-value stores."""
 
     __slots__ = ()
 
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
-    """Bucket and schedule for database recovery copies.
+    """Bucket and schedule for recovery copies of databases and key-value stores.
 
     Args:
         store: Existing bucket, separate from the backend's state.
@@ -541,6 +575,8 @@ def node(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    include_workspace_root: bool | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Node:
     """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
 
@@ -549,8 +585,21 @@ def node(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        include_workspace_root: Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Node, {"path": path, "build": build, "cache": cache, "env": env}, tag="node")
+    return zirbana._values.build(
+        Node,
+        {
+            "path": path,
+            "build": build,
+            "cache": cache,
+            "env": env,
+            "includeWorkspaceRoot": include_workspace_root,
+            "secrets": secrets,
+        },
+        tag="node",
+    )
 
 
 class Python(Declaration):
@@ -566,6 +615,7 @@ def python(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Python:
     """A project folder of a uv workspace. Each process states its `entry`.
 
@@ -574,8 +624,13 @@ def python(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Python, {"path": path, "build": build, "cache": cache, "env": env}, tag="python")
+    return zirbana._values.build(
+        Python,
+        {"path": path, "build": build, "cache": cache, "env": env, "secrets": secrets},
+        tag="python",
+    )
 
 
 class Dotnet(Declaration):
@@ -591,6 +646,7 @@ def dotnet(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Dotnet:
     """A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
 
@@ -599,8 +655,13 @@ def dotnet(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Dotnet, {"path": path, "build": build, "cache": cache, "env": env}, tag="dotnet")
+    return zirbana._values.build(
+        Dotnet,
+        {"path": path, "build": build, "cache": cache, "env": env, "secrets": secrets},
+        tag="dotnet",
+    )
 
 
 class Rust(Declaration):
@@ -617,6 +678,7 @@ def rust(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Rust:
     """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
 
@@ -626,10 +688,11 @@ def rust(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
     return zirbana._values.build(
         Rust,
-        {"path": path, "bin": bin, "build": build, "cache": cache, "env": env},
+        {"path": path, "bin": bin, "build": build, "cache": cache, "env": env, "secrets": secrets},
         tag="rust",
     )
 
@@ -921,7 +984,7 @@ class Environment(Declaration):
 def environment(
     name: str,
     /,
-    *declarations: ReservedAddress | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
+    *declarations: ReservedAddress | Alert | Backups | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Vpc | Override | Place | Scrape | RetireMachine | Route | DiskSnapshot | Telemetry,
     apps: ListOf[App] | None = None,
     billing_exports: Mapping[str, str] | None = None,
     hosted: ListOf[HostedService] | None = None,
@@ -964,6 +1027,7 @@ def environment(
         one={Backups: "backup", Ingress: "ingress", Telemetry: "telemetry"},
         many={
             ReservedAddress: "addresses",
+            Alert: "alerts",
             Container: "containers",
             Daemon: "daemons",
             Disk: "disks",
@@ -1357,6 +1421,7 @@ def bucket(
     aliases: ListOf[Address] | None = None,
     expire: Days | None = None,
     lock: bool | None = None,
+    origins: ListOf[str] | None = None,
     protect: bool | None = None,
     public: bool | None = None,
 ) -> Bucket:
@@ -1367,12 +1432,21 @@ def bucket(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
+        origins: Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         public: Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `False`.
     """
     return build(
         Bucket,
-        {"name": name, "aliases": aliases, "expire": expire, "lock": lock, "protect": protect, "public": public},
+        {
+            "name": name,
+            "aliases": aliases,
+            "expire": expire,
+            "lock": lock,
+            "origins": origins,
+            "protect": protect,
+            "public": public,
+        },
         tag="bucket",
     )
 
@@ -1843,6 +1917,7 @@ def telemetry(
     endpoint: str,
     /,
     *,
+    headers: Mapping[str, str] | None = None,
     logs: Otlp | None = None,
     metrics: Otlp | None = None,
     protocol: OtlpProtocol | None = None,
@@ -1854,6 +1929,7 @@ def telemetry(
 
     Args:
         endpoint: Collector base URL. HTTP exporters append the path for each signal.
+        headers: Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value.
         logs: Destination of logs. Defaults to the collector.
         metrics: Destination of metrics. Defaults to the collector.
         protocol: Export transport. Defaults to OTLP over HTTP with binary protobuf.
@@ -1865,6 +1941,7 @@ def telemetry(
         Telemetry,
         {
             "endpoint": endpoint,
+            "headers": headers,
             "logs": logs,
             "metrics": metrics,
             "protocol": protocol,

@@ -1,27 +1,17 @@
-use core::assert_matches;
 use core::error::Error;
 use std::collections::BTreeMap;
 use std::io;
 
 use oci_spec::distribution::Reference;
-use serde::Deserialize;
 use serde_json::json;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana::decoding::read;
 use zirbana_docker_tests::Object;
 
 use crate::support::machine::{Machine, with};
 use crate::support::registry::started;
 use crate::support::{own, succeeded, unique};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct Refused {
-    failures: Vec<String>,
-}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -92,10 +82,10 @@ async fn a_rollback_serves_the_image_its_machine_kept_and_says_why_an_older_one_
         machine.converge().await?;
     }
 
-    let refusing = async { Ok(machine.engine(&["rollback", "production", "--to", &oldest, "--apply", "--json"]).output().await?) };
+    let refusing = async { Ok(machine.engine(&["rollback", "production", "--to", &oldest, "--apply"]).output().await?) };
     let (refused, changed) = machine.changes(refusing).await?;
-    let Refused { failures } = read(&refused.stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&refused.stderr)))?;
-    assert_matches!(&*failures, [reason] if reason.contains("app:web") && reason.contains("`registry`"));
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(reason.contains(&format!("the state holds no release {oldest}")), "{reason}");
     assert_eq!((refused.status.success(), changed, machine.served("example.org").await?), (false, Vec::new(), third));
 
     succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;

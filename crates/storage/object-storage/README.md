@@ -1,6 +1,6 @@
 # [OBJECT_STORAGE]
 
-`zirbana-object-storage` creates buckets, brings their access, expiry and lock to what you state, and transfers files. It works with Amazon S3, Cloudflare R2, DigitalOcean Spaces, Backblaze B2 and servers with the S3 API.
+`zirbana-object-storage` creates buckets, brings their access, expiry, lock and web origins to what you state, and transfers files. It works with Amazon S3, Cloudflare R2, DigitalOcean Spaces, Backblaze B2 and servers with the S3 API.
 
 Create, find, adopt, change and remove are operations of [`zirbana-accounts`](../../cloud/accounts/README.md). What a Zirbana deployment does with buckets is in the [design](../../../docs/design/object-storage.md).
 
@@ -35,8 +35,8 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
     let buckets: &dyn Supplier<Bucket> = &storage;
     let spec = BucketSpec { public: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
 
-    buckets.create(("acme-reports", spec), owner).await?;
-    let made = buckets.made(&("acme-reports", spec), owner).await?.ok_or("the bucket is gone")?;
+    buckets.create(("acme-reports", &spec), owner).await?;
+    let made = buckets.made(&("acme-reports", &spec), owner).await?.ok_or("the bucket is gone")?;
     let held = Recorded { identity: made.identity, owner: Some(owner) };
     buckets.change(&held, &spec, Uuid::new_v4()).await?;
 
@@ -67,16 +67,19 @@ Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create
 
 ## [03]-[SETTINGS]
 
-`change` compares the bucket with your `BucketSpec` and writes what differs. If it fails halfway, call it again. It refuses a setting that depends on one your login cannot read, which `Bucket::unresolved` lists. `Bucket::changes` returns the differences without writing them. State every setting in each call, as a field you leave out ends public access, expiry or lock.
+`change` compares the bucket with your `BucketSpec` and writes what differs. If it fails halfway, call it again. It refuses a setting that depends on one your login cannot read, which `Bucket::unresolved` lists. `Bucket::changes` returns the differences without writing them. State every setting in each call, as a field you leave out ends public access, expiry, lock or the answers to web pages.
 
 - `public` lets anybody read an object whose key they know. Nobody can list the keys
 - `versioned: None` leaves versions as they are, and `Some(false)` stops new ones
 - `expiration_days` deletes objects that many days after they were written
 - `append_only` holds each object for `expiration_days`, or for 36,500 days without it. B2 holds for 3,000 days at most
+- `origins` lists the web origins, such as `https://shop.example.com`, whose pages the bucket answers
+
+Pages of these origins may send GET, HEAD, PUT, POST and DELETE with any header, and read `ETag`, which an upload in parts needs. Browsers alone obey this rule. It gives nobody access, so a page also needs a signed URL or a public object. B2 refuses a rule of 1,000 bytes or more, which limits the number of origins.
 
 Expiry covers objects that already exist. If you add or shorten it, the older ones are deleted and nothing brings them back. In a bucket with versions, an object is hidden first and deleted after the same time again. Unfinished uploads are deleted after seven days.
 
-Policy statement `PublicRead`, lifecycle rule `expiration` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
+Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `browser-access` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
 
 `remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` does not ask who made the bucket. `empty` deletes everything in a bucket before that, also what a hold in governance mode protects, which needs `s3:BypassGovernanceRetention` on S3. Holds in compliance mode refuse it.
 
@@ -106,6 +109,8 @@ With `create_only`, `upload` never replaces an object. `Uploaded::Held` says tha
 - On B2, programs that upload one key at the same moment all succeed, and the last object hides the others
 - After an error, the object can exist unless `rejected()` is true
 - Killed uploads leave parts that cost money. `abort_uploads` deletes them. Select old ones, as a younger upload can still be running
+- `select` is asked with the time an upload began, then with the time its last part arrived. Both answers have to select it
+- Parts are listed only for an upload that its key and beginning select
 - `download` compares a checksum on Amazon S3 alone. Elsewhere, compare a digest of your own. After an error, do not use the file
 - `delete_object` without a version only hides the object in a bucket with versions. Its content stays and costs money
 
@@ -117,7 +122,8 @@ Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
 
 - Keys you do not state are deleted once the new one has listed the bucket. State the old one as `Grant::former` until all programs have switched
 - `is_read` shares a bucket that another grant manages. In spite of its name, this user can write and delete as well
-- Without a grant, the user and its keys are deleted. The bucket keeps its objects and holds, and loses public access and expiry
+- Without a grant, the user and its keys are deleted. The bucket keeps its objects and holds, and loses public access, expiry and origins
+- Start the server with `-s3.allowedOrigins=`. By default, SeaweedFS answers pages of every origin at a bucket without `origins`
 
 ## [06]-[PERMISSIONS]
 

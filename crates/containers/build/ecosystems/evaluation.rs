@@ -1,3 +1,4 @@
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
@@ -6,6 +7,7 @@ use std::sync::OnceLock;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use futures::{StreamExt, stream};
 use oci_spec::image::{Arch, Digest, Os, Platform};
+use tokio::time::timeout;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::HelperContainer;
@@ -43,6 +45,7 @@ impl Evaluation<'_> {
 pub struct Evaluator {
     pub cache: Cache,
     pub namespace: Namespace,
+    pub within: Duration = Duration::from_mins(10),
 }
 
 impl Evaluator {
@@ -65,6 +68,7 @@ impl Evaluator {
     }
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command, network }: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
+        const QUIET: Duration = Duration::from_secs(30);
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
         let body = ContainerCreateBody {
             image: Some(docker.acquire(image, Some(platform)).await?.id.to_string()),
@@ -75,8 +79,19 @@ impl Evaluator {
         let evaluated = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
-            container.run(command, Limits { within: Duration::MAX, bytes: usize::MAX }).await?.success(|| invocation).map_err(DockerError::exited(container.id()))
+            let mut reading = pin!(container.run(command, Limits { within: self.within, bytes: usize::MAX }));
+            let read = match timeout(QUIET, &mut reading).await {
+                Ok(read) => read,
+                Err(_) => {
+                    tracing::warn!(image = image.reference, within = ?self.within, "still waiting for the project's own tool to read it");
+                    reading.await
+                }
+            };
+            read?.success(|| invocation).map_err(DockerError::exited(container.id()))
         });
-        Ok(evaluated.await?)
+        evaluated.await.map_err(|failure| match failure {
+            DockerError::TimedOut { .. } => BuildError::Unread { image: image.reference.clone(), within: self.within },
+            failure => failure.into(),
+        })
     }
 }

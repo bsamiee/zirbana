@@ -37,13 +37,13 @@ Copies have the digest of the original, with all its platforms and attestations.
 
 - `copy` writes an image under another tag or into another repository
 - `publish` writes a layout, which you packed from files or read from an archive
-- `join` makes one image of those for single platforms. `copy` then gives it a tag
+- `join` makes one image of those for single platforms, which differ in architecture, variant or `os.version`. `copy` then gives it a tag
 - `claim` returns the image a tag names, or makes one if the tag is free
 - `attach` adds an artifact, such as a signature, to an image
 
 `copy` and `publish` move an existing tag without a question. The image it named before stays reachable by digest until the registry cleans up. To keep a tag as it is, use a repository with immutable tags. This library deletes nothing from a registry.
 
-Tags are written last, so they never name an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived.
+Tags are written last, so they never name an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived. It asks for each layer again, and sends those a registry lost.
 
 Registries offer no condition on a write, so `claim` only works between callers that all use it. These can still get different images when the registry delays a write by more than 2 seconds. Immutable tags rule that out.
 
@@ -54,6 +54,22 @@ Some registries have no referrers API. Writers that `attach` to one image there 
 `AuthConfig::user` uses the sign-in of `docker login`, or the content of a `config.json` in the variable `DOCKER_AUTH_CONFIG`. A login stored for the registry itself counts before the general credential helper, also after it expired. To state credentials yourself, fill `AuthConfig::hosts`. Reading needs the right to pull, writing to push and pull.
 
 `RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. Registries also answer 404 for a repository they hide, so `None` from `find` does not prove that a private image is absent.
+
+Registries on a loopback address are reached over HTTP, and all others over HTTPS. State a registry that differs, by the host its images name:
+
+```rust
+use std::collections::BTreeMap;
+
+use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::{AuthConfig, Client, Connection};
+
+fn connect(credentials: AuthConfig, certificate: String) -> Result<Client, InvalidHost> {
+    let connections = BTreeMap::from([("registry.internal:5000".parse()?, Connection::Http), ("images.acme.test".parse()?, Connection::Authority(certificate))]);
+    Ok(Client::new(credentials).with_connections(connections))
+}
+```
+
+`Connection::Authority` takes the PEM certificates of the authority that signed the registry's own, and trusts them for that registry alone, beside the authorities of the system. `Connection::Http` sends the credential unencrypted.
 
 ## [04]-[LAYOUTS]
 
@@ -83,7 +99,7 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 - Failed requests are repeated up to 3 times within some seconds. Uploads have no time limit, so set a deadline
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request, whose whole size a proxy in front of the registry has to accept
-- Registries on a loopback address are reached over HTTP, and all others over HTTPS
+- Registries reached over HTTP have to issue their tokens at their own address. Token services elsewhere are refused
 - `unpack` reads images with one layer alone, and none compressed with zstd
 
 Features `layout` and `server` are on by default. `layout` adds OCI layouts, packing and unpacking, and `server` adds `Layout::serve`.

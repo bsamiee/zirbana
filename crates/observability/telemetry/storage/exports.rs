@@ -1,6 +1,7 @@
 use std::error::Report;
 
 use futures::future::join_all;
+use jiff::Timestamp;
 use prost::bytes::Bytes;
 use serde::{Serialize, Serializer};
 use strum::VariantArray;
@@ -53,13 +54,16 @@ impl Export {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl TelemetryStore {
-    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str) -> Result<Export, StoreError> {
+    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp) -> Result<Export, StoreError> {
         let owed = self.database.pending::<(Signal, i64)>("telemetry", Some(destination)).await?;
-        let signals = Signal::VARIANTS.iter().map(|&signal| self.deliver_signal(exporter, signal, owed.iter().filter(|queued| queued.item.0 == signal).collect()));
+        let signals = Signal::VARIANTS.iter().filter_map(|&signal| {
+            let owed = owed.iter().filter(|queued| queued.item.0 == signal).collect::<Vec<_>>();
+            (!owed.is_empty()).then(|| self.deliver_signal(exporter, signal, owed, now))
+        });
         Ok(join_all(signals).await.into_iter().fold(Export::default(), Export::and))
     }
 
-    async fn deliver_signal(&self, exporter: &OtlpExporter, signal: Signal, owed: Vec<&Queued<(Signal, i64)>>) -> Export {
+    async fn deliver_signal(&self, exporter: &OtlpExporter, signal: Signal, owed: Vec<&Queued<(Signal, i64)>>, now: Timestamp) -> Export {
         let mut export = Export::default();
         for (left, queued) in (1..=owed.len() as u64).rev().zip(owed) {
             if let Err(error) = self.deliver_batch(exporter, queued, &mut export).await {
@@ -68,6 +72,7 @@ impl TelemetryStore {
                 break;
             }
         }
+        export.failures.extend(self.expire(now).await.err().map(|error| ExportFailure { signal, error: error.into() }));
         export
     }
 

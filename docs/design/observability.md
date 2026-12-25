@@ -2,16 +2,17 @@
 
 Zirbana samples machines, containers and databases, probes addresses and sends alerts when you run a command for it. Nothing runs unattended: a deployment installs no collector, no schedule and no alert receiver. To watch an environment around the clock, schedule these commands on a computer outside the machines they watch. Apps send their own metrics, logs and traces to the collector you declare, without a Zirbana process in between.
 
-| [INDEX] | [COMMAND]             | [EFFECT]                                                                  |
-| :-----: | :-------------------- | :------------------------------------------------------------------------ |
-|  [01]   | `metrics`             | Samples an environment once, and keeps or sends the sample when asked     |
-|  [02]   | `telemetry query`     | Reads the history on this computer                                        |
-|  [03]   | `telemetry serve`     | Receives OTLP into that history and shows it on a page, until interrupted |
-|  [04]   | `telemetry releases`  | Copies release operations from the state into the history                 |
-|  [05]   | `telemetry probe`     | Checks one address, once or at an interval                                |
-|  [06]   | `telemetry slo`       | Judges stored checks and sends alerts to a webhook                        |
-|  [07]   | `telemetry retention` | Shows or changes how long the history keeps each signal                   |
-|  [08]   | `cost`                | Reads prices, and account charges for the dates you give                  |
+| [INDEX] | [COMMAND]             | [EFFECT]                                                                   |
+| :-----: | :-------------------- | :------------------------------------------------------------------------- |
+|  [01]   | `metrics`             | Samples an environment once, and keeps or sends the sample when asked      |
+|  [02]   | `telemetry query`     | Reads the history on this computer                                         |
+|  [03]   | `telemetry serve`     | Receives OTLP into that history and shows it on a page, until interrupted  |
+|  [04]   | `telemetry releases`  | Copies the release operations the state still holds into the history       |
+|  [05]   | `telemetry probe`     | Checks one address, once or at an interval                                 |
+|  [06]   | `telemetry slo`       | Judges stored checks and sends alerts to a webhook                         |
+|  [07]   | `telemetry alert`     | Judges the declared limits on stored metrics and sends alerts to a webhook |
+|  [08]   | `telemetry retention` | Shows or changes how long the history keeps each signal                    |
+|  [09]   | `cost`                | Reads prices, and account charges for the dates you give                   |
 
 ## [01]-[SAMPLES]
 
@@ -52,9 +53,9 @@ zirbana telemetry query services --deployment <release> --baseline <earlier-rele
 
 Queries cover the last hour and return at most 100 records, unless `--since` and `--limit` say otherwise. The last example compares request times and error rates of both releases, from spans that apps sent to `telemetry serve`. `zirbana state history production` lists release IDs.
 
-Metrics, logs and traces stay for 7 days after their receipt, and probe checks for 90 days. `telemetry retention logs --age 30d` and `telemetry retention --checks 180d` change that. Later writes delete what is older.
+Metrics, logs and traces stay for 7 days after their receipt, and probe checks for 90 days. `telemetry retention logs --age 30d` and `telemetry retention --checks 180d` change that. Later writes delete what is older, except a batch that a collector is still owed. The file shrinks with what it holds, and no option bounds it in bytes.
 
-`telemetry serve` accepts OTLP over HTTP and gRPC on `127.0.0.1:4318` and shows the history as a page there. It asks for no login: with `--bind` on another address, everybody who reaches it can read the history and write to it.
+`telemetry serve` accepts OTLP over HTTP and gRPC on `127.0.0.1:4318` and shows the history as a page there. With `--otlp <destination>` it also sends each batch on to the collector that the `OTEL_EXPORTER_OTLP_*` variables of its shell name, every five seconds while it runs. It refuses its own address as collector, which is what `OTEL_EXPORTER_OTLP_ENDPOINT` stands for when it is unset. It asks for no login: with `--bind` on another address, everybody who reaches it can read the history and write to it.
 
 Container output is not in the history. [`logs`](../../cli/README.md) reads it from Docker, which keeps 50 MB for each app container and starts over when that file is full. Send logs to a collector to keep them longer.
 
@@ -76,12 +77,14 @@ const host = machine('web', ssh({ host: '203.0.113.7' }));
 export const production = environment(
     'production',
     host,
-    telemetry('https://otlp.example.com', { logs: otlp('https://logs.example.com/v1/logs') }),
+    telemetry('https://otlp.example.com', { headers: { 'x-api-key': 'OTLP_API_KEY' }, logs: otlp('https://logs.example.com/v1/logs') }),
     scrape('https://shop.example.com/metrics', 'storefront'),
 );
 ```
 
 App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app except `files` with the next `apply`, and runs no task again.
+
+`headers` names, for each request header the collector asks for, the secret that holds its value. `apply` reads the secret from the secret store of the environment and fails before any change when it is missing. Apps receive the headers in `OTEL_EXPORTER_OTLP_HEADERS`. The value is in no plan, state or log, and a changed value replaces the containers as a changed address does. `zirbana up`, `exec` and commands with `--otlp` read the secret from the variable of that name in their shell.
 
 ### [03.1]-[APP_SIGNALS]
 
@@ -104,23 +107,24 @@ Processes and tasks receive endpoint and protocol in the standard `OTEL_EXPORTER
 - Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
 - Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
-- For a collector with a login, declare a `secret()` setting and pass it to the exporter in app code
 
 While the collector is away, only the SDK holds the signals of an app, in memory and for as long as it retries. What it drops, or holds when its process ends, is lost.
 
 ### [03.2]-[EXPORT]
 
-`metrics --otlp` and `telemetry releases --otlp` store their records in the history and then send them. Credentials, compression, certificates and time limit come from the `OTEL_EXPORTER_OTLP_*` variables of your shell, such as `OTEL_EXPORTER_OTLP_HEADERS`. A declared endpoint wins over the variable.
+`metrics --otlp` and `telemetry releases --otlp` store their records in the history and then send them. Compression, certificates and time limit come from the `OTEL_EXPORTER_OTLP_*` variables of your shell, and so do headers that the definition does not state. A declared endpoint wins over the variable.
 
 When the collector is unreachable or refuses your credentials, the command fails and its records wait. The next command with `--otlp` for this environment and the same history file sends them, oldest first.
 
-- Waiting records outlive the retention while runs with `--otlp` continue. After a longer pause, other writes can delete them unsent
+- Waiting records stay in the history until their collector accepts or refuses them, whatever their age
 - Records the collector refuses for good are reported once and never sent again
-- Samples stored with `--retain` alone, and what `telemetry serve` received, are never sent
+- `telemetry retention --abandon shop/production` gives up what waits for a collector that is gone, and frees it once its age allows
+- Samples stored with `--retain` alone, and what `telemetry serve` received without `--otlp`, are never sent
+- `telemetry serve --otlp shop/production` also sends what `metrics --otlp` left waiting for that environment
 
 ## [04]-[PROBES_AND_ALERTS]
 
-Definitions hold no alerts. You need a probe that keeps running and an evaluation that you schedule, both with the same history file, identity and `--every`.
+Definitions hold limits on metrics and no objectives. For an objective you need a probe that keeps running and an evaluation that you schedule, both with the same history file, identity and `--every`.
 
 ```sh
 zirbana telemetry probe https://shop.example.com --watch \
@@ -145,7 +149,25 @@ Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, wi
 - Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good
 - `slo` exits with status 0 for a missed objective and a firing alert, and fails when it cannot deliver a notification
 
-No command alerts on metrics. Rust programs can evaluate limits on stored series with `ThresholdRule` of the [monitoring package](../../crates/observability/monitoring/README.md#03-alerts). Set rules for disks, backups, certificates and replication in your own collector.
+### [04.1]-[LIMITS_ON_METRICS]
+
+```ts
+export const production = environment('production', host, alert('disk=above:0.9:10m:3m', 'system.filesystem.utilization'), alert('sampled=absent:15m', 'system.uptime'));
+```
+
+```sh
+zirbana telemetry alert production --webhook https://alerts.example.com/zirbana
+```
+
+`alert` states a rule and the metric it judges. `above` and `below` fire for a series whose samples stayed past the limit for the second duration, while its last sample is younger than the third. `absent` fires for a series that had samples and has had none for its duration. `service` narrows a rule to one service, and `rate` judges the growth of a counter per second.
+
+`telemetry alert` reads the samples of the environment from the history, judges every series of each metric apart and prints one line for each. It evaluates nothing by itself: schedule it after `metrics --retain`, with the same history file. With `--webhook` it records each alert and sends its start and end as `slo` does, and ends the alerts of a rule that the definition no longer states.
+
+- Metric, resource and point attributes tell series apart, without container and release IDs. New releases continue the series of the old one
+- `--end host.name=web-2` ends the alerts of every series with that attribute. Without it, `absent` fires for good once a machine is gone
+- Ended series return when a run still finds samples of them within the durations of a rule. End them once these have passed
+- Rules whose metric has no series print nothing, so look for each rule once after you declare it
+- Rules for backups, certificates and replication need metrics that `metrics` does not sample. Set them in your own collector
 
 ## [05]-[COST]
 

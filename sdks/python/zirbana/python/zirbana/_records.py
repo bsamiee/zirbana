@@ -31,6 +31,7 @@ __all__ = [
     "ReadyExec",
     "ReadyHttp",
     "ReadyTcp",
+    "RegistryConnectionAuthority",
     "RequestProcess",
     "SshAlgorithms",
     "Stop",
@@ -41,12 +42,12 @@ __all__ = [
 
 
 class BackupSchedule(TypedDict):
-    """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
+    """An explicit schedule and retention policy for recovery copies in the selected bucket."""
 
     every: zirbana.Interval
-    """Time between scheduled backup attempts for one database."""
-    keep: int
-    """Number of completed recovery copies kept for each database."""
+    """Time between scheduled backup attempts for one database or key-value store."""
+    keep: zirbana.Duration
+    """Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them."""
     within: NotRequired[zirbana.Duration]
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
@@ -213,6 +214,12 @@ class ReadyTcp(TypedDict):
 
     tcp: int
     within: NotRequired[zirbana.Duration]
+
+
+class RegistryConnectionAuthority(TypedDict):
+    """HTTPS with a certificate of the authority in this PEM file, stated by its content."""
+
+    authority: str
 
 
 class RequestProcess(TypedDict):

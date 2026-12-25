@@ -17,11 +17,13 @@ use zirbana::resource::postgres;
 use zirbana_docker::Project;
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::services::Instance;
+use zirbana_telemetry::export::Destinations;
 
 use super::container::hostnames;
 use crate::DeploymentError;
 use crate::accounts::credentials::{Secret, app_variable};
 use crate::accounts::requirements::unset;
+use crate::observation::destinations;
 use crate::record::Record;
 use crate::services::serving;
 
@@ -32,6 +34,7 @@ pub(crate) struct Configuration {
     pub(crate) variables: BTreeMap<VariableName, String>,
     pub(crate) site: Option<Vec<u8>>,
     pub(crate) authorities: BTreeMap<String, String>,
+    pub(crate) telemetry: Destinations,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -44,13 +47,19 @@ fn plain<'written>(app: &'written App, environment: Option<&'written Environment
     })
 }
 
-pub(crate) fn deployed(app: &App, environment: &Environment, (provided, authorities): (Vec<(VariableName, SecretString)>, BTreeMap<String, String>)) -> Result<Configuration, DeploymentError> {
+pub(crate) fn deployed(
+    (document, environment): (&Document, &Environment),
+    app: &App,
+    (provided, authorities): (Vec<(VariableName, SecretString)>, BTreeMap<String, String>),
+    secrets: &BTreeMap<String, SecretString>,
+) -> Result<Configuration, DeploymentError> {
     if matches!(app.source, Source::Files(_)) {
         return Ok(Configuration { site: Some(site_configuration(app, Some(environment), provided)?), ..Configuration::default() });
     }
     let provided = provided.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
     let stated = settings(app, Some(environment), |key| provided.get(&VariableName::from(key)).cloned())?;
-    Ok(Configuration { variables: iter::chain(provided, stated).collect(), site: None, authorities })
+    let telemetry = destinations(document, Some(environment), |secret| secrets.get(secret.as_ref()).map(|held| held.expose_secret().to_owned()))?;
+    Ok(Configuration { variables: iter::chain(provided, stated).collect(), site: None, authorities, telemetry })
 }
 
 pub(crate) fn local((document, project): (&Document, &Project), app: &App, instances: &[Instance], record: &Record) -> Result<Configuration, DeploymentError> {
@@ -70,7 +79,8 @@ pub(crate) fn local((document, project): (&Document, &Project), app: &App, insta
     let peers = document.apps.iter().flat_map(|peer| peer.processes().map(|(process, _)| ProcessReference { app: peer.id.clone(), process: process.clone() })).collect::<Vec<_>>();
     let names = hostnames(project, peers.iter().map(|peer| (peer, None)));
     let connected = connected(Access::Bridge { proxy }, &names)?.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned()));
-    Ok(Configuration { variables: iter::chain(connected, stated).collect(), ..Configuration::default() })
+    let telemetry = destinations(document, None, |secret| std::env::var(secret.as_ref()).ok())?;
+    Ok(Configuration { variables: iter::chain(connected, stated).collect(), telemetry, ..Configuration::default() })
 }
 
 fn settings<T: From<String>>(app: &App, environment: Option<&Environment>, secret: impl Fn(&Key) -> Option<T>) -> Result<BTreeMap<VariableName, T>, DeploymentError> {

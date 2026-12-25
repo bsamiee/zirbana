@@ -15,11 +15,12 @@ use secrecy::SecretString;
 use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor};
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana::names::Name;
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_deployment::continuity;
+use zirbana_deployment::continuity::{self, Rehearsal};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Record;
@@ -345,9 +346,11 @@ const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secr
 #[tokio::test]
 async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_command_restores_them() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-recovery").await?;
-    let document = case.document(&json!({"docs": {"db": {"postgres": {}}}}), &services::shared(ResourceKind::Postgres, &[]));
+    let document = case.document(&json!({"docs": {"db": {"postgres": {}}, "cart": {"kv": {}}}}), &services::shared(ResourceKind::Postgres, &[]));
     case.apply_document(&document).await?;
     let (held, name) = (case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?, instance(ServiceKind::Resource(ResourceKind::Postgres)));
+    let instances = case.recorded().await?;
+    let store_name = instances.iter().find(|(_, instance)| instance.share_secret("docs_cart", Generated::Password).is_some()).map(|(store, _)| store.clone()).ok_or("the record holds no key-value store")?;
     let address = endpoints(&held)?;
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;
@@ -359,9 +362,9 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     let scheduled = json!({"archive": {
         "backend": case.backend, "environment": environment,
         "store": {"s3Compatible": {"bucket": "archives", "endpoint": endpoint, "region": "us-east-1"}},
-        "schedule": {"every": "5m", "keep": 1},
-        "databases": [{"instance": name, "name": "docs_db"}],
-        "record": Record { instances: BTreeMap::from([(name.clone(), held.clone())]) },
+        "schedule": {"every": "5m", "keep": "1us"},
+        "databases": [{"instance": name, "name": "docs_db"}, {"instance": store_name, "name": "0"}],
+        "record": Record { instances },
         "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},
     }});
     let fired = async || {
@@ -378,15 +381,18 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
         let is_told = ["`backup remove`".to_owned(), format!("backup list {environment}")].map(|command| failure.contains(&command));
         assert_eq!((status, is_told), (Some(expected), [expected != 0; 2]), "{failure} after {statement}");
         storage.s3().delete_object().bucket("archives").key(&unread).send().await?;
+        sleep(Duration::from_secs(1)).await;
     }
-    let kept = storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).try_collect::<Vec<_>>().await?;
-    let [object] = kept.as_slice() else { return Err(format!("{kept:?} where the schedule keeps one archive").into()) };
+    let listed = async |service: &Name| storage.list_objects("archives", &format!("{}/{environment}/backups/{service}/", case.backend)).try_collect::<Vec<_>>().await;
+    let (kept, copies) = (listed(&name).await?, listed(&store_name).await?);
+    let ([object], [_]) = (kept.as_slice(), copies.as_slice()) else { return Err(format!("{kept:?} and {copies:?} where the schedule keeps one archive each").into()) };
     let archive = storage.s3().get_object().bucket("archives").set_key(object.key.clone()).send().await?.body.collect().await?.into_bytes();
     let container = Some(Container { docker: &case.docker, project: &case.project, name: name.as_ref() });
     let server = Server { endpoints: Endpoints { container, ..address }, owner: "tests", concurrency: const { NonZero::new(4).unwrap() }, .. };
     let latest = Box::pin(server.recover(Cursor::new(archive), "docs_restored")).await?;
     let run = Run::new("restore", Timestamp::now());
-    let rehearsed = Box::pin(continuity::recover(&run, &decoded(&document)?, &Target::Local, &case.host, &"app:docs/database:db".parse()?)).await?.restored;
+    let recovery = Box::pin(continuity::recover(&run, &decoded(&document)?, &Target::Local, &case.host, &"app:docs/database:db".parse()?)).await?;
+    let Rehearsal::Postgres { restored: rehearsed, .. } = recovery.rehearsal else { return Err(format!("{recovery:?} of a PostgreSQL database").into()) };
     for (restored, whence) in [(latest, "from the archive of the timer"), (rehearsed, "by the command")] {
         assert_eq!((restored.rows, restored.changed), (39, Vec::new()), "rows and differences {whence}");
     }

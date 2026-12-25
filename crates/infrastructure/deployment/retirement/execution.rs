@@ -17,7 +17,7 @@ use super::data::Cleared;
 use super::discovery::Inputs;
 use super::observation::Runtime;
 use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Stage, Target};
-use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
+use super::{Applied, Difference, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
 use crate::ingress::{detach, dns};
@@ -68,17 +68,19 @@ impl Removing<'_> {
         self.plan.actions.iter().filter(move |(target, effect)| changed(target, effect) == *step).map(|(target, effect)| (target, effect))
     }
 
-    fn confirmed(&self, target: &Target, reviewed: &Effect) -> Result<&Effect, RemovalError> { self.found.get(target).copied().filter(|found| reviewed.is_confirmed(found)).ok_or(RemovalError::Drift) }
+    fn confirmed(&self, target: &Target, reviewed: &Effect) -> Result<&Effect, RemovalError> {
+        self.found.get(target).copied().filter(|found| reviewed.is_confirmed(found)).ok_or_else(|| self.plan.stale(Difference::Observed))
+    }
 
     fn reviewed(&self, step: &Address) -> Result<&Effect, RemovalError> {
-        let (target, effect) = self.actions(step).next().ok_or(RemovalError::Drift)?;
+        let (target, effect) = self.actions(step).next().ok_or_else(|| self.plan.stale(Difference::Observed))?;
         self.confirmed(target, effect)
     }
 
     fn runtime(&self, step: &Address) -> Result<&Runtime, RemovalError> {
         let name = if let [Segment::Machine(name), ..] = step.segments() { Some(name) } else { None };
-        let (runtime, reviewed) = name.and_then(|name| self.machines.get(name).zip(self.plan.engines.get(name))).ok_or(RemovalError::Drift)?;
-        (runtime.engine == *reviewed).then_some(runtime).ok_or_else(|| RemovalError::DifferentEngine { expected: reviewed.clone(), actual: runtime.engine.clone() })
+        let (runtime, reviewed) = name.and_then(|name| self.machines.get(name).zip(self.plan.engines.get(name))).ok_or_else(|| self.plan.stale(Difference::Observed))?;
+        (runtime.engine == *reviewed).then_some(runtime).ok_or_else(|| self.plan.stale(Difference::Engine { expected: reviewed.clone(), actual: runtime.engine.clone() }))
     }
 
     // --- [MACHINES]

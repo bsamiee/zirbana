@@ -76,6 +76,17 @@ with recursive managers(query) as (
            case when k.oid is null then replace(pg_get_indexdef(x.indexrelid), ' ON ONLY ', ' ON ') end as definition, x.indisvalid or i.relkind = 'I' as is_usable, i.relispartition as is_inherited, i.relkind = 'i' as is_online
     from pg_index x join relations r on r.oid = x.indrelid and not r.is_managed join pg_class i on i.oid = x.indexrelid join pg_namespace n on n.oid = i.relnamespace
     left join pg_constraint k on k.conindid = x.indexrelid and k.contype in ('p', 'u', 'x')
+), inheritances as materialized (
+    select inhrelid as oid, inhparent as parent, case when r.relispartition then 'partition ' || r.rel else format('inheritance of %s from %s', r.rel, inhparent::regclass) end as id
+    from pg_inherits join relations r on r.oid = inhrelid
+), ancestry(classid, objid, subid, link) as (
+    select 'pg_class'::regclass::oid, c.oid, c.attnum::int, i.id from columns c join inheritances i using (oid) join pg_attribute a on a.attrelid = i.parent and a.attname = c.attname and not a.attisdropped where c.is_inherited
+    union all select 'pg_constraint'::regclass, k.oid, 0, i.id from constraints k join inheritances i on i.oid = k.conrelid join pg_constraint a on a.conrelid = i.parent and a.contype = k.contype and not a.connoinherit
+        left join pg_attribute own on own.attrelid = k.conrelid and own.attnum = k.conkey[1] left join pg_attribute given on given.attrelid = a.conrelid and given.attnum = a.conkey[1]
+        where k.is_inherited and case when k.conparentid <> 0 then a.oid = k.conparentid when k.contype = 'n' then given.attname = own.attname else a.conname = k.conname end
+    union all select 'pg_class'::regclass, x.oid, 0, i.id from products x join inheritances i on i.oid = x.indrelid where x.is_inherited and not x.is_constraint
+), linked(classid, objid, subid, links) as (
+    select classid, objid, subid, json_agg(link) from ancestry group by classid, objid, subid
 ), options(oid, scope, target, need, entry) as (
     select oid, rel, format('%s %s', keyword, rel), null, unnest(reloptions) from relations where relkind <> 'v'
     union all select r.oid, r.rel, format('%s %s', r.keyword, r.rel), null, 'toast.' || unnest(t.reloptions) from relations r join pg_class t on t.oid = r.reltoastrelid
@@ -280,8 +291,8 @@ with recursive managers(query) as (
     select id, string_agg(distinct to_json(need)::text, ',') from (select id, need from resolved union all select id, unnest(needs) from objects where needs is not null) n where need is not null group by id
 )
 select json_object(
-    'objects': (select coalesce(json_object_agg(id, concat('{"path":', to_json(path), ',"parent":' || to_json(parent), ',"needs":[', needs, '],', substr(body::text, 2))::json), '{}')
-                from (select id, path, parent, body from objects union all select id, path, parent, body from notes) o left join needed using (id)),
+    'objects': (select coalesce(json_object_agg(id, concat('{"path":', to_json(path), ',"parent":' || to_json(parent), ',"links":' || links, ',"needs":[', needs, '],', substr(body::text, 2))::json), '{}')
+                from (select id, path, parent, body, links from objects left join linked using (classid, objid, subid) union all select id, path, parent, body, null from notes) o left join needed using (id)),
     'reserved': (select coalesce(json_agg(nspname order by nspname), '[]') from pg_namespace where nspname = any($1)),
     'unsupported': (select coalesce(json_agg(concat_ws(' ', o.type, o.identity) order by o.type, o.identity), '[]') from unsupported u cross join lateral pg_identify_object(u.classid, u.objid, 0) o where (u.classid, u.objid) not in (select classid, objid from members))
 )

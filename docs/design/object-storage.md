@@ -10,7 +10,7 @@ export const shop = app('shop', node('./web'), { resources: { documents: bucket(
 
 Apps that request the same bucket receive the same access key. Each of them can replace and delete what another one wrote, unless the bucket is locked.
 
-Its endpoint speaks plain HTTP and answers inside the environment: to containers and programs of its machine, and to other machines over their private path. No [route](routes.md) can target a bucket, so a browser reaches neither a public object nor a presigned URL. Serve objects and accept uploads through a process of your app.
+Its endpoint speaks plain HTTP and answers inside the environment: to containers and programs of its machine, and to other machines over their private path. No [route](routes.md) can target a bucket, so a browser outside the environment reaches neither a public object nor a presigned URL. Serve objects and accept uploads through a process of your app.
 
 No option limits the size of a bucket, which shares the disk of its machine with every other service there.
 
@@ -21,6 +21,13 @@ Apps cannot change the settings of a bucket with their key.
 `public` lets anyone who reaches the endpoint read an object by its key, and nobody list them. That is nobody on the internet, and `plan` says so with a note for each public bucket.
 
 `expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`. The plan then says `data: deleted`, and also when `lock` leaves the bucket. Uploads in parts that stay unfinished for seven days go as well.
+
+`origins` lists the web origins whose pages the bucket answers, such as `['https://shop.example.com']`. Without it, the bucket answers no page of another origin.
+
+- Pages of a listed origin may send GET, HEAD, PUT, POST and DELETE with any header, and read `ETag`, which an upload in parts needs
+- State each origin as the browser sends it: scheme, host, and the port unless it is the default one. Patterns with `*` are refused
+- Origins give nobody access. A page still needs a presigned URL or a public object
+- Only a browser that reaches the endpoint gains by them, as with `up` on your own computer
 
 `lock` keeps an app from replacing an object (status 412) or deleting it (403), and from reading or writing object tags. Each object is held for `expire` from the time it was written, or for 36,500 days without `expire`. State `expire` beside `lock` if you ever want that disk space back.
 
@@ -34,7 +41,7 @@ Locks protect against the app and not against an operator. Whoever has the admin
 
 ## [02]-[REMOVAL]
 
-Buckets outlast their declaration. The next `apply` stops a server that no declaration uses and keeps its volume. On an `instance` that other apps still use, it deletes the access key, ends public reads and removes the `expire` rule. Objects and holds stay.
+Buckets outlast their declaration. The next `apply` stops a server that no declaration uses and keeps its volume. On an `instance` that other apps still use, it deletes the access key, ends public reads and removes the `expire` rule and the `origins`. Objects and holds stay.
 
 `zirbana destroy production --apply --delete app:shop/bucket:documents` deletes the data:
 - When nothing else is on the server, the whole volume goes, locked objects included
@@ -46,8 +53,7 @@ Buckets outlast their declaration. The next `apply` stops a server that no decla
 - `lock` means at every supplier that nobody replaces or deletes the visible object
 - Object Lock of S3 protects a version alone, as a newer version or delete marker can hide it. The app's policy also has to demand conditional writes
 - Backblaze B2 judges no conditional write, so it cannot serve a locked bucket. Bucket locks of Cloudflare R2 prevent both changes
-- `cors` is an option of its own. Who may read an object and which website may ask for it are separate decisions
-- Public objects are served through a route, and the proxy reads them with a key of its own. Their address then survives a change of supplier
+- Public objects are to be served through a route, and the proxy reads them with a key of its own. Their address then survives a change of supplier
 - Moves copy versions, delete markers, metadata and holds, and are refused where the target cannot represent one of them
 - Moves compare checksums. Equal ETags or sizes do not prove equal content
 - Before the switch, a move also ends open uploads and presigned URLs, which would still write to the old bucket

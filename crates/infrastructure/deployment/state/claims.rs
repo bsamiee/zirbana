@@ -17,7 +17,7 @@ use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana_docker::Docker;
 use zirbana_provisioning::execution::Ledger;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Draft, Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
 
@@ -188,6 +188,8 @@ impl Claim {
                     let part = parts.remove(&address);
                     replace(state, address, part)
                 })?;
+                let kept = draft.released().map(|(_, request)| request.id).collect::<BTreeSet<_>>();
+                base.released().filter(|(_, request)| !kept.contains(&request.id)).try_for_each(|(_, request)| state.forget(revision(request)))?;
                 Ok(output)
             })
             .await
@@ -218,15 +220,12 @@ impl Claim {
         docker.fenced(move || Box::pin(fence().map_err(Into::into)))
     }
 
-    pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {
+    pub(crate) async fn require_basis(&self, whole: Option<Fingerprint>, parts: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.require_current().await?;
-        (self.state().basis()? == expected).ok_or_else(|| self.changed(&super::environment()))
-    }
-
-    pub(crate) async fn require_parts(&self, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
-        self.require_current().await?;
-        let current = self.state().parts(&self.scope)?;
-        differing(&current, expected, PartialEq::eq).next().map_or(Ok(()), |part| Err(self.changed(part)))
+        let (state, environment) = (self.state(), super::environment());
+        let (basis, current) = (whole.map(|_| state.basis()).transpose()?, state.parts(&self.scope)?);
+        let changed = (basis != whole).then_some(&environment).or_else(|| differing(&current, parts, PartialEq::eq).next());
+        changed.map_or(Ok(()), |part| Err(self.changed(part)))
     }
 
     fn changed(&self, address: &Address) -> StateFailure { StateFailure::Changed { environment: self.environment.to_string(), address: address.to_string() } }
@@ -235,12 +234,13 @@ impl Claim {
 }
 
 fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
-    let standing =
-        |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(|held| Revision { at: held.at, id: held.id });
+    let standing = |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(revision);
     let replaced = state.get(&address).and_then(standing).filter(|held| next.as_ref().and_then(standing) != Some(*held));
     replaced.map_or(Ok(()), |revision| state.release(revision, BTreeSet::from([address.clone()])))?;
     state.set(address, next)
 }
+
+const fn revision(request: &Request<Address>) -> Revision { Revision { at: request.at, id: request.id } }
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
     let released = state.releases().flat_map(|release| &release.values).filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release]) && is_included(address));

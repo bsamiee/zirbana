@@ -11,7 +11,7 @@ use zirbana_docker::DockerError;
 
 use crate::backup::InventoryDifference;
 use crate::databases::DatabaseRefusal;
-use crate::schema::changes::Hazard;
+use crate::hazards::Hazard;
 use crate::statements::DescribeError;
 
 // --- [TYPES] ---------------------------------------------------------------------------

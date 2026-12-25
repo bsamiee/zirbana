@@ -222,6 +222,24 @@ async fn an_endpoint_that_knows_every_format_answers_in_the_one_with_native_hist
     Ok(())
 }
 
+#[rstest]
+#[case::text_that_states_the_zero(Some("# TYPE jobs counter\njobs_total 0\n# EOF\n"), &["jobs_total{} Counter 0"], 0)]
+#[case::text_with_a_refusal_of_its_own(Some("# TYPE jobs counter\njobs_total 0\n# TYPE odd counter\nodd_total -1\n# EOF\n"), &["jobs_total{} Counter 0"], 1)]
+#[case::protobuf_alone(None, &["wait_seconds_count{} Counter 2", "wait_seconds_sum{} Counter 3.5"], 1)]
+#[tokio::test]
+async fn a_protobuf_answer_that_lacks_its_zero_gives_way_to_the_text_of_the_endpoint(#[case] text: Option<&'static str>, #[case] want: &[&str], #[case] refused: usize) -> Result<(), Failure> {
+    let answer = async move |headers: HeaderMap| {
+        let without_its_zero = Family("jobs_total".to_owned(), 0, vec![Sample(None)]).encode_length_delimited_to_vec();
+        let is_first = offers(&headers).any(|offer| offer.contains("protobuf"));
+        let (media, exposition) = if is_first { (PROTOBUF, Some([without_its_zero, family(both())].concat())) } else { (OPENMETRICS, text.map(Into::into)) };
+        media.zip(exposition).map(|(media, exposition)| ([(CONTENT_TYPE, media)], exposition)).ok_or(StatusCode::NOT_ACCEPTABLE)
+    };
+    let (_, read) = asked(Router::new().fallback(answer), &[], u64::MAX).await?;
+    let read = read?;
+    assert_eq!((read_as(&read).as_slice(), read.refused.len()), (want.iter().map(|&held| held.to_owned()).collect::<Vec<_>>().as_slice(), refused), "{:?}", read.refused);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_classic_histogram_keeps_its_scope_labels_exemplars_and_the_count_of_each_bucket() -> Result<(), Failure> {
     let exposition = r#"# TYPE wait_seconds histogram

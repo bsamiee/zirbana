@@ -5,7 +5,6 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 
-use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -68,7 +67,7 @@ impl Active {
 }
 
 pub(super) struct State {
-    pub previews: BTreeMap<NonZero<u64>, Active>,
+    pub previews: BTreeMap<Address, Active>,
     storage: ClaimStore,
     index: Name,
 }
@@ -79,19 +78,13 @@ pub(super) struct State {
 
 impl State {
     pub(super) async fn read(run: &Run, document: &Document, production: &Name, host: &Host, repository: NonZero<u64>) -> Result<Self, DeploymentError> {
-        let index = Name::try_new(format!("previews-{}", namespace(repository, production)))?;
+        let index = Name::try_new(format!("previews-{repository}"))?;
         let storage = Operator::open(run, document, Some(crate::plan::environment(document, production)?), host, Scope::Access).await?.store().await?.clone();
         Ok(Self { previews: active(&storage.read(&index).await?)?, storage, index })
     }
 
-    pub(super) async fn orphaned(&self, document: &Document, repository: NonZero<u64>) -> Result<Vec<Self>, DeploymentError> {
-        let others = self.storage.environments().await?.into_iter().filter(|index| index.as_ref().starts_with("previews-") && *index != self.index);
-        let reading = others.map(async |index| {
-            let held = active(&self.storage.read(&index).await?)?.into_iter();
-            let previews = held.filter(|(_, held)| held.preview.source.repository == repository && document.environment(&held.production).is_none()).collect();
-            Ok(Self { previews, storage: self.storage.clone(), index })
-        });
-        join_all(reading).await.into_iter().collect()
+    pub(super) fn delivered(&self, document: &Document, production: &Name) -> impl Iterator<Item = &Active> {
+        self.previews.values().filter(move |held| held.production == *production || document.environment(&held.production).is_none())
     }
 
     pub(super) async fn source(&self, production: &Name) -> Result<Option<Commit>, DeploymentError> { Ok(self.storage.read(production).await?.applied().and_then(|applied| applied.source)) }
@@ -100,16 +93,16 @@ impl State {
         let (environment, is_entered) = staged(document, production, template, preview)?;
         let access = Environment { secret_config: environment.secret_config.clone(), hosted: environment.hosted.clone(), id: environment.id.clone(), .. };
         let active = Active { template: template.clone(), preview, is_ending: false, production: production.clone(), environment: access };
-        let target = environment.id.name().clone();
+        let (address, target) = (active.address(), environment.id.name().clone());
         let beside = document.environments.iter().filter(|held| held.id.name() != template).cloned();
         let document = Document { environments: beside.chain([environment]).collect(), ..document.clone() };
         let entrance = is_entered.then(|| Address::from(Segment::Environment(template.clone())));
-        let claiming = zirbana_state::Scope::write(iter::once(active.address()).chain(entrance));
+        let claiming = zirbana_state::Scope::write(iter::once(address.clone()).chain(entrance));
         let holder = host.claimant(format_args!("preview {production}"));
         let applying = self.storage.claimed(run, &self.index, claiming, &holder, async |claim| {
             (Timestamp::now() < preview.expires).ok_or(ReconcileError::Expired(preview.expires))?;
             let previews = self::active(&claim.state())?;
-            (previews.get(&preview.pull) == self.previews.get(&preview.pull)).ok_or(ReconcileError::Changed(preview.pull))?;
+            (previews.get(&address) == self.previews.get(&address)).ok_or(ReconcileError::Changed(preview.pull))?;
             let rival = previews.values().find(|held| is_entered && held.template == *template && held.preview.pull != preview.pull);
             rival.map_or(Ok(()), |held| Err(ReconcileError::Gateway { template: template.clone(), pull: held.preview.pull }))?;
             active.declare(claim).await?;
@@ -124,7 +117,7 @@ impl State {
         let holder = host.claimant(format_args!("retire {address}"));
         let removing = self.storage.claimed(run, &self.index, zirbana_state::Scope::write([&address]), &holder, async |claim| {
             let previews = active(&claim.state())?;
-            let Some(held) = previews.get(&retiring.preview.pull) else { return Ok(None) };
+            let Some(held) = previews.get(&address) else { return Ok(None) };
             (held == retiring).ok_or(ReconcileError::Changed(retiring.preview.pull))?;
             let applied = match self.storage.read(retiring.environment.id.name()).await?.declared {
                 Some(declared) => {
@@ -229,9 +222,9 @@ fn removed(target: Target, result: Result<(), impl Error>) -> Outcome {
 
 // --- [ENVIRONMENTS]
 
-fn active(state: &Snapshot) -> Result<BTreeMap<NonZero<u64>, Active>, DeploymentError> {
+fn active(state: &Snapshot) -> Result<BTreeMap<Address, Active>, DeploymentError> {
     let held = state.records.values().filter_map(|record| record.open()?.receipt.as_ref());
-    held.map(|held| Ok(serde_path_to_error::deserialize::<_, Active>(held).map(|active| (active.preview.pull, active))?)).collect()
+    held.map(|held| Ok(serde_path_to_error::deserialize::<_, Active>(held).map(|active| (active.address(), active))?)).collect()
 }
 
 fn staged(document: &Document, production: &Name, template: &Name, preview: Preview) -> Result<(Environment, bool), DeploymentError> {
@@ -245,19 +238,13 @@ fn staged(document: &Document, production: &Name, template: &Name, preview: Prev
         (is_self_contained, "no disks, snapshots, addresses, images, networks, backups or machines to retire"),
         (placement.routes.is_empty() || is_zoned(), "an ingress, and one zone for all its routes"),
         (placement.resources.daemons.is_empty(), "containers in place of daemons"),
-        (placement.resources.instances.iter().all(|instance| matches!(instance.placed.hosting, Hosting::Machine { .. })), "services that run on its own machines"),
+        (placement.resources.instances.iter().all(|instance| !matches!(instance.placed.hosting, Hosting::Provider(_))), "services that run on its own machines"),
     ];
     let lacking = requirements.into_iter().find(|(is_met, _)| !is_met);
     lacking.map_or(Ok(()), |(_, requirement)| Err(ReconcileError::Template { template: template.clone(), requirement }))?;
-    let name = Name::try_new(format!("pr-{}-{}", preview.pull, namespace(preview.source.repository, production)))?;
+    let origin = Sha256::digest([&preview.source.repository.get().to_be_bytes()[..], template.as_ref().as_bytes()].concat());
+    let name = Name::try_new(format!("pr-{}-{}", preview.pull, hex::encode(&origin.0[..6])))?;
     let secret_config = Some(original.secret_configuration().clone());
     let is_entered = original.public_ingress(&placement.routes).is_some();
     Ok((Environment { id: Id::try_from(name.clone())?, label: Some(name), secret_config, ..original.clone() }, is_entered))
-}
-
-fn namespace(repository: NonZero<u64>, production: &Name) -> String {
-    let mut scope = Sha256::new();
-    scope.update(repository.get().to_be_bytes());
-    scope.update(production.as_ref().as_bytes());
-    hex::encode(&scope.finalize().0[..6])
 }

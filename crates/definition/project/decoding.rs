@@ -95,6 +95,8 @@ impl<'de> Deserializer<'de> for Json {
         if let Self::List(_) = self { Err(Error::invalid_type(Unexpected::Seq, &visitor)) } else { self.deserialize_any(visitor) }
     }
 
+    fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, Malformed> { self.deserialize_map(visitor) }
+
     fn deserialize_enum<V: Visitor<'de>>(self, _: &'static str, _: &'static [&'static str], visitor: V) -> Result<V::Value, Malformed> {
         match self {
             Self::Text(word) | Self::Key(word) => visitor.visit_enum(word.into_deserializer()),
@@ -105,7 +107,7 @@ impl<'de> Deserializer<'de> for Json {
 
     numbers! { deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64 }
 
-    forward_to_deserialize_any! { bool i128 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple tuple_struct struct identifier ignored_any }
+    forward_to_deserialize_any! { bool i128 u128 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple tuple_struct identifier ignored_any }
 }
 
 #[derive(Debug, thiserror::Error)]

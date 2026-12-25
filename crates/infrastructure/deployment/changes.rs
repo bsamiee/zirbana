@@ -192,10 +192,9 @@ pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Nu
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Limits {
-    #[serde(alias = "expire")]
+    #[serde(alias = "expire", alias = "keep")]
     retention: Option<quantities::Duration>,
     size: Option<Size>,
-    keep: Option<NonZero<usize>>,
     lock: bool,
 }
 
@@ -212,7 +211,7 @@ impl Limits {
         Self::deserialize(stated?).ok()
     }
 
-    fn deletes_beyond(&self, held: &Self) -> bool { is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || is_tighter(held.keep, self.keep) || held.lock && !self.lock }
+    fn deletes_beyond(&self, held: &Self) -> bool { is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || held.lock && !self.lock }
 }
 
 fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }

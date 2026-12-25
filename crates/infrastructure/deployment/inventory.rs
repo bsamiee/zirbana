@@ -12,7 +12,6 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use serde_json::json;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
@@ -27,9 +26,10 @@ use zirbana_compute::quotas::Quota;
 use zirbana_costs::prices::Price;
 use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
+use zirbana_machine::docker::Registries;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_object_storage::buckets::{Bucket, BucketSpec};
+use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::services::{BucketPolicy, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Action;
@@ -39,10 +39,12 @@ use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::changes::Live;
 use crate::ingress::{Exposure, dns, edge};
 use crate::machines::connections::Connections;
+use crate::machines::registries;
 use crate::machines::servers::{self, Access};
 use crate::plan::Planner;
 use crate::report::ErrorReport;
 use crate::retirement::data::holds_data;
+use crate::services::bucket_spec;
 use crate::state::Snapshot;
 use crate::suppliers::unsupported_by;
 use crate::{DeploymentError, hosted, storage};
@@ -363,17 +365,13 @@ async fn buckets<'placed>(
 ) -> Result<Vec<(&'placed Share, Result<Option<BucketEvidence>, DeploymentError>)>, DeploymentError> {
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
     let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
-    let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
-        let expiration_days = expire.map(|days| days.0.into());
-        let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
-        match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
-            (Some(found), _) => {
-                let standing = Bucket::compare(&found, &spec, storage.provider());
-                Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
-            }
-            (None, Some(id)) => Err(DeploymentError::Reported(format!("{id} is gone at its supplier"))),
-            (None, None) => Ok(None),
+    let read = async |share: &Share, policy: &BucketPolicy| match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
+        (Some(found), _) => {
+            let standing = Bucket::compare(&found, &bucket_spec(policy), storage.provider());
+            Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
         }
+        (None, Some(id)) => Err(DeploymentError::Reported(format!("{id} is gone at its supplier"))),
+        (None, None) => Ok(None),
     };
     Ok(each(policies, bound, async |(share, policy)| (share, read(share, policy).await)).await)
 }
@@ -459,8 +457,9 @@ impl Inventory {
         };
         let observing = async {
             let (held, connections) = (stored.as_ref().ok(), operator.connections(named));
-            let hosts = named.machines.iter().filter(|machine| machine.reach() != Reach::Priced);
-            let seeing = held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, bound).await)));
+            let (hosts, registries) = (named.machines.iter().filter(|machine| machine.reach() != Reach::Priced), registries(operator.document));
+            let seeing =
+                held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, &registries, bound).await)));
             tokio::join!(
                 OptionFuture::from(seeing),
                 topology.observe(held, named.public_ingress(&requested.routes), bound),
@@ -553,15 +552,12 @@ impl Inventory {
 
     pub(crate) async fn manage(&mut self, planner: &Planner<'_>, placement: &Placement, concerns: impl Fn(&Subject) -> bool, state: &Snapshot) {
         let managed = placement.resources.instances.iter().filter(|instance| hosted::managed(instance).is_some() && instance.placed.major.is_some() && concerns(&instance.address().into()));
-        let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, instance, state).await)).await;
+        let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, placement, instance, state).await)).await;
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
-            match (change.openness(), &change.observed) {
-                (Some(openness), None) => drop(self.live.insert(runtime.clone(), Live::ordered(json!({ "accepts": openness })))),
-                (Some(openness), Some(_)) => self.notes.push(format!("{} accepts {openness}", instance.address())),
-                (None, _) => (),
-            }
+            self.live.extend(change.live().map(|live| (runtime.clone(), live)));
+            self.notes.extend(change.notes().map(|note| format!("{} {note}", instance.address())));
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }
@@ -630,6 +626,7 @@ async fn observe_machine(
     connections: &Connections<'_>,
     machine: &zirbana::machine::Machine,
     state: &Snapshot,
+    registries: &Registries,
     bound: NonZero<usize>,
 ) -> Result<Seen, DeploymentError> {
     let Access { instance, connection, provision } = servers::observe(connections, machine, state).await?;
@@ -637,7 +634,7 @@ async fn observe_machine(
         let Some(connection) = connection? else { return Ok(None) };
         let here = requested.processes.iter().filter(|run| run.on.machines.contains(&machine.id));
         let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
-        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, bound)).await?;
+        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, registries, bound)).await?;
         Ok(Some((host, Reached { connection, engine })))
     };
     Ok(Seen { server: instance, provision, reached: reached.await })

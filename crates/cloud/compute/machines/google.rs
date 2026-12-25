@@ -19,7 +19,6 @@ use zirbana_accounts::google::{Project, optional};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
-use crate::addresses::finished;
 use crate::disks::google::{performance, placed_id};
 use crate::disks::{Disk, check_exclusive, launched};
 use crate::hardware::Hardware;
@@ -93,7 +92,7 @@ impl Kind<Project> for Machine {
         let (disks, supplier) = (launched(project, found).await?, project as &dyn Supplier<Disk>);
         for (place, disk) in disks.iter().enumerate() {
             let sent = supplier.mark(disk, owner).await.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
-            OptionFuture::from(sent.as_ref().map(|sent| finished(project, sent, "mark the disk of the instance"))).await.transpose()?;
+            OptionFuture::from(sent.as_ref().map(|sent| project.finish(sent, "mark the disk of the instance"))).await.transpose()?;
         }
         let marked = Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, found, owner).await;
         if disks.is_empty() { marked } else { marked.map_err(ProviderError::unconfirmed) }

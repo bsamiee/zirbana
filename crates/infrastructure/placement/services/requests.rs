@@ -53,7 +53,7 @@ impl Need<'_> {
         match self.request {
             Request::Postgres(postgres) => Some(database(postgres, messages.unwrap_or_default())),
             Request::Stream(_) | Request::Queue(_) | Request::Receive(_) => Some(database(&Postgres { .. }, messages?)),
-            Request::Bucket(Bucket { public, expire, lock, .. }) => Some(ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock })),
+            Request::Bucket(Bucket { public, expire, lock, origins, .. }) => Some(ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock, origins: origins.clone() })),
             Request::Cache(_) | Request::Kv(_) => Some(ShareKind::Prefix),
             Request::Identity(identity) => Some(ShareKind::Identity(identity.clone())),
             Request::Process(_) => None,

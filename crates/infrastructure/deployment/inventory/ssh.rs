@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::fmt;
-use core::net::IpAddr;
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +8,9 @@ use std::error::Report;
 use std::path::Path;
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest};
+use bollard::query_parameters::{ListContainersOptions, StatsOptions};
 use bytesize::ByteSize;
+use futures::TryStreamExt;
 use futures::future::OptionFuture;
 use nonempty_collections::nev;
 use oci_spec::image::Arch;
@@ -16,19 +18,23 @@ use serde::Serialize;
 use serde_with::{serde_as, skip_serializing_none};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, ProcessReference, Segment};
+use zirbana_docker::containers::ports::served;
 use zirbana_docker::containers::{labels, name_of, names};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::statistics::Measurements;
 use zirbana_docker::{Daemon, DockerError, Label, Project};
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, Installation, RELEASE};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE, Registries};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_machine::facts::{Fact, Host};
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling::Limits;
 
+use super::each;
 use crate::DeploymentError;
 use crate::application::container::process_name;
+use crate::machines::daemons::service_prefix;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::report::Outcome;
 
@@ -86,10 +92,57 @@ pub struct Docker {
     pub cpus: Option<NonZero<u32>>,
     pub memory_bytes: Option<u64>,
     pub filesystem: Fact<Filesystem>,
+    pub missing_registries: Fact<BTreeSet<String>>,
     #[serde_as(as = "Outcome")]
     pub(crate) containers: Result<BTreeMap<String, Container>, DeploymentError>,
+    #[serde_as(as = "Option<Outcome>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Result<Usage, DeploymentError>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub own_bytes: u64,
+    pub promised_bytes: u64,
+    #[serde(skip)]
+    pub listeners: BTreeSet<SocketAddr>,
+}
+
+impl Usage {
+    async fn observe(
+        (engine, host): (&zirbana_docker::Docker, &zirbana_machine::Machine),
+        project: &Project,
+        (observed, total): (&zirbana_docker::projects::Observation, Option<u64>),
+        bound: NonZero<usize>,
+    ) -> Result<Self, DeploymentError> {
+        let units = format!("{}*", service_prefix(project));
+        let measured = async {
+            let running = engine.api().list_containers(None::<ListContainersOptions>).await?;
+            let measured = each(&running, bound, async |held| {
+                let id = held.id.as_deref().unwrap_or_default();
+                let frame = match engine.api().stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await {
+                    Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => None,
+                    answer => answer?,
+                };
+                let limit = frame.as_ref().and_then(|frame| frame.memory_stats.as_ref()?.limit).filter(|&limit| total.is_some_and(|total| limit < total));
+                let sample = frame.map(|frame| Measurements::new(frame, None, None)).transpose()?.flatten();
+                let used = sample.and_then(|sample| sample.working_set_bytes).unwrap_or_default();
+                Ok::<_, DeploymentError>(if project.owns(held.labels.as_ref()) { (used, 0) } else { (0, limit.map_or(0, |limit| limit.saturating_sub(used))) })
+            });
+            measured.await.into_iter().collect::<Result<(Vec<u64>, Vec<u64>), DeploymentError>>()
+        };
+        let supervised = host.exec(["systemctl", "show", "--property=MemoryCurrent", "--value", &units], &[], Privilege::User);
+        let (supervised, listening, measured) = tokio::join!(supervised, host.exec(["ss", "-Hltn"], &[], Privilege::User), measured);
+        let supervised = supervised.inspect_err(|error| tracing::debug!(error = %Report::new(error), "no systemd states the memory of this project's units")).unwrap_or_default();
+        let supervised = String::from_utf8_lossy(&supervised).lines().filter_map(|bytes| bytes.parse::<u64>().ok()).filter(|&bytes| bytes < u64::MAX).sum::<u64>();
+        let (own, promised) = measured?;
+        let published = observed.containers.iter().flat_map(served).filter_map(|port| port.socket()).collect::<BTreeSet<_>>();
+        let listeners = listeners(&String::from_utf8_lossy(&listening?)).filter(|socket| !published.contains(socket)).collect();
+        Ok(Self { own_bytes: own.iter().sum::<u64>() + supervised, promised_bytes: promised.iter().sum(), listeners })
+    }
 }
 
 #[derive(Debug)]
@@ -136,13 +189,17 @@ impl<'placement> GpuWorkloads<'placement> {
 impl Observation {
     pub(crate) fn limits(&self) -> Limits {
         let docker = self.docker.as_ref().ok();
+        let usage = docker.and_then(|docker| docker.usage.as_ref()?.as_ref().ok());
+        let used = self.machine.memory.0.as_ref().ok().and_then(|memory| memory.total.get().checked_sub(memory.available?));
         let (cpus, memory) = (self.machine.cpus.0.as_ref().ok().map(|count| count.get()), self.machine.memory.0.as_ref().ok().map(|memory| memory.total.get()));
         Limits {
             available: self.containers().is_some() || self.bootstrap,
             cpus: docker.map_or(cpus, |docker| Some(docker.cpus?.get().min(cpus.unwrap_or(u32::MAX)))),
             memory_bytes: memory.into_iter().chain(docker.and_then(|docker| docker.memory_bytes)).min(),
+            reserved_bytes: usage.zip(used).map_or(0, |(usage, used)| used.saturating_sub(usage.own_bytes).saturating_add(usage.promised_bytes)),
             gpus: self.accelerators.as_ref().and_then(|observed| Some(observed.as_ref().ok()?.assignable)),
             disk_bytes: docker.and_then(|docker| Some(docker.filesystem.0.as_ref().ok()?.writable_bytes())),
+            listeners: usage.map_or_default(|usage| usage.listeners.clone()),
             ..Limits::default()
         }
     }
@@ -168,11 +225,16 @@ impl fmt::Display for Observation {
             (Some(bytes), _) => write!(out, ", {} memory", ByteSize(bytes))?,
             (None, reading) => known(out, "memory", reading, |_, _| Ok(()))?,
         }
-        known(out, "Docker", docker, |out, Docker { name, version, filesystem, containers, .. }| {
+        if limits.reserved_bytes > 0 {
+            write!(out, " with {} held by other projects and programs", ByteSize(limits.reserved_bytes))?;
+        }
+        known(out, "Docker", docker, |out, Docker { name, version, filesystem, missing_registries, containers, usage, .. }| {
             write!(out, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
             name.iter().try_for_each(|name| write!(out, " on {name}"))?;
             known(out, "Docker storage", &filesystem.0, |out, filesystem| write!(out, ", {} available storage", ByteSize(filesystem.writable_bytes())))?;
-            known(out, "containers of this project", containers, |_, _| Ok(()))
+            known(out, "Docker's registries", &missing_registries.0, |out, missing| missing.iter().try_for_each(|host| write!(out, ", `apply` lets its Docker reach {host} as `registries` states")))?;
+            known(out, "containers of this project", containers, |_, _| Ok(()))?;
+            usage.iter().try_for_each(|usage| known(out, "memory and ports of other projects and programs", usage, |_, _| Ok(())))
         })?;
         if *bootstrap {
             out.write_str(", `apply` prepares Docker and then reads its disk")?;
@@ -192,6 +254,17 @@ impl fmt::Display for Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn listeners(printed: &str) -> impl Iterator<Item = SocketAddr> {
+    printed.lines().filter_map(|line| {
+        let (address, port) = line.split_whitespace().nth(3)?.rsplit_once(':')?;
+        let address = match address.split('%').next()?.trim_matches(['[', ']']) {
+            "*" => Ipv4Addr::UNSPECIFIED.into(),
+            address => address.parse::<IpAddr>().ok()?.to_canonical(),
+        };
+        Some(SocketAddr::new(address, port.parse().ok()?))
+    })
+}
+
 pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (Cow<'inventory, str>, &'inventory ContainerSummary)> {
     containers.iter().filter_map(move |native| {
         let labels = native.labels.as_ref().filter(|&labels| project.owns(Some(labels)) && labelled(Some(labels), Label::Session).is_none());
@@ -203,7 +276,13 @@ pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'in
 
 pub(crate) type Engine = (zirbana_docker::Docker, Daemon, zirbana_docker::projects::Observation);
 
-pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<(Observation, Option<Engine>), DeploymentError> {
+pub(crate) async fn observe(
+    connection: &zirbana_ssh::Client,
+    project: &Project,
+    workloads: &GpuWorkloads<'_>,
+    registries: &Registries,
+    bound: NonZero<usize>,
+) -> Result<(Observation, Option<Engine>), DeploymentError> {
     let host = zirbana_machine::Machine::from(connection.clone());
     let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection))?;
     let answered = async {
@@ -211,6 +290,7 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
         match daemon {
             Ok(daemon) => {
                 let info = &daemon.info;
+                let memory_bytes = info.mem_total.and_then(|bytes| u64::try_from(bytes).ok()).filter(|&bytes| bytes > 0);
                 let storage = async {
                     let folder = info.docker_root_dir.as_deref().filter(|folder| !folder.is_empty()).ok_or_else(|| host.malformed("Docker data folder", None))?;
                     Filesystem::observe(&host, Path::new(folder)).await
@@ -220,7 +300,8 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
                     let inventory = zirbana_docker::devices::Accelerators::observe(&engine, &host, discovered, bound, |container| workloads.predecessor(project, container)).await?;
                     Ok(Accelerators { assignable: inventory.available(&workloads.requests()), inventory })
                 }));
-                let (filesystem, accelerators) = tokio::join!(storage, accelerators);
+                let usage = OptionFuture::from(held.as_ref().ok().map(|held| Usage::observe((&engine, &host), project, (held, memory_bytes), bound)));
+                let (filesystem, accelerators, missing, usage) = tokio::join!(storage, accelerators, registries.missing(&host), usage);
                 let (containers, held) = match held {
                     Ok(held) => (Ok(current(project, &held.listed).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native)?))).collect()), Some(held)),
                     Err(failures) => (Err(failures.into()), None),
@@ -231,9 +312,11 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
                     version: info.server_version.clone(),
                     architecture: daemon.platform.architecture().clone(),
                     cpus: info.ncpu.filter(|_| info.cpu_cfs_quota != Some(false)).and_then(|count| NonZero::new(u32::try_from(count).ok()?)),
-                    memory_bytes: info.mem_total.and_then(|bytes| u64::try_from(bytes).ok()).filter(|&bytes| bytes > 0),
+                    memory_bytes,
                     filesystem: filesystem.into(),
+                    missing_registries: missing.map(|missing| missing.hosts().cloned().collect()).into(),
                     containers,
+                    usage,
                     warnings: info.warnings.clone().unwrap_or_default(),
                 };
                 (Ok(docker), accelerators, held.map(|held| (engine.clone(), daemon, held)), false)

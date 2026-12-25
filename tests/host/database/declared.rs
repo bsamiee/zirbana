@@ -10,9 +10,10 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, ServerPlan};
+use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
+use zirbana_postgres::schema::changes::{Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
 use zirbana_terminal::process::CommandError;
 
@@ -290,6 +291,30 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
     rows: "INSERT INTO note VALUES ('bad')",
     kept: ("SELECT string_agg(feeling::text, ' ') FROM page", "bad"),
 })]
+#[case::a_table_that_leaves_its_parent(Change {
+    first: "CREATE TABLE asset (id int, note text NOT NULL, CHECK (id > 0)); CREATE TABLE photo (width int) INHERITS (asset); CREATE TABLE scan (dpi int) INHERITS (photo);",
+    edits: &[("(width int) INHERITS (asset)", "(id int, width int)")],
+    losses: &[(HazardKind::DropColumn, "public.photo.note")],
+    impossible: &[],
+    rows: "INSERT INTO photo VALUES (7, 'lost', 3)",
+    kept: ("SELECT string_agg(concat_ws(' ', id, width), ',') FROM photo", "7 3"),
+})]
+#[case::a_table_that_leaves_one_of_two_parents(Change {
+    first: "CREATE TABLE asset (id int, note text); CREATE TABLE dated (id int, taken date); CREATE TABLE photo () INHERITS (asset, dated);",
+    edits: &[("INHERITS (asset, dated)", "INHERITS (dated)")],
+    losses: &[(HazardKind::DropColumn, "public.photo.note")],
+    impossible: &[],
+    rows: "INSERT INTO photo VALUES (7, 'lost', '2026-05-01')",
+    kept: ("SELECT string_agg(concat_ws(' ', id, taken), ',') FROM photo", "7 2026-05-01"),
+})]
+#[case::a_partition_that_stands_alone(Change {
+    first: "CREATE TABLE sale (id int, sold date) PARTITION BY RANGE (sold); CREATE INDEX by_id ON sale (id); CREATE TABLE former PARTITION OF sale FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');",
+    edits: &[("PARTITION OF sale FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')", "(id int, sold date)")],
+    losses: &[],
+    impossible: &[],
+    rows: "INSERT INTO sale VALUES (7, '2025-05-01')",
+    kept: ("SELECT string_agg(id::text, ' ') FROM former", "7"),
+})]
 #[case::a_policy_for_a_role_of_the_database(Change {
     first: "CREATE TABLE note (body text); ALTER TABLE note ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON note TO WRITER USING (body > 'a');",
     edits: &[("'a'", "'b'")],
@@ -350,6 +375,25 @@ async fn tables_an_extension_manages_outlive_every_change_and_their_namesakes_le
 }
 
 #[tokio::test]
+async fn an_index_from_before_an_update_of_its_extension_is_listed_until_it_is_rebuilt() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared { extensions: [("pg_trgm".to_owned(), None)].into(), ..Declared::new(&shared, "tests", &password) };
+    let folder = Folder::new("CREATE TABLE note (id int PRIMARY KEY, body text); CREATE INDEX by_words ON note USING gin (body gin_trgm_ops);", BTreeSet::new());
+    declared.reconcile(folder.spec(&declared)).await?;
+    let outdated = async || {
+        let indexes = declared.server.extension_indexes(&declared.name).await?;
+        Ok::<_, PostgresError>(indexes.into_iter().map(|index| (index.name, index.extensions, index.is_outdated)).collect::<Vec<_>>())
+    };
+    let listed = |is_outdated| vec![("by_words".to_owned(), vec!["pg_trgm".to_owned()], is_outdated)];
+    assert_eq!(outdated().await?, listed(false), "an index made after its extension");
+    sqlx::raw_sql("UPDATE pg_extension SET extrelocatable = extrelocatable WHERE extname = 'pg_trgm'").execute(&shared.connected(&declared.name)).await?;
+    assert_eq!(outdated().await?, listed(true), "the index once its extension changed");
+    declared.server.rebuild_indexes(&declared.name, &["by_words".to_owned()]).await?;
+    assert_eq!(outdated().await?, listed(false), "the index after its rebuild");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
 async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_database_by_hand() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let formats = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY"), ("IntervalStyle", "iso_8601"), ("bytea_output", "escape")];
@@ -375,10 +419,16 @@ async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(),
     let declared = Declared::new(&shared, "tests", &password);
     let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<Vec<_>>().concat();
     let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
-    declared.reconcile(first.spec(&declared)).await?;
-    let plan = declared.plan(second.spec(&declared)).await?;
-    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
-    let statements = compared.ok_or("the changed folder was not compared")??.changes.statements().cloned().collect::<Vec<_>>();
+    declared.reconcile(declared.spec()).await?;
+    let changes = |plan: &ServerPlan| {
+        let compared = plan.changes.iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared.clone() } else { None });
+        Ok::<_, Box<dyn Error>>(compared.ok_or("the folder was not compared")??.changes)
+    };
+    let first_plan = declared.plan(first.spec(&declared)).await?;
+    let largest = changes(&first_plan)?.transactions.iter().map(Vec::len).max();
+    assert_eq!(largest, Some(64), "statements of the largest transaction");
+    declared.apply(&first_plan).await?;
+    let statements = changes(&declared.plan(second.spec(&declared)).await?)?.statements().cloned().collect::<Vec<_>>();
     assert!(matches!(statements.as_slice(), [statement] if statement.contains("stock_7") && statement.contains("size")), "{statements:?}");
     Ok(declared.dropped().await?)
 }

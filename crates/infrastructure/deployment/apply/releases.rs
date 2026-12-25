@@ -212,7 +212,7 @@ impl<'run> Deploying<'run> {
         let acquired = join_all(groups.into_values().filter_map(NEVec::try_from_vec).map(async |group| {
             let image = match declared {
                 Some(image) => image.clone(),
-                None => Box::pin(self.deployment.artifacts.builds.image(app, &group)).await?,
+                None => Box::pin(self.deployment.artifacts.builds.image(app, &group, &self.operator.held.names)).await?,
             };
             let acquiring = stream::iter(&group).map(async |engine| {
                 let on = engine.machine.name();
@@ -237,7 +237,7 @@ impl<'run> Deploying<'run> {
             let hosted = self.databases.iter().filter_map(|(&name, cell)| Some((name, cell.get()?))).collect();
             let target = (id, &host.ready()?.docker, &self.operator.project);
             let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names).await?;
-            configuration::deployed(app, self.named, provided)
+            configuration::deployed((self.operator.document, self.named), app, provided, &self.operator.held.names)
         });
         configured.await.cloned()
     }

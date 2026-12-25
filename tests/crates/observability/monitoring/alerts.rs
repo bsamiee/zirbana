@@ -6,6 +6,7 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::*;
 use proptest::property_test;
 use proptest::sample::select;
+use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{Bound, BurnRateRule, ThresholdRule};
@@ -58,6 +59,28 @@ fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
         }
     };
     prop_assert_eq!((alert.evidence.since.map(Timestamp::as_second), alert.firing), expected);
+}
+
+#[rstest]
+#[case::above("queue=above:1000:10m:3m", Bound::Above { limit: 1000.0, fresh_for: 3 * MINUTE }, 10 * MINUTE)]
+#[case::below("disk=below:-0.5:0s:1h 30m", Bound::Below { limit: -0.5, fresh_for: 90 * MINUTE }, Duration::ZERO)]
+#[case::absent("silent=absent:6h", Bound::Absent, 360 * MINUTE)]
+fn a_threshold_reads_as_it_is_shown(#[case] text: &str, #[case] bound: Bound, #[case] held: Duration) -> Result<(), Failure> {
+    let rule = text.parse::<ThresholdRule>()?;
+    assert_eq!((rule.to_string().as_str(), text.split_once('=').map(|(name, _)| name), rule.bound, rule.held), (text, Some(&*rule.name), bound, held));
+    Ok(())
+}
+
+#[rstest]
+#[case::nameless("=absent:6h")]
+#[case::unknown_bound("queue=near:1000:10m:3m")]
+#[case::limit_without_an_order("queue=above:NaN:10m:3m")]
+#[case::above_without_freshness("queue=above:1000:10m")]
+#[case::absent_without_a_time("silent=absent")]
+#[case::absent_with_a_limit("silent=absent:1000:6h:3m")]
+#[case::number_where_a_time_is_due("silent=absent:6")]
+fn a_threshold_outside_its_grammar_is_refused(#[case] text: &str) {
+    assert_eq!(text.parse::<ThresholdRule>().map_err(|refused| refused.setting), Err("alert"), "`{text}`");
 }
 
 #[test]

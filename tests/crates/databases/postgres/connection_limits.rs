@@ -137,6 +137,9 @@ fn a_release_takes_its_direct_sessions_from_the_pool(
     let (seats, _) = limits(&plan);
     assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
     assert_eq!(["shop_db", "shop_db_read"].map(|login| left.get(login).copied().unwrap_or_default()), unserved, "copies of the writer and the reader without a connection");
+    let is_served = |raised| spec(&wanted).unserved_copies(&LiveState { max_connections: raised, ..observed.clone() }, NonZero::<usize>::MIN).is_empty();
+    let enough = spec(&wanted).connections_for_release(&observed, NonZero::<usize>::MIN);
+    assert_eq!(enough.map(|enough| (is_served(enough), enough == max_connections || !is_served(enough - 1))), Some((true, true)), "the least `max_connections` that serves every copy: {enough:?}");
 }
 
 #[property_test]

@@ -289,6 +289,26 @@ impl From<&ProcessReference> for Address {
 
 // --- [RECORDED_OBJECTS]
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+#[display("{backend}/{}/{address}@{revision}", environment.name())]
+pub struct RecordedAddress {
+    pub backend: Name,
+    pub environment: Id<{ Kind::Environment }>,
+    pub address: Address,
+    pub revision: Uuid,
+}
+
+impl FromStr for RecordedAddress {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let unread = || InvalidValue::new("an address another backend recorded, written `<backend>/<environment>/<address>@<revision>`", s);
+        let (place, revision) = s.rsplit_once('@').ok_or_else(unread)?;
+        let [backend, environment, address] = place.splitn(3, '/').collect_array().ok_or_else(unread)?;
+        Ok(Self { backend: backend.parse()?, environment: Id::parse_name(environment)?, address: address.parse()?, revision: revision.parse().map_err(|_| unread())? })
+    }
+}
+
 #[record(Default, PartialOrd, Ord)]
 pub struct ResourceOptions {
     #[schemars(description = "Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.")]

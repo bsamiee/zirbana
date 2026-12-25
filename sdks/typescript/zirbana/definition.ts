@@ -32,6 +32,21 @@ export type Address = string;
 
 export type AddressFamily = "ipv4" | "ipv6";
 
+/** Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric. */
+declare class Alert extends Declared<"alert"> {
+    /** Name of the metric whose series the rule judges. */
+    readonly metric: string;
+    /** Judge the growth of a counter per second in place of its value. */
+    readonly rate?: boolean;
+    /** Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules. */
+    readonly rule: string;
+    /** Service whose series the rule judges. Defaults to every service of the environment. */
+    readonly service?: string;
+}
+export type { Alert };
+/** An IPv4 range, or `runner` for the public address of the computer that applies. */
+export type Admission = "runner" | IpNet;
+
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -78,6 +93,8 @@ export type Backend = {
     readonly local?: Local;
     /** Private connectivity shared across machines and CI. */
     readonly network?: Mesh;
+    /** Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them. */
+    readonly registries?: { readonly [key: string]: RegistryConnection };
     /** Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own. */
     readonly registry?: ImageRepository;
     /** Definition schema version emitted by the SDK. */
@@ -90,17 +107,17 @@ export type Backend = {
     readonly timeout?: Duration;
 };
 
-/** An explicit schedule and retention policy for database recovery copies in the selected bucket. */
+/** An explicit schedule and retention policy for recovery copies in the selected bucket. */
 export type BackupSchedule = {
-    /** Time between scheduled backup attempts for one database. */
+    /** Time between scheduled backup attempts for one database or key-value store. */
     readonly every: Interval;
-    /** Number of completed recovery copies kept for each database. */
-    readonly keep: number;
+    /** Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them. */
+    readonly keep: Duration;
     /** Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed. */
     readonly within?: Duration;
 };
 
-/** Bucket and schedule for database recovery copies. */
+/** Bucket and schedule for recovery copies of databases and key-value stores. */
 declare class Backups extends Declared<"backups"> {
     /** Copies to take while the engine keeps running. Omit to take copies on request. */
     readonly schedule?: BackupSchedule;
@@ -111,7 +128,7 @@ export type { Backups };
 
 /** Source project built with its language toolchain and package manager. */
 export type Base = {
-    readonly node: Package;
+    readonly node: NodePackage;
 } | {
     readonly python: Package;
 } | {
@@ -135,6 +152,8 @@ export type Bucket = {
     readonly lock?: boolean;
     /** Shared bucket name. Omit to create a bucket private to the app. */
     readonly name?: string;
+    /** Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page. */
+    readonly origins?: ReadonlyArray<string>;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
@@ -204,6 +223,8 @@ export type Crate = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Native service managed by launchd on macOS or systemd on Linux. */
@@ -353,9 +374,11 @@ export type Edge = {
 declare class Environment extends Declared<"environment"> {
     /** Public addresses owned independently of any machine. */
     readonly addresses?: ReadonlyArray<ReservedAddress>;
+    /** Limits on stored metrics, which `telemetry alert` judges. */
+    readonly alerts?: ReadonlyArray<Alert>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
-    /** Destination and schedule of database recovery copies. */
+    /** Destination and schedule of recovery copies of databases and key-value stores. */
     readonly backup?: Backups;
     /** BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there. */
     readonly billingExports?: { readonly [key: string]: string };
@@ -697,6 +720,22 @@ export type NetworkProvider = {
     };
 };
 
+/** Build settings for a Node package. */
+export type NodePackage = {
+    /** Custom build command run after installing dependencies. Replaces the default build command. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Cache directories relative to the repository root, preserved between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
+    readonly env?: { readonly [key: string]: string };
+    /** Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them. */
+    readonly includeWorkspaceRoot?: boolean;
+    /** Path of the project relative to the repository root. */
+    readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
+};
+
 /** Regional hosted object storage configuration for app buckets. */
 export type ObjectStorage = {
     /** Credential variable prefix for the provider account. */
@@ -745,6 +784,8 @@ export type Package = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Placement rule for a workload or service instance, including its eligible machines, replica count and process size. */
@@ -871,6 +912,11 @@ export type ReceivedQueue = {
     readonly protect?: boolean;
     /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
     readonly retention?: Duration;
+};
+
+/** How the engine and the Docker of each machine connect to an image registry. */
+export type RegistryConnection = "http" | {
+    readonly authority: string;
 };
 
 /** Number of copies, or `each` for one on every eligible machine. */
@@ -1171,6 +1217,8 @@ export type Supervision = {
 declare class Telemetry extends Declared<"telemetry"> {
     /** Collector base URL. HTTP exporters append the path for each signal. */
     readonly endpoint: string;
+    /** Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value. */
+    readonly headers?: { readonly [key: string]: string };
     /** Destination of logs. Defaults to the collector. */
     readonly logs?: Otlp;
     /** Destination of metrics. Defaults to the collector. */
@@ -1268,6 +1316,17 @@ export function acme(...stated: unknown[]): unknown {
 }
 
 /**
+ * Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+ *
+ * @param rule Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+ * @param metric Name of the metric whose series the rule judges.
+ */
+export function alert(rule: string, metric: string, options?: Pick<Alert, "rate" | "service">): Alert;
+export function alert(...stated: unknown[]): unknown {
+    return build({"arguments":["rule","metric"],"builder":"alert","kind":"alert"}, stated);
+}
+
+/**
  * Deployable application with a source, processes, resource requests, and settings.
  *
  * @param name Unique app name within the backend. The document writes it as `app:<name>`.
@@ -1289,6 +1348,7 @@ export type BackendOptions = Pick<Backend,
     | "delivery"
     | "hosted"
     | "network"
+    | "registries"
     | "registry"
     | "state"
     | "timeout"
@@ -1311,7 +1371,7 @@ export function backend(...stated: unknown[]): unknown {
 }
 
 /**
- * Bucket and schedule for database recovery copies.
+ * Bucket and schedule for recovery copies of databases and key-value stores.
  *
  * @param store Existing bucket, separate from the backend's state.
  */
@@ -1325,8 +1385,14 @@ export function backups(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function node(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
-    readonly node: Package;
+export function node(path: string, options?: Pick<NodePackage,
+    | "build"
+    | "cache"
+    | "env"
+    | "includeWorkspaceRoot"
+    | "secrets"
+>): {
+    readonly node: NodePackage;
 };
 export function node(...stated: unknown[]): unknown {
     return build({"arguments":["path"],"builder":"node","kind":"Base","tag":"node"}, stated);
@@ -1337,7 +1403,12 @@ export function node(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function python(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function python(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly python: Package;
 };
 export function python(...stated: unknown[]): unknown {
@@ -1349,7 +1420,12 @@ export function python(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function dotnet(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function dotnet(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly dotnet: Package;
 };
 export function dotnet(...stated: unknown[]): unknown {
@@ -1366,6 +1442,7 @@ export function rust(path: string, options?: Pick<Crate,
     | "build"
     | "cache"
     | "env"
+    | "secrets"
 >): {
     readonly rust: Crate;
 };
@@ -1510,6 +1587,7 @@ export type EnvironmentOptions = Pick<Environment,
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
 export function environment(name: string, ...declarations: (Declared<
+    | "alert"
     | "backups"
     | "container"
     | "daemon"
@@ -1529,7 +1607,7 @@ export function environment(name: string, ...declarations: (Declared<
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"alert":["alerts"],"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1704,6 +1782,7 @@ export function bucket(name: string, options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): { readonly bucket: Bucket & { readonly name: string } };
@@ -1712,6 +1791,7 @@ export function bucket(options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): {
@@ -1971,6 +2051,7 @@ export function subnet(...stated: unknown[]): unknown {
  * @param endpoint Collector base URL. HTTP exporters append the path for each signal.
  */
 export function telemetry(endpoint: string, options?: Pick<Telemetry,
+    | "headers"
     | "logs"
     | "metrics"
     | "protocol"

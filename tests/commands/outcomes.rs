@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 use zirbana::literal;
 use zirbana::reference::Segment;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::retirement::RemovalError;
+use zirbana_deployment::retirement::{Difference, RemovalError, Selection};
 use zirbana_deployment::rollback::RestoreError;
 use zirbana_provisioning::execution::{ChangeError, Fault};
 use zirbana_state::StateKey;
@@ -33,13 +33,19 @@ const PROBE: [&str; 11] = ["telemetry", "probe", "tcp://127.0.0.1:1", "--name", 
 
 fn unsettled(fault: Fault) -> DeploymentError { ChangeError { address: Segment::Machine(literal!(Name, "web")).into(), request: Some(Uuid::nil()), fault }.into() }
 
+fn removal(selection: Selection) -> DeploymentError { RemovalError::Stale { difference: Difference::Observed, selection }.into() }
+
+fn obsolete(data: &[&str]) -> Selection { Selection::Obsolete { data: data.iter().map(|&named| named.to_owned()).collect() } }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::order_without_an_answer(unsettled(Fault::Unresolved("no answer".to_owned())), "state inspect production")]
 #[case::order_of_a_former_definition(unsettled(Fault::Open), "state repair production")]
 #[case::plan_of_an_older_state(unsettled(Fault::Stale), "plan production")]
-#[case::removal_of_an_older_state(RemovalError::Drift.into(), "destroy production")]
+#[case::removal_of_an_older_state(removal(obsolete(&[])), "destroy production")]
+#[case::removal_of_named_data(removal(obsolete(&["app:shop/database:db", "bucket:media"])), "destroy production --delete app:shop/database:db --delete bucket:media")]
+#[case::removal_of_the_workloads(removal(Selection::Workloads), "destroy production --workloads")]
 #[case::rollback_of_an_older_state(RestoreError::Changed(literal!(Name, "production")).into(), "state history production")]
 #[case::archive(DeploymentError::IncompleteBackup, "backup list production")]
 fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentError, #[case] command: &str) -> Result<(), Box<dyn Error>> {

@@ -22,6 +22,7 @@ use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Storage;
 use zirbana_docker::projects::replacement::stops_first;
+use zirbana_machine::facts::Fact;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -361,6 +362,8 @@ impl<'plan> Planning<'plan> {
             };
             let facts = observed.filter(|seen| seen.provision != Some(Provision::Allocate)).and_then(|seen| seen.host.as_ref()).filter(|facts| !facts.bootstrap);
             let (action, work) = match facts {
+                Some(ssh::Observation { docker: Ok(ssh::Docker { id, missing_registries: Fact(Ok(missing)), .. }), .. }) if !missing.is_empty() =>
+                    (Action::Update, json!({ "engine": id, "registries": missing })),
                 Some(facts) => (Action::Check, json!({ "engine": facts.engine() })),
                 None if self.is_silent(name) => (Action::Check, Value::Null),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),
@@ -388,7 +391,7 @@ impl<'plan> Planning<'plan> {
             let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
             let is_open = self.includes(&address) || self.state.record(&runtime).is_none_or(|record| record.standing.is_none());
             let held = match self.inventory.managed.get(instance.name()).filter(|_| is_open) {
-                Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?),
+                Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?).needing(managed.configuration.machines.iter().map(Address::from)),
                 None => Wanted::step(runtime, Action::Check),
             };
             Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())

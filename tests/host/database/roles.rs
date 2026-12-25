@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use futures::future::join;
 use itertools::iproduct;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
@@ -44,34 +45,7 @@ async fn retired(declared: &Declared<'_>) -> Result<(), PostgresError> {
     declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded }, &declared.credentials).await.map(drop)
 }
 
-async fn adopted_from_an_owner_who_can_leave(objects: &str) -> Result<(), Box<dyn Error>> {
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let (declared, former) = (Declared::new(&shared, "us", &password), unique("former").replace('-', "_"));
-    let (name, writer) = (&declared.name, &declared.roles.writer);
-    shared.administered(format!("CREATE ROLE {former}; CREATE ROLE {writer} LOGIN PASSWORD 'by hand'")).await?;
-    shared.administered(format!("CREATE DATABASE {name} OWNER {former}")).await?;
-    let pool = shared.connected(name);
-    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; {}; RESET ROLE", objects.replace("FORMER", &former)))).execute(&pool).await?;
-    let adopting = DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() };
-    declared.reconcile(adopting).await?;
-    sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE {former}"))).execute(&pool).await?;
-    login(shared.port, writer, &password, name).await?.close().await?;
-    assert_eq!([declared.plan(adopting).await?.changes, declared.plan(declared.spec()).await?.changes], [[], []], "a second adoption, and the database as our own");
-    Ok(declared.dropped().await?)
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn an_adopted_database_leaves_its_former_owner_no_relation_routine_or_type() -> Result<(), Box<dyn Error>> {
-    let objects = "
-        CREATE SCHEMA shop; CREATE TYPE shop.mood AS ENUM ('good'); CREATE DOMAIN shop.amount AS int CHECK (VALUE > 0); CREATE TYPE shop.parcel AS (weight int); CREATE SEQUENCE shop.ticket;
-        CREATE TABLE shop.sale (id bigint GENERATED ALWAYS AS IDENTITY, day int NOT NULL, total shop.amount) PARTITION BY RANGE (day); CREATE TABLE shop.sale_1 PARTITION OF shop.sale DEFAULT;
-        CREATE VIEW shop.recent AS SELECT * FROM shop.sale; CREATE MATERIALIZED VIEW shop.daily AS SELECT * FROM shop.sale;
-        CREATE FUNCTION shop.one() RETURNS int LANGUAGE sql RETURN 1; CREATE PROCEDURE shop.clear() LANGUAGE sql AS 'DELETE FROM shop.sale';
-        CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int)";
-    adopted_from_an_owner_who_can_leave(objects).await
-}
 
 #[tokio::test]
 async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_larger_share() -> Result<(), Box<dyn Error>> {
@@ -429,12 +403,6 @@ async fn no_operation_changes_what_another_owner_or_nobody_marked(#[values(US, T
 }
 
 #[tokio::test]
-async fn an_adopted_database_leaves_its_former_owner_no_large_object_statistics_or_collation() -> Result<(), Box<dyn Error>> {
-    let objects = "SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM \"C\"";
-    adopted_from_an_owner_who_can_leave(objects).await
-}
-
-#[tokio::test]
 async fn an_app_given_the_role_of_another_app_by_hand_loses_it_at_its_next_reconcile() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let [host, guest] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
@@ -527,6 +495,17 @@ async fn an_app_leaves_the_database_it_read_and_stays_whole_while_it_owns_a_tabl
 }
 
 #[rstest]
+#[case::relations_routines_and_types(
+    "CREATE SCHEMA shop; CREATE TYPE shop.mood AS ENUM ('good'); CREATE DOMAIN shop.amount AS int CHECK (VALUE > 0); CREATE TYPE shop.parcel AS (weight int); CREATE SEQUENCE shop.ticket;
+     CREATE TABLE shop.sale (id bigint GENERATED ALWAYS AS IDENTITY, day int NOT NULL, total shop.amount) PARTITION BY RANGE (day); CREATE TABLE shop.sale_1 PARTITION OF shop.sale DEFAULT;
+     CREATE VIEW shop.recent AS SELECT * FROM shop.sale; CREATE MATERIALIZED VIEW shop.daily AS SELECT * FROM shop.sale;
+     CREATE FUNCTION shop.one() RETURNS int LANGUAGE sql RETURN 1; CREATE PROCEDURE shop.clear() LANGUAGE sql AS 'DELETE FROM shop.sale';
+     CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int)"
+)]
+#[case::a_large_object_statistics_and_a_collation(
+    "SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM \"C\""
+)]
+#[case::a_table_whose_app_deadlocks_with_the_adoption("CREATE TABLE sale (id bigint GENERATED ALWAYS AS IDENTITY)", ["SELECT nextval('sale_id_seq')", "INSERT INTO sale DEFAULT VALUES"])]
 #[case::search_and_operators(
     "CREATE TEXT SEARCH DICTIONARY plain (TEMPLATE = simple); CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple); CREATE CONVERSION latin FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;
      CREATE FUNCTION near(int, int) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN abs($1 - $2) < 2; CREATE OPERATOR ~~~ (LEFTARG = int, RIGHTARG = int, FUNCTION = near)"
@@ -540,7 +519,36 @@ async fn an_app_leaves_the_database_it_read_and_stays_whole_while_it_owns_a_tabl
 )]
 #[case::a_grant_on_a_type("CREATE TYPE mood AS ENUM ('good'); REVOKE ALL ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO CURRENT_USER; REVOKE USAGE ON LANGUAGE sql FROM PUBLIC")]
 #[tokio::test]
-async fn an_adopted_database_leaves_its_former_owner_nothing(#[case] objects: &str) -> Result<(), Box<dyn Error>> { adopted_from_an_owner_who_can_leave(objects).await }
+async fn an_adopted_database_leaves_its_former_owner_nothing(#[case] objects: &str, #[case(opt)] app: Option<[&'static str; 2]>) -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let (declared, former) = (Declared::new(&shared, "us", &password), unique("former").replace('-', "_"));
+    let (name, writer) = (&declared.name, &declared.roles.writer);
+    shared.administered(format!("CREATE ROLE {former}; CREATE ROLE {writer} LOGIN PASSWORD 'by hand'")).await?;
+    shared.administered(format!("CREATE DATABASE {name} OWNER {former}")).await?;
+    let pool = shared.connected(name);
+    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; {}; RESET ROLE", objects.replace("FORMER", &former)))).execute(&pool).await?;
+    let adopting = DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() };
+    match app {
+        None => declared.reconcile(adopting).await?,
+        Some([held, wanted]) => {
+            let mut open = pool.begin().await?;
+            sqlx::raw_sql(AssertSqlSafe(format!("SET LOCAL deadlock_timeout = '1h'; {held}"))).execute(&mut *open).await?;
+            let writing = async {
+                until(&pool, "EXISTS (SELECT FROM pg_locks JOIN pg_database held ON held.oid = database WHERE datname = current_database() AND NOT granted)").await?;
+                sqlx::raw_sql(wanted).execute(&mut *open).await?;
+                Ok::<_, Box<dyn Error>>(open.commit().await?)
+            };
+            let (adopted, written) = join(declared.reconcile(adopting), writing).await;
+            adopted?;
+            written?;
+            until(&pool, "(SELECT deadlocks > 0 FROM pg_stat_database WHERE datname = current_database())").await?;
+        }
+    }
+    sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE {former}"))).execute(&pool).await?;
+    login(shared.port, writer, &password, name).await?.close().await?;
+    assert_eq!([declared.plan(adopting).await?.changes, declared.plan(declared.spec()).await?.changes], [[], []], "a second adoption, and the database as our own");
+    Ok(declared.dropped().await?)
+}
 
 #[tokio::test]
 async fn a_user_mapping_goes_to_the_writer_with_its_password_whatever_its_server_is_called() -> Result<(), Box<dyn Error>> {

@@ -45,6 +45,8 @@ On every server, also one you own, the engine changes this beside the containers
 |  [03]   | Units in systemd                                          | Daemon, message relay, backup schedule               |
 |  [04]   | `/usr/local/sbin/zirbana`, `/var/lib/zirbana` and a timer | Daemon, message relay, backups, expiring container   |
 |  [05]   | One file in `/etc/sysctl.d` that enables forwarding       | Machine forwards a static route                      |
+|  [06]   | `insecure-registries` in `/etc/docker/daemon.json`        | Registry stated as `http`                            |
+|  [07]   | `/etc/docker/certs.d/<host>/ca.crt`                       | Registry stated with an `authority`                  |
 
 Docker has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images.
 
@@ -87,12 +89,22 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 
 `plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
 1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
-2. Processors, memory, GPUs, disk and public ports suffice for everything on it, and quotas and free reservations for everything that is ordered
+2. Processors, memory, GPUs, disk and ports suffice for everything on it, beside what other projects and programs hold, and quotas and free reservations for everything that is ordered
 3. Copies that run stay where they are
 4. Copies spread over zones or regions, then over machines
 5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
 
 Processes and daemons reserve the memory and processors they state, and each service a fixed amount of memory. `place(api, { memory: '2GiB', cpus: 1.5 })` gives a process another size in one environment. PostgreSQL servers [share what is left](postgresql.md#041-memory). What states no memory reserves none, and containers never do. Old and new copies of a process run side by side in a release and count once, so leave memory free for the second set.
+
+Other projects, programs and the system of a server hold ports and memory too, which `plan` reads over SSH:
+- Ports count as taken while anybody else listens there. Processes without a route need theirs at `127.0.0.1`
+- Ingress needs 80 at every address, and 443 with `acme(...)`. Port 8081 of private routes is not compared, so `apply` can still find it taken
+- Memory in use counts, without that of this project's containers and units. Containers with a limit count with all of it
+- Neither stops what runs. Where a release no longer fits, `plan` names the machine with the port or the missing memory
+- Without Docker or an answer, nothing counts as held, and `plan` says that it is unknown
+- Orders are planned with the memory in the catalog. Leave some for the system, or `apply` refuses the workloads once the server runs
+
+Servers that no deployment can run, such as the one behind `identity()`, take no machine, memory or port. `plan` prints that beside their name.
 
 ## [07]-[LOSS]
 
@@ -103,7 +115,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 
 A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
 
-Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
+Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
 When the state is lost and the server still stands, take the server back [with its mark](definition.md#032-lost_state). The engine then refuses to start a service on a volume that needs a password from the lost state, and the volume stays as it is. Boot disks take the new mark together with the server, as do network card and address on Azure.
 

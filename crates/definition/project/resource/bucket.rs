@@ -1,4 +1,8 @@
-use crate::names::Name;
+use std::collections::BTreeSet;
+
+use url::Url;
+
+use crate::names::{Name, text};
 use crate::quantities::Days;
 use crate::reference::ResourceOptions;
 use crate::schema::record;
@@ -17,6 +21,13 @@ pub struct Bucket {
     #[schemars(description = "Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, \
                               even after `lock` is turned off. Defaults to `false`.")]
     pub lock: bool = false,
+    #[schemars(description = "Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.")]
+    pub origins: BTreeSet<WebOrigin> = BTreeSet::new(),
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+text! {
+    WebOrigin(named "a web origin such as `https://shop.example.com` or `http://localhost:5173`: scheme and host as a browser sends them, with a port that is not the default one, no path and no `*`")
+        where |origin: &str| !origin.contains('*') && Url::parse(origin).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin);
 }

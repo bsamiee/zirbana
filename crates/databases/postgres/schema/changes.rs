@@ -7,37 +7,21 @@ use petgraph::graphmap::DiGraphMap;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::PostgresError;
+use crate::hazards::{Hazard, HazardKind};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const STATEMENTS_PER_COMMIT: usize = 64;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CHANGES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
-pub enum HazardKind {
-    DropSchema,
-    DropTable,
-    DropColumn,
-    DropSequence,
-    DropType,
-    AlterColumnType,
-    RestartSequence,
-    ExposeRows,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
-#[display("{kind} at {path}")]
-pub struct Hazard {
-    pub kind: HazardKind,
-    pub path: String,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, derive_more::Display)]
 #[display("{}", self.statements().format("; "))]
 pub struct Changes {
     pub before: Vec<String>,
-    pub together: Vec<String>,
+    pub transactions: Vec<Vec<String>>,
     pub online: Vec<Online>,
     pub hazards: Vec<Hazard>,
 }
@@ -101,6 +85,7 @@ struct Object {
     needs: BTreeSet<String>,
     is_inline: bool,
     origin: Origin,
+    links: BTreeSet<String>,
     follows_column: bool,
     definition: Option<String>,
     shape: Option<String>,
@@ -159,9 +144,9 @@ struct Comparison<'schema> {
 
 impl Changes {
     #[must_use]
-    pub const fn is_empty(&self) -> bool { self.before.is_empty() && self.together.is_empty() && self.online.is_empty() }
+    pub const fn is_empty(&self) -> bool { self.before.is_empty() && self.transactions.is_empty() && self.online.is_empty() }
 
-    pub fn statements(&self) -> impl Iterator<Item = &String> { chain!(&self.before, &self.together, self.online.iter().map(|online| &online.statement)) }
+    pub fn statements(&self) -> impl Iterator<Item = &String> { chain!(&self.before, self.transactions.iter().flatten(), self.online.iter().map(|online| &online.statement)) }
 }
 
 impl Object {
@@ -169,8 +154,12 @@ impl Object {
 
     fn requirements(&self) -> impl Iterator<Item = &String> { self.needs.iter().chain(&self.parent) }
 
-    fn fate(&self, desired: &Self) -> Option<Fate> {
-        if [self.origin, desired.origin] != [Origin::Declared; 2] || self.extended_by(desired).is_some() || self.labels == desired.labels && self.stated() == desired.stated() {
+    fn origin_beside(&self, desired: &BTreeMap<String, Self>) -> Origin {
+        if !self.links.is_empty() && self.links.iter().all(|link| !desired.contains_key(link)) { Origin::Declared } else { self.origin }
+    }
+
+    fn fate(&self, origin: Origin, desired: &Self) -> Option<Fate> {
+        if [origin, desired.origin] != [Origin::Declared; 2] || self.extended_by(desired).is_some() || self.labels == desired.labels && self.stated() == desired.stated() {
             return None;
         }
         let kept = self.shape.as_ref().filter(|shape| desired.shape.as_ref() == Some(shape));
@@ -245,9 +234,9 @@ impl<'schema> Comparison<'schema> {
         });
         let attachable = attachable.collect::<BTreeSet<_>>();
         let fates = live.iter().merge_join_by(desired, |(held, _), (wanted, _)| held.cmp(wanted)).filter_map(|entry| match entry {
-            EitherOrBoth::Left((id, held)) => (held.origin == Origin::Declared && !attachable.contains(&(id.as_str(), held.stated()))).then_some((id.as_str(), Fate::Dropped)),
+            EitherOrBoth::Left((id, held)) => (held.origin_beside(desired) == Origin::Declared && !attachable.contains(&(id.as_str(), held.stated()))).then_some((id.as_str(), Fate::Dropped)),
             EitherOrBoth::Right((id, wanted)) => (wanted.origin == Origin::Declared).then_some((id.as_str(), Fate::Created)),
-            EitherOrBoth::Both((id, held), (_, wanted)) => held.fate(wanted).map(|fate| (id.as_str(), fate)),
+            EitherOrBoth::Both((id, held), (_, wanted)) => held.fate(held.origin_beside(desired), wanted).map(|fate| (id.as_str(), fate)),
         });
         let dependents = live.iter().flat_map(|(id, held)| held.requirements().map(move |need| (need.as_str(), id.as_str()))).into_group_map();
         let mut compared = Self { live, desired, dependents, fates: fates.collect() };
@@ -257,7 +246,7 @@ impl<'schema> Comparison<'schema> {
                 let held = &live[dependent];
                 let is_within = held.parent.as_deref() == Some(id);
                 let is_released = compared.converts(dependent) && !desired[dependent].needs.contains(id);
-                if compared.leaves(dependent) || held.origin == Origin::Inherited || is_released || held.follows_column && !compared.leaves(id) {
+                if compared.leaves(dependent) || held.origin_beside(desired) == Origin::Inherited || is_released || held.follows_column && !compared.leaves(id) {
                     continue;
                 }
                 if held.origin == Origin::Managed || !is_within && (held.loses.is_some() || held.drop.is_none()) {
@@ -275,6 +264,11 @@ impl<'schema> Comparison<'schema> {
     fn arrives(&self, id: &str) -> bool { matches!(self.fates.get(id), Some(Fate::Created | Fate::Replaced)) }
 
     fn converts(&self, id: &str) -> bool { self.fates.get(id) == Some(&Fate::Altered) && self.desired[id].converts.is_some() }
+
+    fn only_creates(&self) -> bool {
+        let root = |id| core::iter::successors(Some(id), |held| self.desired.get(*held)?.parent.as_deref()).last();
+        self.fates.keys().all(|id| root(*id).is_some_and(|root| self.fates.get(root) == Some(&Fate::Created)))
+    }
 
     fn hazards(&self) -> impl Iterator<Item = Hazard> {
         let is_leaving = |parent: &String| self.leaves(parent) || self.live[parent].parent.as_ref().is_some_and(|parent| self.leaves(parent));
@@ -321,10 +315,11 @@ impl<'schema> Comparison<'schema> {
         let (asides, set_aside): (Vec<_>, Vec<_>) = departing(Departure::Aside).into_iter().filter_map(|id| live[id].aside.clone()).unzip();
         let [obsolete, retired] = [Departure::Obsolete, Departure::Retired].map(|departure| stated(departing(departure)).into_iter().map(|drop| concurrently(&drop)));
         let (created, arriving) = self.arrivals()?;
+        let together = [asides, stated(dropped), created, stated(trailing)].concat();
         let retired = set_aside.into_iter().chain(retired).map(|statement| Online { statement, blocks: false });
         Ok(Changes {
             before: extended.chain(obsolete).collect(),
-            together: [asides, stated(dropped), created, stated(trailing)].concat(),
+            transactions: together.chunks(if self.only_creates() { STATEMENTS_PER_COMMIT } else { usize::MAX }).map(<[_]>::to_vec).collect(),
             online: arriving.into_iter().chain(retired).collect(),
             ..Changes::default()
         })
