@@ -218,11 +218,8 @@ impl<'de> Deserialize<'de> for Ready {
             .string(|word| (word == "notify").then_some(Self::Notify).ok_or_else(|| Error::invalid_value(Unexpected::Str(word), &EXPECTED)))
             .map(|fields| {
                 let Stated { http, tcp, exec, within } = fields.deserialize()?;
-                match [http.map(Probe::Http), tcp.map(Probe::Tcp), exec.map(Probe::Exec)].into_iter().flatten().at_most_one() {
-                    Ok(Some(probe)) => Ok(Self::Probe { probe, within }),
-                    Ok(None) => Err(Error::custom(InvalidValue::new(EXPECTED, "no probe"))),
-                    Err(several) => Err(Error::custom(InvalidValue::new(EXPECTED, several.format(" and ").to_string()))),
-                }
+                let probe = [http.map(Probe::Http), tcp.map(Probe::Tcp), exec.map(Probe::Exec)].into_iter().flatten().exactly_one();
+                probe.map(|probe| Self::Probe { probe, within }).map_err(|_| Error::custom(InvalidValue::withheld(EXPECTED)))
             })
             .deserialize(deserializer)
     }
@@ -276,7 +273,7 @@ impl FromStr for Http {
             Some(Self { port: head.strip_prefix(':').map(str::parse).transpose().ok()?, path: path.parse().ok()? })
         };
         let kept = parsed().filter(|probe| probe.to_string() == text && !text.contains(char::is_whitespace));
-        kept.ok_or_else(|| InvalidValue::new("where an HTTP probe asks: a path such as `/health`, with a port before it where it differs, as in `:9100/health`", text))
+        kept.ok_or_else(|| InvalidValue::withheld("where an HTTP probe asks: a path such as `/health`, with a port before it where it differs, as in `:9100/health`"))
     }
 }
 
@@ -289,7 +286,7 @@ where P: Copy + Into<Option<NonZero<u16>>>
 // --- [ROUTES]
 
 text! {
-    RoutePath("a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
+    RoutePath(withheld "a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
 }
 
 // --- [SUPERVISION]

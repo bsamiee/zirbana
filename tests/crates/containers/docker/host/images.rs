@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use bollard::body_full;
 use bollard::query_parameters::{ImportImageOptions, RemoveImageOptions};
 use futures::TryStreamExt;
+use itertools::Itertools;
 use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use uuid::Uuid;
@@ -43,12 +44,13 @@ async fn an_image_keeps_each_name_while_a_container_uses_it() -> Outcome<()> {
     let (_, image) = imported(&engine, &repository, &[]).await?;
     engine.tag_image(image.id.as_ref(), &format!("docker.io/{repository}:second")).await?;
     let container = engine.create(&ContainerSpec { image: image.reference(), ..echoing(&project, "web") }).await?;
-    let prune = async || engine.prune_images(|held| held.label(&repository).is_none(), NonZero::<usize>::MIN).await.map_err(shown);
-    assert_eq!(prune().await?, [], "images removed while {container} exists");
+    let prune = async || engine.prune_images(None, |held, _| held.label(&repository).is_none(), NonZero::<usize>::MIN).await.map_err(shown);
+    assert_eq!(prune().await?, Vec::<String>::new(), "names removed while {container} exists");
     let names = engine.image(image.id.as_ref(), None).await?.ok_or("the engine lost the image")?.names;
     assert_eq!(names.len(), 2, "{names:?} are the names left");
     engine.remove(&container).await?;
-    assert_eq!(prune().await?, [image.id], "images removed after {container}");
+    assert_eq!(prune().await?.into_iter().sorted().collect::<Vec<_>>(), names.into_iter().sorted().collect::<Vec<_>>(), "names removed after {container}");
+    assert_eq!(engine.image(image.id.as_ref(), None).await?, None, "the image goes with its last name");
     Ok(())
 }
 

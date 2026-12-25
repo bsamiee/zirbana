@@ -33,6 +33,7 @@ Hostnames are the `subdomain` of the route in front of the `zone`. Environments 
 
 - If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname
 - If more than one listens, state a route for each one the outside reaches. Zones without any route are then refused
+- Routes need an `ingress` in their environment, and evaluation refuses them without one
 - Without a `zone` nothing has a hostname. Processes listen on `127.0.0.1` of its machine alone
 
 Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
@@ -95,7 +96,7 @@ route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 - Tunnel routes have to be public, with their zone at Cloudflare. All tunnel routes of a zone share one tunnel
 - Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
 - `cache: true` lets Cloudflare cache what `Cache-Control` of the app permits. Responses without that header are not cached
-- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address `CF-Connecting-IP`
+- Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
 Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
 

@@ -1,4 +1,3 @@
-use core::convert::identity;
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -92,7 +91,7 @@ impl Workspace<'_> {
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
         command.envs(self.toolchain.path.map(|path| ("PATH", path)));
-        let process = Process::spawn(&mut command, tool.to_owned(), identity, io::Error::other).map_err(|source| match source.kind() {
+        let process = Process::spawn(&mut command).map_err(|source| match source.kind() {
             ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;

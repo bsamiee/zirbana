@@ -32,6 +32,9 @@ export default backend('shop', api, environment('production', host, place(api.pr
 |  [06]   | `run`              | `continuous`               | `release` and `{ seed: 'db' }` make it a task          |
 |  [07]   | `memory`, `cpus`   | No limit                   | Limit of each copy, which placement reserves           |
 |  [08]   | `gpus`             | None                       | GPUs of each copy                                      |
+|  [09]   | `timeout`          | No limit                   | Time for one run of a [task](#04-tasks)                |
+
+`cpus` takes fractions down to a thousandth, such as `0.5`. `memory`, `cpus` and `gpus` in a `place` rule replace those of the process in that environment.
 
 One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy on every machine the rule allows. Tasks always run as one.
 
@@ -64,20 +67,22 @@ Releases start all new copies of an app at the same time, each beside the one it
 1. Tasks of the app run to their end, then new copies start
 2. Once every process is ready, the proxy checks that it reaches the new copies and sends them all new requests
 3. Old copies finish requests under way. The proxy waits for their connections, for `keep.stop.within` at most
-4. Each old copy gives up its names in the network. Connections of other processes have `keep.stop.within` to end
+4. Connections of other processes have `keep.stop.within` to end. Each old copy then gives up its names in the network
 5. Each old copy gets the stop signal, and is killed if it still runs after `keep.stop.within`
 6. Stopped containers stay on their machine for a [rollback](releases.md#05-rollback)
 
 Each wait ends early when nothing is connected. With the default of 10 seconds, a slow request has 20 seconds before the signal and 30 before the kill. Set `within` to the longest request or job that has to finish. Workers without a port get the signal as soon as the release is complete, and have that time for the job they hold. In a container, Linux ignores `TERM` for a program that does not handle it, and only the kill ends it.
 
-Both versions work at the same time, and have to accept the same data, jobs and calls. Queue workers of both take jobs. When another process calls this one by its name on the machine, it reaches the new copy as soon as that is ready, before the release is complete. With more than one copy, it reaches old and new ones until the end.
+Both versions work at the same time, and have to accept the same data, jobs and calls. Queue workers of both take jobs. When another process calls this one by its name on the machine, it reaches the new copy as soon as that is ready, before the release is complete. With more than one copy, it reaches old and new ones until the old ones give up their names. A process runs only on machines where each process it calls has a copy.
 
 When both versions need the same thing, the old copy stops first, and the process is away until the new one is ready:
 - `port` without a route, as one program at a time can listen on `127.0.0.1:<port>`. Only the first copy has it
 - GPU that the new copy needs
 - Volume that the image declares
 
-`plan` prints `interruption: service` for such a change and `connections` for any other new version. New values of `memory` and `cpus` go to the running container. Removing one of them replaces the copy.
+Old copies then get their stop signal at once, and nobody waits for their connections.
+
+`plan` prints `interruption: service` for each new version of a process that states `port` or `gpus`, also when its route keeps it reachable. For any other it prints `connections`, also when a volume of the image stops the old copy. New values of `memory` and `cpus` go to the running container. Removing one of them replaces the copy.
 
 When a task fails, or a copy does not become ready or cannot be reached by the proxy, the app returns to its previous version. Its routes lead to the old copies again, the new ones are removed, and an old copy that had to stop is started. Other apps complete their release, except those that call this one. First versions have nothing to return to, and their ready copies run on until the next `apply` continues. `up` replaces copies the same way, but keeps no stopped version and signals the old copy at once.
 
@@ -85,11 +90,11 @@ When a task fails, or a copy does not become ready or cannot be reached by the p
 
 Tasks run in the new image, after the [schema](postgresql.md#03-declarative_schema) is applied and while the previous version serves. All tasks of an app run one after another in the order of their names, seeds included.
 
-`release` tasks run once for each release of their app. Any change to the app's definition, source, image, schema files, settings, secrets, routes, overrides or machines makes a new release. Rotating a secret runs the task again, and so does returning to an earlier definition. Write the task to do no harm when it repeats. In `up`, it runs again when its image, declaration, settings or one of its databases changed.
+`release` tasks run once for each release of their app. Any change to the app's definition, source, image, schema files, settings, secrets, routes, overrides or machines makes a new release. Rotating a secret runs the task again, and so does returning to an earlier definition. The task also runs again once a database, bucket or key-value store of the app was deleted and created again, as the new one is empty. If a task failed and you return to the definition before it, the finished task of that definition does not run again. Write the task to do no harm when it repeats. In `up`, it runs again when its image, declaration, settings or one of its databases changed.
 
 `seed` tasks run once, after Zirbana created the database they name. A database under `existing` or `adopt` is never seeded, nor is one that was there before the seed was declared. If a database is deleted and created again, the seed runs again.
 
-Tasks have no time limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container.
+Tasks that run longer than their `timeout` are killed and count as failed. Without one they have no limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container, and its time goes on.
 
 | [INDEX] | [EARLIER_TASK]        | [NEXT_APPLY]                                             |
 | :-----: | :-------------------- | :------------------------------------------------------- |

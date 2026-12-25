@@ -42,5 +42,5 @@ impl Machine {
 
 fn is_locked(failure: &MachineError) -> bool {
     const HELD: [&str; 5] = ["E: Could not get lock ", " already locked by ", "Failed to obtain rpm transaction lock", "nable to lock database", "System management is locked by "];
-    matches!(failure, MachineError::Command { source, .. } if HELD.iter().any(|held| source.stderr.contains(held)))
+    matches!(failure, MachineError::Command { source, .. } if HELD.iter().any(|held| source.diagnostic.contains(held)))
 }

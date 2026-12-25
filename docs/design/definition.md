@@ -12,7 +12,7 @@ What a definition prints goes to standard error, and `zirbana config` prints the
 | :-----: | :------------------------------------------------------------ | :------------------------------------------------ |
 |  [01]   | Exception in the definition                                   | Its message and the frames of your own files      |
 |  [02]   | Value that JSON cannot hold, such as a builder without a call | Every one, with path and line                     |
-|  [03]   | Unknown option or malformed value                             | First one with its line, as decoding stops there  |
+|  [03]   | Unknown option or malformed value                             | First one with its line, and no text of a secret  |
 |  [04]   | Broken rule, such as a missing reference or a repeated name   | Every one, with the lines of related declarations |
 
 Python reports the line of the argument or literal key at fault, and TypeScript the line of the builder call that holds it. In TypeScript, an option whose value is `undefined` and a promise without `await` are faults of row 02. What `plan` finds later, such as a choice no supplier can serve, is listed as `unresolved` under the address of its declaration.
@@ -31,7 +31,7 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 |  [06]   | Service and workload     | `instance:primary`, `container:search`            |
 |  [07]   | Domain                   | `zone:example.com`, `route:shop.example.com`      |
 
-Requests take the name of their app and their key under `resources`. Named buckets and queues have one address for every app that requests them. Naming a bucket that had no name gives it a new address.
+Requests take the name of their app and their key under `resources`. No app can be called `pg`, and no environment `local`. Named buckets and queues have one address for every app that requests them. Naming a bucket that had no name gives it a new address.
 
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. `aliases` ties the new name to the old one. Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition.
 
@@ -109,7 +109,7 @@ Containers, daemons and self-hosted servers take neither option, as the engine c
 
 ### [03.1]-[DATABASES_AND_BUCKETS]
 
-In an `override`, the native ID is the name of a database or bucket on the server that serves the app:
+In an `override`, the native ID is the name of a database or bucket on the server that serves the app. Database names with `/`, `?`, `#` or a line break are refused, as clients read them in a URL in different ways.
 
 ```ts
 import { app, backend, environment, instance, machine, node, override, postgres } from 'zirbana';
