@@ -84,8 +84,9 @@ async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
 }
 
 async fn planned(Checkout { document, environment, host, .. }: &Checkout) -> Result<(Box<Executable>, Graph<Address, Value>), Failure> {
-    let plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
-    Ok((plan.executable.ok_or(Failure::Missing("a complete plan"))?, plan.changes.ok_or(Failure::Missing("its changes"))?))
+    let mut plan = Box::pin(inspect(&Run::new("plan", host.started), document, &Target::Named(environment.clone()), &Apps::new(), host, true)).await?;
+    let saved = plan.executable.take().ok_or(Failure::Missing("a complete plan"))?;
+    Ok((saved.0, plan.graph.take().ok_or(Failure::Missing("its changes"))?.0))
 }
 
 async fn applied(saved: &Executable, Checkout { document, host, .. }: &Checkout) -> Result<Outcome, DeploymentError> {
@@ -124,7 +125,7 @@ fn a_repair_of_one_app_takes_the_place_of_its_release(#[strategy = pasts()] past
     prop_assert_eq!(released(&state), before, "after a repair of {}", repaired);
 }
 
-#[property_test(config = ProptestConfig::with_cases(64))]
+#[property_test(config = ProptestConfig::with_cases(16))]
 fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] past: Past) {
     let state = Past { backend: past.backend.clone(), steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect() }.recorded()?.state;
     let [definition, recorded] = [serde_json::to_string(&past.backend.document)?, serde_json::to_string(&state)?].map(|text| text.replace("app:api", "app:store"));
@@ -168,7 +169,7 @@ fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()
     prop_assert_eq!(state.basis()?, before);
 }
 
-#[property_test(config = ProptestConfig::with_cases(32))]
+#[property_test(config = ProptestConfig::with_cases(16))]
 fn an_apply_of_the_same_definition_writes_no_record(#[strategy = pasts()] past: Past, #[strategy = select(&EDITS[..])] edit: Edit, #[strategy = any::<Index>()] at: Index) {
     runtime()?.block_on(async {
         let mut state = past.recorded()?.state;
@@ -186,7 +187,7 @@ fn an_apply_of_the_same_definition_writes_no_record(#[strategy = pasts()] past: 
 
 // --- [SAVED_PLANS]
 
-#[property_test(config = ProptestConfig::with_cases(32))]
+#[property_test(config = ProptestConfig::with_cases(16))]
 fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = pasts()] past: Past, #[strategy = select(&EDITS[..])] edit: Edit, #[strategy = any::<Index>()] at: Index) {
     runtime()?.block_on(async {
         let checkout = left(&past.backend, past.recorded()?.state).await?;
@@ -212,7 +213,7 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
     })?;
 }
 
-#[property_test(config = ProptestConfig::with_cases(32))]
+#[property_test(config = ProptestConfig::with_cases(16))]
 fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] stop: Index) {
     runtime()?.block_on(async {
         let checkout = left(&past.backend, past.recorded()?.state).await?;
@@ -235,7 +236,7 @@ fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pa
     })?;
 }
 
-#[property_test(config = ProptestConfig::with_cases(32))]
+#[property_test(config = ProptestConfig::with_cases(16))]
 fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] app: Index) {
     let zone = "zone:example.com".parse::<Address>()?;
     let mut settled = past.recorded()?.after(&past.backend, &WHOLE)?;

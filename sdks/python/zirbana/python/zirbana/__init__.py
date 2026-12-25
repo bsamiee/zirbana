@@ -62,6 +62,7 @@ __all__ = [
     "ImageRepository",
     "Ingress",
     "Instance",
+    "Interval",
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
@@ -277,6 +278,10 @@ type HttpProbe = str
 
 type ImageRepository = str
 """Repository of an image registry without a tag or digest, such as `ghcr.io/acme/shop`."""
+
+
+type Interval = str
+"""Time between two runs that every day or every week repeats, so that no restart moves it. Accepts whole minutes that divide a day, such as `15m` and `6h`, and whole hours that divide a week, such as `7d`."""
 
 
 type IpNet = Ipv4Net | Ipv6Net

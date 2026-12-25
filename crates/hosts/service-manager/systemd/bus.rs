@@ -103,8 +103,6 @@ struct Unit {
     fragment_path: String,
     drop_in_paths: Vec<PathBuf>,
     need_daemon_reload: bool,
-    state_change_timestamp: u64,
-    state_change_timestamp_monotonic: u64,
     active_exit_timestamp_monotonic: u64,
     inactive_exit_timestamp_monotonic: u64,
     result: Option<String>,
@@ -116,9 +114,7 @@ struct Unit {
     #[zbus(rename = "NRestarts")]
     restarts: Option<u32>,
     #[zbus(rename = "NextElapseUSecRealtime")]
-    next_realtime: Option<u64>,
-    #[zbus(rename = "NextElapseUSecMonotonic")]
-    next_monotonic: Option<u64>,
+    next_elapse: Option<u64>,
     #[zbus(rename = "LastTriggerUSec")]
     last_trigger: Option<u64>,
 }
@@ -151,11 +147,6 @@ impl Unit {
         let ended = self.exec_main_exit_timestamp_monotonic.is_some_and(|ended| ended > 0 && !is_stopped(ended));
         ended && self.active() == ActiveState::Inactive && self.result.as_deref() == Some("success")
     }
-
-    fn next(&self) -> Option<Timestamp> {
-        let monotonic = self.next_monotonic.and_then(|time| self.state_change_timestamp.checked_add(time.checked_sub(self.state_change_timestamp_monotonic)?));
-        [self.next_realtime, monotonic].into_iter().flatten().filter_map(instant).min()
-    }
 }
 
 impl From<Unit> for ServiceStatus {
@@ -168,7 +159,7 @@ impl From<Unit> for ServiceStatus {
             finished: unit.finished(),
             needs_reload: unit.need_daemon_reload,
             masked: unit.load_state == "masked",
-            next: unit.next(),
+            next: unit.next_elapse.and_then(instant),
             last: unit.last_trigger.and_then(instant),
             fragment: Some(unit.fragment_path).filter(|path| !path.is_empty()).map(PathBuf::from),
             drop_ins: unit.drop_in_paths,
@@ -195,7 +186,7 @@ impl Bus {
             else elevation="sudo -n"; fi
             printf p
             exec $elevation systemd-stdio-bridge --bus-path="unix:path=$socket""#;
-        let mut bridge = machine.open(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
+        let mut bridge = machine.hold(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
         let route = bridge.read_u8().await?;
         let connecting = async {
             let builder = Builder::socket(Bridge(bridge));

@@ -9,7 +9,9 @@
 - Split a package where one part is useful alone, with the dependencies and assets its operations need
 - When `deployment` assembles steps that outside callers need too, give the capability an operation that owns them
 - Take plain inputs, never a project document. The packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
-- Keep the definition model and its schema in `definition/project`. Keep process arguments, exit status and terminal output in `cli/`
+- Keep the definition model and its schema in `definition/project`
+- State the arguments of a request once, in [`requests.rs`](../../crates/infrastructure/deployment/requests.rs) of `deployment`, for CLI and MCP
+- Keep exit status and terminal output in `cli/`
 
 [`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows no routes. `deployment` turns routes into records, then calls the package as any other program would.
 
@@ -28,9 +30,7 @@
 
 - Compute changes from desired, observed and recorded values, and keep each one's resource identity and dependencies until it is done
 - Make the owner of an effect complete it and clean up after it
-- Record a request before you send it, its receipt when it arrives, and completed work as it happens. A later run resumes from these records
-- After a lost reply, resume the recorded operation or find it by the identity its provider supports. Report uncertainty when neither works
 - Declare a database schema as the state it must have. Renames, removals and moves are explicit, and keep data by default
 - Create, change, observe, move, recover and remove a resource through one contract. For objects at a supplier, it is `Supplier`
 
-[Effects](../ARCHITECTURE.md#032-effects) says which effects need no record. [Providers](../design/providers.md#04-lost_replies) lists what each provider guarantees after a lost reply.
+[Effects](../ARCHITECTURE.md#032-effects) says which requests to record before you send them, and how to prove that an object is ours. [Providers](../design/providers.md#04-lost_replies) lists what each provider guarantees after a lost reply.

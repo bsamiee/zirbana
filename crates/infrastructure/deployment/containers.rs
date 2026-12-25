@@ -69,7 +69,7 @@ pub fn declared(
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.deadline(project, &name, observed, deadlines, now).map(|deadline| lifetime.labels(&project.namespace, deadline))).transpose()?;
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, &name, observed, deadlines, now)));
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
@@ -197,8 +197,8 @@ pub(crate) async fn resolve_images<'read>(
         .map(async |reference| {
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
-                if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, Ok(registry.authorize(pinned).await?))));
+                if docker.image(pinned.digest.as_ref(), Some(platform)).await?.is_some() {
+                    return Ok(Either::Left((reference, Ok(pinned))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))

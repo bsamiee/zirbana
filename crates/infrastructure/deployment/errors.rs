@@ -76,7 +76,7 @@ pub enum Exchange {
 pub enum Cancel {
     #[display("was cancelled by the caller")]
     Requested,
-    #[display("passed the backend's `timeout` of {_0}")]
+    #[display("passed its time limit of {_0}")]
     Timeout(Duration),
     #[display("took `{_0}`")]
     Signal(Signal),
@@ -127,7 +127,7 @@ pub enum DeploymentError {
     Foreign(Foreign),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
-    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
+    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, name, held))]
     Undeclared { kind: Kind, name: Name, held: Vec<Name> },
     #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
     Ended { command: &'static str, cancel: Cancel },
@@ -202,7 +202,7 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()) } else { None }) }
+    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()).filter(|address| !address.is_empty()) } else { None }) }
 
     #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
@@ -232,12 +232,16 @@ impl DeploymentError {
     pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
 
     #[must_use]
+    pub fn needs_group(&self) -> bool { self.leaves().any(|leaf| matches!(leaf, Self::Regroup)) && !self.leaves().any(|leaf| matches!(leaf, Self::Ended { .. })) }
+
+    #[must_use]
     pub fn class(&self) -> FailureClass {
         match self {
             Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
             Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { failure: source, .. } | Self::QueryFiles { source, .. } => source.class(),
             Self::Foreign(Foreign { class, .. }) => *class,
             Self::Terminal(TerminalError { source, .. }) => source.into(),
+            Self::Change(error) => class::change(&error.fault),
             Self::Store(error) => class::state(error),
             Self::Ssh(error) => class::ssh(error),
             Self::Account(error) => class::account(error),
@@ -268,10 +272,6 @@ impl DeploymentError {
     }
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
-
-    pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
-        Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))
-    }
 
     #[must_use]
     pub fn at(self, subject: impl Into<Subject>) -> Self {
@@ -375,6 +375,8 @@ converted! {
 foreign! {
     io::Error => FailureClass::from,
     std::sync::Arc<PathError> => |_| FailureClass::Unavailable,
+    std::sync::Arc<RegistryError> => |error: &std::sync::Arc<RegistryError>| class::registry(error),
+    std::sync::Arc<PostgresError> => |error: &std::sync::Arc<PostgresError>| class::postgres(error),
     DeviceError => class::device,
     PreparationError => |error: &PreparationError| class::machine(&error.source),
     zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
@@ -393,10 +395,10 @@ foreign! {
     },
     RecordError => |_| FailureClass::Refused,
     RegistryError => class::registry,
-    RouteError => |_| FailureClass::Unavailable,
+    RouteError => class::route,
     ServiceError => class::service,
     StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
-    ValkeyError => |_| FailureClass::Unavailable,
+    ValkeyError => |error: &_| if let ValkeyError::Snapshot { source } = error { source.into() } else { FailureClass::Unavailable },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -405,9 +407,9 @@ pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, De
     Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)
 }
 
-fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
+fn listed(kind: Kind, missing: &Name, held: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
+        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).filter(|name| *name != missing.as_ref()).collect::<Vec<_>>();
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),
