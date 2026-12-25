@@ -140,8 +140,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    claim.retain().await?;
-    let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
+    let release = begin(&planning, deployment, &protected, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -340,6 +339,7 @@ impl Deploying<'_> {
 async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
+    protected: &BTreeSet<Address>,
     revision: Revision,
     source: Option<Commit>,
     covered: &BTreeSet<Address>,
@@ -374,6 +374,7 @@ async fn begin(
             }
         }
         state.begin_release(&identity, covered)?;
+        state.guard(protected, |address| claim.writes(address));
         state.services = core::mem::take(&mut state.services).place(owned(placement)).0;
         Ok(identity)
     });

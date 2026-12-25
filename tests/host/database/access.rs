@@ -188,7 +188,7 @@ fn sent(queue: &str, from: &str) -> String { format!("SELECT {}::text", send(que
 
 fn signal(queue: &str, from: &str) -> String { format!("SELECT jobs.signal('{queue}', '{from}', '{{}}')::text") }
 
-fn leased(queue: &str) -> String { format!("SELECT message->>'from' FROM jobs.lease('{queue}', 5, 10, '1 min', NULL)") }
+fn leased(queue: &str) -> String { format!("SELECT message->>'from' FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL)") }
 
 fn consumed(queue: &str) -> String { format!("{} WHERE jobs.complete(id, delivery) ORDER BY message->>'from'", leased(queue)) }
 

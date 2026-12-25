@@ -6,14 +6,13 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use futures::future::join_all;
+use futures::future::join;
 use futures::stream::TryChunksError;
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use redis::acl::{AclInfo, Rule};
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value, cmd};
+use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::statistics::ServerSample;
@@ -41,14 +40,15 @@ impl ValkeyError {
 #[derive(Debug, Clone, derive_more::From)]
 pub struct Server(MultiplexedConnection);
 
+struct Exceptions(BTreeSet<String>);
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server {
     pub async fn connect(port: NonZero<u16>, password: &SecretString, timeout: Duration) -> Result<Self, ValkeyError> {
         let opened = async {
-            let address = (Ipv4Addr::LOCALHOST.to_string(), port.get()).into_connection_info()?;
             let settings = RedisConnectionInfo::default().set_username(ADMINISTRATOR).set_password(password.expose_secret());
-            let client = Client::open(address.set_redis_settings(settings))?;
+            let client = Client::open((Ipv4Addr::LOCALHOST.to_string(), port.get()).into_connection_info()?.set_redis_settings(settings))?;
             client.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(Some(timeout)).set_response_timeout(Some(timeout))).await
         };
         opened.await.map(Self).map_err(|failure| match failure.kind() {
@@ -57,44 +57,47 @@ impl Server {
         })
     }
 
+    async fn ask<T: FromRedisValue>(&self, command: &'static str) -> Result<T, ValkeyError> {
+        request(command).query_async(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, command))
+    }
+
     pub async fn reconcile(&self, users: &BTreeMap<&str, Vec<&SecretString>>) -> Result<(), NEVec<ValkeyError>> {
-        let refused = |command| move |source| NEVec::new(ValkeyError::command(ADMINISTRATOR, command)(source));
-        let listed = cmd("COMMAND").query_async::<Vec<Value>>(&mut self.0.clone()).await;
-        let unscoped = listed.and_then(|commands| Ok(commands.iter().map(unscoped).collect::<Result<Vec<_>, _>>()?.concat())).map_err(refused("COMMAND"))?;
-        let changes = join_all(users.iter().map(async |(&user, passwords)| match passwords.as_slice() {
-            [] => Ok::<_, ValkeyError>(vec![((user, "ACL DELUSER"), Cmd::acl_deluser(&[user]))]),
-            passwords => {
-                let held = Cmd::acl_getuser(user).query_async::<Option<AclInfo>>(&mut self.0.clone()).await.map_err(ValkeyError::command(user, "ACL GETUSER"))?.unwrap_or_default();
-                let hashes = passwords.iter().map(|password| Rule::AddHashedPass(password_hash(password))).collect::<Vec<_>>();
-                let is_revoked = held.flags.contains(&Rule::NoPass) || held.passwords.iter().any(|password| !hashes.contains(password));
-                let rules = iter::chain([Rule::Reset, Rule::On], hashes).chain(grants(user, &unscoped)).collect::<Vec<_>>();
-                let ended = is_revoked.then(|| ((user, "CLIENT KILL"), cmd("CLIENT").arg(("KILL", "USER", user, "SKIPME", "yes")).take()));
-                Ok(iter::chain([((user, "ACL SETUSER"), Cmd::acl_setuser_rules(user, &rules))], ended).collect())
+        let (commands, listed) = join(self.ask::<Vec<Exceptions>>("COMMAND"), self.ask::<Vec<Vec<u8>>>("ACL LIST")).await;
+        let exceptions = commands.map_err(NEVec::new)?.into_iter().flat_map(|command| command.0).collect::<BTreeSet<_>>().into_iter().collect::<String>();
+        let standing = listed.map_err(NEVec::new)?.into_iter().map(|line| String::from_utf8_lossy(&line).replace(" sanitize-payload", "")).collect::<Vec<_>>();
+        let changes = users.iter().flat_map(|(&user, passwords)| {
+            let held = standing.iter().find_map(|line| line.strip_prefix("user ")?.strip_prefix(user)?.strip_prefix(' '));
+            let stated = (!passwords.is_empty()).then(|| rules(user, passwords, &exceptions));
+            match stated {
+                stated if stated.as_deref() == held => Vec::new(),
+                None => vec![(user, "ACL DELUSER", String::new())],
+                Some(stated) => {
+                    let is_revoked = held.is_some_and(|held| held.split(' ').any(|rule| rule == "nopass" || (rule.starts_with('#') && !stated.contains(rule))));
+                    iter::chain([(user, "ACL SETUSER", format!("reset {stated}"))], is_revoked.then(|| (user, "CLIENT KILL USER", String::new()))).collect()
+                }
             }
-        }));
-        let (sent, commands): (Vec<_>, Vec<_>) = changes.await.into_iter().collect::<Result<Vec<_>, _>>().map_err(NEVec::new)?.into_iter().flatten().unzip();
+        });
         let mut batch = redis::pipe();
         batch.atomic().ignore_errors();
-        commands.into_iter().for_each(|command| _ = batch.add_command(command));
-        let replies = batch.acl_save().query_async::<Vec<RedisResult<Value>>>(&mut self.0.clone()).await.map_err(refused("EXEC"))?;
+        let queued = changes.inspect(|(user, command, stated)| _ = batch.add_command(request(command).arg(*user).arg(stated.split_whitespace().collect::<Vec<_>>()).take()));
+        let sent = queued.map(|(user, command, _)| (user, command)).collect::<Vec<_>>();
+        let replies = batch.acl_save().query_async::<Vec<RedisResult<Value>>>(&mut self.0.clone()).await.map_err(|failure| NEVec::new(ValkeyError::command(ADMINISTRATOR, "EXEC")(failure)))?;
         let failures = iter::zip(sent.into_iter().chain([(ADMINISTRATOR, "ACL SAVE")]), replies).filter_map(|((user, command), reply)| reply.err().map(ValkeyError::command(user, command)));
         NEVec::try_from_vec(failures.collect()).map_or(Ok(()), Err)
     }
 
-    pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> {
-        let info = cmd("INFO").arg("ALL").query_async::<String>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "INFO"))?;
-        Ok(ServerSample::from_info(&info, Timestamp::now()))
-    }
+    pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> { Ok(ServerSample::from_info(&self.ask::<String>("INFO ALL").await?, Timestamp::now())) }
 
     pub async fn other_data(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, ValkeyError> {
         const NAMED: usize = 8;
-        let users = Cmd::acl_users().query_async::<Vec<String>>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "ACL USERS"))?;
-        let databases = self.statistics().await?.databases.into_keys().filter(|&id| id != 0).map(|id| format!("db{id}"));
-        let mut others = users.into_iter().filter(|user| user != ADMINISTRATOR && !known.contains(user.as_str())).chain(databases).collect::<BTreeSet<_>>();
-        let is_known = |key: &[u8]| known.iter().any(|user| key.strip_prefix(user.as_bytes()).is_some_and(|rest| rest.starts_with(b":")));
+        let (users, sample) = join(self.ask::<Vec<String>>("ACL USERS"), self.statistics()).await;
+        let databases = sample?.databases.into_keys().filter(|&id| id != 0).map(|id| format!("db{id}"));
+        let mut others = users?.into_iter().filter(|user| user != ADMINISTRATOR && !known.contains(user.as_str())).chain(databases).collect::<BTreeSet<_>>();
+        let prefixes = known.iter().map(|user| prefix(user)).collect::<Vec<_>>();
         let mut scanning = self.0.clone();
         let scanned = scanning.scan_options::<Vec<u8>>(ScanOptions::default().with_count(1_000)).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
-        let names = scanned.try_filter(|key| ready(!is_known(key))).map_ok(|key| String::from_utf8_lossy(&key).split(':').next().unwrap_or_default().to_owned());
+        let foreign = scanned.try_filter(|key| ready(!prefixes.iter().any(|held| key.starts_with(held.as_bytes()))));
+        let names = foreign.map_ok(|key| String::from_utf8_lossy(&key).split(':').next().unwrap_or_default().to_owned());
         let added = names.try_filter(|name| ready(others.insert(name.clone()))).take(NAMED);
         added.try_for_each(|_| ready(Ok(()))).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
         Ok(others)
@@ -111,37 +114,40 @@ impl Server {
     }
 }
 
-fn unscoped(command: &Value) -> Result<Vec<String>, ParsingError> {
-    match command.as_sequence() {
-        Some([name, _, flags, _, _, _, categories, _, keys, subcommands, ..]) => {
-            let (flags, categories) = (Vec::<String>::from_redis_value_ref(flags)?, Vec::<String>::from_redis_value_ref(categories)?);
-            let reaches_data = categories.iter().any(|category| matches!(category.as_str(), "@read" | "@write"));
-            let keys = Vec::<BTreeMap<String, Value>>::from_redis_value_ref(keys)?;
-            let is_key = |place: &BTreeMap<String, Value>| place.get("flags").and_then(Value::as_sequence).is_none_or(|marks| !marks.contains(&Value::SimpleString("not_key".to_owned())));
-            let names_keys = keys.iter().any(is_key) || flags.iter().any(|flag| flag == "movablekeys");
-            let own = (reaches_data && !names_keys).then(|| String::from_redis_value_ref(name)).transpose()?;
-            let nested = subcommands.as_sequence().unwrap_or_default().iter().map(unscoped).collect::<Result<Vec<_>, _>>()?;
-            Ok(own.into_iter().chain(nested.into_iter().flatten()).collect())
+impl FromRedisValue for Exceptions {
+    fn from_redis_value(command: Value) -> Result<Self, ParsingError> {
+        match command.as_sequence() {
+            Some([name, _, _, _, _, _, categories, _, places, nested, ..]) => {
+                let name = String::from_redis_value_ref(name)?.to_lowercase();
+                let is_granted = Vec::<String>::from_redis_value_ref(categories)?.iter().any(|category| matches!(category.as_str(), "@read" | "@write"));
+                let is_key = |place: &BTreeMap<String, Value>| place.get("flags").and_then(Value::as_sequence).is_some_and(|marks| !marks.contains(&Value::SimpleString("not_key".to_owned())));
+                let own = match (Vec::from_redis_value_ref(places)?.iter().any(is_key), is_granted) {
+                    (true, false) => Some(format!(" +{name}")),
+                    (false, true) => Some(format!(" -{name}")),
+                    (true, true) | (false, false) => None,
+                };
+                Ok(Self(Vec::<Self>::from_redis_value_ref(nested)?.into_iter().flat_map(|held| held.0).chain(own).collect()))
+            }
+            _ => Err(format!("{command:?} describes no command").into()),
         }
-        _ => Err(format!("{command:?} describes no command").into()),
     }
 }
 
+fn request(command: &str) -> Cmd { Cmd::new().arg(command.split(' ').collect::<Vec<_>>()).take() }
+
+fn prefix(user: &str) -> String { format!("{user}:") }
+
 fn key_pattern(user: &str) -> String {
-    let escaped = user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter]));
-    escaped.chain([':', '*']).collect()
+    prefix(user).chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain(['*']).collect()
 }
 
-fn grants(user: &str, unscoped: &[String]) -> Vec<Rule> {
+fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
+    let hashes = passwords.iter().map(|password| format!(" #{}", password_hash(password))).collect::<BTreeSet<_>>().into_iter().collect::<String>();
     match user {
-        ADMINISTRATOR => vec![Rule::AllKeys, Rule::Channel("*".to_owned()), Rule::AllCommands],
+        ADMINISTRATOR => format!("on{hashes} ~* &* +@all"),
         _ => {
-            let pattern = key_pattern(user);
-            let scope = [Rule::Pattern(pattern.clone()), Rule::ResetChannels, Rule::Channel(pattern)];
-            let granted = ["read", "write", "hash", "connection", "transaction", "scripting", "pubsub"].map(|category| Rule::AddCategory(category.to_owned()));
-            let global = unscoped.iter().map(String::as_str).chain(["pubsub", "client|tracking", "function", "script"]).map(|command| Rule::RemoveCommand(command.to_owned()));
-            let harmless = ["script|load", "script|exists", "info", "time"].map(|command| Rule::AddCommand(command.to_owned()));
-            scope.into_iter().chain(granted).chain([Rule::RemoveCategory("dangerous".to_owned())]).chain(global).chain(harmless).collect()
+            let (pattern, granted) = (key_pattern(user), "-@all +@read +@write +@hash +@connection +@transaction +@pubsub");
+            format!("on{hashes} ~{pattern} resetchannels &{pattern} {granted}{exceptions} -@dangerous -pubsub -client|tracking +script|load +script|exists +info +time")
         }
     }
 }

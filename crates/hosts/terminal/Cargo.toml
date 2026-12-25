@@ -26,7 +26,7 @@ program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi
 clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
 rlimit.workspace = true
-rustix = { workspace = true, features = ["event", "net", "param", "pty", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "param", "process", "pty", "termios"] }
 serde = { workspace = true, optional = true }
 shlex.workspace = true
 sysexits = { workspace = true, optional = true }
@@ -35,7 +35,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
-tracing-subscriber = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 
 [dev-dependencies]
 fs-err.workspace = true
@@ -43,7 +43,6 @@ futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

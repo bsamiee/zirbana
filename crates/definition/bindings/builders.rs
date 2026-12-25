@@ -22,7 +22,7 @@ const IDENTITY: &str = "id";
 #[derive(Debug, Clone, Copy)]
 pub struct Language {
     pub header: &'static str,
-    pub(crate) file: fn(Site<'_, '_>) -> (PathBuf, String),
+    pub(crate) files: fn(Site<'_, '_>) -> Vec<(PathBuf, String)>,
 }
 
 impl Language {
@@ -195,7 +195,7 @@ impl<'description> Bindings<'description> {
 
     #[must_use]
     pub fn render(&self, language: Language, package: &str, version: &str) -> Vec<Artifact> {
-        let modules = self.modules().into_iter().map(|module| (language.file)(Site { read: self, module, package, version }));
+        let modules = self.modules().into_iter().flat_map(|module| (language.files)(Site { read: self, module, package, version }));
         modules.map(|(path, source)| Artifact { path, source: [language.header, &source].concat() }).collect()
     }
 

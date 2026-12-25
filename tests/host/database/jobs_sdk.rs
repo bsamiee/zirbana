@@ -91,7 +91,7 @@ async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_complet
           assert.deepEqual(await submit('other', '1 hour'), first);
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: first.id, queue: name, message: { orderId: 29, tenantId: 'acme' }, headers: { tenantId: 'acme' } }]);
-          const lease = () => observer`SELECT id, delivery FROM jobs.lease(${name}, 5, 2, '1 minute', NULL)`;
+          const lease = () => observer`SELECT id, delivery FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`;
           const [job] = await lease();
           assert.equal(job?.id, first.id);
           await observer`SELECT jobs.complete(${first.id}, ${job.delivery})`;
@@ -113,7 +113,7 @@ async fn a_delay_holds_only_its_own_job_and_a_negative_delay_aborts_the_order() 
           await assert.rejects(submit(17, '-1 second'), { code: 'JB003' });
           const delayed = await submit(17, '1 hour');
           const due = await submit(29);
-          assert.deepEqual([...await observer`SELECT id FROM jobs.lease(${name}, 5, 2, '1 minute', NULL)`], [due]);
+          assert.deepEqual([...await observer`SELECT id FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`], [due]);
           const held = await observer`
               SELECT id, visible_at BETWEEN enqueued_at + interval '1 hour' AND clock_timestamp() + interval '1 hour' AS on_time
               FROM jobs.job WHERE id <> ${due.id}
@@ -164,7 +164,7 @@ async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result
                return { id, kind, message, headers: {} };
            }));
            const delivered = await observer`
-               SELECT id, json_typeof(message) AS kind, message, headers FROM jobs.lease(${name}, 5, ${inputs.length + 1}, '1 minute', NULL)
+               SELECT id, json_typeof(message) AS kind, message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${inputs.length + 1})), 5, '1 minute', NULL)
            `;
            assert.deepEqual(new Set(delivered), new Set(expected));"#,
     )
