@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
 use secrecy::SecretString;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -18,22 +18,12 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::RecordError;
-use crate::state::Exposed;
+use crate::services::postgres::role_names;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct Identified<const KIND: Kind>;
-
-impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
-    fn serialize_as<S: Serializer>(source: &Name, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{KIND}:{source}")) }
-}
-
-impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
-}
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,6 +141,14 @@ impl Unrecorded {
 
 impl Instance {
     pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+
+    pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
+
+    pub(crate) fn release(&mut self, share: &str) {
+        let roles = role_names(share);
+        self.ownership.iter_mut().for_each(|held| drop(held.shares.remove(share)));
+        self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
+    }
 
     #[must_use]
     pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {

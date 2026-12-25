@@ -4,7 +4,7 @@ use itertools::{EitherOrBoth, Itertools};
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::{FromRow, PgConnection};
 
-use crate::connection::execute_formatted;
+use crate::connection::{execute, execute_formatted, identifier, literal};
 use crate::databases::DatabaseChange;
 use crate::errors::PostgresError;
 use crate::ownership::role_mark;
@@ -146,6 +146,11 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
 
 // --- [EXECUTION]
 
+pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
+    let (role, password, mark) = (identifier(role), literal(password.expose_secret()), literal(&role_mark(owner)));
+    format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
+}
+
 pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Result<(), sqlx::Error> {
     let statement = sqlx::query_scalar(
         "SELECT string_agg(format('GRANT %I TO %I WITH SET TRUE, INHERIT TRUE', rolname, current_user), '; ') FROM pg_catalog.pg_roles
@@ -155,19 +160,14 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 }
 
 impl Server<'_> {
-    pub(crate) async fn set_login(&self, connection: &mut PgConnection, verb: &str, role: &str, password: &SecretString) -> Result<(), sqlx::Error> {
-        let statement = sqlx::query_scalar("SELECT format('%4$s ROLE %1$I LOGIN PASSWORD %2$L VALID UNTIL ''infinity''; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::text, $3::text, $4::text)");
-        execute_formatted(connection, statement.bind(role).bind(password.expose_secret()).bind(role_mark(self.owner)).bind(verb)).await
-    }
-
     pub(crate) async fn limit_connections(&self, connection: &mut PgConnection, role: &str, connections: i32) -> Result<(), sqlx::Error> {
-        let statement = sqlx::query_scalar("SELECT format('ALTER ROLE %1$I CONNECTION LIMIT %2$s; COMMENT ON ROLE %1$I IS %3$L', $1::text, $2::int, $3::text)");
-        execute_formatted(connection, statement.bind(role).bind(connections).bind(role_mark(self.owner))).await
+        let (role, mark) = (identifier(role), literal(&role_mark(self.owner)));
+        execute(connection, format!("ALTER ROLE {role} CONNECTION LIMIT {connections}; COMMENT ON ROLE {role} IS {mark}")).await
     }
 
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
-        execute_formatted(connection, sqlx::query_scalar("SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', $1::text)").bind(role)).await?;
+        execute(connection, format!("ALTER ROLE {} NOLOGIN PASSWORD NULL", identifier(role))).await?;
         let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
         let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
         direct?;

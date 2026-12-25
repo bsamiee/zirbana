@@ -28,7 +28,7 @@ async fn an_idle_server_serves_the_client_that_holds_its_lock_and_stops_once_the
     let endpoint = endpoint(folder.path());
     let listener = endpoint.claim()?.bind()?;
     let starting = Lock::acquire(&endpoint.socket_lock, Access::Shared)?;
-    let policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), .. };
+    let policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), connection_timeout: Some(DEADLINE), .. };
     let mut serving = pin!(listener.serve(policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), pending()));
     assert_matches!(timeout(WAITING, &mut serving).await, Err(_), "a client between its lock and its first hold keeps the server");
     let late = async {
@@ -46,6 +46,19 @@ async fn an_idle_server_serves_the_client_that_holds_its_lock_and_stops_once_the
     drop(locks?);
     assert_matches!(endpoint.try_reclaim(), Ok(Some(_)));
     assert!(!fs_err::exists(&endpoint.socket)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_caller_that_meets_a_stopping_server_starts_the_next_one_once_it_is_gone() -> Result<(), Failure> {
+    let folder = TempDir::new()?;
+    let endpoint = endpoint(folder.path());
+    let stopping = endpoint.claim()?;
+    let key = LeaseKey::try_new("catalog")?;
+    let mut starting = pin!(endpoint.hold_or_start(&key, DEADLINE, async |_| Err(io::Error::other("the next server starts"))));
+    assert_matches!(timeout(WAITING, &mut starting).await, Err(_), "the stopping server still cleans up");
+    drop(stopping);
+    assert_matches!(starting.await, Err(LeaseError::Start(source)) if source.to_string() == "the next server starts");
     Ok(())
 }
 

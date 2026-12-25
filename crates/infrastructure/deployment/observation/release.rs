@@ -14,7 +14,6 @@ use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
-use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, HOST_NAME, SERVICE_NAME, SERVICE_NAMESPACE, SERVICE_VERSION};
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::environment::Environment;
@@ -25,9 +24,9 @@ use zirbana::reference::{Address, Segment};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
-use zirbana_telemetry::signals::{resource_logs, resource_spans, unix_nanos};
+use zirbana_telemetry::signals::{log_record, resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::Export;
-use zirbana_telemetry::{Batch, Signal, TelemetryStore};
+use zirbana_telemetry::{Batch, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
@@ -125,7 +124,7 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, ended: Option
         let (end, span) = (outcome.map(|(finished, _)| unix_nanos(finished)), span_id(id));
         let parent = Some(span_id(revision.id)).filter(|&parent| id != revision.id && parent != SpanId::INVALID);
         let correlated = trace != TraceId::INVALID && span != SpanId::INVALID;
-        let attributes = Attributes::from([KeyValue::new("deployment.action.target", address.to_string()), KeyValue::new("deployment.action.id", id.to_string())]).0;
+        let attributes = [KeyValue::new("deployment.action.target", address.to_string()), KeyValue::new("deployment.action.id", id.to_string())];
         spans.extend(end.filter(|&end| end >= start && correlated).map(|end| Span {
             name: name.clone(),
             trace_id: correlation.clone(),
@@ -135,33 +134,24 @@ fn signals(backend: &Name, environment: &Name, revision: Revision, ended: Option
             start_time_unix_nano: start,
             end_time_unix_nano: end,
             status: Some(Status { code: failure.map_or(StatusCode::Ok, |_| StatusCode::Error).into(), message: failure.unwrap_or_default().to_owned() }),
-            attributes: attributes.clone(),
+            attributes: Attributes::from(attributes.clone()).0,
             ..Span::default()
         }));
+        let (reached, event) = outcome.map_or((at, "deployment.action.started"), |(finished, _)| (finished, "deployment.action.finished"));
+        let severity = failure.map_or(SeverityNumber::Info, |_| SeverityNumber::Error);
         logs.push(LogRecord {
-            time_unix_nano: end.unwrap_or(start),
             trace_id: correlation.clone(),
             span_id: if correlated { span.to_bytes().to_vec() } else { Vec::new() },
-            severity_number: failure.map_or(SeverityNumber::Info, |_| SeverityNumber::Error).into(),
-            event_name: outcome.map_or("deployment.action.started", |_| "deployment.action.finished").to_owned(),
-            body: Some(opentelemetry::Value::String(failure.map_or(name, str::to_owned).into()).into()),
-            attributes,
-            ..LogRecord::default()
+            ..log_record(reached, severity, event, failure.map_or(name, str::to_owned), attributes)
         });
     }
     let revision = revision.id.to_string();
     let (traces, logs): (Vec<_>, Vec<_>) = groups
         .into_iter()
         .map(|((service, machine), (spans, logs))| {
-            let attributes = [
-                KeyValue::new(SERVICE_NAMESPACE, backend.to_string()),
-                KeyValue::new(SERVICE_NAME, service),
-                KeyValue::new(DEPLOYMENT_ENVIRONMENT_NAME, environment.to_string()),
-                KeyValue::new(DEPLOYMENT_ID, revision.clone()),
-                KeyValue::new(SERVICE_VERSION, revision.clone()),
-            ];
-            let attributes = attributes.into_iter().chain(machine.map(|machine| KeyValue::new(HOST_NAME, machine)));
-            ((!spans.is_empty()).then(|| resource_spans(attributes.clone(), spans)), resource_logs(attributes, logs))
+            let service =
+                ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), host: machine, ..ServiceIdentity::new(backend.as_ref(), environment.as_ref(), &service) };
+            ((!spans.is_empty()).then(|| resource_spans(service.attributes(), spans)), resource_logs(service.attributes(), logs))
         })
         .unzip();
     [Batch::Traces(ExportTraceServiceRequest { resource_spans: traces.into_iter().flatten().collect() }), Batch::Logs(ExportLogsServiceRequest { resource_logs: logs })]

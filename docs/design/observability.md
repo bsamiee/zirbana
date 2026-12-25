@@ -17,7 +17,20 @@ Today the [telemetry package](../../crates/observability/telemetry/README.md) ex
 
 Use an OpenTelemetry Collector on selected machines or as a cluster workload. Collect from host facilities, runtime output, native service APIs and Prometheus exporters. Retain the source cursor where a log transport supports one. Samples preserve timestamp, units, instrument kind, counter reset and known observation interval. A read failure or absent sample stays unknown. Retain independent samples when one target fails.
 
-Apps receive standard OTLP environment variables and resource attributes. Entries in `env` can replace them. Instrumentation follows the app's language and dependency graph. An explicit eBPF selection reports its available kernels, signals and access requirements. Scope labels to bounded dimensions, with request and other high-cardinality identities available for trace and log correlation. [OpenTelemetry resource conventions](https://opentelemetry.io/docs/specs/semconv/resource/)
+Apps receive standard OTLP environment variables and resource attributes. Entries in `env` can replace them. In a named environment, an app's own signals and the metrics of its container share these attributes:
+
+| [INDEX] | [ATTRIBUTE]                   | [VALUE]                                                      |
+| :-----: | :---------------------------- | :----------------------------------------------------------- |
+|  [01]   | `service.namespace`           | Backend                                                      |
+|  [02]   | `deployment.environment.name` | Environment                                                  |
+|  [03]   | `service.name`                | App                                                          |
+|  [04]   | `service.instance.id`         | Container name, which stays the same from release to release |
+|  [05]   | `host.name`                   | Machine as declared                                          |
+|  [06]   | `zirbana.application`         | Process of the app                                           |
+
+Signals of the app also state its release as `service.version` and `deployment.id`. Metrics add the container's ID as `container.id`.
+
+Instrumentation follows the app's language and dependency graph. An explicit eBPF selection reports its available kernels, signals and access requirements. Scope labels to bounded dimensions, with request and other high-cardinality identities available for trace and log correlation. [OpenTelemetry resource conventions](https://opentelemetry.io/docs/specs/semconv/resource/)
 
 ## [02]-[STORAGE_AND_QUERY]
 

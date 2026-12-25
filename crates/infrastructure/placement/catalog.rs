@@ -9,18 +9,23 @@ use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 
-use crate::postgres::longest_name;
+use crate::postgres::{POOLER_PORT, PORT, longest_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-#[expect(clippy::expect_used, reason = "The bundled TOML inventory lists concrete OCI image pins")]
-pub(crate) static IMAGES: LazyLock<BTreeMap<String, ImageDigest>> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
+#[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine, and PostgreSQL's spatial one")]
+pub(crate) static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
 
 pub const REGION: &str = "us-east-1";
-const VALKEY_PORT: NonZero<u16> = NonZero::new(6379).unwrap();
-const SEAWEEDFS_PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub(crate) struct Images {
+    pub(crate) postgres_spatial: ImageDigest,
+    #[serde(flatten)]
+    engines: BTreeMap<ServiceEngine, ImageDigest>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr)]
 #[serde(rename_all = "lowercase")]
@@ -39,12 +44,32 @@ pub enum ServiceEngine {
 
 impl ServiceEngine {
     #[must_use]
-    #[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
-    pub fn image(self) -> &'static ImageDigest { IMAGES.get(self.into()).expect("a published OCI image") }
-}
+    #[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine")]
+    pub fn image(self) -> &'static ImageDigest { IMAGES.engines.get(&self).expect("a pinned OCI image") }
 
-impl From<ServiceEngine> for ImageDigest {
-    fn from(engine: ServiceEngine) -> Self { engine.image().clone() }
+    const fn offering(self) -> Offering {
+        match self {
+            Self::Postgres => Offering {
+                serves: const { &[(ServiceKind::RelationalDatabase, Some(Size(NonZero::new(512 << 20).unwrap())))] },
+                ports: &[PORT, POOLER_PORT],
+                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
+            },
+            Self::Valkey | Self::Redis => Offering {
+                serves: const { &[(ServiceKind::Cache, Some(Size(NonZero::new(512 << 20).unwrap()))), (ServiceKind::KeyValue, Some(Size(NonZero::new(1024 << 20).unwrap())))] },
+                ports: const { &[NonZero::new(6379).unwrap()] },
+                requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
+            },
+            Self::Seaweedfs => Offering {
+                serves: const { &[(ServiceKind::ObjectStorage, Some(Size(NonZero::new(256 << 20).unwrap())))] },
+                ports: const { &[NonZero::new(8333).unwrap()] },
+                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
+            },
+            Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
+            Self::Rustfs => Offering { serves: &[(ServiceKind::ObjectStorage, None)], .. },
+            Self::Zitadel => Offering { serves: &[(ServiceKind::Identity, None)], .. },
+            Self::Cloudflared => Offering { serves: &[], .. },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
@@ -65,7 +90,7 @@ pub enum Routing {
 
 #[derive(Debug)]
 pub struct Interface {
-    pub engine: Option<ServiceEngine>,
+    pub engine: Option<ServiceEngine> = None,
     pub lengths: RangeInclusive<usize> = 1..=usize::MAX,
     pub separator: char = '_',
     pub routing: Routing = Routing::Direct,
@@ -73,44 +98,40 @@ pub struct Interface {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Requirements {
-    pub secrets: &'static [Generated],
-    pub volume: Option<&'static str>,
+    pub secrets: &'static [Generated] = &[],
+    pub volume: Option<&'static str> = None,
+}
+
+struct Offering {
+    serves: &'static [(ServiceKind, Option<Size>)],
+    ports: &'static [NonZero<u16>] = &[],
+    requirements: Option<Requirements> = None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind, ServiceEngine)> {
-    let (engine, kinds): (_, &[_]) = match selected {
-        SelfHostedService::Redis => (ServiceEngine::Redis, &[ServiceKind::Cache, ServiceKind::KeyValue]),
-        SelfHostedService::Rustfs => (ServiceEngine::Rustfs, &[ServiceKind::ObjectStorage]),
+    let engine = match selected {
+        SelfHostedService::Redis => ServiceEngine::Redis,
+        SelfHostedService::Rustfs => ServiceEngine::Rustfs,
     };
-    kinds.iter().map(move |&kind| (kind, engine))
+    engine.offering().serves.iter().map(move |&(kind, _)| (kind, engine))
 }
 
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
-        ServiceKind::RelationalDatabase => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::RelationalDatabase | ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
         ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
         ServiceKind::Cache | ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
-        ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), .. },
         ServiceKind::Identity => Interface { engine: Some(ServiceEngine::Zitadel), .. },
         ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
-        ServiceKind::Process | ServiceKind::SecretStore => Interface { engine: None, .. },
+        ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },
     }
 }
 
 #[must_use]
-pub const fn ports(engine: ServiceEngine) -> &'static [NonZero<u16>] {
-    match engine {
-        ServiceEngine::Postgres => &crate::postgres::PORTS,
-        ServiceEngine::Redis | ServiceEngine::Valkey => &[VALKEY_PORT],
-        ServiceEngine::Seaweedfs => &[SEAWEEDFS_PORT],
-        ServiceEngine::Rustfs => const { &[NonZero::new(9000).unwrap()] },
-        ServiceEngine::Traefik | ServiceEngine::Cloudflared => &[],
-        ServiceEngine::Zitadel => const { &[NonZero::new(8080).unwrap()] },
-    }
-}
+pub const fn ports(engine: ServiceEngine) -> &'static [NonZero<u16>] { engine.offering().ports }
 
 #[must_use]
 #[expect(clippy::expect_used, reason = "Each release image is pinned to a tag beginning with a nonzero release major")]
@@ -127,22 +148,10 @@ pub fn instance(category: ServiceKind) -> Name {
 }
 
 #[must_use]
-pub const fn requirements(category: ServiceKind, engine: ServiceEngine) -> Option<Requirements> {
-    match (category, engine) {
-        (ServiceKind::RelationalDatabase, ServiceEngine::Postgres) => Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
-        (ServiceKind::Cache | ServiceKind::KeyValue, ServiceEngine::Redis | ServiceEngine::Valkey) => Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
-        (ServiceKind::ObjectStorage, ServiceEngine::Seaweedfs) =>
-            Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
-        (ServiceKind::ReverseProxy, ServiceEngine::Traefik) => Some(Requirements { secrets: &[], volume: None }),
-        _ => None,
-    }
+pub fn requirements(category: ServiceKind, engine: ServiceEngine) -> Option<Requirements> {
+    let Offering { serves, requirements, .. } = engine.offering();
+    requirements.filter(|_| serves.iter().any(|(kind, _)| *kind == category))
 }
 
 #[must_use]
-pub const fn memory_limit(category: ServiceKind) -> Option<Size> {
-    match category {
-        ServiceKind::Cache => Some(Size(const { NonZero::new(512 << 20).unwrap() })),
-        ServiceKind::KeyValue => Some(Size(const { NonZero::new(1 << 30).unwrap() })),
-        _ => None,
-    }
-}
+pub fn service_memory(category: ServiceKind, engine: ServiceEngine) -> Option<Size> { engine.offering().serves.iter().find(|(kind, _)| *kind == category).and_then(|(_, memory)| *memory) }

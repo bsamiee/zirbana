@@ -139,12 +139,23 @@ impl Ledger<Address> for Claim {
     fn read(&self, address: &Address) -> Option<Record<Address>> { self.held.state().get(address)?.records.get(address).cloned() }
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>> {
-        let writing = self.held.update(|state| {
-            let mut part = state.get(address).cloned().unwrap_or_default();
-            part.records.insert(address.clone(), record);
-            state.set(address.clone(), Some(part))
-        });
-        Box::pin(async move { writing.await.map_err(|error: StateFailure| error.into()) })
+        Box::pin(async move {
+            let written = if record.removed().is_some() {
+                let vacating = self.update(|state| {
+                    state.vacate(address, record);
+                    Ok(())
+                });
+                vacating.await
+            } else {
+                let writing = self.held.update(|state| {
+                    let mut part = state.get(address).cloned().unwrap_or_default();
+                    part.records.insert(address.clone(), record);
+                    state.set(address.clone(), Some(part))
+                });
+                writing.await
+            };
+            written.map_err(|error: StateFailure| error.into())
+        })
     }
 }
 
@@ -209,9 +220,9 @@ impl Claim {
             .update(|state| {
                 let standing = state.iter().filter_map(|(address, part)| {
                     let request = part.records.get(address)?.standing.as_ref().filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]) && self.writes(address))?;
-                    Some((Revision { at: request.at, id: request.id }, BTreeSet::from([address.parent()?])))
+                    Some((Revision { at: request.at, id: request.id }, BTreeSet::from([address.clone()])))
                 });
-                standing.collect::<Vec<_>>().into_iter().try_for_each(|(revision, app)| state.release(revision, app))
+                standing.collect::<Vec<_>>().into_iter().try_for_each(|(revision, release)| state.release(revision, release))
             })
             .await
     }
@@ -220,11 +231,10 @@ impl Claim {
 }
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
-    let requests = state.releases().flat_map(|release| {
-        release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?])))
-    });
-    let released = beside.released.into_iter().chain(grouped(requests)).collect();
-    state.iter().filter(|(address, _)| is_included(address)).fold(Snapshot { released, ..beside }, |mut held, (_, part)| {
+    let released = state.releases().flat_map(|release| &release.values).filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release]) && is_included(address));
+    let requests = grouped(released.filter_map(|(address, part)| Some((address.parent()?, [part.records.get(address)?.standing.clone()?]))));
+    let beside = Snapshot { released: beside.released.into_iter().chain(requests).collect(), ..beside };
+    state.iter().filter(|(address, _)| is_included(address)).fold(beside, |mut held, (_, part)| {
         held.join(part.clone());
         held
     })

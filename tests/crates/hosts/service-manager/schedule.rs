@@ -54,9 +54,16 @@ fn daily_schedules_take_each_distinct_time_and_the_precision_their_manager_has()
     );
     let [timer, service] = units(&job, "/etc/systemd/system")?;
     assert_eq!(sections(&timer)?, BTreeMap::from([("Timer", vec!["OnCalendar=*-*-* 07:13:00", "OnCalendar=*-*-* 22:49:00", "Persistent=true"]), ("Install", vec!["WantedBy=timers.target"])]));
-    let run =
-        vec![r#"ExecStart=:/opt/bin/export --region "west %%2""#, "Restart=no", "StandardError=journal", "StandardOutput=journal", "TimeoutStopSec=10", "Type=oneshot", "WorkingDirectory=/srv/export"];
-    assert_eq!(sections(&service)?, BTreeMap::from([("Unit", vec!["StartLimitIntervalSec=0"]), ("Service", run)]));
+    let run = vec![
+        r#"ExecStart=:"/opt/bin/export" "--region" "west %%2""#,
+        "Restart=no",
+        "StandardError=journal",
+        "StandardOutput=journal",
+        "TimeoutStopSec=10s",
+        "Type=oneshot",
+        "WorkingDirectory=/srv/export",
+    ];
+    assert_eq!(sections(&service)?, BTreeMap::from([("Unit", vec!["After=network-online.target", "StartLimitIntervalSec=0", "Wants=network-online.target"]), ("Service", run)]));
     let precise = nev!["13 7 * * *".parse()?, "2 13 7 * * *".parse()?];
     let job = Service { schedule: Some(Schedule::Calendar { patterns: precise.clone(), zone: None }), ..job };
     assert_matches!(files(Manager::Launchd, &job), Err(ServiceError::Unsupported { field: Field::Schedule, found, .. }) if found == precise.last().to_string());
@@ -76,7 +83,7 @@ fn an_interval_keeps_the_precision_of_its_manager() -> Result<(), Box<dyn Error>
     let job = Service { schedule: Some(Schedule::Interval(Duration::new(23, 1_000))), ..job };
     assert_matches!(files(Manager::Launchd, &job), Err(ServiceError::Unsupported { field: Field::Schedule, found, .. }) if found == "23s 1µs");
     let [timer, _] = units(&job, "/home/dev/.config/systemd/user")?;
-    assert_eq!(sections(&timer)?, BTreeMap::from([("Timer", vec!["AccuracySec=1us", "OnActiveSec=23000001us", "OnUnitActiveSec=23000001us"]), ("Install", vec!["WantedBy=timers.target"])]));
+    assert_eq!(sections(&timer)?, BTreeMap::from([("Timer", vec!["AccuracySec=1us", "OnActiveSec=23s 1µs", "OnUnitActiveSec=23s 1µs"]), ("Install", vec!["WantedBy=timers.target"])]));
     Ok(())
 }
 

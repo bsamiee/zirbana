@@ -1,3 +1,4 @@
+use core::convert::identity;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -5,6 +6,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_dns_v1::client::{Changes, ManagedZones, ResourceRecordSets};
 use google_cloud_dns_v1::model::{Change, ManagedZone, ResourceRecordSet, managed_zone};
 use hickory_resolver::proto::rr::Name;
+use itertools::{Either, Itertools};
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::cloud_dns::submitted;
@@ -12,14 +14,18 @@ use zirbana_accounts::google::{Project, items, optional, write_error};
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, made, unused};
-use crate::changes::{Capabilities, Record, RecordChange, at_names};
+use crate::changes::{Capabilities, Record, RecordChange, at_names, batched, sequence};
 use crate::errors::DnsError;
 use crate::records::native::{NativeSet, native_sets, parse_native};
+use crate::records::presentation::TextForm;
 use crate::records::{RecordKey, absolute};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
+
+const BATCH_SETS: usize = 1_000;
+const BATCH_BYTES: usize = 100_000;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -33,28 +39,28 @@ impl Supplier<Zone> for Project {
         optional(answer, "read the Cloud DNS managed zone")?.map(|held| observed(self, &held)).transpose()
     }
 
+    async fn recover(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { Lookup::Owner(owner).select(PROVIDER, self.serving(domain)).await }
+
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
         if let Some(made) = made(self, domain, owner).await? {
             return Ok(made);
         }
-        let body = ManagedZone::new().set_name(Owner::name("zone", owner)).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
+        let name = Owner::name("zone", owner);
+        let body = ManagedZone::new().set_name(&name).set_dns_name(dns_name(domain)?).set_description(format!("Records of {domain}"));
         let body = body.set_labels([(Owner::KEY, owner.to_string())]).set_visibility(managed_zone::Visibility::Public);
-        let made = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner).send().await;
-        let id = made.map_err(write_error("create a public Cloud DNS zone"))?.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, domain).unconfirmed())?;
-        Ok(Submission::new(id, None))
+        let request = self.client.open(ManagedZones::builder()).await?.create().set_project(&self.id).set_body(body).set_client_operation_id(owner);
+        request.send().await.map(|_| Submission::new(name, None)).map_err(write_error("create a public Cloud DNS zone"))
     }
 
     async fn mark(&self, found: &Observation<Zone>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let zones = self.client.open(ManagedZones::builder()).await?;
-        let held = zones.get().set_project(&self.id).set_managed_zone(&found.identity.id).send().await.map_err(ProviderError::sdk(PROVIDER, "read the Cloud DNS managed zone"))?;
-        let labels = held.labels.into_iter().chain([(Owner::KEY.to_owned(), owner.to_string())]);
-        let change = zones.patch().set_project(&self.id).set_managed_zone(&found.identity.id).set_body(ManagedZone::new().set_labels(labels));
-        change.send().await.map(|_| None).map_err(write_error("mark the owner of the Cloud DNS zone"))
+        let mark = ManagedZone::new().set_labels([(Owner::KEY, owner.to_string())]);
+        let request = self.client.open(ManagedZones::builder()).await?.patch().set_project(&self.id).set_managed_zone(&found.identity.immutable).set_body(mark);
+        request.send().await.map(|_| None).map_err(write_error("mark the owner of the Cloud DNS zone"))
     }
 
     async fn delete(&self, found: &Observation<Zone>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         unused(self, found).await?;
-        let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.id);
+        let request = self.client.open(ManagedZones::builder()).await?.delete().set_project(&self.id).set_managed_zone(&found.identity.immutable);
         optional(request.send().await, "delete the Cloud DNS zone").map(|_| None).map_err(ProviderError::mutation)
     }
 }
@@ -67,32 +73,48 @@ impl ZoneProvider for Project {
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let client = self.client.open(ResourceRecordSets::builder()).await?;
-        let rows = at_names(keys, async |name| {
-            let request = client.list().set_project(&self.id).set_managed_zone(&zone.identity.id).set_or_clear_name(name.map(Name::to_ascii));
-            items(request.by_item()).try_collect::<Vec<_>>().await.map_err(ProviderError::sdk(PROVIDER, "list Cloud DNS record sets"))
-        });
+        let list = |name: Option<&Name>| client.list().set_project(&self.id).set_managed_zone(&zone.identity.immutable).set_or_clear_name(name.map(|name| TextForm::Zone.name(name)));
+        let unread = ProviderError::sdk(PROVIDER, "list Cloud DNS record sets");
+        let page = list(None).send().await.map_err(&unread)?;
+        let rows = match page.next_page_token {
+            None => page.rrsets,
+            Some(_) => at_names(keys, async |name| items(list(name).by_item()).try_collect::<Vec<_>>().await.map_err(&unread)).await?,
+        };
         let apex = zone.observed.apex()?;
         let observe = |row: ResourceRecordSet| {
             let (name, kind) = row.name.as_deref().zip(row.r#type.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, &zone.observed.domain))?;
-            let key = RecordKey::within(&apex, name, kind)?;
-            let value = row.routing_policy.is_none().then(|| parse_native(PROVIDER, &key, row.ttl, row.rrdatas.iter().map(String::as_str)));
+            let key = RecordKey::within(&apex, name, kind, TextForm::Zone)?;
+            let value = row.routing_policy.is_none().then(|| parse_native(PROVIDER, &key, row.ttl, row.rrdatas.iter().map(String::as_str), TextForm::Zone));
             Ok(Record::observe(key, None, value, json!(row.rrdatas)))
         };
-        rows.await?.into_iter().map(observe).collect()
+        rows.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let native = |NativeSet { key, ttl, data }: NativeSet| {
-            let ttl = i32::try_from(ttl).map_err(ProviderError::sdk(PROVIDER, "encode the Cloud DNS TTL"))?;
-            Ok::<_, DnsError>(ResourceRecordSet::new().set_name(key.name.to_ascii()).set_type(key.kind.to_string()).set_ttl(ttl).set_rrdatas(data))
+        let native = |role: fn(ResourceRecordSet) -> Either<ResourceRecordSet, ResourceRecordSet>, NativeSet { key, ttl, data }: NativeSet| {
+            let set = ResourceRecordSet::new().set_name(TextForm::Zone.name(&key.name)).set_type(key.kind.to_string()).set_ttl(ttl.cast_signed()).set_rrdatas(data);
+            (key.name, role(set))
         };
-        let (deleted, created) = native_sets(changes, held)?;
-        let deletions = deleted.into_iter().map(native).collect::<Result<Vec<_>, _>>()?;
-        let additions = created.into_iter().map(native).collect::<Result<Vec<_>, _>>()?;
-        let id = &zone.identity.id;
-        let request = self.client.open(Changes::builder()).await?.create().set_project(&self.id).set_managed_zone(id).set_body(Change::new().set_deletions(deletions).set_additions(additions));
-        let change = request.send().await.map_err(write_error("change Cloud DNS record sets"))?;
-        Ok(vec![submitted(self, id, change)?])
+        let (deleted, created) = native_sets(changes, held, TextForm::Zone)?;
+        let rows = deleted.into_iter().map(|set| native(Either::Left, set)).chain(created.into_iter().map(|set| native(Either::Right, set)));
+        let fits = |batch: &[Either<ResourceRecordSet, ResourceRecordSet>], group: &[Either<ResourceRecordSet, ResourceRecordSet>]| {
+            let sets = || batch.iter().chain(group);
+            let (deletions, additions) = sets().partition::<Vec<_>, _>(|set| set.is_left());
+            let bytes = sets().flat_map(|set| &set.as_ref().into_inner().rrdatas).map(String::len).sum::<usize>();
+            deletions.len().max(additions.len()) <= BATCH_SETS && bytes <= BATCH_BYTES
+        };
+        let (client, id) = (self.client.open(Changes::builder()).await?, &zone.identity.immutable);
+        sequence(
+            batched(rows, fits)?
+                .map(async |batch| {
+                    let (deletions, additions): (Vec<_>, Vec<_>) = batch.into_iter().partition_map(identity);
+                    let request = client.create().set_project(&self.id).set_managed_zone(id).set_body(Change::new().set_deletions(deletions).set_additions(additions));
+                    let change = request.send().await.map_err(write_error("change Cloud DNS record sets"))?;
+                    Ok(Some(submitted(self, id, change)?))
+                })
+                .collect(),
+        )
+        .await
     }
 }
 
@@ -104,7 +126,7 @@ fn zones<'zones>(account: &'zones Project, domain: Option<&'zones str>) -> Disco
     stream::once(listed).try_flatten().boxed()
 }
 
-fn dns_name(domain: &str) -> Result<String, ProviderError> { absolute(domain).map(|name| name.to_ascii()).map_err(ProviderError::sdk(PROVIDER, "read the domain")) }
+fn dns_name(domain: &str) -> Result<String, ProviderError> { absolute(domain).map(|name| TextForm::Zone.name(&name)).map_err(|error| error.at(PROVIDER)) }
 
 fn observed(project: &Project, held: &ManagedZone) -> Result<Observation<Zone>, ProviderError> {
     let missing = || ProviderError::incomplete(PROVIDER, held.name.as_deref().unwrap_or("a managed zone"));
@@ -114,7 +136,7 @@ fn observed(project: &Project, held: &ManagedZone) -> Result<Observation<Zone>, 
         Some(managed_zone::Visibility::Private) => Some(Visibility::Private),
         _ => None,
     };
-    let owner = Owner::among(held.labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    let owner = Owner::among(held.labels.iter());
     let zone = Zone { account: Some(project.id.clone()), visibility, ..Zone::new(domain, Some(PROVIDER), &held.name_servers) };
     Ok(Observation::new(name, id.to_string(), owner, true, zone))
 }

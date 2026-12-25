@@ -1,6 +1,6 @@
 /// <reference types="node" />
 
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getCallSites, inspect } from 'node:util';
 import manifest from '#manifest' with { type: 'json' };
@@ -9,6 +9,8 @@ import manifest from '#manifest' with { type: 'json' };
 
 export const declaration: unique symbol = Symbol.for(`${manifest.name}.declaration`);
 
+const home = new URL('.', import.meta.url).href;
+
 const choices = new Intl.ListFormat('en', { type: 'disjunction' });
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -16,11 +18,13 @@ const choices = new Intl.ListFormat('en', { type: 'disjunction' });
 export interface Declaration {
     readonly kind: string;
     readonly reference?: string | undefined;
-    readonly collections?: ReadonlyArray<string>;
+    readonly collections: ReadonlyArray<string>;
     readonly site?: readonly [file: string, line: number] | undefined;
 }
 
-export type Referenced = { readonly [declaration]: { readonly reference: string } };
+export type Undeclared = { readonly [declaration]?: never };
+
+export type Keyed<Rows, Row> = { readonly [Key in keyof Rows]?: Row & (Rows[Key] extends Row & { valueOf(): infer Plain } ? Plain : unknown) };
 
 type Rows<Row> = { readonly [key: string]: Row };
 
@@ -53,81 +57,95 @@ interface Call {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-export const held = (value: unknown): value is { readonly [key: string]: unknown } => typeof value === 'object' && value !== null;
+// --- [READING]
 
-export const declared = (value: unknown): Declaration | undefined => (held(value) ? (value as { readonly [declaration]?: Declaration })[declaration] : undefined);
+export const isRecord = (value: unknown): value is Rows<unknown> => ['[object Object]', '[object Module]'].includes(Object.prototype.toString.call(value));
 
-const site = (): Declaration['site'] =>
-    getCallSites({ sourceMap: true }).values().map(({ scriptName, lineNumber }) => [
-        scriptName.startsWith('file:') ? fileURLToPath(scriptName) : scriptName,
-        lineNumber,
-    ] as const).find(([file, line]) => {
-        const path = relative(import.meta.dirname, file);
-        return line > 0 && isAbsolute(file) && (isAbsolute(path) || path.startsWith(`..${sep}`));
-    });
+export const mapped = (rows: unknown, change: (row: unknown, key: string | number) => unknown): unknown =>
+    Array.isArray(rows) ? Array.from(rows, change) : isRecord(rows) ? Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, change(row, key)])) : rows;
 
-const written = (kind: string, record: object, reference?: string): object =>
-    Object.defineProperty(record, declaration, { value: { kind, reference, site: site() } satisfies Declaration });
+export const declared = (value: unknown): Declaration | undefined => (value as { readonly [declaration]?: Declaration } | null | undefined)?.[declaration];
 
-const compose = ({ builder, declarations = {} }: Call, given: ReadonlyArray<unknown>): object => {
-    const last = given.at(-1);
-    const options = held(last) && !Array.isArray(last) && declared(last) === undefined ? last : undefined;
-    const rows = Object.groupBy(options === undefined ? given : given.slice(0, -1), (item) => {
+export const shown = (value: unknown): string =>
+    declared(value)?.reference ?? declared(value)?.kind ?? (typeof value === 'function' ? `the uncalled \`${value.name}\`` : inspect(value, { depth: -1 }));
+
+// --- [AUTHORSHIP]
+
+const isAuthored = (script: string): boolean => (script.startsWith('file:') || isAbsolute(script)) && !script.startsWith(home);
+
+export const authored = (trace: string): string =>
+    trace.replaceAll(/\n {4,}at .*(?::\d+:\d+|<anonymous>|index \d+)\)?(?= \{$|$)/gmu, (frame) => (isAuthored(/(?:file:|(?<=[ (])\/).*/u.exec(frame)?.[0] ?? '') ? frame : ''));
+
+const misuse = (message: string): TypeError => {
+    const error = new TypeError(message);
+    Error.captureStackTrace(error, build);
+    return Object.assign(error, { stack: authored(`${error.stack}`) });
+};
+
+// --- [BUILDING]
+
+const composed = ({ builder, declarations = {} }: Call, given: ReadonlyArray<unknown>): object => {
+    const rows = Map.groupBy(given, (item) => {
         const kind = declared(item)?.kind;
-        if (kind !== undefined && kind in declarations) return kind;
-        throw new TypeError(`${builder}() takes ${choices.format(Object.keys(declarations))} as its builder returns it, and was given ${inspect(item)}`);
+        if (kind === undefined ? isRecord(item) : kind in declarations) return kind;
+        throw misuse(`${builder}() takes ${choices.format(Object.keys(declarations))} as its builder returns it, and was given ${shown(item)}`);
     });
     const placed = Object.entries(declarations).flatMap(([kind, field]) => {
-        const [first, ...rest] = rows[kind] ?? [];
-        if (typeof field === 'string' && rest.length > 0) throw new TypeError(`${builder}() takes one ${kind}`);
-        return first === undefined ? [] : [typeof field === 'string' ? [field, first] : [field[0], [first, ...rest]]];
+        const items = rows.get(kind) ?? [];
+        if (typeof field === 'string' && items.length > 1) throw misuse(`${builder}() takes one ${kind}`);
+        return items.length === 0 ? [] : [typeof field === 'string' ? [field, items[0]] : [field[0], items]];
     });
-    return { ...options, ...Object.fromEntries(placed) };
+    return Object.assign({}, ...rows.get(undefined) ?? [], Object.fromEntries(placed));
 };
+
+const part = (record: object, kind: string, reference?: string): object => ({ ...record, [declaration]: { kind, reference, collections: [] } satisfies Declaration });
 
 const sole = (value: unknown, { builder, field, kind, implied }: Child): unknown => {
     const parent = declared(value);
-    if (!held(value) || parent?.kind !== builder) return value;
-    const rows = Object.entries(value[field] ?? {});
-    if (rows.length > 1) throw new TypeError(`${parent.reference} has several ${field}. Choose ${choices.format(rows.map(([key]) => key))}`);
+    if (parent?.kind !== builder) return value;
+    const rows = Object.entries((value as Rows<object>)[field] ?? {});
+    if (rows.length > 1) throw misuse(`${parent.reference} has several ${field}. Choose ${choices.format(rows.map(([key]) => key))}`);
     return rows[0]?.[1] ?? `${parent.reference}/${kind}:${implied}`;
 };
 
-const mapped = (rows: unknown, change: (row: unknown, key: string) => unknown): object =>
-    Object.fromEntries(Object.entries(rows as object).map(([key, row]) => [key, change(row, key)]));
-
-const converted = (value: unknown, conversion: Conversion, parent: string | undefined): unknown => {
-    if ('sole' in conversion) return sole(value, conversion.sole);
-    if ('copied' in conversion) {
-        const { tag, dropped } = conversion.copied;
-        return Object.fromEntries(Object.entries((value as Rows<object>)[tag] ?? {}).filter(([key]) => !dropped.includes(key)));
-    }
-    if ('children' in conversion) {
-        const { kind, row: shape } = conversion.children;
-        return mapped(value, (row, key) => written(shape, { ...row as object }, `${parent}/${kind}:${key}`));
-    }
-    const { tag, shape, child } = conversion.linked;
-    return mapped(value, (row) => {
-        const target = sole(row, child);
-        return typeof target === 'string' || declared(target)?.kind === child.row ? written(shape, { [tag]: target }) : target;
-    });
+const linked = (value: unknown, tag: string, shape: string, child: Child): unknown => {
+    const target = sole(value, child);
+    return typeof target === 'string' || declared(target)?.kind === child.row ? part({ [tag]: target }, shape) : target;
 };
 
+const converted = (value: unknown, conversion: Conversion, parent: string | undefined): unknown =>
+    'sole' in conversion ? sole(value, conversion.sole)
+    : 'linked' in conversion ? mapped(value, (row) => linked(row, conversion.linked.tag, conversion.linked.shape, conversion.linked.child))
+    : 'children' in conversion ? mapped(value, (row, key) => (isRecord(row) ? part(row, conversion.children.row, `${parent}/${conversion.children.kind}:${key}`) : row))
+    : isRecord(value) && isRecord(value[conversion.copied.tag]) ?
+        Object.fromEntries(Object.entries(value[conversion.copied.tag] as object).filter(([key]) => !conversion.copied.dropped.includes(key)))
+    :   value;
+
 export const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
-    const { kind, tag, leading, identity, shared, declarations, constants, arguments: required = [], converted: changes = {} } = call;
-    const names = leading !== undefined && stated.length > 0 && !held(stated[0]) ? [leading] : required;
-    const options = declarations === undefined ? stated[names.length] : compose(call, stated.slice(names.length));
-    const given: Rows<unknown> = { ...options as object, ...Object.fromEntries(names.slice(0, stated.length).map((name, index) => [name, stated[index]])), ...constants };
-    const id = identity && `${identity[1]}:${given[identity[0]]}`;
-    const changed = Object.entries(changes).filter(([field]) => given[field] !== undefined).map(([field, conversion]) => [field, converted(given[field], conversion, id)]);
-    const record = { ...given, ...(identity && { [identity[0]]: id }), ...Object.fromEntries(changed) };
-    const lists = Object.values(declarations ?? {}).flatMap((field) => typeof field === 'string' ? [] : field);
-    const maps = Object.entries(changes).flatMap(([field, conversion]) => 'children' in conversion || 'linked' in conversion ? [field] : []);
-    const value: Declaration = {
-        kind,
-        reference: tag === undefined ? id : shared && shared[0] in given ? `${shared[1]}:${given[shared[0]]}` : undefined,
-        collections: [...lists, ...maps],
-        site: site(),
+    const { kind, tag, leading, identity, shared, declarations, constants, arguments: positional = [], converted: changes = {} } = call;
+    const names = leading !== undefined && stated.length > 0 && !isRecord(stated[0]) ? [leading] : positional;
+    const options = stated.slice(names.length);
+    const given: Rows<unknown> = {
+        ...(declarations === undefined ? options[0] as object : composed(call, options)),
+        ...Object.fromEntries(names.slice(0, stated.length).map((name, index) => [name, stated[index]])),
+        ...constants,
     };
-    return Object.defineProperty(tag === undefined ? record : { [tag]: record }, declaration, { value });
+    const address = ([field, prefix]: readonly [string, string]): string | undefined => (typeof given[field] === 'string' ? `${prefix}:${given[field]}` : undefined);
+    const id = identity && address(identity);
+    const record = mapped(given, (value, field) => {
+        const change = changes[field];
+        return field === identity?.[0] ? id ?? value : change === undefined ? value : converted(value, change, id);
+    }) as object;
+    const lists = Object.values(declarations ?? {}).filter((field) => typeof field !== 'string').flat();
+    const maps = Object.entries(changes).filter(([, change]) => 'children' in change || 'linked' in change).map(([field]) => field);
+    const frame = getCallSites({ sourceMap: true }).find(({ scriptName }) => isAuthored(scriptName));
+    return {
+        ...(tag === undefined ? record : { [tag]: record }),
+        [declaration]: {
+            kind,
+            reference: tag === undefined ? id : shared && address(shared),
+            collections: [...lists, ...maps],
+            site: frame && [frame.scriptName.startsWith('file:') ? fileURLToPath(frame.scriptName) : frame.scriptName, frame.lineNumber],
+        } satisfies Declaration,
+    };
 };

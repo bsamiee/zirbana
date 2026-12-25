@@ -1,20 +1,21 @@
-use std::borrow::Cow;
+use core::cmp::Reverse;
+use core::iter;
+use core::str::FromStr;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use gix::bstr::ByteSlice;
+use derive_more::FromStrError;
+use gix::glob::wildmatch;
 use jsonc_parser::ParseOptions;
-use rawzip::ZipArchive;
 use semver::Version;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
-use serde_with::{BorrowCow, DisplayFromStr, Map, serde_as};
+use serde_with::{DisplayFromStr, serde_as};
 use zirbana_registry::PinnedImage;
 
 use crate::definition::{Steps, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, decode, from_repository, in_repository, join, pinned, releases, text};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, decode, from_repository, in_repository, join, releases, text};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -24,23 +25,40 @@ const HOSTS: [&str; 5] = [GLOBAL, "NuGet.Config", "NuGet.config", "nuget.config"
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "camelCase")]
-pub enum RollForward {
-    Disable,
-    Patch,
-    Feature,
-    Minor,
+#[display(rename_all = "lowercase")]
+pub enum Level {
     Major,
-    LatestPatch,
-    LatestFeature,
-    LatestMinor,
-    LatestMajor,
+    Minor,
+    Feature,
+    Patch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum RollForward {
+    #[display("disable")]
+    Disable,
+    #[display("{_0}")]
+    Nearest(Level),
+    #[display("latest{_0:?}")]
+    Latest(Level),
+}
+
+impl FromStr for RollForward {
+    type Err = FromStrError;
+
+    fn from_str(stated: &str) -> Result<Self, FromStrError> {
+        let stated = stated.to_ascii_lowercase();
+        match stated.strip_prefix("latest") {
+            Some(level) => level.parse().map(Self::Latest),
+            None if stated == "disable" => Ok(Self::Disable),
+            None => stated.parse().map(Self::Nearest),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
 struct Global {
-    #[serde(default)]
-    sdk: Sdk,
+    sdk: Option<Sdk>,
 }
 
 #[serde_as]
@@ -54,51 +72,56 @@ struct Sdk {
     allow_prerelease: Option<bool>,
 }
 
-#[serde_as]
 #[derive(Deserialize)]
-struct Graph<'graph> {
-    #[serde(borrow)]
-    #[serde_as(as = "Map<BorrowCow, _>")]
-    restore: Vec<(Cow<'graph, str>, IgnoredAny)>,
+struct Evaluated {
+    projects: Vec<PathBuf>,
+    imports: Vec<PathBuf>,
+    stated: Vec<PathBuf>,
+    aot: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_import(path: &Path) -> bool { matches!(path.extension().and_then(OsStr::to_str), Some("props" | "targets" | "projitems")) }
-
 pub(super) fn is_input(path: &Path) -> bool {
     let [file, extension] = [path.file_name(), path.extension()].map(|part| part.and_then(OsStr::to_str).unwrap_or_default());
-    HOSTS.contains(&file) || is_import(path) || extension.ends_with("proj") || file.starts_with("packages.") && file.ends_with(".lock.json")
+    HOSTS.contains(&file) || matches!(extension, "props" | "targets" | "projitems") || extension.ends_with("proj")
 }
 
 fn folder(path: &str) -> &str { Path::new(path).parent().and_then(Path::to_str).unwrap_or_default() }
 
 fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> Result<[&'static PinnedImage; 2], EcosystemError> {
-    let roll = roll_forward.unwrap_or(if version.is_some() { RollForward::Patch } else { RollForward::LatestMajor });
-    let wanted = version.unwrap_or(Version::new(0, 0, 0));
+    let (wanted, roll) = match version {
+        Some(stated) => (stated, roll_forward.unwrap_or(RollForward::Nearest(Level::Patch))),
+        None => (Version::new(0, 0, 0), RollForward::Latest(Level::Major)),
+    };
+    let band = |release: &Version| [release.major, release.minor, release.patch / 100];
     let admits = |held: &Version| match roll {
         RollForward::Disable => *held == wanted,
-        RollForward::Patch | RollForward::LatestPatch => (held.major, held.minor, held.patch / 100) == (wanted.major, wanted.minor, wanted.patch / 100),
-        RollForward::Feature | RollForward::LatestFeature => (held.major, held.minor) == (wanted.major, wanted.minor),
-        RollForward::Minor | RollForward::LatestMinor => held.major == wanted.major,
-        RollForward::Major | RollForward::LatestMajor => true,
+        RollForward::Nearest(level) | RollForward::Latest(level) =>
+            held.cmp_precedence(&wanted).is_ge() && iter::zip(band(held), band(&wanted)).take(level as usize).all(|(held, wanted)| held == wanted),
     };
-    let mut satisfying = releases::<Version>("dotnet_sdk_").filter(|(held, _)| (allow_prerelease.unwrap_or(true) || held.pre.is_empty()) && held.cmp_precedence(&wanted).is_ge() && admits(held));
-    let found = match roll {
-        RollForward::LatestPatch | RollForward::LatestFeature | RollForward::LatestMinor | RollForward::LatestMajor => satisfying.next_back(),
-        RollForward::Disable | RollForward::Patch | RollForward::Feature | RollForward::Minor | RollForward::Major => satisfying.next(),
-    };
-    let images = found.map(|(held, sdk)| [sdk, pinned(&format!("dotnet_runtime_{}", held.major))]);
+    let previews = allow_prerelease.unwrap_or(true) || !wanted.pre.is_empty();
+    let satisfying = releases::<Version>(&IMAGES.dotnet_sdk).filter(|(held, _)| (previews || held.pre.is_empty()) && admits(held));
+    let found = satisfying.max_by_key(|(held, _)| match roll {
+        RollForward::Disable | RollForward::Latest(_) => (false, Reverse([0; 3]), held.clone()),
+        RollForward::Nearest(level) => (level == Level::Patch && *held == wanted, Reverse(band(held)), held.clone()),
+    });
+    let images = found.and_then(|(held, sdk)| Some([sdk, releases::<Version>(&IMAGES.dotnet_runtime).find(|(runtime, _)| runtime.major == held.major)?.1]));
     images.ok_or_else(|| EcosystemError::Unrolled { path: PathBuf::from(path), version: wanted, roll })
 }
 
 pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {
-    const SCRIPT: &str = r#"export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 MSBUILDDISABLENODEREUSE=1
-tmp=$(mktemp -d)
-dotnet msbuild "$1" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath="$tmp/graph.json" -m -nr:false -nologo -verbosity:quiet "-bl:$tmp/restore.binlog;ProjectImports=ZipFile" >&2
-cat "$tmp/graph.json"
-printf '\0'
-cat "$tmp/restore.ProjectImports.zip""#;
+    const SCRIPT: &str = concat!(
+        r#"export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+sdk=$(dirname "$(readlink -f "$(command -v dotnet)")")/sdk/$(dotnet --version)
+export MSBUILD_EXE_PATH="$sdk/MSBuild.dll" MsBuildSkipEagerWildCardEvaluationRegexes=.
+script=$(mktemp -d)/inputs.fsx
+cat > "$script" <<'SCRIPT'
+"#,
+        include_str!("dotnet.fsx"),
+        r#"SCRIPT
+dotnet fsi --exec --quiet "-r:$sdk/Microsoft.Build.dll" "-r:$sdk/Microsoft.Build.Framework.dll" "$script" "$1""#
+    );
     let Workspace { root, folder: project, held, .. } = workspace;
     held.contains_key(project).ok_or_else(|| workspace.unlisted())?;
     let global = join(root, GLOBAL);
@@ -109,36 +132,42 @@ cat "$tmp/restore.ProjectImports.zip""#;
         }
         None => Global::default(),
     };
-    let images = application.images(|| select(&global, sdk))?;
+    let images = application.images(|| select(&global, sdk.unwrap_or_default()))?;
     let printed = workspace.ask(run, &images.builder.reference, is_input, SCRIPT, [in_repository(project)]).await?;
-    let (graph, imports) = printed.split_once_str("\0").unwrap_or_default();
-    let Graph { restore } = decode(&format!("the restore graph of `{project}`"), graph)?;
-    let manifests = restore.into_iter().map(|(key, IgnoredAny)| from_repository(Path::new(&*key))).collect::<Result<BTreeSet<_>, _>>()?;
-    manifests.contains(project).ok_or_else(|| workspace.unlisted())?;
-    let sources = manifests.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
-    let hosted = sources.iter().flat_map(|source| workspace.above(source, &HOSTS));
+    let Evaluated { projects, imports, stated, aot } = decode(&format!("MSBuild's evaluation of `{project}`"), &printed)?;
+    let manifests = projects.iter().map(|path| from_repository(path)).collect::<Result<BTreeSet<_>, _>>()?;
+    let folders = manifests.iter().map(|member| folder(member).to_owned()).collect::<BTreeSet<_>>();
+    let hosted = folders.iter().flat_map(|source| workspace.above(source, &HOSTS));
     let locks = manifests.iter().flat_map(|member| {
         let name = Path::new(member).file_stem().and_then(OsStr::to_str).unwrap_or_default();
         ["packages.lock.json", &format!("packages.{name}.lock.json")].map(|lock| join(folder(member), lock))
     });
-    let archive = ZipArchive::from_slice(imports).map_err(EcosystemError::malformed(format!("MSBuild's imports of `{project}`")))?;
-    let imported = archive.entries().filter_map(|entry| {
-        let path = from_repository(&Path::new("/").join(entry.ok()?.file_path().try_normalize().ok()?.as_ref())).ok()?;
-        is_import(Path::new(&path)).then_some(path)
-    });
-    let files = hosted.chain(locks.chain(imported).filter(|path| held.contains_key(path))).collect();
-    Ok(BuildInputs { root: root.clone(), files, manifests, sources, images, steps: steps(application, workspace)?, .. })
+    let imported = imports.iter().filter_map(|path| from_repository(path).ok());
+    let files = hosted.chain(locks.chain(imported).filter(|path| held.contains_key(path))).collect::<BTreeSet<_>>();
+    let linked = linked(workspace, &folders, &stated);
+    let sources = folders.into_iter().chain(linked.into_iter().filter(|path| !files.contains(path))).collect();
+    Ok(BuildInputs { root: root.clone(), files, manifests, sources, images, steps: steps(application, workspace, aot)?, .. })
 }
 
-fn steps(application: &Application, workspace: &Workspace<'_>) -> Result<Steps, EcosystemError> {
+fn linked(workspace: &Workspace<'_>, folders: &BTreeSet<String>, stated: &[PathBuf]) -> Vec<String> {
+    let outside = |path: &String| !folders.iter().any(|folder| Path::new(path).starts_with(folder));
+    let (patterns, paths): (Vec<_>, Vec<_>) = stated.iter().filter_map(|path| from_repository(path).ok()).filter(outside).partition(|path| path.contains(['*', '?']));
+    let patterns = patterns.into_iter().map(|pattern| pattern.replace('[', r"\[")).collect::<Vec<_>>();
+    let matched =
+        workspace.held.keys().filter(|path| outside(path) && patterns.iter().any(|pattern| wildmatch(pattern.as_str().into(), path.as_str().into(), wildmatch::Mode::NO_MATCH_SLASH_LITERAL)));
+    let named = paths.into_iter().filter(|path| workspace.held.contains_key(path));
+    named.chain(matched.cloned()).collect()
+}
+
+fn steps(application: &Application, workspace: &Workspace<'_>, aot: bool) -> Result<Steps, EcosystemError> {
     const OUT: &str = "/out";
     let (custom, member) = (application.command.is_some(), workspace.quoted()?);
     let output = if custom { in_repository(folder(&workspace.folder)) } else { OUT.to_owned() };
     let runtime = packaged(&output);
     Ok(Steps {
-        native: true,
+        native: !aot,
         prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
-        install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true" })),
+        install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true -p:Configuration=Release" })),
         stores: &["/root/.nuget"],
         build: application.custom().or_else(|| Some(format!("dotnet publish {member} -a $TARGETARCH --self-contained -o {OUT}"))),
         output,

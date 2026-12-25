@@ -267,9 +267,7 @@ impl<'deployment> Topology<'deployment> {
         });
         if let Some((connection, (owner, settings))) = connection.zip(forwarded) {
             let host = zirbana_machine::Machine::from(connection.clone());
-            if !sysctl::matches(&host, &settings).await? {
-                sysctl::reconcile(&host, &owner, &settings).await?;
-            }
+            sysctl::reconcile(&host, &owner, &settings).await?;
         }
         let native = self.open(state, |_| BTreeSet::new()).await?;
         if !is_gateway {

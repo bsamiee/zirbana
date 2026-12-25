@@ -1,5 +1,6 @@
 #![feature(default_field_values)]
 
+mod crates;
 mod placement;
 mod reading;
 
@@ -18,6 +19,13 @@ use zirbana_configuration::{ProjectError, Target};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const DOTNET_FRAMEWORK: &str = "net11.0";
+const SHARED_CSHARP: &str = concat!(
+    r#"<ItemGroup><Compile Include=""#,
+    env!("CARGO_MANIFEST_DIR"),
+    r#"/csharp/Reading.cs" /><Compile Include=""#,
+    env!("CARGO_MANIFEST_DIR"),
+    r#"/../../../sdks/dotnet/Zirbana/Connections.g.cs" /></ItemGroup>"#
+);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -110,9 +118,9 @@ read: tuple[str, int, bool, int, str, Literal["sender"], Literal["receiver"], in
 api: Identity = found.api
 db.port = 1  # ty: ignore[invalid-assignment]
 received: Queue = get_inbox()  # ty: ignore[invalid-assignment]
-found.api.client_id  # ty: ignore[unresolved-attribute]
-guide.resources({}).login.client_secret  # ty: ignore[unresolved-attribute]
-guide.resources({}).db.password  # ty: ignore[unresolved-attribute]
+found.api.client_id  # ty: ignore[missing-attribute]
+guide.resources({}).login.client_secret  # ty: ignore[missing-attribute]
+guide.resources({}).db.password  # ty: ignore[missing-attribute]
 "#
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
@@ -153,9 +161,8 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
 })));
 "#;
     let folder = TempDir::new()?;
-    let source = Path::new(ROOT).join("crates/definition/configuration/csharp/Connections.cs");
     let project = folder.path().join("Strings.csproj");
-    write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{}" /></ItemGroup>"#, source.display()))?;
+    write_csproj(&project, "Exe", SHARED_CSHARP)?;
     fs_err::write(folder.path().join("Program.cs"), PROGRAM)?;
     let printed = passed(&mut dotnet(&project)?)?;
     let want = json!([

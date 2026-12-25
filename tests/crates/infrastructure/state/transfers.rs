@@ -112,3 +112,61 @@ async fn a_move_stopped_at_any_write_leaves_one_writer_and_finishes_when_repeate
     assert!(stops > 10, "the move wrote {stops} times");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_move_cut_short_belongs_to_the_state_that_began_it() -> Result<(), StateFailure> {
+    let mut arriving = 0;
+    for budget in 0_usize.. {
+        let (first, second, target, left) = (Arc::new(InMemory::new()), over(InMemory::new()), Arc::new(InMemory::new()), Arc::new(AtomicUsize::new(budget)));
+        let origin = over(Arc::clone(&first));
+        for (environment, value) in [(&origin, "first"), (&second, "second")] {
+            let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
+            claim.set("web".into(), Some(value.into())).await?;
+            claim.release().await?;
+        }
+        let copy = over(first.fork());
+        let dying = |held: &Arc<InMemory>| over(Dying { held: Arc::clone(held), left: Arc::clone(&left) });
+        let is_done = dying(&first).transfer::<String, String>(&dying(&target), &holder("ann")).await.is_ok() && left.load(Ordering::Relaxed) > 0;
+        origin.take_over(&Scope::everything()).await?;
+        let to = over(Arc::clone(&target));
+        if matches!(to.inspect::<String, String>().await, Err(StateFailure::Arriving { .. })) {
+            arriving += 1;
+            for stranger in [&second, &copy] {
+                assert_matches!(stranger.transfer::<String, String>(&to, &holder("bob")).await, Err(StateFailure::Arriving { holder, .. }) if holder.user == "ann");
+            }
+            origin.transfer::<String, String>(&to, &holder("ann")).await?;
+            assert_eq!(held(&to.inspect().await?.state), [("web", "first")], "after {budget} writes");
+        }
+        if is_done {
+            break;
+        }
+    }
+    assert!(arriving > 0, "no write left the destination half moved");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_store_that_moved_on_takes_back_only_what_left_it() -> Result<(), StateFailure> {
+    let (first, second, third) = (InMemory::new(), over(InMemory::new()), over(InMemory::new()));
+    let write = async |environment: &Environment, value: &str| {
+        let claim: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
+        claim.set("web".into(), Some(value.into())).await?;
+        claim.release().await
+    };
+    let moving = async |from: &Environment, to: &Environment| from.transfer::<String, String>(to, &holder("ann")).await;
+    let (stranger, copy) = (over(InMemory::new()), {
+        write(&over(first.clone()), "one").await?;
+        over(first.fork())
+    });
+    let first = over(first);
+    write(&stranger, "other").await?;
+    moving(&first, &second).await?;
+    for older in [&stranger, &copy] {
+        assert_matches!(moving(older, &first).await, Err(StateFailure::Moved { .. }));
+    }
+    write(&second, "two").await?;
+    moving(&second, &third).await?;
+    moving(&third, &first).await?;
+    assert_eq!(held(&first.inspect().await?.state), [("web", "two")]);
+    Ok(())
+}
