@@ -28,9 +28,7 @@
           sdk = {
             node = { };
             dotnet = { };
-            packages = [ pkgs.jq ];
           };
-          rust.targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
         in
         {
           packages = lib.optionalAttrs isLinux (import ./images/postgres/image.nix { inherit lib pkgs; });
@@ -39,16 +37,23 @@
 
           devEnvs = {
             pack = sdk // {
-              packages = sdk.packages ++ [ pkgs.unzip ];
+              packages = [
+                pkgs.jq
+                pkgs.unzip
+              ];
             };
             publish = sdk // {
               node.packageManager = null;
-              packages = sdk.packages ++ [ pkgs.local.uv ];
+              packages = [
+                pkgs.jq
+                pkgs.local.uv
+              ];
             };
             engine = {
               python.sync = false;
-              rust = rust // {
+              rust = {
                 components = [ "rust-src" ];
+                targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
               packages = lib.optional isLinux pkgs.zig;
             };
@@ -58,18 +63,16 @@
             ];
             regctl.packages = [ pkgs.regclient.regctl ];
             default = sdk // {
-              inherit rust;
+              rust.targets = [ ];
               python = { };
-              packages =
-                sdk.packages
-                ++ [
-                  pkgs.local.cargo-nextest
-                  pkgs.local.ruff
-                  pkgs.jujutsu
-                  pkgs.local.ty
-                  pkgs.shellcheck
-                ]
-                ++ lib.optional isLinux pkgs.gitMinimal;
+              packages = [
+                pkgs.cargo-edit
+                pkgs.jujutsu
+                pkgs.local.cargo-nextest
+                pkgs.local.ruff
+                pkgs.local.ty
+              ]
+              ++ lib.optional isLinux pkgs.gitMinimal;
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -180,6 +183,7 @@
                 stale_inputs = [ "Cargo.lock" ];
                 warm = ''
                   set -eu
+                  export CARGO_BUILD_WARNINGS=warn
                   flakenv exec -- cargo fetch --locked
                   flakenv exec -- cargo test --workspace --no-run
                   flakenv exec -- cargo test -p zirbana-cli --test host --no-run
