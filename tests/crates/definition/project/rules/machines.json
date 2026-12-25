@@ -56,7 +56,8 @@
                 { "id": "disk:slot", "on": "machine:buy", "size": "10 GB", "slot": { "refused": { "lun": 1 } }, "placement": { "refused": { "resourceGroup": "studio" } } },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },
                 { "id": "disk:afar", "on": "machine:west", "size": "10 GB", "snapshot": { "refused": "snapshot:before" } },
-                { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "snapshot": { "refused": "snapshot:before" } },
+                { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "detached": true, "snapshot": { "refused": "snapshot:before" } },
+                { "id": "disk:stray", "on": "machine:east", "size": "10 GB", "credential": { "refused": "OTHER" } },
                 { "id": "disk:absent", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:ghost" } },
                 { "id": "disk:held", "on": "machine:east", "existing": "vol-2", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:egg", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:hen" } }
@@ -69,6 +70,7 @@
             ],
             "addresses": [
                 { "id": "address:edge", "on": "machine:buy" },
+                { "id": "address:stray", "on": "machine:buy", "credential": { "refused": "OTHER" } },
                 { "id": "address:nic", "on": "machine:east", "interface": "eni-1", "family": "ipv6", "existing": "eipalloc-1" },
                 { "id": "address:incus", "on": { "refused": "machine:incus" } },
                 { "id": "address:group", "on": "machine:buy", "resourceGroup": { "refused": "studio" }, "interface": { "refused": "eni-1" } },

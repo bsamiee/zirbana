@@ -143,7 +143,7 @@ pub struct Disk {
     pub detached: bool = false,
     pub slot: Option<DiskSlot> = None,
     pub placement: Option<DiskPlacement> = None,
-    #[schemars(description = "Credential variable prefix for the disk. Omit to use the account selected by `on`.")]
+    #[schemars(description = "Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -202,7 +202,7 @@ pub struct ReservedAddress {
     pub interface: Option<String> = None,
     #[schemars(description = "Azure resource group for the public address. Omit elsewhere.")]
     pub resource_group: Option<String> = None,
-    #[schemars(description = "Credential variable prefix for the address. Omit to use the account selected by `on`.")]
+    #[schemars(description = "Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
@@ -257,11 +257,13 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
             let circular = looped.contains(&address).then(|| format!("`{address}` is made from itself"));
             circular.or_else(|| apart.then(|| format!("`{dependency}` is at another provider, account or location than `{address}`")))
         });
+        let foreign = asset.attachment().zip(held.as_ref()).filter(|(_, (credential, offering))| credential.as_ref() != offering.scope.credential);
+        let foreign = foreign.map(|(on, _)| ("credential", format!("`{address}` attaches to `{on}`, so it is in the account of that machine")));
         let options = held.iter().flat_map(|(_, offering)| asset.options().filter(|(_, option)| !offering.options.contains(option)));
         let options = options.map(|(field, _)| (field, format!("`{address}` takes no such option at its provider"))).collect_vec();
         let unstated = asset.unstated().map(|(field, reason)| (field, reason.to_owned()));
         let origin = if matches!(asset, Asset::Disk(_)) { "snapshot" } else { "source" };
-        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (origin, reason)), unstated];
+        let faults = [unheld.map(|reason| (asset.holder(), reason)), source.map(|reason| (origin, reason)), foreign, unstated];
         faults.into_iter().flatten().chain(options).map(move |(field, reason)| at.key(field).refuse(reason))
     });
     refused.collect()
