@@ -213,8 +213,7 @@ impl Catalog {
     pub fn changes(&self, desired: &Self, database: &str, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
         let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
         let named = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
-        let named = named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))).join(", ");
-        named.is_empty().ok_or_else(|| refused(named))?;
+        PostgresError::unless(format_args!("database `{database}`"), named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))))?;
         let compared = Comparison::new(&self.objects, &desired.objects).map_err(refused)?;
         let (permitted, denied): (BTreeSet<_>, BTreeSet<_>) = compared.hazards().partition(|hazard| allowed.contains(&hazard.kind));
         NEVec::try_from_vec(denied.into_iter().collect()).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;

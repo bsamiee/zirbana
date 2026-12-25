@@ -11,8 +11,8 @@ use zirbana_accounts::digitalocean::{Answer, Team};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{CONCURRENT_READS, Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
-use crate::servers::digitalocean::{Cluster, Credentials, PROVIDER, slug};
-use crate::servers::{Endpoint, Engine, Role, Server, Software};
+use crate::servers::digitalocean::{Cluster, Credentials, slug};
+use crate::servers::{Endpoint, Engine, Role, Server};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ impl Supplier<Pool> for Team {
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return lookup.select(PROVIDER, self.list()).await };
+        let Lookup::Id(id) = lookup else { return lookup.select(Provider::Digitalocean, self.list()).await };
         let path @ [_, server, ..] = path(id)?;
         Ok(self.client.find::<Answer<Native>>(path).await?.map(|answer| answer.item.observe(server)))
     }
@@ -84,7 +84,7 @@ impl Supplier<Pool> for Team {
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (server, name) = (&request.server.identity.id, Owner::name("pool", owner));
-        (request.server.observed.engine == Software::Known(Engine::Postgres)).ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
+        request.server.observed.runs(Engine::Postgres, None).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
         let body = json!({ "name": name, "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
         self.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
     }
@@ -103,6 +103,6 @@ pub async fn held(team: &Team, server: &str) -> Result<Vec<Observation<Pool>>, P
 }
 
 fn path(id: &str) -> Result<[&str; 4], ProviderError> {
-    let (server, name) = id.split_once('/').ok_or_else(|| PROVIDER.refuse(id, "its ID names its cluster, then the pool"))?;
+    let (server, name) = id.split_once('/').ok_or_else(|| Provider::Digitalocean.refuse(id, "its ID names its cluster, then the pool"))?;
     Ok(["databases", server, "pools", name])
 }

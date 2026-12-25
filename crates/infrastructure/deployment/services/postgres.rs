@@ -26,7 +26,6 @@ use zirbana_postgres::schema::Comparison;
 use zirbana_postgres::schema::changes::{Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
-use zirbana_registry::PinnedImage;
 
 use self::indexes::OutdatedIndexes;
 use self::queues::{QueueRequest, SCHEMA};
@@ -103,21 +102,6 @@ impl<'request> DatabaseRequest<'request> {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct InstalledServer {
-    pub(crate) image: PinnedImage,
-    pub(crate) settings: BTreeMap<String, String>,
-    pub(crate) memory: Option<NonZero<u64>>,
-}
-
-impl InstalledServer {
-    pub(crate) fn new(installation: &Installation, settings: &BTreeMap<String, Setting>, memory: Option<Size>) -> Result<Self, InvalidSettings> {
-        Ok(Self { image: pinned(&image(installation)), settings: installation.parameters(settings)?, memory: memory.map(|Size(bytes)| bytes) })
-    }
-
-    pub(crate) const fn configuration(&self) -> Configuration<'_> { Configuration { image: &self.image, settings: &self.settings, memory: self.memory } }
-}
-
 impl<'target> ServiceTarget<'target> {
     pub(crate) fn postgres(self) -> Result<Server<'target>, RecordError> {
         let Self { docker, project, stored, bound } = self;
@@ -138,6 +122,10 @@ pub(crate) fn requested_extensions(declared: &BTreeSet<Extension>) -> BTreeMap<S
 }
 
 pub(crate) fn written(settings: &BTreeMap<String, Setting>) -> BTreeMap<String, String> { settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect() }
+
+pub(crate) fn configuration(installation: &Installation, settings: &BTreeMap<String, Setting>, memory: Option<Size>) -> Result<Configuration, InvalidSettings> {
+    Ok(Configuration { image: pinned(&image(installation)), settings: installation.parameters(settings)?, memory: memory.map(|Size(bytes)| bytes) })
+}
 
 pub(crate) fn invalid(instance: &Name) -> impl Fn(InvalidSettings) -> DeploymentError { move |source| DeploymentError::Unsupported { target: instance.clone(), reason: source.to_string() } }
 
