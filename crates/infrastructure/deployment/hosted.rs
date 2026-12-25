@@ -1,9 +1,8 @@
 use core::future::ready;
-use core::iter;
-use core::mem;
 use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use core::time::Duration;
+use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
@@ -116,7 +115,8 @@ impl Configuration {
     }
 
     async fn sources(&self, accounts: &Accounts, machine: &machine::Machine, identities: Identities<'_>) -> Result<Option<Vec<Source>>, DeploymentError> {
-        let unnamed = |reason: &str| refused(&Address::from(&machine.id), format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance));
+        let unnamed =
+            |reason: &str| refused(&Address::from(&machine.id), format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance));
         let reachable = |addresses: Vec<IpAddr>| {
             let public = addresses.iter().map(IpAddr::to_canonical).filter(|address| address.is_ipv4() && address.is_global()).map(|address| Source::Network(address.into())).collect::<Vec<_>>();
             (!public.is_empty() || self.ranges().next().is_some()).then_some(Some(public)).ok_or_else(|| unnamed("has no public IPv4 address"))

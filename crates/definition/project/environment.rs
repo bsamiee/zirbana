@@ -19,7 +19,7 @@ use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
 use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
-use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Address, Adoption, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Addressed, Edge, Ingress, Route};
@@ -349,7 +349,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
                 format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
             }
-            (Some(Request::Postgres(_)), Origin::Adopt(login)) if postgres::reserves_login(login) =>
+            (Some(Request::Postgres(_)), Origin::Adopt(Adoption { id: login, .. })) if postgres::reserves_login(login) =>
                 format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), origin) if origin.mark().is_some() => format!("`{key}` is stored on a server and carries no mark. State its name alone"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,

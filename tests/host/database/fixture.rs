@@ -99,7 +99,7 @@ impl Borrower {
 
     async fn answer<T: DeserializeOwned>(&mut self) -> Result<T, Box<dyn Error>> {
         let line = self.output.next_line().await?.ok_or("a borrower ended before it answered")?;
-        Ok(zirbana::decoding::read(line.as_bytes())?)
+        Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&line))?)
     }
 
     async fn leave(&mut self) -> io::Result<()> { self.input.write_all(b"\n").await }

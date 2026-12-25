@@ -115,10 +115,10 @@ impl Client {
         Ok(Self { api: http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token)?, network })
     }
 
-    fn observe(Native { id, name, ip, ipv6, connected, approval_required, disapproval_reason, groups }: Native, routed: Option<&[RoutedRange]>) -> Observation<Peer> {
+    fn observe(Native { id, name, ip, ipv6, connected, approval_required, disapproval_reason, groups }: Native, ranges: Option<&[RoutedRange]>) -> Observation<Peer> {
         let groups = groups.unwrap_or_default().into_iter().map(|group| group.id).collect::<BTreeSet<_>>();
-        let routes = routed.map(|routed| {
-            let led = routed.iter().filter_map(|entry| Some((entry.range, entry.enabled_on(&id, &groups)?))).collect::<Vec<_>>();
+        let routes = ranges.map(|entries| {
+            let led = entries.iter().filter_map(|entry| Some((entry.range, entry.enabled_on(&id, &groups)?))).collect::<Vec<_>>();
             Routes { advertised: led.iter().map(|(range, _)| *range).collect(), enabled: led.into_iter().filter_map(|(range, enabled)| enabled.then_some(range)).collect() }
         });
         let peer = Peer { addresses: ipv6.into_iter().chain([ip]).collect(), groups, connected: Some(connected), approved: !approval_required, expires: None, routes };

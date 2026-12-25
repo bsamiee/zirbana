@@ -37,11 +37,12 @@ pub(super) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOn
 
 pub(crate) async fn copy(target: ServiceTarget<'_>, engine: Engine, output: &mut File) -> Result<Dataset, DeploymentError> {
     let (docker, container, password) = (target.docker, target.container(), target.stored.secret(Generated::Password)?);
-    let copying = async |port: NonZero<u16>| {
-        let captured = Server::connect(port, password, Ready::within().into()).await?.statistics().await?.time;
-        copy_dataset(TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?, password, output).await?;
-        Ok::<_, DeploymentError>(captured)
-    };
+    let copying =
+        async |port: NonZero<u16>| {
+            let captured = Server::connect(port, password, Ready::within().into()).await?.statistics().await?.time;
+            copy_dataset(TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?, password, output).await?;
+            Ok::<_, DeploymentError>(captured)
+        };
     let captured = docker.with_loopback(target.stored.port(PORT)?, copying).await?;
     let id = docker.container(&container).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {container}") })?;
     let digests = docker.image(&id, None).await?.map(|image| image.digests);

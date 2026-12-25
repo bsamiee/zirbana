@@ -181,8 +181,8 @@ fn a_covered_name_that_changes_its_entrance_is_served_at_both_until_the_former_a
             names.start(&machine.docker).await?;
             define(machine, &json!({ "subdomain": "v1.api", "edge": { "cloudflare.tunnel": {} } }))?;
             let failures = texts(&entrances.planned().await?, "failures");
-            let named = failures.iter().map(|failure| ["v1.api.example.test", "*.example.test"].map(|name| failure.contains(name))).collect::<Vec<_>>();
-            assert_eq!(named, [[true; 2]], "a tunnel hostname that no certificate of its zone covers is refused: {failures:?}");
+            let refusals = failures.iter().map(|failure| ["v1.api.example.test", "*.example.test"].map(|name| failure.contains(name))).collect::<Vec<_>>();
+            assert_eq!(refusals, [[true; 2]], "a tunnel hostname that no certificate of its zone covers is refused: {failures:?}");
             define(machine, &json!({}))?;
             entrances.applied().await?;
             assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "a direct route has one entrance");

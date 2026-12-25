@@ -52,7 +52,7 @@ fn a_machine_takes_a_free_slot_before_the_quota(#[case] counts_reservations: boo
 #[rstest]
 #[case::disk(Order::Disk(disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None }), &[("volume_count", 2, 10), ("volume_global_capacity_bytes", 30 * GIB, 100 * GIB)])]
 #[case::ipv4_address(Order::Address(AddressFamily::Ipv4), &[("floating_ip_count", 3, 3)])]
-#[case::ipv6_address(Order::Address(AddressFamily::Ipv6), &[("floating_ip_reserved_ipv6_count", 1, 5)])]
+#[case::ipv6_address(Order::Address(AddressFamily::Ipv6(None)), &[("floating_ip_reserved_ipv6_count", 1, 5)])]
 #[case::snapshot_without_a_published_limit(Order::Snapshot, &[])]
 fn an_order_reads_the_quotas_it_takes_from(#[case] order: Order<'static>, #[case] want: &[(&str, u64, u64)]) -> Outcome {
     online(Answers(team), async |_| {

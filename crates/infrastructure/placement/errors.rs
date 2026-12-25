@@ -97,7 +97,12 @@ impl PlacementConflict {
     pub const fn machine(&self) -> Option<&Name> {
         match self {
             Self::Unknown(_) | Self::Stranded(_) | Self::Invalid(_) | Self::Count { .. } | Self::Quota { .. } | Self::Joint(_) | Self::Untried(_) => None,
-            Self::Unsuitable { machine, .. } | Self::Unreachable { machine, .. } | Self::Parted { machine, .. } | Self::Capacity { machine, .. } | Self::Port { machine, .. } | Self::Taken { machine, .. } => Some(machine),
+            Self::Unsuitable { machine, .. }
+            | Self::Unreachable { machine, .. }
+            | Self::Parted { machine, .. }
+            | Self::Capacity { machine, .. }
+            | Self::Port { machine, .. }
+            | Self::Taken { machine, .. } => Some(machine),
         }
     }
 }

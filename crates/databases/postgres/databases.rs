@@ -16,6 +16,7 @@ use crate::connection::{Server, execute, identifier};
 #[cfg(feature = "docker")]
 use crate::docker::Container;
 use crate::errors::PostgresError;
+use crate::hazards::HazardKind;
 use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use crate::maintenance::refresh_collations;
 use crate::ownership::{Cluster, HeldDatabase, Mark, unowned};
@@ -24,7 +25,6 @@ use crate::roles::connection_limits::ConnectionLimits;
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleChange, RoleState};
 use crate::extensions::ExtensionChange;
-use crate::hazards::HazardKind;
 use crate::schema::{Comparison, Declaration, Desired, Pending};
 use crate::{database_settings, extensions};
 

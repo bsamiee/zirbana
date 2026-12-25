@@ -350,7 +350,8 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     case.apply_document(&document).await?;
     let (held, name) = (case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?, instance(ServiceKind::Resource(ResourceKind::Postgres)));
     let instances = case.recorded().await?;
-    let store_name = instances.iter().find(|(_, instance)| instance.share_secret("docs_cart", Generated::Password).is_some()).map(|(store, _)| store.clone()).ok_or("the record holds no key-value store")?;
+    let store_name =
+        instances.iter().find(|(_, instance)| instance.share_secret("docs_cart", Generated::Password).is_some()).map(|(store, _)| store.clone()).ok_or("the record holds no key-value store")?;
     let address = endpoints(&held)?;
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;

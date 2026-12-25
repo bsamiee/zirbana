@@ -28,6 +28,9 @@ pub struct Bucket {
 }
 
 text! {
-    WebOrigin(named "a web origin such as `https://shop.example.com` or `http://localhost:5173`: scheme and host as a browser sends them, with a port that is not the default one, no path and no `*`")
+    WebOrigin(
+        named "a web origin such as `https://shop.example.com` or `http://localhost:5173`: scheme and host as a browser sends them, with a port that is not the default one, no path and no `*`",
+        r"https?://[^/?#@*\s]+"
+    ) like "https://shop.example.com"
         where |origin: &str| !origin.contains('*') && Url::parse(origin).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.origin().ascii_serialization() == origin);
 }
