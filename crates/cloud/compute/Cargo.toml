@@ -34,7 +34,7 @@ required-features = ["aws"]
 aws = ["dep:aws-sdk-cloudwatch", "dep:aws-sdk-ec2", "dep:aws-sdk-servicequotas", "dep:aws-smithy-types", "dep:aws-smithy-types-convert", "dep:base64", "dep:ipnet", "zirbana-accounts/aws-compute", "zirbana-costs/aws-prices"]
 azure = ["dep:azure_core", "zirbana-accounts/azure", "zirbana-costs/azure"]
 digitalocean = ["dep:serde_with", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-gax", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute", "zirbana-costs/google"]
+google = ["dep:google-cloud-billing-v1", "dep:google-cloud-compute-v1", "dep:google-cloud-monitoring-v3", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-compute", "zirbana-costs/google"]
 hostinger = ["dep:serde_with", "zirbana-accounts/hostinger"]
 incus = ["zirbana-accounts/incus"]
 
@@ -47,7 +47,6 @@ aws-smithy-types-convert = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
 google-cloud-compute-v1 = { workspace = true, features = ["addresses", "disks", "images", "instances", "machine-types", "projects", "regions", "reservations", "snapshots", "zones"], optional = true }
-google-cloud-gax = { workspace = true, optional = true }
 google-cloud-monitoring-v3 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 
@@ -73,7 +72,7 @@ zirbana-costs.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
-google-cloud-billing-v1.workspace = true
+google-cloud-gax.workspace = true
 rstest.workspace = true
 serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }

@@ -76,7 +76,6 @@ zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64.workspace = true
-opentelemetry-proto.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tiny_http.workspace = true
