@@ -77,7 +77,18 @@ impl Docker {
         self.api().upload_to_container(container, Some(options), body).await.map_err(DockerError::operation("upload files to container", container))
     }
 
-    pub async fn read_file(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
+    pub async fn read_file(&self, namespace: &Namespace, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
+        let path = &format!("/{}", path.trim_matches('/'));
+        let Some(file) = self.file_status(container, path).await? else { return Ok(None) };
+        permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: container.to_owned(), path: path.clone() })?;
+        match self.run_within(namespace, container, &["cat", "--"], &[path], limits).await {
+            Err(stopped) if stopped.status() == Some(409) => self.read_archived(container, path, limits).await,
+            Err(DockerError::Exited { .. }) if self.file_status(container, path).await?.is_none() => Ok(None),
+            read => read.map(Some),
+        }
+    }
+
+    async fn read_archived(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
         let limit = limits.bytes;
         let mut archive = Vec::new();
         let mut download = self.archive(container, path).take(u64::try_from(limit).unwrap_or(u64::MAX));
@@ -130,27 +141,37 @@ impl Docker {
     }
 
     async fn run_as_root(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
-        let words = |root: &str| command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect::<Vec<_>>();
-        let own = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(words("")), ..ExecConfig::default() };
-        match self.output(container, own).await {
-            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
-                let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                self.run_beside(namespace, container, host, words("/proc/1/root")).await
-            }
+        let ran = match self.run_within(namespace, container, command, paths, Limits { .. }).await {
             Err(stopped) if stopped.status() == Some(409) => {
                 let host = HostConfig { volumes_from: Some(vec![container.to_owned()]), ..HostConfig::default() };
-                self.run_beside(namespace, container, host, words("")).await.map_err(|_| stopped)
+                self.run_beside(namespace, container, host, words(command, "", paths), Limits { .. }).await.map_err(|_| stopped)
             }
-            ran => ran.map(drop),
+            ran => ran,
+        };
+        ran.map(drop)
+    }
+
+    async fn run_within(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str], limits: Limits) -> Result<Vec<u8>, DockerError> {
+        let own = words(command, "", paths);
+        let invocation = line(&own);
+        let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(own), ..ExecConfig::default() };
+        match self.capture(container, config, None, limits).await?.success(|| invocation).map_err(DockerError::exited(container)) {
+            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
+                let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
+                self.run_beside(namespace, container, host, words(command, "/proc/1/root", paths), limits).await
+            }
+            ran => ran,
         }
     }
 
-    async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>) -> Result<(), DockerError> {
+    async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
         let invocation = line(&command);
         let started = HelperContainer::with_curl(self, namespace, host).await?;
-        started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(|| invocation).map(drop).map_err(DockerError::exited(container))).await
+        started.scoped(async |helper| helper.run(command, limits).await?.success(|| invocation).map_err(DockerError::exited(container))).await
     }
 }
+
+fn words(command: &[&str], root: &str, paths: &[&str]) -> Vec<String> { command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect() }
 
 fn regular_file(archive: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let mut archive = Archive::new(archive);

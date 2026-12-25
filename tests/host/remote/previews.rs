@@ -94,7 +94,7 @@ impl Delivery<'_> {
             let unit = format!("{environment}{}", held.names.and_then(|names| names.into_iter().next()).unwrap_or_default());
             let container = held.id.ok_or("a container has an ID")?;
             let page = match held.state {
-                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&container, "/public/index.html", Limits { .. }).await?.map(String::from_utf8).transpose()?,
+                Some(ContainerSummaryStateEnum::RUNNING) => self.trial.docker.read_file(&NAMESPACE, &container, "/public/index.html", Limits { .. }).await?.map(String::from_utf8).transpose()?,
                 _ => None,
             };
             served.insert(unit, (container, page));

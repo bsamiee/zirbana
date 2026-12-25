@@ -6,6 +6,8 @@
 
 Commands that work on a project run its definition first, `backend.ts` with `node` or `backend.py` with `python3`, as `PATH` finds them. The engine refuses a definition that an SDK of another version wrote, so update both together.
 
+Every fault comes back at once, each with the place of its value. Where a secret can stand, the message leaves the value out.
+
 ## [02]-[IDENTITY]
 
 Each declaration and each recorded part has one address, written as `<kind>:<name>` parts from owner to part. Plans, reports, state and commands all use this text.
@@ -96,7 +98,7 @@ const ledger = override(orders, { resources: { db: { existing: 'ledger' } } });
 export default backend('studio', orders, environment('production', web, primary, ledger));
 ```
 
-`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
+`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. Once the app no longer reads the database, an `apply` of the whole environment ends that access after the release. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
 `adopt` takes the database with its tables. Its login of the same name gets a new password, all tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
 

@@ -521,7 +521,10 @@ impl Docker {
     async fn apply(&self, project: &Project, change: Change) -> Result<Vec<String>, NEVec<DockerError>> {
         match change {
             Change::Pull(image) => Ok(vec![self.acquire(&image, None).await?.id.to_string()]),
-            Change::CreateNetwork(request) => Ok(vec![self.ensure_network(&project.namespace, *request).await?]),
+            Change::CreateNetwork(request) => {
+                let (docker, namespace) = (self.clone(), project.namespace.clone());
+                Ok(vec![self.finishing(Box::pin(async move { docker.ensure_network(&namespace, *request).await })).await?])
+            }
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
             Change::Install(members) => match members.as_ref().as_slice() {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {

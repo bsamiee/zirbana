@@ -116,8 +116,8 @@ impl Recipe {
         let stated = application.cache.iter().map(|path| Ok(in_repository(&join_within("", path)?)));
         let kept = stated.chain(steps.outputs.iter().map(|&target| Ok(target.to_owned()))).collect::<Result<BTreeSet<_>, EcosystemError>>()?;
         let scope = |target: &String| identity(&(&application.project, &root, &toolchain, &steps.build, &application.arguments, target));
-        let targets = kept.iter().enumerate().map(|(index, target)| format!("ARG KEPT_{index}={}", escaped(target)));
-        let outputs = kept.iter().enumerate().map(|(index, target)| cache_mount(&format!("$KEPT_{index}"), &scope(target), true)).collect::<Vec<_>>();
+        let targets = kept.iter().enumerate().map(|(index, target)| format!("ARG {index}={}", escaped(target)));
+        let outputs = kept.iter().enumerate().map(|(index, target)| cache_mount(&format!("${index}"), &scope(target), true)).collect::<Vec<_>>();
 
         let early = files.iter().chain(manifests.iter().filter(|_| !steps.lockfile_only)).collect::<BTreeSet<_>>();
         let (package, last) = match folder {
