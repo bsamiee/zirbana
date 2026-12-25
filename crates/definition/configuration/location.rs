@@ -1,19 +1,21 @@
+use core::convert::identity;
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Package, Source};
+use zirbana::decoding::read;
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::{ProjectError, refused, unread};
 use crate::variables::Variables;
@@ -87,19 +89,15 @@ impl Workspace<'_> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true).envs(self.toolchain.path.map(|path| ("PATH", path))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|source| match source.kind() {
-            ErrorKind::NotFound => unavailable(source.to_string()),
+        command.envs(self.toolchain.path.map(|path| ("PATH", path)));
+        let process = Process::spawn(&mut command, tool.to_owned(), identity, io::Error::other).map_err(|source| match source.kind() {
+            ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let stdin = child.stdin.take();
-        let write = async move { OptionFuture::from(stdin.map(async |mut pipe| pipe.write_all(input).await)).await.transpose() };
-        let (output, written) = tokio::join!(child.wait_with_output(), write);
-        let Output { status, stdout, stderr } = output.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(input).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
-        status.success().then_some(()).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which exited with {status}: {}", printed())))?;
-        written.map_err(unread(project))?;
-        serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&stdout)).map_err(|source| unavailable(format!("its answer has another form: {source}")))
+        (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
+        read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))
     }
 }
 

@@ -41,11 +41,11 @@ use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
-use crate::record::{self, Record};
+use crate::record::Record;
 use crate::release::{Running, kept};
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
-use crate::services::{Services, record_unrecorded};
+use crate::services::Services;
 use crate::storage::refused;
 use crate::{DeploymentError, continuity, worker};
 
@@ -266,7 +266,7 @@ impl<'run> Deploying<'run> {
                 next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
                 next.services
                     .instances
-                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record::Instance { unrecorded: None, ..record.instances.get(part)?.clone() }))));
+                    .extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
                 Ok::<_, DeploymentError>(())
             });
             keeping.await?;
@@ -358,21 +358,11 @@ impl<'run> Deploying<'run> {
             scope.completed((&runtime.docker, &self.operator.project), &runtime.docker.observe_project(&self.operator.project, self.bound).await?, &desired).await?;
             if self.has_undeclared(name) {
                 let (_, operations) = self.drawn(host, &self.resolved(host).0, &self.connectivity()?, &BTreeSet::new(), Some(&BTreeSet::new())).await?;
-                self.question_leaving(name, runtime).await?;
                 runtime.docker.apply_plan(&self.operator.project, operations.removals(), self.bound).await?;
             }
             Ok(Outputs::default())
         };
         step.bounded(Box::pin(finishing)).await?
-    }
-
-    async fn question_leaving(&self, on: &Name, runtime: &Runtime) -> Result<(), DeploymentError> {
-        let (state, project) = (self.claim.state(), &self.operator.project);
-        let is_leaving = |instance: &Address| self.is_complete() && !self.placement.dependencies.declares(instance) && state.protection(instance).is_none();
-        for (instance, _) in state.volumes.iter().filter(|(instance, held)| *held == on && is_leaving(&state.services.address(instance))) {
-            record_unrecorded(&runtime.docker, project, instance, self.claim, self.bound).await?;
-        }
-        Ok(())
     }
 
     pub(super) async fn discard(&self, name: &Name) -> Result<(), DeploymentError> {
