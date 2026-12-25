@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::nonpoison::Mutex;
@@ -27,7 +28,7 @@ const PASSWORD: &str = "managed-trial";
 
 #[derive(Debug)]
 struct Digitalocean {
-    port: u16,
+    port: NonZero<u16>,
     authority: String,
     pools: Mutex<BTreeMap<String, Value>>,
 }
@@ -64,7 +65,7 @@ impl Cloud for Digitalocean {
     fn is_near(&self) -> bool { false }
 }
 
-async fn served_over_tls(own: &Own) -> Result<(u16, String), Box<dyn Error>> {
+async fn served_over_tls(own: &Own) -> Result<(NonZero<u16>, String), Box<dyn Error>> {
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["127.0.0.1".to_owned()])?;
     let [port, _] = own.ports;
     let mut administrator = own.login(port, "postgres").await?;
