@@ -46,7 +46,7 @@ impl SourceTree<'_> {
         let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
             let file = match (source.base(), source) {
                 (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
-                (Some(Base::Python(package)), _) => python::locate(&at(package)).await,
+                (Some(Base::Python(package)), _) => python::locate(at(package)).await,
                 (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
                 (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
                 (None, Source::Files(Files { folder, .. })) => Ok(Some(typescript::script(&workspace.root.join(&**folder), true))),
