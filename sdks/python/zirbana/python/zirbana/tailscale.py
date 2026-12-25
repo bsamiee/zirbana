@@ -1,10 +1,20 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from typing import cast
-import zirbana
-import zirbana._values
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
 
-__all__ = ["tailnet"]
+from zirbana._values import Declaration, build
 
-def tailnet(tailnet: str, /, *, credential: str | None = None) -> zirbana.MeshTailscaleTailnet:
-    return cast(zirbana.MeshTailscaleTailnet, zirbana._values.build({"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet","arguments":["tailnet"]}, {"tailnet": tailnet, "credential": credential}))
+__all__ = ["Tailnet", "tailnet"]
+
+
+class Tailnet(Declaration):
+    """Declaration that `tailscale.tailnet()` makes."""
+
+    __slots__ = ()
+
+
+def tailnet(tailnet: str, /, *, credential: str | None = None) -> Tailnet:
+    """Declaration that `tailscale.tailnet()` makes."""
+    return build(Tailnet, {"tailnet": tailnet, "credential": credential}, tag="tailscale.tailnet")

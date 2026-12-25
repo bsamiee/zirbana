@@ -12,6 +12,7 @@ use zirbana::container::Container;
 use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::published;
@@ -143,7 +144,7 @@ impl<'run> Deploying<'run> {
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
-                let (connection, docker, daemon) = crate::machines::engine(connection).await?;
+                let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
                 let (facts, engine) = ssh::observe(&connection, project, &workloads, self.bound).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
@@ -196,7 +197,9 @@ impl<'run> Deploying<'run> {
     // --- [SERVICES]
 
     fn resolved(&self, host: &'run Host<'run>) -> (Services<'run>, Vec<(Address, DeploymentError)>) {
-        Services::resolve(&self.operator.project, &host.target.instances, &self.named.postgres, self.bound, &self.deployment.artifacts.schemas)
+        let capacity = host.runtime.get().and_then(|runtime| Some(Size(NonZero::new(u64::try_from(runtime.daemon.info.mem_total?).ok()?)?)));
+        let memory = |instance: &Instance| self.placement.service_memory(&instance.address(), capacity);
+        Services::resolve(&self.operator.project, &host.target.instances, &self.named.postgres, self.bound, &self.deployment.artifacts.schemas, memory)
     }
 
     pub(super) async fn serve(&self, name: &Name, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {

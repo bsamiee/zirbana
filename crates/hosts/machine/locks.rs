@@ -1,7 +1,6 @@
-use std::io;
 use std::path::Path;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use zirbana_filesystem::locks::{Access, Lock};
 
 use crate::commands::{Privilege, shell};
@@ -10,42 +9,33 @@ use crate::{Machine, MachineError};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Machine {
-    pub fn while_locked<T, E>(&self, path: &Path, privilege: Privilege, work: impl Future<Output = Result<T, E>>, failed: impl Fn(MachineError) -> E) -> impl Future<Output = Result<T, E>> {
+    pub fn while_locked<T, E>(&self, path: &Path, privilege: Privilege, work: impl Future<Output = Result<T, E>>, failed: impl FnOnce(MachineError) -> E) -> impl Future<Output = Result<T, E>> {
         const HOLD: &str = r#"
-            set -e
-            mkdir -p -- "$1"
-            case $(uname -s) in
-                Darwin) exec /usr/bin/lockf -k -- "$2" sh -c 'printf "\000" && exec cat >/dev/null';;
-                *) exec flock -- "$2" sh -c 'printf "\000" && exec cat >/dev/null';;
-            esac
-        "#;
+            mkdir -p -- "$1" || exit
+            case $(uname -s) in Darwin) lock='/usr/bin/lockf -k';; *) lock=flock;; esac
+            exec $lock -- "$2" sh -c 'printf "\000" && exec cat >/dev/null'"#;
         let work = Box::pin(work);
         async move {
-            if self.is_own(privilege) {
-                let _guard = Lock::acquire_async(path, Access::Exclusive).await.map_err(|source| failed(source.into()))?;
-                return work.await;
-            }
-            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let command = shell(HOLD, [parent, path]);
-            let mut holder = self.reconnect().await.map_err(&failed)?.open(command, privilege).await.map_err(&failed)?;
-            let outcome = held(path, &mut holder, work).await;
-            match (outcome, holder.success(tokio::io::empty()).await) {
-                (Ok(Err(source)), _) => Err(source),
-                (Ok(Ok(value)), Ok(_)) => Ok(value),
-                (_, Err(source)) => Err(failed(source)),
-                (Err(source), Ok(_)) => Err(failed(source.into())),
-            }
+            let locked = async {
+                if self.is_own(privilege) {
+                    let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
+                    Ok(work.await)
+                } else {
+                    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                    let mut holder = self.reconnect().await?.open(shell(HOLD, [parent, path]), privilege).await?;
+                    let outcome = match holder.read_u8().await {
+                        Ok(0) => tokio::select! {
+                            biased;
+                            outcome = work => Some(outcome),
+                            _ = holder.read_u8() => None,
+                        },
+                        _ => None,
+                    };
+                    let released = holder.success(tokio::io::empty()).await;
+                    outcome.ok_or_else(|| released.err().unwrap_or_else(|| self.failed(format!("keep the lock at `{}`", path.display()), None)))
+                }
+            };
+            locked.await.map_err(failed).flatten()
         }
-    }
-}
-
-async fn held<T>(path: &Path, output: &mut (impl AsyncRead + Unpin), work: impl Future<Output = T>) -> io::Result<T> {
-    let ended = || io::Error::new(io::ErrorKind::BrokenPipe, format!("the lock at {} closed", path.display()));
-    (output.read_u8().await? == 0).ok_or_else(ended)?;
-    let mut unexpected = [0];
-    tokio::select! {
-        biased;
-        lost = output.read(&mut unexpected) => Err(lost.err().unwrap_or_else(ended)),
-        outcome = work => Ok(outcome),
     }
 }

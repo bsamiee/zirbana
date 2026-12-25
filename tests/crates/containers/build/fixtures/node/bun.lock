@@ -1,0 +1,55 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "studio",
+    },
+    "apps/portfolio": {
+      "name": "portfolio",
+      "version": "1.0.0",
+      "dependencies": {
+        "@studio/ui": "1.0.0",
+        "bar": "file:../../vendor/bar-1.0.0.tgz",
+        "foo": "file:../../vendor/foo",
+        "left-pad": "1.3.0",
+      },
+    },
+    "packages/tokens": {
+      "name": "@studio/tokens",
+      "version": "1.0.0",
+    },
+    "packages/ui": {
+      "name": "@studio/ui",
+      "version": "1.0.0",
+      "devDependencies": {
+        "@studio/tokens": "1.0.0",
+      },
+    },
+    "packages/unrelated": {
+      "name": "@studio/unrelated",
+      "version": "1.0.0",
+      "dependencies": {
+        "@studio/ui": "1.0.0",
+      },
+    },
+  },
+  "patchedDependencies": {
+    "left-pad@1.3.0": "patches/left-pad.patch",
+  },
+  "packages": {
+    "@studio/tokens": ["@studio/tokens@workspace:packages/tokens"],
+
+    "@studio/ui": ["@studio/ui@workspace:packages/ui"],
+
+    "@studio/unrelated": ["@studio/unrelated@workspace:packages/unrelated"],
+
+    "bar": ["bar@../../vendor/bar-1.0.0.tgz", {}, "sha512-rYZpKQ0ENCY4t6zBiViPArQhargpXgWQvRkol3oj3/XRYcVroaSrB1OfDYCOwthKrWO7HckE9O6Go8Kl5pnz/Q=="],
+
+    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=="],
+
+    "portfolio": ["portfolio@workspace:apps/portfolio"],
+
+    "portfolio/foo": ["foo@file:vendor/foo", {}],
+  }
+}

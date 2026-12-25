@@ -4,7 +4,6 @@ use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
 use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_jobs::bindings::ServeError;
-use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
 
@@ -39,12 +38,7 @@ impl program::Failure for CliError {
             Self::Worker(ServeError::Connection { source }) => source.into(),
             Self::Transport(TransportError::Serve(source)) if source.is_panic() => FailureClass::Defect,
             Self::Transport(_) => FailureClass::Unavailable,
-            Self::Worker(ServeError::Worker(failure)) => match failure.code() {
-                Some(ErrorCode::Unavailable | ErrorCode::LeaseExpired) => FailureClass::Retry,
-                None if matches!(failure, JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply) => FailureClass::Defect,
-                None if matches!(failure, JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. }) => FailureClass::Unavailable,
-                _ => FailureClass::Refused,
-            },
+            Self::Worker(ServeError::Worker(failure)) => failure.into(),
             Self::Deployment(error) => error.class(),
         };
         match class {

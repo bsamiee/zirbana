@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
 use secrecy::SecretString;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -18,23 +18,12 @@ use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::RecordError;
 use crate::services::postgres::role_names;
-use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct Identified<const KIND: Kind>;
-
-impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
-    fn serialize_as<S: Serializer>(source: &Name, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{KIND}:{source}")) }
-}
-
-impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
-}
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -30,8 +30,8 @@ const ROWS: &str = "SELECT * FROM observed.rows()";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const EARLIER_SIGNATURE: &str = r#"
-DROP FUNCTION jobs.enqueue_scheduled;
+const EARLIER: &str = r#"
+DROP FUNCTION jobs.holds_records, jobs.enqueue_scheduled;
 CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean) RETURNS timestamptz LANGUAGE sql AS $$
     WITH advanced AS (
         INSERT INTO jobs.schedule AS s (queue, name, last_scheduled_at) VALUES (enqueue_scheduled.name, '', due)
@@ -106,7 +106,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     let declared = observed(&mut admin, CATALOG).await?;
 
     let current = Schema::default().definition();
-    let previous = Definition { routines: format!("{}{EARLIER_SIGNATURE}", current.routines), ..current };
+    let previous = Definition { routines: format!("{}{EARLIER}", current.routines), ..current };
     let mut owner = open(&mover).await?;
     assert_eq!(reconcile(&mut owner, &previous.schema_objects()).await?, SchemaChange::Repaired, "install the previous declaration");
     owner.close().await?;

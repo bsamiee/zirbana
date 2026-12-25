@@ -3,15 +3,32 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use bytesize::KIB;
+use itertools::Itertools;
 use procfs_core::net::InterfaceDeviceStatus;
 use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Uptime, parse_pressure_record};
 use uuid::Uuid;
 
-use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Pressure, PressureResource, platform};
+use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const FILESYSTEMS: &str = r#"
+    seen=' '
+    while read -r _ _ device _ target details; do
+        details=${details#* - }
+        kind=${details%% *} details=${details#* }
+        source=${details%% *} options=${details##* }
+        case "$kind $source $target" in
+            overlay\ *\ / | *\ /dev/*\ *) ;;
+            autofs\ * | ceph\ * | overlay\ * | *:*\ * | *\ //*) continue;;
+        esac
+        case $seen in *" $device "*) continue;; esac
+        seen="$seen$device "
+        case $source$target in *\\*) source=$(printf '%b' "$source") target=$(printf '%b' "$target");; esac
+        printf '%s\037%s\037%s\037%s\037%s\036' "$kind" "$source" "$target" "${options%%,*}" "$(stat -f -c '%S %b %f %a' -- "$target")"
+    done < /proc/self/mountinfo"#;
 
 const PROBES: [&str; 13] = [
     "uname -srm",
@@ -26,7 +43,7 @@ const PROBES: [&str; 13] = [
     "cat /proc/uptime",
     "cat /proc/diskstats",
     "cat /proc/net/dev",
-    "df -PTkl 2>/dev/null || exec df -PTk",
+    FILESYSTEMS,
 ];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -34,7 +51,10 @@ const PROBES: [&str; 13] = [
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     let mut commands = PROBES.into_iter();
     let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces, filesystems] = machine.batch(PROBES, [""; 0]).await?.map(|output| {
-        let command = commands.next().unwrap_or_default();
+        let command = match commands.next() {
+            Some(FILESYSTEMS) | None => "stat -f on each mount",
+            Some(command) => command,
+        };
         machine.require_success(output, || command.to_owned()).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
     });
     let (_, names) = names?;
@@ -62,7 +82,11 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
         cpus: stat.and_then(|stats| u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| machine.malformed("online CPU count", None))),
         memory: read(machine, meminfo, |text| {
             let bytes = |field| text.lines().find_map(|line| line.strip_prefix(field))?.trim_ascii().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(KIB);
-            Ok(Memory { total: bytes("MemTotal:").and_then(NonZero::new).ok_or("no total")?, available: bytes("MemAvailable:") })
+            Ok(Memory {
+                total: bytes("MemTotal:").and_then(NonZero::new).ok_or("no total")?,
+                available: bytes("MemAvailable:"),
+                swap: bytes("SwapTotal:").and_then(NonZero::new).zip(bytes("SwapFree:")).map(|(total, free)| Swap { total, free }),
+            })
         }),
         load: read(machine, loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
         pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)].map(pressure).into(),
@@ -84,7 +108,10 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
                 });
                 Ok(activity.collect())
             }),
-            filesystems: read(machine, filesystems, |text| Ok(text.lines().skip(1).map(filesystem).collect::<Option<_>>().ok_or("a line of another form")?)),
+            filesystems: read(machine, filesystems, |text| {
+                let held = text.split_terminator('\u{1e}').filter_map(filesystem).map(|usage| (usage.mount.clone(), usage)).collect::<BTreeMap<_, _>>();
+                Ok((!held.is_empty()).then(|| held.into_values().collect()).ok_or("no filesystem with a capacity")?)
+            }),
         },
     })
 }
@@ -99,16 +126,18 @@ fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
     stated.into_iter().chain(reported).filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
 }
 
-fn filesystem(line: &str) -> Option<FilesystemUsage> {
-    let [device, kind, capacity, used, available, share] = line.split_ascii_whitespace().next_chunk().ok()?;
-    let (_, mount) = line.split_once(&format!(" {share} "))?;
-    let bytes = |count: &str| count.parse::<u64>().ok()?.checked_mul(KIB);
-    Some(FilesystemUsage {
+fn filesystem(row: &str) -> Option<FilesystemUsage> {
+    let [kind, device, mount, mode, counts] = row.split('\u{1f}').collect_array()?;
+    let counts = counts.split(' ').map(|count| count.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
+    let [unit, capacity, free, available] = counts.into_iter().collect_array()?;
+    let bytes = |count: u64| count.saturating_mul(unit);
+    (capacity > 0).then(|| FilesystemUsage {
         device: device.to_owned(),
         kind: kind.to_owned(),
-        mount: PathBuf::from(mount.trim_ascii_start()),
-        capacity_bytes: bytes(capacity)?,
-        used_bytes: bytes(used)?,
-        available_bytes: bytes(available)?,
+        mount: PathBuf::from(mount),
+        read_only: mode == "ro",
+        capacity_bytes: bytes(capacity),
+        used_bytes: bytes(capacity.saturating_sub(free)),
+        available_bytes: bytes(available),
     })
 }
