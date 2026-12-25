@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::ContainerSummary;
+use bollard::models::{ContainerInspectResponse, ContainerSummary};
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use uuid::Uuid;
@@ -13,6 +13,21 @@ use crate::projects::{Label, Observation, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Named<'held> {
+    pub name: &'held str,
+    pub id: Option<&'held str>,
+    pub labels: Option<&'held HashMap<String, String>>,
+}
+
+impl<'held> Named<'held> {
+    pub(crate) fn listed(held: &'held ContainerSummary) -> impl Iterator<Item = Self> {
+        held.names.iter().flatten().map(|name| Self { name: name.trim_start_matches('/'), id: held.id.as_deref(), labels: held.labels.as_ref() })
+    }
+
+    pub(crate) fn inspected(held: &'held ContainerInspectResponse) -> Option<Self> { Some(Self { name: name_of(held)?, id: held.id.as_deref(), labels: labels(held) }) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
@@ -20,6 +35,34 @@ pub(super) enum Stage {
     Incoming,
     Running,
     Stopped,
+    Removing,
+    Archiving,
+}
+
+impl Stage {
+    pub(super) const fn leaving(handover: Handover) -> Option<Self> {
+        match handover {
+            Handover::Complete => Some(Self::Removing),
+            Handover::Archive => Some(Self::Archiving),
+            Handover::Resume | Handover::RollBack => None,
+        }
+    }
+
+    const fn handover(self) -> Option<Handover> {
+        match self {
+            Self::Removing => Some(Handover::Complete),
+            Self::Archiving => Some(Handover::Archive),
+            Self::Incoming | Self::Running | Self::Stopped => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Preparing,
+    Installed,
+    Kept,
+    Leaving(Handover),
 }
 
 #[derive(Debug)]
@@ -32,6 +75,20 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    fn read<'held>(project: &Project, Named { name: address, id, labels }: Named<'held>) -> Option<(&'held str, Self)> {
+        let (transaction, position, stage, name) = match address.strip_prefix(&staged_prefix(project)) {
+            Some(staged) => {
+                let [transaction, stage, position, name] = staged.splitn(4, '.').collect_array()?;
+                (transaction, position, Some(stage.parse().ok()?), name)
+            }
+            None => {
+                let (transaction, position) = project.namespace.value(labels, Label::Replacement)?.split_once('.')?;
+                (transaction, position, None, address)
+            }
+        };
+        Some((transaction, Self { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage }))
+    }
+
     pub(super) const fn is_candidate(&self) -> bool { matches!(self.stage, None | Some(Stage::Incoming)) }
 
     pub(crate) fn was_running(&self) -> bool { self.stage == Some(Stage::Running) }
@@ -44,38 +101,35 @@ pub(crate) struct Transaction {
 }
 
 impl Transaction {
-    pub(super) fn identify(name: &str, predecessors: usize, retention: Retention) -> String { format!("{}-{}-{predecessors}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove) }
+    pub(super) fn begin(name: &str, retention: Retention) -> Self {
+        Self { id: format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove), records: Vec::new() }
+    }
 
-    pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = (&'held str, Option<&'held str>, Option<&'held HashMap<String, String>>)>) -> Vec<Self> {
-        let prefix = staged_prefix(project);
-        let read = containers.into_iter().filter_map(|(address, id, labels)| {
-            let (transaction, position, stage, name) = match address.strip_prefix(&prefix) {
-                Some(staged) => {
-                    let [transaction, stage, position, name] = staged.splitn(4, '.').collect_array()?;
-                    (transaction, position, Some(stage.parse().ok()?), name)
-                }
-                None => project.namespace.value(labels, Label::Replacement)?.split_once('.').map(|(transaction, position)| (transaction, position, None, address))?,
-            };
-            Some((transaction, Record { id: id?.to_owned(), address: address.to_owned(), name: name.to_owned(), position: position.parse().ok()?, stage }))
-        });
-        let transactions = read.into_group_map().into_iter().filter(|(_, records)| records.iter().any(|record| record.stage.is_some()));
-        transactions
+    pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = Named<'held>>) -> Vec<Self> {
+        let read = containers.into_iter().filter_map(|held| Record::read(project, held)).into_group_map();
+        let unsettled = read.into_iter().filter(|(_, records)| records.iter().any(|record| record.stage.is_some()));
+        unsettled
             .map(|(id, records)| Self { id: id.to_owned(), records: records.into_iter().sorted_by_key(|record| record.position).collect() })
             .sorted_by(|one, other| one.id.cmp(&other.id))
             .collect()
     }
 
-    pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
+    pub(super) fn address(&self, project: &Project, stage: Stage, position: usize, name: &str) -> String { format!("{}{}.{stage}.{position}.{name}", staged_prefix(project), self.id) }
 
-    pub(crate) fn is_installed(&self) -> bool { self.records.iter().any(|record| record.stage.is_none()) }
-
-    pub(crate) fn has_lost_predecessors(&self) -> bool {
-        self.is_installed() && self.id.rsplit('-').nth(1).and_then(|stated| stated.parse().ok()).is_some_and(|stated: usize| self.predecessors().count() < stated)
+    pub(crate) fn phase(&self) -> Phase {
+        let leaving = self.records.iter().find_map(|record| record.stage?.handover());
+        let has_any = |stage| self.records.iter().any(|record| record.stage == stage);
+        match leaving {
+            Some(handover) => Phase::Leaving(handover),
+            None if !has_any(None) => Phase::Preparing,
+            None if self.keeps_predecessors() && !has_any(Some(Stage::Incoming)) => Phase::Kept,
+            None => Phase::Installed,
+        }
     }
 
     pub(super) fn keeps_predecessors(&self) -> bool { self.id.ends_with("true") }
 
-    pub(crate) fn is_kept(&self) -> bool { self.keeps_predecessors() && self.is_installed() && !self.records.iter().any(|record| record.stage == Some(Stage::Incoming)) }
+    pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
 
     pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 
@@ -83,7 +137,7 @@ impl Transaction {
 
     pub(crate) fn name(&self) -> &str { self.candidates().chain(self.predecessors()).next().map_or(&self.id, |record| &record.name) }
 
-    fn survives(&self, record: &Record, handover: Handover) -> bool { record.is_candidate() == (handover != Handover::RollBack && self.is_installed()) }
+    fn survives(&self, record: &Record, handover: Handover) -> bool { record.is_candidate() == (handover != Handover::RollBack && self.phase() != Phase::Preparing) }
 
     pub(crate) fn holder(&self, name: &str, handover: Handover) -> Option<&Record> { self.records.iter().find(|record| record.name == name && self.survives(record, handover)) }
 
@@ -109,16 +163,15 @@ fn key(name: &str) -> String { hex::encode(Hash::hash(name.as_bytes())) }
 
 fn staged_prefix(project: &Project) -> String { format!("{}.replacement.", project.namespace) }
 
-pub(super) fn staged_address(project: &Project, transaction: &str, stage: Stage, position: usize, name: &str) -> String { format!("{}{transaction}.{stage}.{position}.{name}", staged_prefix(project)) }
-
 pub(super) fn retained_address(project: &Project, id: &str) -> String { format!("{}.retained.{id}", project.namespace) }
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
         let containers = self.project_containers(project).await?;
-        let scoped = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
-        let named = containers.iter().flat_map(|held| held.names.iter().flatten().map(move |name| (name.trim_start_matches('/'), held.id.as_deref(), held.labels.as_ref())));
-        Ok(Transaction::read(project, named).into_iter().filter(|transaction| transaction.records.iter().any(|record| scoped.contains(&record.id))).collect())
+        let own = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
+        let mut transactions = Transaction::read(project, containers.iter().flat_map(Named::listed));
+        transactions.retain(|transaction| transaction.records.iter().any(|record| own.contains(&record.id)));
+        Ok(transactions)
     }
 }
 
@@ -126,19 +179,17 @@ impl Project {
     #[must_use]
     pub fn runs_currently(&self, held: &ContainerSummary) -> bool {
         let aside = [staged_prefix(self), retained_address(self, "")];
-        self.owns(held.labels.as_ref()) && held.names.iter().flatten().any(|name| !aside.iter().any(|prefix| name.trim_start_matches('/').starts_with(prefix)))
+        self.owns(held.labels.as_ref()) && Named::listed(held).any(|Named { name, .. }| !aside.iter().any(|prefix| name.starts_with(prefix)))
     }
 
     #[must_use]
-    pub fn retains(&self, held: &ContainerSummary) -> bool {
-        self.owns(held.labels.as_ref()) && held.names.iter().flatten().any(|name| name.trim_start_matches('/').starts_with(&retained_address(self, "")))
-    }
+    pub fn retains(&self, held: &ContainerSummary) -> bool { self.owns(held.labels.as_ref()) && Named::listed(held).any(|Named { name, .. }| name.starts_with(&retained_address(self, ""))) }
 }
 
 impl Observation {
     #[must_use]
     pub fn replacing(&self, project: &Project) -> BTreeSet<String> {
-        let containers = self.containers.iter().filter_map(|held| Some((name_of(held)?, held.id.as_deref(), labels(held))));
-        Transaction::read(project, containers).into_iter().flat_map(|transaction| transaction.records).map(|record| record.address).collect()
+        let transactions = Transaction::read(project, self.containers.iter().filter_map(Named::inspected));
+        transactions.into_iter().flat_map(|transaction| transaction.records).map(|record| record.address).collect()
     }
 }

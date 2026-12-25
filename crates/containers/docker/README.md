@@ -31,9 +31,11 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 ## [02]-[REPLACEMENT]
 
-Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup. An alias resolves to both containers until the predecessor exits, so a client that tries one address alone can be refused while the predecessor shuts down.
+Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup.
 
-Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so the next plan or `recover_replacements` settles an interrupted replacement. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise. Once a predecessor of a set is removed, the replacement only goes forward.
+A predecessor that leaves first gives up its aliases and keeps its address. New connections through an alias reach the candidate, and those it accepted go on for up to `ContainerSpec::drain`. It then receives its stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Until then an alias resolves to both.
+
+Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 Files in the volume of an image move to the new version when it declares the same path. When it declares another one, the volume stays and a warning names it.
 
@@ -55,9 +57,9 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 
 `export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes the images with a label that no container uses and its caller does not keep.
 
-- `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
+- `usage` samples a container at an interval, with its state and limits. `statistics` takes one sample, in milliseconds when given the previous one and in a second otherwise
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
-- `remove_expired` ends containers past their deadline. A home without a record of a container that renews starts its own count, and records of another engine stay
+- `remove_expired` ends containers past their deadline and helpers that no longer run. A home without a record of a container that renews starts its own count. The record of another engine stays until its own time has passed
 - Bounded commands, exec streams, files, logs and expiring containers have operations of their own
 - `remove_scope` removes the containers, networks and volumes that hold a home, engine and session label
 - `reaper` starts one container per scope. It holds the engine's socket and removes the scope once the engine closes its caller's connection

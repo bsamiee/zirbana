@@ -32,6 +32,7 @@ ssh = ["dep:zirbana-ssh", "zirbana-registry/server"]
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
+bytesize.workspace = true
 derive_more = { workspace = true, features = ["debug", "display", "from", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
@@ -71,8 +72,10 @@ validated.workspace = true
 zirbana-filesystem.workspace = true
 zirbana-machine.workspace = true
 zirbana-registry = { workspace = true, features = ["layout"] }
+zirbana-service-manager.workspace = true
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
+zirbana-terminal.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

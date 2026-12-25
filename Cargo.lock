@@ -9971,6 +9971,7 @@ dependencies = [
  "backon",
  "base64 0.23.1",
  "bollard",
+ "bytesize",
  "derive_more",
  "fs-err",
  "futures",
@@ -10014,8 +10015,10 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
+ "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]

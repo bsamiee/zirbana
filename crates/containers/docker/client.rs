@@ -1,5 +1,5 @@
 pub mod hosts;
-pub(crate) mod transport;
+mod transport;
 
 use core::net::IpAddr;
 use core::time::Duration;
@@ -79,7 +79,7 @@ impl Docker {
 
     pub async fn finished(&self) { self.effects.wait().await; }
 
-    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.dialer.dial().await }
+    pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { Ok(self.dialer.dial().await?) }
 
     pub async fn daemon(&self) -> Result<Daemon, DockerError> {
         let bridge = async {
@@ -90,7 +90,10 @@ impl Docker {
         };
         let (platform, info, bridge) = future::join3(self.platform(), self.api.info(), bridge).await;
         let (platform, info) = (platform?, info?);
-        let gateway = if matches!(info.operating_system.as_deref(), Some("Docker Desktop" | "OrbStack")) { Gateway::Native } else { bridge? };
+        let gateway = match info.operating_system.as_deref() {
+            Some("Docker Desktop" | "OrbStack") => Gateway::Native,
+            _ => bridge?,
+        };
         let containerd = info.driver_status.iter().flatten().any(|pair| *pair == ["driver-type", "io.containerd.snapshotter.v1"]);
         containerd.ok_or_else(|| DockerError::ImageStore { driver: info.driver.clone().unwrap_or_default() })?;
         Ok(Daemon { platform, gateway, info })
@@ -113,7 +116,7 @@ fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
     let addresses = configs
         .filter_map(|config| config.gateway)
         .filter(|stated| !stated.is_empty())
-        .map(|stated| stated.parse::<IpAddr>().map_err(|source| DockerError::malformed("address of the bridge network", source)))
+        .map(|stated| stated.parse::<IpAddr>().map_err(|source| DockerError::malformed(format!("address `{stated}` of the bridge network"), source)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(addresses.into_iter().min_by_key(IpAddr::is_ipv6).map_or(Gateway::Native, Gateway::Bridge))
 }
@@ -124,13 +127,7 @@ pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &s
     timeout(limit, work).await.map_err(|source| DockerError::TimedOut { subject: subject.to_owned(), source })?.map_err(E::into)
 }
 
-pub(crate) fn pauses(longest: Duration, changes: impl Stream) -> impl Stream<Item = ()> {
+pub(crate) fn pauses(longest: Duration) -> impl Stream<Item = ()> {
     let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
-    stream::unfold((delays, Box::pin(changes.fuse())), async |(mut waits, mut events)| {
-        tokio::select! {
-            Some(_) = events.next() => (),
-            () = sleep(waits.next()?) => (),
-        }
-        Some(((), (waits, events)))
-    })
+    stream::iter(delays).then(sleep)
 }
