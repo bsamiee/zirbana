@@ -16,18 +16,19 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
+use zirbana_accounts::Recorded;
 use zirbana_costs::prices::{self, Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{DeliveryMode, Instance, ShareKind};
-use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
+use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Input, Interruption, Output, Reason};
 use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
 use crate::record::Record as Services;
-use crate::state::{Snapshot, is_released};
+use crate::state::{OBJECT, Snapshot, is_released};
 use crate::worker::exchanges;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -131,6 +132,23 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
     }
 }
 
+// --- [IDENTITIES]
+
+fn is_identified(address: &Address) -> bool {
+    matches!(address.kind(), Kind::Machine | Kind::Runtime | Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Image | Kind::Network | Kind::Subnet | Kind::Gateway | Kind::Zone | Kind::Tunnel)
+}
+
+fn takes(of: &Address, on: &Address) -> bool {
+    matches!(
+        (of.kind(), on.kind()),
+        (Kind::Machine, Kind::Network | Kind::Subnet)
+            | (Kind::Runtime | Kind::Forwarding | Kind::RouteTable, Kind::Machine)
+            | (Kind::Disk | Kind::Snapshot | Kind::Attachment, _)
+            | (Kind::Runtime, Kind::Tunnel)
+            | (Kind::Instance, Kind::Runtime)
+    )
+}
+
 // --- [OBSERVATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,8 +247,10 @@ impl Decisions<'_> {
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
-            let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
-            let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
+            let producers = change.dependencies.iter().filter(|on| takes(address, on) && decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)));
+            let inputs = producers.map(|on| (on.to_string(), Input::of::<Recorded>(on.clone(), OBJECT))).collect();
+            let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded | Goal::Supplied(_), .. }));
+            let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
             let (interruption, data, cost) = effects(&change, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
@@ -272,6 +292,7 @@ impl Decisions<'_> {
         let planned = change(self.state, address.clone(), action, sent.unwrap_or(work));
         let recorded = is_recorded || !is_step && planned.action != Action::Check;
         let machine = address.segments().iter().find_map(|segment| if let Segment::Machine(name) = segment { Some(name.to_string()) } else { None });
+        let is_made = matches!(goal, Goal::Supplied(_)) && planned.action != Action::Remove && is_identified(address);
         Change {
             reason: if open.is_some() && !is_step { Reason::Unfinished } else { reason },
             recorded,
@@ -279,6 +300,7 @@ impl Decisions<'_> {
             protected: protected && !is_step && *goal != Goal::Withdrawn,
             scope: machine.filter(|_| is_step),
             part_of: part_of.clone(),
+            outputs: is_made.then(|| (OBJECT.to_owned(), Output::of::<Recorded>())).into_iter().collect(),
             ..planned
         }
     }
@@ -288,21 +310,23 @@ impl Decisions<'_> {
         let standing = record.and_then(|record| record.standing.as_ref());
         let is_rebound = standing.is_none_or(|request| change.needs() != request.dependencies.iter().collect());
         let due = by.map(|by| Reason::Required(by.to_string())).or_else(|| (is_reconciled && standing.is_some() && is_rebound).then_some(Reason::Standing));
-        let next = match due.filter(|_| change.action == Action::Check) {
+        let next = match due.filter(|_| matches!(change.action, Action::Check | Action::Keep)) {
             Some(reason) => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
             None => change,
         };
         let is_kept = next.recorded && (next.action == Action::Keep || next.action == Action::Update && stays);
-        match is_kept.then_some(is_rebound) {
+        let is_made = next.outputs.keys().all(|name| record.and_then(Record::outputs).is_some_and(|held| held.values.contains_key(name)));
+        match is_kept.then_some(!is_rebound && is_made) {
             None => next,
-            Some(false) => Change { action: Action::Keep, reason: Reason::Standing, ..next },
-            Some(true) => Change { action: Action::Update, reason: Reason::Standing, ..next },
+            Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..next },
+            Some(false) => Change { action: Action::Update, reason: Reason::Standing, ..next },
         }
     }
 
     fn renewal<'decided>(&self, decided: &'decided BTreeMap<&Address, Change<Address, Value>>, address: &Address) -> Option<&'decided Address> {
         let needed = |of: &Address| decided.get(of).into_iter().flat_map(|change| &change.dependencies).filter_map(|needed| decided.get(needed));
         let created = |of: &Address| needed(of).find(|change| change.action == Action::Create && change.address.kind() != Kind::Artifacts);
+        let is_new = |change: &&Change<Address, Value>| !change.outputs.is_empty() && self.state.record(&change.address).and_then(Record::outputs).is_none();
         let is_unread = |of: &Address| self.live.get(of).is_some_and(|live| live.standing == Standing::Unread);
         let renewing = match address.segments() {
             [Segment::App(_), Segment::Process(_)] => created(address),
@@ -312,6 +336,7 @@ impl Decisions<'_> {
                 let used = &decided.get(decided.get(address)?.part_of.as_ref()?)?.dependencies;
                 decided.values().find(|change| change.action.is_change() && [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|part| used.contains(part)))
             }
+            [.., Segment::RouteTable] => decided.get(address).filter(|table| table.work != json!([]))?.after.iter().filter_map(|member| decided.get(member)).find(is_new),
             _ => None,
         };
         renewing.map(|change| &change.address)
@@ -414,7 +439,7 @@ pub(crate) fn apps<'app, On: Serialize>(
     dependencies: &Dependencies,
     apps: impl IntoIterator<Item = &'app App>,
     runs: &[Run<On>],
-    is_due: impl Fn(&Run<On>) -> Result<bool, DeploymentError>,
+    is_due: impl Fn(&Run<On>) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {
     let waves = dependencies.waves().into_iter().enumerate().flat_map(|(wave, ready)| ready.into_iter().map(move |app| (app, wave))).collect::<BTreeMap<_, _>>();
     let wanted = apps.into_iter().flat_map(|declared| {
@@ -428,7 +453,7 @@ pub(crate) fn apps<'app, On: Serialize>(
             let address = Address::from(&run.process);
             let earlier = tasks.iter().take_while(|task| **task != address).cloned().collect::<Vec<_>>();
             let work = if matches!(run.trigger, Trigger::Seed(_)) { Value::Null } else { stated(run, &["process"])? };
-            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run)? } } else { Goal::Workload };
+            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run) } } else { Goal::Workload };
             Ok(Wanted::new(address, goal, work).needing(common.iter().cloned().chain(earlier)))
         });
         processes.collect::<Vec<_>>().into_iter().chain([Ok(Wanted::new(artifacts, Goal::Workload, Value::Null))])

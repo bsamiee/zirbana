@@ -67,4 +67,4 @@ Generated code calls a small runtime that `render` does not return. Copy it from
 - Refused as well are `allOf`, maps of any value, and fields beside variants or a map, as `#[serde(flatten)]` can make them
 - So are positions that name no field, references to a name nothing declares, and builders that share a name
 
-Spell each field as an identifier, such as `maxSize`. Nothing refuses `max-size`, but the generated file does not parse.
+Fields keep their names, such as `max-size` or `from`. Python functions take them as `max_size` and `from_`. Start every name with a letter, and spell definitions as identifiers. Builders and fields taken by position cannot have a reserved word of JavaScript, such as `delete`, as their name. Nothing refuses such names, and the generated file does not parse.

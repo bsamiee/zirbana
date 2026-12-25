@@ -298,7 +298,6 @@ zbus_systemd = { version = "0.26201.0", default-features = false }
 proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
-tiny_http = { version = "0.12.0", default-features = false }
 
 # --- [TEXT]
 
@@ -306,7 +305,6 @@ email_address = { version = "0.3.1", default-features = false }
 genco         = { version = "0.20.2", default-features = false, features = ["alloc"] }
 heck          = { version = "0.5.0", default-features = false }
 regex         = { version = "1.13.2", default-features = false, features = ["std"] }
-regex-syntax  = { version = "0.8.12", default-features = false }
 syn           = { version = "3.0.10", default-features = false, features = ["parsing"] }
 
 # --- [TIME]
