@@ -156,7 +156,7 @@ Resolve the conflict at the supplier or change the declaration, and run again.
 
 Remove the machines first. Suppliers refuse to delete a network in use, and the DigitalOcean firewall stays while a Droplet would be left without any. Forwarding stays on while a route leads to the machine.
 
-`reconcile` refuses to drop a network that holds a subnet, peering or NAT gateway of somebody else. It names them and changes nothing. `contents` on `dyn Networks` lists everything inside a network, also yours. Azure would delete unused subnets with their network, so removing one through its `Supplier` is refused there until the network is empty.
+`reconcile` refuses to drop a network that holds a subnet, peering or NAT gateway of somebody else. It names them and changes nothing. `contents` on `dyn Networks` lists everything inside a network, also yours. `occupants` lists who is in one subnet, yours too: machines, NAT gateways and anything else by its ID. At Google Cloud it lists machines alone. Azure would delete unused subnets with their network, so removing one through its `Supplier` is refused there until the network is empty.
 
 On AWS, the internet gateway the run made goes with the network.
 

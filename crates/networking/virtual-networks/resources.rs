@@ -342,6 +342,17 @@ impl fmt::Display for Ports {
     }
 }
 
+// --- [OCCUPANTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Occupant {
+    #[display("machine {}", _0.id)]
+    Machine(Identity),
+    #[display("NAT gateway {_0}")]
+    NatGateway(String),
+    Other(String),
+}
+
 // --- [NAT_GATEWAYS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
