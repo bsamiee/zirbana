@@ -61,7 +61,7 @@ impl Active {
 
     async fn declare(&self, claim: &Claim) -> Result<(), DeploymentError> {
         let receipt = serde_json::to_value(self)?;
-        claim.record(&self.address(), |record| record.intend(Action::Create, Value::Null, receipt)).await?;
+        claim.record(&self.address(), |record| record.intend(Action::Create, Value::Null, receipt, claim.begun())).await?;
         Ok(())
     }
 }

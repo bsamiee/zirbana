@@ -64,7 +64,14 @@ pub(crate) fn pasts() -> impl Strategy<Value = Past> {
         let some = subsequence(apps.clone(), 0..=apps.len());
         let apply = (uniform2(some.clone()), prop_oneof![Just(Vec::new()), some]).prop_map(|([chosen, changed], unfinished)| Step::Apply { chosen, changed, unfinished }).boxed();
         let step = prop_oneof![3 => apply.clone(), 1 => Just(Step::Repair), 1 => any::<Index>().prop_map(Step::Return)];
-        (Just(backend), apply, vec(step, 0..5)).prop_map(|(backend, first, later)| Past { backend, steps: iter::once(first).chain(later).collect() })
+        let [interrupted, replaced] = [apps.first(), apps.last()].map(|app| app.cloned().into_iter().collect::<Vec<_>>());
+        let replacement = vec![
+            Step::Apply { chosen: Vec::new(), changed: Vec::new(), unfinished: interrupted },
+            Step::Apply { chosen: replaced.clone(), changed: replaced.clone(), unfinished: replaced.clone() },
+            Step::Apply { chosen: replaced, changed: Vec::new(), unfinished: Vec::new() },
+        ];
+        let steps = prop_oneof![7 => (apply, vec(step, 0..5)).prop_map(|(first, later)| iter::once(first).chain(later).collect()), 1 => Just(replacement)];
+        (Just(backend), steps).prop_map(|(backend, steps)| Past { backend, steps })
     })
 }
 
@@ -117,7 +124,7 @@ impl Recorded {
             let (work, is_finished) = (json!({ "app": owner, "revision": identity.revision }), !unfinished.contains(name));
             let mut request = |address: Address, receipt: Value| {
                 let record = self.state.records.entry(address).or_default();
-                let id = record.intend(Action::Update, work.clone(), receipt);
+                let id = record.intend(Action::Update, work.clone(), receipt, Some(identity.revision.id));
                 if is_finished {
                     record.complete(Outputs::default());
                 }

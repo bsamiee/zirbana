@@ -17,6 +17,7 @@ use crate::graph::{Action, Change, Reason};
 pub struct Request<Address> {
     pub id: Uuid,
     pub at: Timestamp,
+    pub release: Option<Uuid> = None,
     pub action: Action,
     pub work: Value,
     pub inputs: Outputs,
@@ -77,11 +78,11 @@ impl<Address> Record<Address> {
 
     pub fn outputs_mut(&mut self) -> Option<&mut Outputs> { self.standing.as_mut()?.outcome.as_mut()?.as_mut().ok() }
 
-    pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid {
+    pub fn intend(&mut self, action: Action, work: Value, receipt: Value, release: Option<Uuid>) -> Uuid {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
         let (inputs, protected, basis) = (Outputs::default(), self.is_protected(), self.basis());
         let request = open.unwrap_or_else(|| Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, protected, basis, .. });
-        self.latest.insert(Request { receipt: Some(receipt), ..request }).id
+        self.latest.insert(Request { release: request.release.or(release), receipt: Some(receipt), ..request }).id
     }
 
     pub fn complete(&mut self, outputs: Outputs) { self.settle(Ok(outputs)); }

@@ -150,7 +150,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
         } }))?;
         for owner in ["app:web/database:db", "instance:rows", "app:web/kv:cart"] {
             let object = draft.records.entry(owner.parse::<Address>()?).or_default();
-            object.intend(Action::Create, json!({}), Value::Null);
+            object.intend(Action::Create, json!({}), Value::Null, None);
             object.complete(Outputs::default());
             object.protect(true);
         }

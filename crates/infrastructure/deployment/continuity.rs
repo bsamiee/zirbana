@@ -277,7 +277,7 @@ impl<'project> Archives<'project> {
         let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel };
         let (source, file) = capture(service, &database.name).await?;
         let submission = serde_json::to_value(Submission { database: database.clone(), store: self.store.clone() })?;
-        let id = claim.record(address, |held| held.intend(Action::Run, Value::Null, submission)).await?;
+        let id = claim.record(address, |held| held.intend(Action::Run, Value::Null, submission, claim.begun())).await?;
         let archive = repository.save(Capture { subject: &subject, id, captured: source.captured(), is_scheduled: false, description: &source, file: file.path(), retain_until: None }).await?;
         let outputs = stored(repository, &subject, id)?;
         claim.record(address, |held| held.complete(outputs)).await?;

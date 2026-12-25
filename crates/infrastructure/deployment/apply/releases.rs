@@ -133,7 +133,7 @@ impl<'run> AppRelease<'run> {
         change(&mut next);
         if next != *running {
             let receipt = serde_json::to_value(&next)?;
-            claim.record(&self.address, |held| held.intend(self.action, self.work.clone(), receipt)).await?;
+            claim.record(&self.address, |held| held.intend(self.action, self.work.clone(), receipt, claim.begun())).await?;
             *running = next;
         }
         Ok(())
@@ -160,7 +160,7 @@ impl<'run> AppRelease<'run> {
             let is_same = |standing: &Request<Address>| standing.work == self.work && Running::read(standing).is_ok_and(|recorded| recorded.as_ref() == Some(&released));
             let is_recorded = held.open().is_none() && held.standing.as_ref().is_some_and(is_same);
             if !is_recorded {
-                held.intend(self.action, self.work.clone(), receipt);
+                held.intend(self.action, self.work.clone(), receipt, claim.begun());
                 held.complete(outputs.clone());
             }
             held.protect(self.is_protected);

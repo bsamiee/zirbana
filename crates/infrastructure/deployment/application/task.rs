@@ -238,7 +238,7 @@ pub(crate) async fn intend_seeds(document: &Document, created: &BTreeSet<&Addres
     let due = due.map(|(seed, database)| Ok((seed, serde_json::to_value(Attempt::Due(database))?))).collect::<Result<Vec<_>, serde_json::Error>>()?;
     let intending = (!due.is_empty()).then(|| {
         claim.update(|state| {
-            due.into_iter().for_each(|(seed, attempt)| _ = state.records.entry(seed).or_default().intend(Action::Run, Value::Null, attempt));
+            due.into_iter().for_each(|(seed, attempt)| _ = state.records.entry(seed).or_default().intend(Action::Run, Value::Null, attempt, claim.begun()));
             Ok(())
         })
     });
@@ -430,7 +430,7 @@ pub(crate) async fn run_again(claim: &Claim, address: &Address, request: &Reques
 async fn keep(claim: &Claim, address: &Address, request: &Request<Address>, next: Option<Attempt>) -> Result<(), DeploymentError> {
     let next = next.map(serde_json::to_value).transpose()?;
     let keeping = claim.record(address, |record| match next {
-        Some(receipt) => _ = record.intend(request.action, request.work.clone(), receipt),
+        Some(receipt) => _ = record.intend(request.action, request.work.clone(), receipt, claim.begun()),
         None => record.reject("its run is over, and the next one starts from the beginning".to_owned()),
     });
     Ok(keeping.await?)

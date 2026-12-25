@@ -456,7 +456,7 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
             let recording = claim.update(|state| {
                 for change in before.changes().filter(|change| change.recorded) {
                     let record = state.records.entry(change.address.clone()).or_default();
-                    record.intend(change.action, change.work.clone(), Value::Null);
+                    record.intend(change.action, change.work.clone(), Value::Null, None);
                     record.complete(Outputs::default());
                 }
                 Ok::<_, StateFailure>(())

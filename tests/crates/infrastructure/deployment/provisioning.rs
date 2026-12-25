@@ -176,7 +176,7 @@ impl Studio {
 
     async fn attached(&self, disk: &str, machine: &str) -> Result<(), Box<dyn Error>> {
         let mut record = Record::default();
-        _ = record.intend(Action::Update, json!(machine), Value::Null);
+        _ = record.intend(Action::Update, json!(machine), Value::Null, None);
         record.complete(Outputs::default().with("attachment", &json!({"machine": machine, "object": {"identity": {"id": "studio", "immutable": "studio"}}, "interface": null}))?);
         let address = format!("{disk}/attachment").parse::<Address>()?;
         let claim = self.store().open(&self.environment, Scope::everything(), &holder()).await?;

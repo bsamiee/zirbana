@@ -39,7 +39,7 @@ impl Request {
 
     fn record(self, needs: &[&str]) -> Result<Record<Address>, Box<dyn Error>> {
         let mut record = Record::default();
-        let id = record.intend(Action::Create, Value::Null, Value::Null);
+        let id = record.intend(Action::Create, Value::Null, Value::Null, None);
         let dependencies = needs.iter().map(|network| format!("network:{network}").parse()).collect::<Result<BTreeSet<Address>, _>>()?;
         record.latest.iter_mut().for_each(|request| request.dependencies.clone_from(&dependencies));
         let made = Outputs::default().with("object", &json!({ "identity": { "id": id, "immutable": id }, "owner": id }))?;
