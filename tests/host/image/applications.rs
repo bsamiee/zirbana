@@ -2,105 +2,77 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::pin::pin;
+use std::path::Path;
 
 use bollard::models::ContainerCreateBody;
 use futures::future::{Either, select};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use zirbana_build::{Application, BuildError, Content, Ecosystem};
-use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel};
+use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::images::Image;
 use zirbana_docker::{ContainerSpec, Project};
+use zirbana_registry::platforms;
 
 use crate::image::{application, built, captured, evaluating, loaded, repository, working};
 use crate::support::container::run_image;
 use crate::support::endpoint::local_docker;
 use crate::support::{own_project, unique};
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const STALE_MODULES: &str = "import main, importlib.util, pathlib, struct, sys
+
+def is_stale(path):
+    source, compiled = pathlib.Path(path), pathlib.Path(importlib.util.cache_from_source(path))
+    header = compiled.read_bytes()[4:16] if compiled.exists() else b''
+    stated = struct.pack('<II', int(source.stat().st_mtime), source.stat().st_size)
+    return header[4:] != (importlib.util.source_hash(source.read_bytes()) if any(header[:4]) else stated)
+
+loaded = {getattr(module, '__file__', None) or '' for module in list(sys.modules.values())}
+print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path)))";
+
+fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into() }, "const proof = 37;\n") }
+
+fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
+
+fn rust(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Rust { folder: folder.into(), binary: None }, "pub const PROOF: u8 = 37;\n") }
+
+fn dotnet(folder: &Path) -> (Ecosystem, &'static str) {
+    (Ecosystem::Dotnet { project: folder.join("Api.csproj") }, "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n")
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::node(
-    "node",
-    Ecosystem::Node { folder: "./apps/portfolio".into() },
-    &["apps/portfolio", "packages/ui"],
-    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
-    &["dist/server.js"],
-    "ui 37\n"
-)]
-#[case::npm(
-    "npm",
-    Ecosystem::Node { folder: "./apps/portfolio".into() },
-    &["apps/portfolio", "packages/ui"],
-    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
-    &["dist/server.js"],
-    "ui 37\n"
-)]
-#[case::yarn(
-    "yarn",
-    Ecosystem::Node { folder: "./apps/portfolio".into() },
-    &["apps/portfolio", "packages/ui"],
-    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
-    &["dist/server.js"],
-    "ui 37\n"
-)]
-#[case::bun(
-    "bun",
-    Ecosystem::Node { folder: "./apps/portfolio".into() },
-    &["apps/portfolio", "packages/ui"],
-    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
-    &["bun", "dist/server.js"],
-    "ui 37\n"
-)]
-#[case::node_outside_a_workspace("lone", Ecosystem::Node { folder: "./".into() }, &[""], ("zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "lone 37 on 24\n")]
-#[case::python(
-    "python",
-    Ecosystem::Python { folder: "./services/apps/ingest".into() },
-    &["services/apps/ingest", "services/packages/lib"],
-    ("services/apps/ingest/ingest/app_resources/__init__.py", "proof = 37\n"),
-    &["ingest"],
-    "lib 37\n"
-)]
-#[case::python_that_installs_no_package(
-    "python",
-    Ecosystem::Python { folder: "./services/apps/web".into() },
-    &["services/apps/web", "services/packages/lib"],
-    ("services/apps/web/app_resources.py", "proof = 37\n"),
-    &["python", "main.py"],
-    "web lib 37\n"
-)]
-#[case::rust(
-    "rust",
-    Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None },
-    &["apps/tiler", "crates/geo"],
-    ("apps/tiler/backend/mod.rs", "pub const PROOF: u8 = 37;\n"),
-    &["tiler"],
-    "geo 37\n"
-)]
-#[case::dotnet(
-    "dotnet",
-    Ecosystem::Dotnet { project: "./apps/api/Api.csproj".into() },
-    &["apps/api", "libs/Shared"],
-    ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana;\n\npublic static class Proof { public const int Value = 37; }\n"),
-    &["./Api"],
-    "shared 37\n"
-)]
+#[case::pnpm("node", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
+#[case::npm("npm", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
+#[case::yarn("yarn", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
+#[case::bun("bun", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["bun", "dist/server.js"], "ui 37\n")]
+#[case::node_outside_a_workspace("lone", node, "", "", "zirbana/resources.js", &["dist/server.js"], "lone 37 on 24\n")]
+#[case::python("python", python, "services/apps/ingest", "services/packages/lib", "ingest/app_resources/__init__.py", &["ingest"], "lib 37\n")]
+#[case::python_without_a_package_or_a_stale_module("python", python, "services/apps/web", "services/packages/lib", "app_resources.py", &["python", "-B", "-c", STALE_MODULES], "web lib 37\n[]\n")]
+#[case::rust("rust", rust, "apps/tiler", "crates/geo", "backend/mod.rs", &["tiler"], "geo 37\n")]
+#[case::dotnet("dotnet", dotnet, "apps/api", "libs/Shared", "zirbana/Zirbana.g.cs", &["./Api"], "shared 37\n")]
 #[tokio::test]
 async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
-    #[case] case: &str,
-    #[case] ecosystem: Ecosystem,
-    #[case] sources: &[&str],
-    #[case] generated: (&str, &str),
+    #[case] fixture: &str,
+    #[case] app: fn(&Path) -> (Ecosystem, &'static str),
+    #[case] folder: &str,
+    #[case] linked: &str,
+    #[case] generated: &str,
     #[case] command: &[&str],
     #[case] printed: &str,
 ) -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
+    let (ecosystem, proof) = app(&Path::new(".").join(folder));
     let application = application(ecosystem);
-    let inputs = application.inputs(working(case).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform)?).await?;
-    assert_eq!(inputs.sources.iter().map(String::as_str).collect::<Vec<_>>(), sources, "the app and what it depends on");
-    let image = Box::pin(built(&docker, case, Content::Application(application), &[generated])).await?;
+    let inputs = application.inputs(working(fixture).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform)?).await?;
+    assert_eq!(inputs.sources, [folder, linked].map(str::to_owned).into(), "the app and what it depends on");
+    let generated = Path::new(folder).join(generated).display().to_string();
+    let image = Box::pin(built(&docker, fixture, Content::Application(application), &[(&generated, proof)])).await?;
     let (_, status, stdout, stderr) = run_image(&docker, &image.reference, command).await?;
     assert_eq!((status, String::from_utf8_lossy(&stdout).as_ref(), String::from_utf8_lossy(&stderr).as_ref()), (0, printed, ""));
     Ok(())
@@ -125,28 +97,42 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
 }
 
 #[tokio::test]
-async fn a_refused_build_returns_what_its_command_said_and_names_no_image() -> Result<(), Box<dyn Error>> {
+async fn a_folder_of_thousands_of_small_files_is_built() -> Result<(), Box<dyn Error>> {
+    let (docker, run) = (local_docker().await?, unique("page"));
+    let pages = (0..8_000).map(|page| (format!("apps/docs/public/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
+    let pages = pages.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>();
+    let image = Box::pin(built(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &pages)).await?;
+    assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_build_returns_what_its_command_said_and_one_no_engine_can_run_is_refused_before_it_starts() -> Result<(), Box<dyn Error>> {
     let (docker, script) = (local_docker().await?, "printf 'fixture refused the build\\n' >&2; exit 17");
     let application = Application { command: Some(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]), ..application(Ecosystem::Node { folder: "./".into() }) };
     let repository = repository(&docker)?;
     let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
-    let refused = loaded(&docker, &capture, &repository).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Solve { step: Some(_), output, status, .. }) if output.as_ref() == "fixture refused the build" && status.message().contains("exit code: 17"));
+    let failed = loaded(&docker, &capture, &repository).await;
+    assert_matches!(
+        failed.as_ref().map_err(NEVec::first),
+        Err(BuildError::Solve { step: Some(_), output, status, .. }) if output.as_ref() == "fixture refused the build" && status.message().contains("exit code: 17")
+    );
     assert_eq!(docker.image(&capture.definition().published_in(&repository).whole(), None).await?, None);
+    let windows = capture.on(nev![platforms::parse("windows/amd64").ok_or("a platform")?]);
+    assert_matches!(loaded(&docker, &windows, &repository).await.as_ref().map_err(NEVec::first), Err(BuildError::Unoffered { .. }));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a_name() -> Result<(), Box<dyn Error>> {
-    let (docker, bound) = (local_docker().await?, const { NonZero::new(4).unwrap() });
+    let (docker, bound, key) = (local_docker().await?, const { NonZero::new(4).unwrap() }, NAMESPACE.key("build"));
     for _ in 0..4 {
         let repository = repository(&docker)?;
         let capture = captured(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &[], repository.repository()).await?;
-        let key = NAMESPACE.key(WorkloadLabel::Build);
-        let is_needed = |held: &Image| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
+        let is_needed = |held: &Image, _: &str| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
         let pruning = pin!(async {
             loop {
-                if let Err(failures) = docker.prune_images(is_needed, bound).await {
+                if let Err(failures) = docker.prune_images(None, is_needed, bound).await {
                     break failures;
                 }
             }

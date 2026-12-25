@@ -10,7 +10,6 @@ use std::{env, io};
 use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use bollard::models::ExecConfig;
 use hyper::{Method, Uri};
-use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -31,7 +30,7 @@ use zirbana_docker_tests::{Object, docker as native};
 use zirbana_faults::{Line, wire};
 
 use crate::support::endpoint::local_docker;
-use crate::support::{BUSYBOX, ENGINE, home, own, unique};
+use crate::support::{BUSYBOX, ENGINE, changes, home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -160,12 +159,7 @@ impl Machine {
         Ok(String::from_utf8_lossy_owned(answer))
     }
 
-    pub(crate) fn changes(&self, since: Timestamp) -> io::Result<Vec<String>> {
-        let ([since, until], label) = ([since, Timestamp::now()].map(|at| at.to_string()), format!("label={}={}", NAMESPACE.key(Label::Project), self.project.name));
-        let printed =
-            native(&["events", "--since", &since, "--until", &until, "--filter", "type=container", "--filter", &label, "--format", "{{.Action}} {{.Actor.ID}} {{.Actor.Attributes.name}}"], "")?;
-        Ok(printed.lines().filter(|event| !event.starts_with("exec_") && !event.starts_with("health_status")).map(str::to_owned).collect())
-    }
+    pub(crate) async fn changes<T>(&self, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> { changes(&self.docker, &self.project, work).await }
 
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { native(&[&["exec", self.container.as_str()], command].concat(), "") }
 }
@@ -177,10 +171,6 @@ pub(crate) fn with(mut stated: Value, fields: &Value) -> Value {
 
 pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
-}
-
-pub(crate) fn answering(word: &str) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "port": 8080, "keep": { "ready": { "http": "/" } } })
 }
 
 pub(crate) fn routed(process: &str) -> Value {

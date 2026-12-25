@@ -14,6 +14,7 @@ async fn serve(host: Host) -> Result<(), TransportError> {
 
 Await `serve_stdio` from Tokio's main future or `Runtime::block_on`. `Server::serve` accepts an RMCP transport for other connections. `Host` sets the project directory, caller's home and engine binary.
 
+- `up` answers with the ports and endpoints once the apps run, and keeps them until the server ends. Call it again after a change to the code
 - Tool names replace spaces in command names with hyphens (`state-repair` for `state repair`)
 - Set `apps` on `plan` or `apply` to change those apps alone, such as `["app:shop"]`
 - Set `out` on `plan`, `rollback` or `destroy` to save the plan to a project file
