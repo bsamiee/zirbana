@@ -101,7 +101,7 @@ impl<'app> Variables<'app> {
                 _ => None,
             };
             let named = match connection.request {
-                Request::Queue(Queue { name: Some(name), .. }) | Request::Receive(Receive { queue: Received { name, .. }, .. }) => name.as_ref(),
+                Request::Queue(Queue { name: Some(queue), .. }) | Request::Receive(Receive { queue: Received { name: queue, .. }, .. }) => queue.as_ref(),
                 _ => key.as_ref(),
             };
             let message = connection.request.message().filter(|_| !browser).map(|message| messages.define(named, message));

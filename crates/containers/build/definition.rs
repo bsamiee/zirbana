@@ -121,7 +121,7 @@ impl Recipe {
         let (package, last) = match folder {
             Some(folder) => {
                 let output = match steps.output {
-                    Some(stated) => stated.to_owned(),
+                    Some(built) => built.to_owned(),
                     None => in_repository(&join_within("", ecosystem.folder())?),
                 };
                 (None, served("build", &join(&output, &join_within("", folder)?)))
