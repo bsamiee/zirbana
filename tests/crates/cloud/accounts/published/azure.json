@@ -1,4 +1,5 @@
 {
+    "firewallRules": {"properties": {"startIpAddress": "0.0.0.0", "endIpAddress": "255.255.255.255"}},
     "networkInterfaces": {"properties": {"provisioningState": "Succeeded"}},
     "virtualMachines": {"properties": {"hardwareProfile": {"vmSize": "Standard_DS3_v2"}, "storageProfile": {"osDisk": {}}, "provisioningState": "Succeeded"}},
     "instanceView": {"hyperVGeneration": "V1", "statuses": [{"code": "ProvisioningState/succeeded"}, {"code": "PowerState/running"}]},
