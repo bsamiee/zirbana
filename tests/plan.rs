@@ -149,8 +149,8 @@ fn timer_effect_depends_on_native_state_and_both_unit_files(
 
     let effects = installed(&install);
     let reported = effects.iter().map(|effect| (effect.subject.starts_with("engine "), effect.action)).collect::<Vec<_>>();
-    let stated = [(true, "install")].into_iter().filter(|_| differs).chain([(false, expected)].into_iter().filter(|(_, action)| !action.is_empty()));
-    assert_eq!(reported, stated.collect::<Vec<_>>(), "the engine copy and timer have separate states");
+    let listed = [differs.then_some((true, "install")), (!expected.is_empty()).then_some((false, expected))];
+    assert_eq!(reported, listed.into_iter().flatten().collect::<Vec<_>>(), "the engine copy and timer have separate states");
     Ok(())
 }
 
@@ -270,7 +270,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         ("remove", &["container `zirbana.tools.local.old`", "network `zirbana.tools.other`"]),
         ("update", &["container `zirbana.tools.local.queue`"]),
     ];
-    let daemons = [
+    let supervised_work = [
         ("install", ["daemon zirbana.tools.local.backfill"].as_slice()),
         ("remove", &["daemon zirbana.tools.local.sync"]),
         ("restart", &["daemon zirbana.tools.local.relay"]),
@@ -278,7 +278,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
     ];
     let expected = [
         ("machine:local", "it was requested", engine.as_slice()),
-        ("machine:local/daemons", "it was requested", &daemons),
+        ("machine:local/daemons", "it was requested", &supervised_work),
         ("machine:local/runtime", "the declaration changed param", &restarted),
         ("machine:local/services", "it was requested", &docker),
     ];

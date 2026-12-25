@@ -9834,7 +9834,6 @@ dependencies = [
  "bytesize",
  "clap",
  "derive_more",
- "enum_dispatch",
  "erased-serde",
  "fs-err",
  "futures",
