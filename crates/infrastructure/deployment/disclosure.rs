@@ -149,8 +149,8 @@ disclosing! {
 
 impl Disclose for Record<Address> {
     fn disclosed(self) -> Self {
-        let Self { standing, latest } = self.redacted();
-        Self { standing: standing.disclosed(), latest: latest.disclosed() }
+        let Self { standing, left, latest } = self.redacted();
+        Self { standing: standing.disclosed(), left: left.disclosed(), latest: latest.disclosed() }
     }
 }
 

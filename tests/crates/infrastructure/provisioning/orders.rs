@@ -1,17 +1,18 @@
 use core::num::NonZero;
 use core::ops::Range;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jiff::SignedDuration;
 use rstest::rstest;
 use serde::Serialize;
 use serde_json::json;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Owner, Progress, Recorded, Refusal, Replay};
-use zirbana_faults::{Fault as Cut, Line};
+use zirbana_accounts::{Observation, Owner, Progress, Recorded, Refusal, Replay};
+use zirbana_faults::{Broken, Fault as Cut, Line, sweep};
 use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Record;
@@ -39,6 +40,7 @@ enum Answer {
 enum Act {
     Create(u32),
     CreateThenResize,
+    CreateAndClear,
     Adopt,
     AdoptThenResize,
     Resize,
@@ -73,6 +75,12 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
             (Act::CreateThenResize, _) => {
                 let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None };
                 step.change(cloud, &made, Alteration::Resize(2), None).await?;
+            }
+            (Act::CreateAndClear, _) => {
+                step.create(cloud, 3).await?;
+                for (owner, found) in step.abandoned(cloud).await? {
+                    step.remove(cloud, &Recorded { identity: found.identity, owner: Some(owner), account: None }).await?;
+                }
             }
             (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity).await?),
             (Act::AdoptThenResize, Some(held)) => {
@@ -163,6 +171,43 @@ async fn a_change_ends_as_its_supplier_answers_and_records_what_stands(
     let is_open = matches!(want, Answer::Unresolved | Answer::Unfinished);
     assert_eq!((answer, cloud.sent().len(), recorded.basis().is_some(), recorded.open().is_some()), (want, sent, stands, is_open), "{recorded:?}");
     Ok(())
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_replacement_that_fails_stays_on_record_until_removed_and_gives_way_to_a_corrected_plan_wherever_its_run_was_cut(
+    #[values(Act::Create(2), Act::CreateThenResize)] act: Act,
+    #[values(Cut::Unsent, Cut::Unanswered, Cut::KilledBefore, Cut::KilledAfter)] fault: Cut,
+) -> Result<(), Broken<Failed>> {
+    sweep(fault, 1, async |line| {
+        let (memory, cloud) = (Memory::default(), cloud(Replay::Name));
+        let environment = over(memory.clone());
+        let claimed = async || environment.claim::<_, Record<String>>(Scope::everything(), &holder("ann")).await;
+        let claim = claimed().await?;
+        assert_eq!(ordered(&claim, &cloud, wanted(Act::Create(1)), None, false).await?, Answer::Done);
+        let first = record(&claim).basis();
+        claim.release().await?;
+        let replacing = |act| Change { action: Action::Replace, basis: first, ..wanted(act) };
+        if matches!(act, Act::Create(_)) {
+            cloud.end_operations(Progress::Failed { reason: "no capacity".to_owned() }, true);
+        }
+        let cut = async { ordered(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &cloud.behind(line), replacing(act), None, false).await };
+        drop(line.until_killed(cut).await);
+        sleep(environment.lease * 2).await;
+        let claim = claimed().await?;
+        let again = ordered(&claim, &cloud, replacing(act), None, false).await?;
+        assert!(matches!(again, Answer::Rejected | Answer::Refused(_)), "{line}: {again:?}");
+        let failed = record(&claim);
+        let owners = || cloud.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
+        assert_eq!((failed.basis(), failed.open().is_some(), failed.live().map(|request| request.id).collect()), (first, false, owners()), "{line}: {failed:?}");
+        cloud.end_operations(Progress::Finished, true);
+        assert_eq!(ordered(&claim, &cloud, replacing(Act::CreateAndClear), None, false).await?, Answer::Done, "{line}");
+        let sizes = cloud.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
+        assert_eq!((record(&claim).left.len(), sizes), (0, vec![1, 3]), "{line}: {:?}", record(&claim));
+        Ok(())
+    })
+    .await
+    .map(drop)
 }
 
 #[tokio::test(start_paused = true)]

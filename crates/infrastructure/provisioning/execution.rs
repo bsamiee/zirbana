@@ -181,6 +181,7 @@ pub struct Step<'run, Address, E> {
     pub change: &'run Change<Address>,
     pub request: Request<Address>,
     pub(crate) standing: Option<Request<Address>>,
+    pub(crate) left: Vec<Request<Address>>,
     #[debug(skip)]
     scheduler: &'run Scheduler<'run, Address, E>,
     pub(crate) deadline: Option<Instant>,
@@ -254,7 +255,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub(crate) fn refused(&self, fault: Fault) -> ChangeError<Address> { ChangeError { address: self.change.address.clone(), request: Some(self.request.id), fault } }
 
-    async fn save(&self, record: Record<Address>) -> Result<(), ChangeError<Address>> {
+    pub(crate) async fn save(&self, record: Record<Address>) -> Result<(), ChangeError<Address>> {
         match self.scheduler.records(self.change) {
             Some(records) => records.write(&self.change.address, record).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
             None => Ok(()),
@@ -268,7 +269,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub async fn submit(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
         self.request.receipt = Some(serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?);
-        self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await
+        self.save(Record { standing: self.standing.clone(), left: self.left.clone(), latest: Some(self.request.clone()) }).await
     }
 
     fn is_unchanged(&self, outputs: &Outputs) -> bool {
@@ -279,7 +280,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
         };
         let recorded = || self.scheduler.records(self.change)?.read(&self.change.address);
-        receipt.is_none() && *action != Action::Remove && recorded().is_some_and(|record| record.latest.is_none() && record.standing.as_ref().is_some_and(is_same))
+        receipt.is_none() && *action != Action::Remove && recorded().is_some_and(|record| record.latest.is_none() && record.left.len() == self.left.len() && record.standing.as_ref().is_some_and(is_same))
     }
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
@@ -287,8 +288,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.request.settle(outcome);
         let request = self.request.clone();
         let earlier = self.standing.as_ref().filter(|_| !is_removed);
-        let record = if stands { Record { standing: Some(request), latest: None } } else { Record { standing: earlier.cloned(), latest: Some(request) } };
-        self.save(record).await
+        let (standing, latest) = if stands { (Some(request), None) } else { (earlier.cloned(), Some(request)) };
+        self.save(Record { standing, left: self.left.clone(), latest }).await
     }
 }
 
@@ -419,6 +420,7 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
             change,
             request,
             standing: record.standing,
+            left: record.left,
             scheduler: self,
             deadline: change.within.and_then(|within| Instant::now().checked_add(Duration::try_from(within).unwrap_or_default())),
             permit,

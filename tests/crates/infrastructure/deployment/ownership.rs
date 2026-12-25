@@ -86,7 +86,7 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
     let outputs = Outputs { values: outputs.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect(), ..Outputs::default() };
     let (inputs, dependencies, outcome) = (Outputs::default(), BTreeSet::new(), Some(Ok(outputs)));
     let standing = Request { id, at, action: Action::Create, work, inputs, dependencies, scope: None, protected, basis: None, receipt: None, outcome, ended: Some(at) };
-    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None });
+    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None, .. });
     Ok(())
 }
 
