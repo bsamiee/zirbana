@@ -17,7 +17,7 @@ use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
     ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
-    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum, Volume,
+    MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use futures::future;
@@ -191,10 +191,9 @@ impl Docker {
         let made = project.volume_labels(identity);
         let own = filters("label", made.iter().map(|(key, value)| format!("{key}={value}")).collect());
         let free = self.volumes(own.into_iter().chain(filters("dangling", vec!["true".to_owned()])).collect()).await?;
-        let stores = |held: &Volume, path: &str| project.namespace.value(Some(&held.labels), Label::Path).map(Path::new) == Some(Path::new(path));
+        let earlier = project.stored(identity, &free);
         let mounted = paths.into_iter().map(|path| {
-            let earlier = free.iter().filter(|held| stores(held, &path)).max_by(|left, right| left.created_at.cmp(&right.created_at));
-            let source = earlier.map_or_else(|| project.container_name(Uuid::new_v4().simple()), |held| held.name.clone());
+            let source = earlier.get(Path::new(&path)).map_or_else(|| project.container_name(Uuid::new_v4().simple()), |held| held.name.clone());
             let labels = made.clone().into_iter().chain(project.namespace.keyed([(Label::Path, &path)])).collect();
             let volume_options = Some(MountVolumeOptions { labels: Some(labels), ..MountVolumeOptions::default() });
             Mount { typ: Some(MountType::VOLUME), source: Some(source), target: Some(path), volume_options, ..Mount::default() }

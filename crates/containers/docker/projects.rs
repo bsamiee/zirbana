@@ -7,10 +7,12 @@ use core::hash::BuildHasher;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
 use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -130,6 +132,12 @@ impl Project {
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
 
+    pub(crate) fn stored<'held>(&self, identity: &str, volumes: impl IntoIterator<Item = &'held Volume>) -> BTreeMap<&'held Path, &'held Volume> {
+        let label = |held: &'held Volume, label: Label| self.namespace.value(Some(&held.labels), label);
+        let own = volumes.into_iter().filter(|held| self.owns(Some(&held.labels)) && label(held, Label::Name) == Some(identity));
+        own.filter_map(|held| Some((Path::new(label(held, Label::Path)?), held))).sorted_by(|(_, one), (_, other)| one.created_at.cmp(&other.created_at)).collect()
+    }
+
     pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
 
     #[must_use]
@@ -195,6 +203,12 @@ impl Observation {
     pub fn storage<'held>(&self, container: &'held ContainerInspectResponse) -> Storage<'held> {
         let (kept, removed) = mounted_volumes(container).partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
         Storage { kept, removed }
+    }
+
+    #[must_use]
+    pub fn returning<'held>(&'held self, project: &Project, identity: &str) -> BTreeMap<&'held Path, &'held Volume> {
+        let mounted = self.containers.iter().flat_map(mounted_volumes).collect::<BTreeSet<_>>();
+        project.stored(identity, self.volumes.iter().filter(|held| !mounted.contains(held.name.as_str())))
     }
 }
 
