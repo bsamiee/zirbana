@@ -957,7 +957,14 @@ async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<
         reader.close().await?;
         assert_eq!(owners().await?, ("ledger".to_owned(), false, vec!["postgres".to_owned(), "ledger".to_owned()]), "`existing` leaves the database to its owner");
 
+        let warns = async || -> Result<bool, Box<dyn Error>> {
+            let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
+            Ok(String::from_utf8(plan)?.contains("its adoption gives login `ledger` a new password"))
+        };
+        fs_err::write(&definition, overridden("adopt"))?;
+        assert!(warns().await?, "the plan says that adoption changes the password of the login");
         apply(&overridden("adopt"), &[]).await?;
+        assert!(!warns().await?, "the adopted login keeps its password from then on");
         let mut writer = reached("ledger").await?;
         let rows = sqlx::query_scalar::<_, i32>("SELECT n FROM entry ORDER BY n").fetch_all(&mut writer).await?;
         sqlx::query("ALTER TABLE entry ADD COLUMN at timestamptz").execute(&mut writer).await?;

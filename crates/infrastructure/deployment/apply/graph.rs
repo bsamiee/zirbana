@@ -396,7 +396,7 @@ impl<'plan> Planning<'plan> {
             let declared = self.placement.resources.daemons.iter().filter(|daemon| daemon.on.name() == name && self.includes(&(&daemon.id).into()));
             changes.daemons(name, Some(services), declared)?;
             let kept = self.works.keys().filter(|address| matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name && self.serves(on)));
-            kept.for_each(|daemon| changes.part(daemon.clone(), &whole, Value::Null));
+            kept.for_each(|daemon| _ = changes.part(daemon.clone(), &whole, Value::Null));
         }
         Ok(())
     }

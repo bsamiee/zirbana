@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision, Trigger};
@@ -18,7 +18,7 @@ use zirbana_costs::prices::{Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{Instance, Share, ShareKind};
+use zirbana_placement::services::{Instance, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_provisioning::record::Record;
 
@@ -71,7 +71,11 @@ impl Changes<'_> {
         change
     }
 
-    pub(crate) fn part(&mut self, address: Address, whole: &Address, stated: Value) { self.workload(address, [], stated).part_of = Some(whole.clone()); }
+    pub(crate) fn part(&mut self, address: Address, whole: &Address, stated: Value) -> &mut Change<Address, Value> {
+        let part = self.workload(address, [], stated);
+        part.part_of = Some(whole.clone());
+        part
+    }
 
     fn converge(&mut self, address: Address, (acquisition, settled): (Action, Action), needs: impl IntoIterator<Item = Address>, work: Value) -> &mut Change<Address, Value> {
         let protected = self.is_protected(&address);
@@ -152,6 +156,8 @@ impl Changes<'_> {
         Ok((graph, refusals))
     }
 
+    // --- [WORKLOADS]
+
     pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
         &mut self,
         on: &Name,
@@ -189,11 +195,17 @@ impl Changes<'_> {
             let work = match &share.kind {
                 ShareKind::Database { structure, extensions, settings, limits, queues, streams } => json!({
                     "name": share.native_name, "origin": share.origin, "extensions": extensions, "settings": settings, "limits": limits, "structure": structure, "replicas": share.replicas,
-                    "queues": queues, "streams": streams, "login": adopted(share),
+                    "queues": queues, "streams": streams,
                 }),
                 kind => json!({ "name": share.native_name, "origin": share.origin, "settings": kind }),
             };
-            self.part(share.owner.clone(), &address, work);
+            let recorded = self.state.record(&share.owner).and_then(|held| Origin::deserialize(held.standing.as_ref()?.work.get("origin")?).ok());
+            let is_taken = matches!((&share.kind, &share.origin, recorded), (ShareKind::Database { .. }, Origin::Adopt(_), None | Some(Origin::Existing(_))));
+            let planned = self.part(share.owner.clone(), &address, work);
+            if is_taken {
+                let adopted = format!("gives login `{}` a new password, so clients that hold the present one can no longer connect", share.native_name);
+                (planned.action, planned.reason) = (Action::Adopt, Reason::Adopted(adopted));
+            }
             for message in share.kind.messages().filter(|message| message.name != share.owner) {
                 self.workload(message.name.clone(), [share.owner.clone()], json!({ "name": message.native_name, "in": share.owner, "delivery": message.delivery }));
             }
@@ -287,10 +299,6 @@ pub(crate) fn stated(declared: &impl Serialize, omitted: &[&str]) -> Result<Valu
     Ok(stated)
 }
 
-fn adopted(share: &Share) -> Option<String> {
-    matches!(share.origin, Origin::Adopt(_)).then(|| format!("{} receives a new password, so clients that hold the present one can no longer connect", share.object()))
-}
-
 // --- [EFFECTS]
 
 fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
@@ -311,6 +319,7 @@ fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interr
             let is_exclusive = ["published", "gpus"].into_iter().any(|held| change.work.get(held).is_some_and(|value| !value.is_null()));
             (if is_exclusive { Interruption::Service } else { Interruption::Connections }, DataEffect::Retained, free)
         }
+        ([.., Segment::Database(_)], Action::Adopt, None) => (Interruption::Connections, DataEffect::Retained, free),
         (_, Action::Create | Action::Adopt | Action::Run, None) => (Interruption::None, DataEffect::None, free),
         ([Segment::Instance(_), Segment::Runtime] | [Segment::Container(_) | Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)], _, None)
         | ([Segment::App(_) | Segment::Machine(_), Segment::Release], Action::Remove, None) => (Interruption::Service, DataEffect::Retained, free),
