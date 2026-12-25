@@ -36,10 +36,6 @@ create or replace function jobs.has_unread(held jobs.consumer_group) returns boo
     from jobs.stream s where s.name = held.stream
 $$;
 
-create or replace function jobs.holds_back(held jobs.consumer_group, ordering_key text) returns boolean language sql stable as $$
-    select exists (select from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.stream_group <> '' and j.ordering_key = holds_back.ordering_key and j.finished_at is null)
-$$;
-
 create or replace function jobs.ordering_lock(stream text, group_name text, ordering_key text) returns bigint language sql stable as $$
     select hashtextextended(jsonb_build_array('jobs.ordering', ordering_lock.stream, ordering_lock.group_name, ordering_lock.ordering_key)::text, 0)
 $$;
@@ -53,13 +49,13 @@ begin
             from jobs.stream h where h.name = resolve_position.stream);
 end $$;
 
-create or replace function jobs.feed_group(stream text, group_name text, wanted int, from_start boolean, at_position bigint) returns void language plpgsql as $$
+create or replace function jobs.feed_group(stream text, group_name text, wanted int, from_start boolean, at_position bigint) returns void
+    language plpgsql set enable_seqscan = off as $$
 #variable_conflict use_column
 declare
     held jobs.consumer_group;
     paused boolean;
     batch int;
-    locked text[];
 begin
     select g.* into held from jobs.consumer_group g where g.stream = feed_group.stream and g.name = feed_group.group_name;
     if found and not jobs.has_unread(held) then
@@ -77,20 +73,24 @@ begin
     if paused or not jobs.has_unread(held) then
         return;
     end if;
-    batch := coalesce((select case when jobs.holds_back(held, r.key) then greatest(feed_group.wanted, 1000) end
-                       from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit 1), feed_group.wanted);
-    locked := array(
-        select k.key from (select distinct u.key from (select r.key from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit batch) u) k
-        where case when jobs.holds_back(held, k.key) then pg_try_advisory_xact_lock(jobs.ordering_lock(held.stream, held.name, k.key)) end);
+    batch := coalesce((select greatest(feed_group.wanted, 1000)
+                       from (select r.key from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit 1) f
+                       where exists (select from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.ordering_key = f.key and j.finished_at is null)), feed_group.wanted);
     with unread as materialized (
-        select r.*, md5(r.id::text || '/' || held.name)::uuid as job from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit batch
+        select r.*, md5(r.id::text || '/' || held.name)::uuid as job
+        from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit batch
+    ), blocking as (
+        update jobs.job j set visible_at = j.visible_at where j.id = any(array(
+            select latest.id from (select distinct u.key from unread u where u.key is not null) k cross join lateral (
+                select e.id from jobs.job e where e.queue = held.stream and e.stream_group = held.name and e.ordering_key = k.key and e.finished_at is null
+                order by e.stream_position desc limit 1 for no key update skip locked) latest)) returning j.ordering_key
     ), unfed as (
-        select distinct on (u.job) u.*, u.key = any(locked) and jobs.holds_back(held, u.key) as is_behind from unread u
-        where not exists (select from jobs.job j where j.id = u.job) order by u.job, u.position
+        select distinct on (u.job) u.* from unread u where (select j.id from jobs.job j where j.id = u.job) is null order by u.job, u.position
     ), fed as (
         insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
             select u.job, u.stream, u.payload, u.headers,
-                   case when u.is_behind or u.key is not null and row_number() over (partition by u.key order by u.position) > 1 then 'infinity' else jobs.now() end,
+                   case when u.key is not null and (row_number() over (partition by u.key order by u.position) > 1 or u.key in (select b.ordering_key from blocking b))
+                        then 'infinity' else jobs.now() end,
                    u.sent_at, held.name, u.position, u.key
             from unfed u order by u.position
     )

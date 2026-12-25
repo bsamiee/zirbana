@@ -117,7 +117,7 @@ pub(super) async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T
 }
 
 pub(super) async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(String, String), sqlx::Error> {
-    let (id, delivery) = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease($1, 5, 1, $2::interval, NULL)").bind(queue).bind(lease).fetch_one(pool).await?;
+    let (id, delivery) = sqlx::query_as::<_, (Uuid, Uuid)>("SELECT id, delivery FROM jobs.lease($1, ARRAY[uuidv7()], 5, $2::interval, NULL)").bind(queue).bind(lease).fetch_one(pool).await?;
     Ok((id.to_string(), delivery.to_string()))
 }
 

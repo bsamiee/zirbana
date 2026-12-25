@@ -254,12 +254,12 @@ impl State {
 
     fn enqueue_scheduled(&mut self, name: &str, due: Option<Timestamp>, now: Moment) -> Result<Occurrence, JobsError> {
         let last = self.schedules.get(name).copied();
-        let ahead = |due: Timestamp| due.duration_since(now.wall);
-        if let Some(due) = due.filter(|&due| Some(due) > last && ahead(due) <= SignedDuration::from_mins(1)) {
+        let ahead = |slot: Timestamp| slot.duration_since(now.wall);
+        if let Some(slot) = due.filter(|&slot| Some(slot) > last && ahead(slot) <= SignedDuration::from_mins(1)) {
             let header = (!name.is_empty()).then(|| ("schedule".to_owned(), name.to_owned()));
-            let sent = NewJob { payload: to_raw_value(&due)?, headers: header.into_iter().collect(), .. };
-            self.enqueue(sent, now.at + Duration::try_from(ahead(due)).unwrap_or_default(), now);
-            self.schedules.insert(name.to_owned(), due);
+            let sent = NewJob { payload: to_raw_value(&slot)?, headers: header.into_iter().collect(), .. };
+            self.enqueue(sent, now.at + Duration::try_from(ahead(slot)).unwrap_or_default(), now);
+            self.schedules.insert(name.to_owned(), slot);
         }
         Ok(Occurrence { last: self.schedules.get(name).copied(), clock: now.wall })
     }

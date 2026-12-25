@@ -270,8 +270,8 @@ pub(crate) struct WorkerState {
 
 impl WorkerState {
     pub(crate) fn new(config: Arc<WorkerConfig>, now: Instant) -> Self {
+        let cursors = config.schedules.iter().map(|_| Cursor { reading: None, next: Some(now) }).collect();
         Self {
-            cursors: config.schedules.iter().map(|_| Cursor { reading: None, next: Some(now) }).collect(),
             config,
             held: BTreeMap::new(),
             notices: BTreeMap::new(),
@@ -281,6 +281,7 @@ impl WorkerState {
             next_lease: Some(now),
             next_update: Some(now),
             batch: usize::MAX,
+            cursors,
             stopping: None,
         }
     }
@@ -344,7 +345,7 @@ impl WorkerState {
             Input::StepRecorded { delivery, kind, recorded, reply } => {
                 let waiting = self.held.get_mut(&delivery).and_then(|held| held.steps.take()).unwrap_or_default();
                 self.recorded(delivery, kind, &recorded, now);
-                let following = waiting.into_iter().filter_map(|(request, reply)| self.request_step(request, reply));
+                let following = waiting.into_iter().filter_map(|(request, asker)| self.request_step(request, asker));
                 iter::once(Command::Answer(reply, recorded)).chain(following).collect()
             }
             Input::Leased { result: Ok(Leased { envelopes, deadline, again }), .. } => {

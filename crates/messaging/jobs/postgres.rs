@@ -104,7 +104,7 @@ impl Postgres {
         self.0.upkeep.get_or_init(|| {
             let (pool, leases, schema, subscriptions) = (self.0.pool.clone(), self.0.leases.clone(), self.0.schema.clone(), Arc::clone(&self.0.subscriptions));
             AbortOnDropHandle::new(tokio::spawn(async move {
-                let _closed = pool.close_event().do_until(join(schema.keep_maintained(&leases), subscriptions.follow(&schema))).await;
+                let _closed = Box::pin(pool.close_event().do_until(join(schema.keep_maintained(&leases), subscriptions.follow(&schema)))).await;
                 let closing = leases.close();
                 subscriptions.interrupt();
                 closing.await;

@@ -140,8 +140,8 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
         let WorkerOptions { source, worker, slots } = decoded(&line)?;
         let grace_period = worker.grace_period.get();
         let draining = async {
-            while let Some(line) = requests.next().await {
-                if matches!(decoded(&line?), Ok(Request::Shutdown)) {
+            while let Some(request) = requests.next().await {
+                if matches!(decoded(&request?), Ok(Request::Shutdown)) {
                     break;
                 }
             }

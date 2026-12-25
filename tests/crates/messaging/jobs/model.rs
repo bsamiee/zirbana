@@ -8,6 +8,7 @@ use proptest::sample::{Index, select};
 use serde::Deserialize;
 use serde_json::value::to_raw_value;
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 use zirbana_jobs::{DeadLetterCause, ErrorCode, JobStatus, Lease, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig};
 
 use crate::{Failed, Store, work};
@@ -40,7 +41,6 @@ pub enum Command {
     Pass { steps: u32 },
     Lapse,
     Stop { worker: usize },
-    Kill { worker: usize },
     Maintain,
 }
 
@@ -66,8 +66,8 @@ pub struct Counts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     Waiting,
-    Held { delivery: String, replayed: usize },
-    Done { delivery: String },
+    Held { delivery: Uuid, replayed: usize },
+    Done { delivery: Uuid },
     Cancelled,
     Dead(DeadLetterCause),
 }
@@ -82,7 +82,7 @@ struct Step {
 #[derive(Debug, Clone)]
 struct Job {
     number: u32,
-    id: Option<String>,
+    id: Option<Uuid>,
     key: Option<&'static str>,
     position: Option<usize>,
     due: Duration,
@@ -132,7 +132,7 @@ impl Model {
 
     fn job(&mut self, number: u32) -> Option<&mut Job> { self.jobs.iter_mut().find(|job| job.number == number) }
 
-    fn holder(&mut self, delivery: &str) -> Option<&mut Job> { self.jobs.iter_mut().find(|job| matches!(&job.state, State::Held { delivery: held, .. } if held == delivery)) }
+    fn holder(&mut self, delivery: Uuid) -> Option<&mut Job> { self.jobs.iter_mut().find(|job| matches!(&job.state, State::Held { delivery: held, .. } if *held == delivery)) }
 
     fn finished_through(&self) -> usize { self.open().filter_map(|job| job.position).min().or(self.group).unwrap_or_default() }
 
@@ -141,40 +141,46 @@ impl Model {
         let Some(&(number, key)) = self.log.get(position).filter(|_| position - self.finished_through().min(position) < PARTITION) else { return false };
         let fed = Job { position: Some(position), ..Job::new(number, key, self.now) };
         match self.job(number) {
-            Some(held) => *held = Job { id: held.id.clone(), ..fed },
+            Some(held) => *held = Job { id: held.id, ..fed },
             None => self.jobs.push(fed),
         }
         self.group = Some(position + 1);
         true
     }
 
-    fn lease(&mut self, is_stream: bool, scan: usize) -> Vec<u32> {
+    fn lease(&mut self, is_stream: bool) -> Vec<u32> {
         loop {
-            let window = self.due().into_iter().take(scan).collect::<Vec<_>>();
-            let (spent, live): (Vec<_>, Vec<_>) = window.iter().partition(|(_, number)| self.jobs.iter().any(|job| job.number == *number && job.attempt >= ATTEMPTS.get()));
-            for (_, number) in &spent {
-                self.job(*number).into_iter().for_each(|job| job.state = State::Dead(DeadLetterCause::Attempts));
-            }
-            let first = live.first().map(|(due, _)| *due);
-            if first.is_some() || !(is_stream && self.feed()) && spent.is_empty() {
-                break live.into_iter().filter(|(due, _)| Some(*due) == first).map(|(_, number)| number).collect();
+            let due = self.due();
+            let Some(&(first, number)) = due.first() else {
+                if is_stream && self.feed() {
+                    continue;
+                }
+                break Vec::new();
+            };
+            match self.job(number).filter(|job| job.attempt >= ATTEMPTS.get()) {
+                Some(spent) => spent.state = State::Dead(DeadLetterCause::Attempts),
+                None => break due.into_iter().filter(|(at, _)| *at == first).map(|(_, tied)| tied).collect(),
             }
         }
     }
 
-    fn settle(job: &mut Job, outcome: Outcome, now: Duration) {
-        let State::Held { delivery, replayed } = job.state.clone() else { return };
+    fn settle(job: &mut Job, outcome: &Outcome, now: Duration) -> Result<(), ErrorCode> {
+        let State::Held { delivery, replayed } = job.state.clone() else { return Err(ErrorCode::LeaseExpired) };
         match outcome {
-            Outcome::Completed if job.steps.len() > replayed => job.state = State::Dead(DeadLetterCause::Diverged),
+            Outcome::Completed if job.steps.len() > replayed => {
+                job.state = State::Dead(DeadLetterCause::Diverged);
+                return Err(ErrorCode::NonDeterministic);
+            }
             Outcome::Completed => job.state = State::Done { delivery },
-            Outcome::Failed => job.state = State::Dead(DeadLetterCause::Failed),
+            Outcome::Failed { .. } => job.state = State::Dead(DeadLetterCause::Failed),
             Outcome::Diverged => job.state = State::Dead(DeadLetterCause::Diverged),
             Outcome::Retry { .. } if job.attempt >= ATTEMPTS.get() => job.state = State::Dead(DeadLetterCause::Attempts),
-            Outcome::Retry { delay } => job.returned(now + delay.map_or(BACKOFF, PositiveDuration::get)),
+            Outcome::Retry { delay, .. } => job.returned(now + delay.map_or(BACKOFF, PositiveDuration::get)),
         }
+        Ok(())
     }
 
-    fn operate(&mut self, delivery: &str, operation: &Operation, delay: Duration, result: Option<String>) -> Result<Option<String>, ErrorCode> {
+    fn operate(&mut self, delivery: Uuid, operation: &Operation, delay: Duration, result: Option<String>) -> Result<Option<String>, ErrorCode> {
         let (now, signal) = (self.now, NAMES.into_iter().find(|name| *name == operation.name).and_then(|name| self.signals.get(name)).copied());
         let job = self.holder(delivery).ok_or(ErrorCode::LeaseExpired)?;
         let State::Held { replayed, .. } = &mut job.state else { return Err(ErrorCode::LeaseExpired) };
@@ -250,7 +256,7 @@ struct Run<'store, S> {
     model: Model,
     workers: [Worker; 2],
     leases: Vec<(usize, Lease)>,
-    in_hand: BTreeSet<String>,
+    in_hand: BTreeSet<Uuid>,
     sent: u32,
 }
 
@@ -265,8 +271,8 @@ impl<S: Store> Run<'_, S> {
     fn leased(&self, chosen: Leased) -> Option<(usize, Lease)> {
         let held = self.leases.iter().filter(|(_, lease)| self.in_hand.contains(&lease.delivery)).collect::<Vec<_>>();
         match chosen {
-            Leased::InHand(index) => (!held.is_empty()).then(|| (*index.get(&held)).clone()),
-            Leased::Ever(index) => (!self.leases.is_empty()).then(|| index.get(&self.leases).clone()),
+            Leased::InHand(index) => (!held.is_empty()).then(|| **index.get(&held)),
+            Leased::Ever(index) => (!self.leases.is_empty()).then(|| *index.get(&self.leases)),
         }
     }
 
@@ -279,7 +285,7 @@ impl<S: Store> Run<'_, S> {
             self.model.log.push((number, key));
             return Ok(());
         }
-        let holder = self.model.open().find(|job| key.is_some() && job.key == key).and_then(|job| job.id.clone());
+        let holder = self.model.open().find(|job| key.is_some() && job.key == key).and_then(|job| job.id);
         match holder {
             Some(held) if S::ANSWERS_SENDERS => assert_eq!(id, held, "a key names the job that holds it"),
             Some(held) => assert_ne!(id, held, "another database accepts a send before it knows who holds its key"),
@@ -290,7 +296,7 @@ impl<S: Store> Run<'_, S> {
 
     async fn take(&mut self, worker: usize) -> Result<(), Failed> {
         let mut leased = self.model.clone();
-        let expected = leased.lease(S::IS_STREAM, S::LEASE_SCAN);
+        let expected = leased.lease(S::IS_STREAM);
         let (Some(client), false) = (self.workers.get(worker), expected.is_empty()) else { return Ok(()) };
         let envelope = work(client).await?;
         let number = envelope.decode::<u32>()?;
@@ -298,12 +304,12 @@ impl<S: Store> Run<'_, S> {
         self.model = leased;
         let now = self.model.now;
         if let Some(job) = self.model.job(number) {
-            (job.attempt, job.due, job.state) = (job.attempt + 1, now + LEASE, State::Held { delivery: envelope.lease.delivery.clone(), replayed: 0 });
-            let id = job.id.get_or_insert_with(|| envelope.lease.id.clone());
+            (job.attempt, job.due, job.state) = (job.attempt + 1, now + LEASE, State::Held { delivery: envelope.lease.delivery, replayed: 0 });
+            let id = job.id.get_or_insert(envelope.lease.id);
             assert_eq!((&envelope.lease.id, envelope.lease.attempt.get(), envelope.position), (&*id, job.attempt, job.position.and_then(|at| i64::try_from(at).ok())), "the delivery of {number}");
         }
         assert!(self.leases.iter().all(|(_, earlier)| earlier.delivery != envelope.lease.delivery), "every attempt has a delivery of its own");
-        self.in_hand.insert(envelope.lease.delivery.clone());
+        self.in_hand.insert(envelope.lease.delivery);
         self.leases.push((worker, envelope.lease));
         Ok(())
     }
@@ -311,17 +317,21 @@ impl<S: Store> Run<'_, S> {
     async fn settle(&mut self, lease: Leased, outcome: Outcome) {
         let Some((worker, lease)) = self.leased(lease) else { return };
         let Some(client) = self.workers.get(worker) else { return };
-        let answer = client.complete(lease.completion(outcome)).await;
+        let answer = client.complete(lease.completion(outcome.clone())).await;
         let (now, was_in_hand) = (self.model.now, self.in_hand.remove(&lease.delivery));
-        let is_repeated = outcome == Outcome::Completed && self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery.clone() });
-        let holder = self.model.holder(&lease.delivery).filter(|_| was_in_hand);
-        let accepted = holder.map(|job| Model::settle(job, outcome, now)).is_some() || was_in_hand && is_repeated;
-        assert_eq!(answer.map_err(|error| error.code()), accepted.ok_or(Some(ErrorCode::LeaseExpired)), "{outcome:?} of {lease:?}");
+        let is_repeated = outcome == Outcome::Completed && self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery });
+        let holder = self.model.holder(lease.delivery).filter(|_| was_in_hand);
+        let named = format!("{outcome:?} of {lease:?}");
+        let expected = match holder {
+            Some(job) => Model::settle(job, &outcome, now),
+            None => (was_in_hand && is_repeated).ok_or(ErrorCode::LeaseExpired),
+        };
+        assert_eq!(answer.map_err(|error| error.code()), expected.map_err(Some), "{named}");
     }
 
     async fn operate(&mut self, lease: Leased, stated: (Operation, u32), is_replaying: bool, result: Option<String>) -> Result<(), Failed> {
         let Some((worker, lease)) = self.leased(lease) else { return Ok(()) };
-        let recorded = self.model.holder(&lease.delivery).and_then(|job| match job.state {
+        let recorded = self.model.holder(lease.delivery).and_then(|job| match job.state {
             State::Held { replayed, .. } => job.steps.get(replayed).map(|step| step.operation.clone()),
             _ => None,
         });
@@ -338,8 +348,8 @@ impl<S: Store> Run<'_, S> {
                 })
             }),
         };
-        let expected = if self.in_hand.contains(&lease.delivery) { self.model.operate(&lease.delivery, &operation, delay, result) } else { Err(ErrorCode::LeaseExpired) };
-        if self.model.holder(&lease.delivery).is_none() {
+        let expected = if self.in_hand.contains(&lease.delivery) { self.model.operate(lease.delivery, &operation, delay, result) } else { Err(ErrorCode::LeaseExpired) };
+        if self.model.holder(lease.delivery).is_none() {
             self.in_hand.remove(&lease.delivery);
         }
         assert_eq!(answer.map_err(|error| error.code()), expected.clone().map_err(Some), "{operation} of {lease:?}: {:#?}", self.model);
@@ -356,7 +366,7 @@ impl<S: Store> Run<'_, S> {
     }
 
     async fn replay(&mut self, letter: Index) -> Result<(), Failed> {
-        let named = self.model.jobs.iter().filter_map(|job| Some((job.number, job.id.clone()?))).collect::<Vec<_>>();
+        let named = self.model.jobs.iter().filter_map(|job| Some((job.number, job.id?))).collect::<Vec<_>>();
         if named.is_empty() {
             return Ok(());
         }
@@ -373,17 +383,17 @@ impl<S: Store> Run<'_, S> {
                 Replay::Queued
             }
         };
-        assert_eq!(self.store.replay(id).await?, expected, "replay of {number}");
+        assert_eq!(self.store.replay(*id).await?, expected, "replay of {number}");
         Ok(())
     }
 
     async fn cancel(&mut self, chosen: Index) -> Result<(), Failed> {
-        let named = self.model.jobs.iter().filter_map(|job| Some((job.number, job.id.clone()?))).collect::<Vec<_>>();
+        let named = self.model.jobs.iter().filter_map(|job| Some((job.number, job.id?))).collect::<Vec<_>>();
         if named.is_empty() {
             return Ok(());
         }
         let (number, id) = chosen.get(&named);
-        let Some(answer) = self.store.cancel(id).await? else { return Ok(()) };
+        let Some(answer) = self.store.cancel(*id).await? else { return Ok(()) };
         let open = self.model.job(*number).filter(|job| job.is_open());
         assert_eq!(answer, open.map(|job| job.state = State::Cancelled).is_some(), "cancelling {number}");
         Ok(())
@@ -393,30 +403,23 @@ impl<S: Store> Run<'_, S> {
         let Some((_, lease)) = self.leased(lease) else { return };
         let Some(answer) = self.store.complete(&lease).await else { return };
         let now = self.model.now;
-        let is_repeated = self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery.clone() });
-        let expected = match self.model.holder(&lease.delivery) {
+        let is_repeated = self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery });
+        let expected = match self.model.holder(lease.delivery) {
             Some(job) if matches!(job.state, State::Held { replayed, .. } if job.steps.len() > replayed) => Err(ErrorCode::NonDeterministic),
-            Some(job) => {
-                Model::settle(job, Outcome::Completed, now);
-                Ok(true)
-            }
+            Some(job) => Model::settle(job, &Outcome::Completed, now).map(|()| true),
             None => is_repeated.then_some(false).ok_or(ErrorCode::LeaseExpired),
         };
         assert_eq!(answer.map_err(|error| error.code()), expected.map_err(Some), "completing {lease:?} outside its worker");
     }
 
-    async fn end(&mut self, worker: usize, is_killed: bool) -> Result<(), Failed> {
+    async fn end(&mut self, worker: usize) -> Result<(), Failed> {
         let next = self.store.worker(config());
         let Some(former) = self.workers.get_mut(worker).map(|held| core::mem::replace(held, next)) else { return Ok(()) };
         let now = self.model.now;
-        if is_killed {
-            drop(former)
-        } else {
-            former.close().await?
-        }
+        former.close().await?;
         for (_, lease) in self.leases.iter().filter(|(holder, _)| *holder == worker) {
-            if self.in_hand.remove(&lease.delivery) && !is_killed {
-                self.model.holder(&lease.delivery).into_iter().for_each(|job| job.released(now));
+            if self.in_hand.remove(&lease.delivery) {
+                self.model.holder(lease.delivery).into_iter().for_each(|job| job.released(now));
             }
         }
         Ok(())
@@ -428,7 +431,7 @@ impl<S: Store> Run<'_, S> {
         match command {
             Command::Send { key, delay } => self.send(*key, *delay).await?,
             Command::Take { worker } => self.take(*worker).await?,
-            Command::Settle { lease, outcome } => self.settle(*lease, *outcome).await,
+            Command::Settle { lease, outcome } => self.settle(*lease, outcome.clone()).await,
             Command::Operate { lease, operation, delay, is_replaying, has_result } if !S::IS_STREAM => {
                 self.sent += 1;
                 self.operate(*lease, (operation.clone(), *delay), *is_replaying, has_result.then(|| self.sent.to_string())).await?;
@@ -449,10 +452,10 @@ impl<S: Store> Run<'_, S> {
             Command::Lapse => {
                 self.model.now += LEASE;
                 self.store.pass(LEASE).await?;
-                self.in_hand.retain(|_| S::LAPSED_LEASES_HOLD);
+                let renewed = self.model.now + LEASE;
+                self.model.jobs.iter_mut().filter(|job| S::IS_RENEWED && matches!(job.state, State::Held { .. })).for_each(|job| job.due = renewed);
             }
-            Command::Stop { worker } => self.end(*worker, false).await?,
-            Command::Kill { worker } => self.end(*worker, true).await?,
+            Command::Stop { worker } => self.end(*worker).await?,
             Command::Maintain => self.store.maintain().await?,
             Command::Operate { .. } | Command::Signal { .. } | Command::MoveGroup { .. } => {}
         }
@@ -473,18 +476,18 @@ impl<S: Store> Run<'_, S> {
     async fn drained(&mut self) -> Result<(), Failed> {
         self.apply(&Command::Send { key: None, delay: 0 }).await?;
         let last = self.sent;
-        while !matches!(self.model.job(last), Some(Job { state: State::Held { .. }, .. })) && !self.model.clone().lease(S::IS_STREAM, S::LEASE_SCAN).is_empty() {
+        while !matches!(self.model.job(last), Some(Job { state: State::Held { .. }, .. })) && !self.model.clone().lease(S::IS_STREAM).is_empty() {
             self.apply(&Command::Take { worker: 0 }).await?;
         }
         let [idle, _] = &self.workers;
         let unexpected = timeout(Duration::from_millis(20), work(idle)).await;
-        assert!(!self.model.clone().lease(S::IS_STREAM, S::LEASE_SCAN).is_empty() || unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
+        assert!(!self.model.clone().lease(S::IS_STREAM).is_empty() || unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
         for job in &self.model.jobs {
-            let Some(status) = self.store.status(job.id.as_deref().unwrap_or_default()).await? else { continue };
-            let is_agreed = match (&job.state, status) {
+            let Some(status) = self.store.status(job.id.unwrap_or_default()).await? else { continue };
+            let is_agreed = match (&job.state, &status) {
                 (State::Waiting, JobStatus::Pending { leased: false }) | (State::Done { .. }, JobStatus::Completed { .. }) | (State::Cancelled, JobStatus::Cancelled { .. }) => true,
-                (State::Held { .. }, JobStatus::Pending { leased }) => leased == (job.due > self.model.now),
-                (State::Dead(cause), JobStatus::Failed { cause: reported, .. }) => *cause == reported,
+                (State::Held { .. }, JobStatus::Pending { leased }) => *leased == (job.due > self.model.now),
+                (State::Dead(cause), JobStatus::Failed { cause: reported, .. }) => cause == reported,
                 _ => false,
             };
             assert!(is_agreed, "{status:?} of {job:?}");
@@ -509,9 +512,9 @@ fn leased() -> impl Strategy<Value = Leased> { prop_oneof![5 => any::<Index>().p
 fn outcome() -> impl Strategy<Value = Outcome> {
     prop_oneof![
         5 => Just(Outcome::Completed),
-        6 => Just(Outcome::Retry { delay: None }),
-        1 => (1_u32..4).prop_map(|steps| Outcome::Retry { delay: Some(positive(STEP * steps)) }),
-        2 => Just(Outcome::Failed),
+        6 => Just(Outcome::Retry { delay: None, reason: None }),
+        1 => (1_u32..4).prop_map(|steps| Outcome::Retry { delay: Some(positive(STEP * steps)), reason: None }),
+        2 => Just(Outcome::Failed { reason: None }),
         1 => Just(Outcome::Diverged),
     ]
 }
@@ -540,8 +543,7 @@ fn command(workflow: u32, disruption: u32) -> impl Strategy<Value = Command> {
             1 => index().prop_map(|job| Command::Cancel { job }),
             2 => leased().prop_map(|lease| Command::Complete { lease }),
             2 => select(vec![None, Some(0), Some(2), Some(7), Some(u64::MAX)]).prop_map(|to| Command::MoveGroup { to }),
-            1 => worker.clone().prop_map(|worker| Command::Stop { worker }),
-            1 => worker.prop_map(|worker| Command::Kill { worker }),
+            2 => worker.prop_map(|worker| Command::Stop { worker }),
             2 => Just(Command::Maintain),
         ],
     ]

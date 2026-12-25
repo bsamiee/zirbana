@@ -71,7 +71,7 @@ impl RetryPolicy {
     pub(crate) fn backoff(&self, job: Uuid, attempt: NonZero<u32>) -> Duration {
         let doubled = self.initial.get().as_micros().saturating_mul(2_u128.saturating_pow(attempt.get() - 1));
         let stated = doubled.min(self.cap.get().as_micros());
-        let share = self.jitter.then_some(job.as_u128() % (1 << u32::BITS)).unwrap_or_default();
+        let share = if self.jitter { job.as_u128() % (1 << u32::BITS) } else { 0 };
         let earlier = (stated / 2 * share) >> u32::BITS;
         Duration::from_micros(u64::try_from(stated - earlier).unwrap_or(u64::MAX))
     }
@@ -133,7 +133,8 @@ impl Worker {
             tokio::select! {
                 biased;
                 () = &mut stop, if !stop.is_terminated() => self.shutdown(),
-                Some((delivery, completion)) = handling.next() => {
+                Some(handled) = handling.next() => {
+                    let (delivery, completion): (Uuid, Option<Completion>) = handled;
                     cancellations.remove(&delivery);
                     settling.extend(completion.map(|completion| self.settle(completion)));
                 }
@@ -180,17 +181,17 @@ impl Worker {
             biased;
             ended = &mut handled => Some(ended),
             reason = delivery.reason() => {
-                let grace = Some(self.config.grace_period.get()).filter(|_| delivery.cooperative.load(Ordering::Relaxed));
+                let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
                 let limit = self.config.timeout.filter(|_| reason == CancellationReason::Timeout);
                 let overrun = limit.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get())));
                 tokio::select! {
                     biased;
-                    Ok(_) = latest.wait_for(|reason| *reason == Some(CancellationReason::Shutdown)) => None,
+                    Ok(_) = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => None,
                     ended = &mut handled => Some(ended.map(|outcome| match outcome {
                         Outcome::Retry { delay, reason: None } => Outcome::Retry { delay, reason: overrun },
                         stated => stated,
                     })),
-                    () = time::sleep(grace.unwrap_or_default()) => overrun.map(Err),
+                    () = time::sleep(grace) => overrun.map(Err),
                 }
             }
         };

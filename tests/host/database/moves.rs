@@ -58,7 +58,7 @@ impl Database {
     }
 
     async fn receive(&self, queue: &str) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
-        sqlx::query_as("SELECT id, (message->>'id')::int FROM jobs.lease($1, 5, 5, '10 min', NULL)").bind(queue).fetch_all(&self.app).await
+        sqlx::query_as("SELECT id, (message->>'id')::int FROM jobs.lease($1, ARRAY(SELECT uuidv7() FROM generate_series(1, 5)), 5, '10 min', NULL)").bind(queue).fetch_all(&self.app).await
     }
 
     async fn rows(&self) -> Result<Vec<(String, Value)>, sqlx::Error> {

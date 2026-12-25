@@ -30,7 +30,7 @@ async fn complete(writer: &PgPool, (id, delivery): &(String, String)) -> Result<
 }
 
 async fn send_and_lease(writer: &PgPool, queue: &str) -> Result<[String; 2], sqlx::Error> {
-    let lease = sqlx::query("SELECT FROM jobs.lease($1, 5, 1, '10 min', NULL)").bind(queue).execute(writer).await;
+    let lease = sqlx::query("SELECT FROM jobs.lease($1, ARRAY[uuidv7()], 5, '10 min', NULL)").bind(queue).execute(writer).await;
     Ok([sqlstate(send(writer, queue).await)?, sqlstate(lease)?].map(|refusal| refusal.unwrap_or_else(|| "00000".to_owned())))
 }
 

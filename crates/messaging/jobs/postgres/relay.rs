@@ -170,7 +170,7 @@ impl OutboxRelay {
         connected.get_or_init(Instant::now);
         let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(named(&self.options));
         let routes = self.destinations.iter().map(|destination| Route { source: database, target: address(&destination.options), destination, sent: watch::Sender::default() }).collect::<Vec<_>>();
-        let deliveries = routes.iter().map(|route| retried(record, |connected| self.follow(route, record, connected).boxed()).boxed());
+        let deliveries = routes.iter().map(|route| retried(record, |since| self.follow(route, record, since).boxed()).boxed());
         let waking = async {
             loop {
                 match timeout(REQUEST_LIMIT, received(&mut listener)).await {
@@ -202,7 +202,8 @@ impl OutboxRelay {
         let Destination { options, schema, queues } = route.destination;
         let selected = queues.iter().map(String::as_str).collect::<Vec<_>>();
         let origin = named(&self.options);
-        let (mut source, mut target) = tokio::try_join!(bounded(origin.connect()).map_err(at(route.source)), listener(options).map_err(at(&route.target)))?;
+        let (opened, heard) = join(bounded(origin.connect()).map_err(at(route.source)), listener(options).map_err(at(&route.target))).await;
+        let (mut source, mut target) = (opened?, heard?);
         schema.listen(&mut target, &[Some(String::new())]).await.map_err(at(&route.target))?;
         let mut sends = route.sent.subscribe();
         let mut upkeep = Instant::now();
@@ -242,7 +243,7 @@ impl OutboxRelay {
     async fn transfer<'route>(&self, route: &'route Route<'_>, local: &RawValue, source: &mut PgConnection, target: &mut PgListener) -> Result<Option<Duration>, Interruption<'route>> {
         let read = sqlx::query_scalar::<_, Box<RawValue>>(self.schema.sql("SELECT jobs.read_outbox($1::json)")).bind(local.get());
         let batch = bounded(read.fetch_one(&mut *source)).await.map_err(at(route.source))?;
-        let Batch { is_partial, rows } = serde_json::from_str(batch.get()).map_err(JobsError::from).map_err(at(route.source))?;
+        let Batch { is_partial, rows } = serde_path_to_error::deserialize(&*batch).map_err(JobsError::from).map_err(at(route.source))?;
         match rows.len() {
             0 => Ok(None),
             sent => {

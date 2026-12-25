@@ -164,7 +164,7 @@ impl SchemaObjects<'_> {
             PostgresError::Hazards { hazards, .. } => Self::replaced(&hazards.first().path),
             other => other,
         })?;
-        execute(connection, changes.together.join(";\n")).await?;
+        execute(connection, [changes.before, changes.together].concat().join(";\n")).await?;
         let repaired = self.record(connection, Some(&declared)).await?;
         repaired.stated().eq(wanted.stated()).ok_or_else(|| Self::replaced(self.name))
     }
