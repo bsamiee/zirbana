@@ -72,29 +72,26 @@ impl QueueRequest {
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
     ) -> Result<Self, DeploymentError> {
-        let definitions = [(queues, None), (streams, Some(StreamStorage::default()))]
-            .into_iter()
-            .flat_map(|(listed, stream)| listed.iter().map(move |work| (work, stream)))
-            .map(|(work @ MessageBinding { name, native_name, delivery }, stream)| {
-                let (stream, location) = match delivery {
-                    DeliveryMode::Stored { retention, partition, size, .. } => {
-                        let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
-                        let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
-                        (stream, QueueLocation::Local { retention, senders: producers(iter::once(work)).map(|(role, _)| role).sorted().collect() })
-                    }
-                    DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings
-                            .work_database(name)
-                            .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
-                        let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
-                        let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
-                        (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] })
-                    }
-                };
-                Ok(QueueDefinition { name: native_name.clone(), stream, location })
-            })
-            .collect::<Result<_, DeploymentError>>()?;
-        Ok(Self { definitions, relay_targets, producers: producers(queues.iter().chain(streams)).collect() })
+        let definitions = queues.iter().map(|work| (work, false)).chain(streams.iter().map(|work| (work, true))).map(|(work @ MessageBinding { name, native_name, delivery }, is_stream)| {
+            let (senders, location) = match delivery {
+                DeliveryMode::Stored { retention, partition, size, .. } => {
+                    let storage = StreamStorage::default();
+                    let stream = is_stream.then(|| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
+                    let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
+                    (producers(iter::once(work)).map(|(role, _)| role).sorted().collect(), QueueLocation::Local { retention, stream })
+                }
+                DeliveryMode::Forwarded(app) => {
+                    let (instance, share) = bindings
+                        .work_database(name)
+                        .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
+                    let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
+                    let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
+                    (vec![database.to_owned()], QueueLocation::Remote { destination, is_stream })
+                }
+            };
+            Ok(QueueDefinition { name: native_name.clone(), senders, location })
+        });
+        Ok(Self { definitions: definitions.collect::<Result<_, DeploymentError>>()?, relay_targets, producers: producers(queues.iter().chain(streams)).collect() })
     }
 }
 
@@ -173,10 +170,7 @@ fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |sourc
 pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(&str) -> bool + Sync)) -> Result<(), DeploymentError> {
     let QueueWork { roles, wanted, is_draining, .. } = *work;
     let writer = roles.writer.as_str();
-    let senders = wanted.iter().flat_map(|queue| match &queue.location {
-        QueueLocation::Local { senders, .. } | QueueLocation::Remote { senders, .. } => senders,
-    });
-    let expected = senders.map(String::as_str).collect::<BTreeSet<_>>();
+    let expected = wanted.iter().flat_map(|queue| &queue.senders).map(String::as_str).collect::<BTreeSet<_>>();
     let Some(relay) = roles.additional.first().filter(|relay| expected.iter().copied().chain([writer, relay.as_str()]).all(is_ready)) else { return Ok(()) };
     let schema = Schema::default();
     let changed = async |connection: &mut PgConnection| -> Result<(), JobsError> {
