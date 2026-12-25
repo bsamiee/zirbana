@@ -42,7 +42,7 @@ def _drained(child: Popen[bytes]) -> tuple[bytes, bytes]:
             return child.communicate(timeout=1)
         except TimeoutExpired as pending:
             if stopped:
-                return pending.output or b"", pending.stderr or b""
+                return bytes(pending.output or b""), bytes(pending.stderr or b"")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
