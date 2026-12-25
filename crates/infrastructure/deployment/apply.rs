@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use zirbana::app::process::{Ready, Stop};
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Target;
@@ -79,7 +80,7 @@ pub(crate) async fn access(
     bound: NonZero<usize>,
 ) -> Result<(BTreeMap<Name, Result<servers::Access, DeploymentError>>, Snapshot), DeploymentError> {
     let (state, connections) = (state?, operator.connections(named));
-    let hosts = named.machines.iter().filter(|machine| machine.uses_ssh());
+    let hosts = named.machines.iter().filter(|machine| machine.reach() != Reach::Priced);
     let reached = stream::iter(hosts).map(async |machine| (machine.id.name().clone(), servers::observe(&connections, machine, &state).await)).buffer_unordered(bound.get()).collect().await;
     Ok((reached, state))
 }

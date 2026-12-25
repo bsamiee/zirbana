@@ -147,7 +147,7 @@ impl Studio {
     fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": home.join("incus.socket")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
             "connection": {"identity": {"sshAgent": {}}},
         });
         let stated = disk.iter().flat_map(|stated| stated.as_object().into_iter().flatten()).map(|(field, value)| (field.clone(), value.clone()));

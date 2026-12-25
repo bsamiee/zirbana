@@ -63,7 +63,7 @@ fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Re
             if seen.insert((option(place), value.is_string())) {
                 let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
                 let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-                iter::once(json!(0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
+                 iter::once(json!(-0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
             }
         }
     }
@@ -83,4 +83,25 @@ fn a_value_its_rule_excludes_is_refused_beside_one_it_admits() -> Result<(), Fai
 fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &str) {
     let refusal = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).map_err(|error| error.path().to_string());
     assert_eq!(refusal.err().as_deref(), Some(place), "{text}");
+}
+
+#[rstest]
+#[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, "apps[0].processes.web.port: found text, expected a whole number from 1 to 65535")]
+#[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, "apps[0].processes.web.port: found integer `70000`, expected a whole number from 1 to 65535")]
+#[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, "apps[0].processes.web.entry: the list is empty. State one item at least")]
+#[case::kind_without_options(r#""state":"aws.s3""#, "state.aws.s3: this kind takes options. Write an object with the kind as its one key")]
+#[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, "state: found an object, expected an object with one key, which names its kind")]
+#[case::unknown_word(r#""state":"aws.s4""#, "state: unknown word `aws.s4`, expected one of `aws.s3`, ")]
+#[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, "state: unknown word, expected one of `aws.s3`, ")]
+#[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, "local.postgres: duplicate key `jit`")]
+#[case::text_with_nul(r#""registry":"hush\u0000""#, "registry: the text holds a NUL character")]
+#[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, "registry: the value is not an image repository, ")]
+#[case::password_that_breaks_an_address(r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#, "state.postgresStore.url: the value is not ")]
+#[case::secret_in_place_of_its_reference(r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#, "apps[0].settings.stripeKey")]
+#[case::variable_no_process_can_hold(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#, "local.containers[0].env.TOKEN: the text holds a NUL character")]
+#[case::login_in_a_host(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#, "environments[0].machines[0].capacity.ssh.host: the value is not a host")]
+fn a_malformed_value_is_refused_by_its_place_and_what_to_write(#[case] stated: &str, #[case] want: &str) {
+    let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
+    let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());
+    assert!(refusal.starts_with(want) && !refusal.contains("hush"), "{refusal}");
 }

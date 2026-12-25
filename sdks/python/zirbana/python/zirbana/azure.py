@@ -8,6 +8,7 @@ from typing import TypedDict
 from zirbana._values import Declaration, build
 import zirbana
 
+lazy from typing import NotRequired
 lazy from zirbana._lists import ListOf
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "ImageId",
     "ImageMarketplace",
     "ImageMarketplaceMarketplace",
+    "Launch",
     "VirtualMachine",
     "VirtualNetwork",
     "blob",
@@ -48,8 +50,16 @@ class ImageMarketplaceMarketplace(TypedDict):
     version: str
 
 
+class Launch(TypedDict):
+    """Image and network of a virtual machine to create."""
+
+    image: Image
+    networkInterface: NotRequired[str]
+    """The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine."""
+
+
 class VirtualMachine(Declaration):
-    """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing."""
+    """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
 
@@ -60,20 +70,19 @@ def virtual_machine(
     size: str,
     subscription: str,
     credential: str | None = None,
-    image: Image | None = None,
-    network_interface: str | None = None,
+    launch: Launch | None = None,
     resource_group: str | None = None,
     zone: str | None = None,
 ) -> VirtualMachine:
-    """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing.
+    """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
         region: The Azure location name.
         size: The virtual machine SKU name.
         subscription: The Azure subscription ID.
         credential: Credential variable prefix for Azure.
-        network_interface: The ARM resource ID of an existing network interface. Omit it to create one in the machine's network.
-        resource_group: Resource group for the machine and the objects created with it. Required with `image`.
+        launch: Image and network of the virtual machine to create.
+        resource_group: Resource group for the machine and the objects created with it. Required with `launch`.
         zone: A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.
     """
     return build(
@@ -83,8 +92,7 @@ def virtual_machine(
             "size": size,
             "subscription": subscription,
             "credential": credential,
-            "image": image,
-            "networkInterface": network_interface,
+            "launch": launch,
             "resourceGroup": resource_group,
             "zone": zone,
         },
@@ -122,7 +130,7 @@ def flexible_server(
 
 
 class VirtualNetwork(Declaration):
-    """Declaration that `azure.virtual_network()` makes."""
+    """Azure virtual network in one region of a resource group."""
 
     __slots__ = ()
 
@@ -135,7 +143,7 @@ def virtual_network(
     *,
     credential: str | None = None,
 ) -> VirtualNetwork:
-    """Declaration that `azure.virtual_network()` makes."""
+    """Azure virtual network in one region of a resource group."""
     return build(
         VirtualNetwork,
         {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential},

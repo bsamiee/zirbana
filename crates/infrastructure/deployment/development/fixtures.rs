@@ -7,10 +7,10 @@ use std::sync::Arc;
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use secrecy::SecretString;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
-use zirbana::resource::postgres::Postgres;
+use zirbana::resource::postgres::{Percent, Postgres};
 use zirbana_docker::{Docker, projects};
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
@@ -42,7 +42,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         Request::Postgres(postgres) => postgres,
         other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
     };
-    let name = instance(ServiceKind::RelationalDatabase);
+    let name = instance(ServiceKind::Resource(ResourceKind::Postgres));
     let invalid = postgres::invalid(&name);
     let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| SchemaInput::new(Arc::new(files), structure))))
         .await
@@ -63,13 +63,13 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         schema: files.as_ref().map(SchemaInput::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
-        temp_file_percent: postgres.limits.temp_file_percent,
+        temp_file_percent: postgres.limits.temp_file_percent.map(Percent::get),
     };
     Ok(Box::pin(Fixture::lease(docker, &project, &installed.configuration(), &declared, isolation)).await?)
 }
 
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
-    let category = ServiceKind::RelationalDatabase;
+    let category = ServiceKind::Resource(ResourceKind::Postgres);
     let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
     let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)

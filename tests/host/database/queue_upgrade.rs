@@ -98,7 +98,7 @@ async fn connected_clients_keep_their_work_through_a_refused_upgrade_and_its_ret
     let uploads = json!({"name": "uploads", "retention": "3d"});
     let apply = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads}}}, "notify": {"uploads": {"queue": uploads}}}), shared(ResourceKind::Postgres, &[]));
     apply().await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     let open = async |role: &str| -> Result<PgConnection, Box<dyn Error>> { Ok(login(address.server, role, credential(&held, role, Generated::Password)?, DATABASE).await?) };
     let mover = engine_role(DATABASE, EngineRole::Mover);

@@ -16,7 +16,7 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Segment, reserved};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -415,7 +415,7 @@ pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, De
 
 fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
+        let names = iter::chain(kind.reserved(), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),

@@ -244,7 +244,7 @@ fn serves(request: &Retirement, state: &Snapshot, origin: Timestamp) -> Result<b
 fn owned(Retirement { machine, capacity, provider_id, .. }: &Retirement, state: &Snapshot) -> Result<(Recorded, Timestamp), DeploymentError> {
     let address = Address::from(machine);
     let acquired = state.record(&address).and_then(|record| record.standing.as_ref()).ok_or_else(unmatched)?.at;
-    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == *provider_id).ok_or_else(unmatched)?;
+    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == provider_id.as_ref()).ok_or_else(unmatched)?;
     let is_here = state.output::<Value>(&address, SCOPE)? == Some(provider_scope(capacity)?);
     Ok(is_here.then_some((held, acquired)).ok_or_else(unmatched)?)
 }

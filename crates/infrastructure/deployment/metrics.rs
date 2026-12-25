@@ -21,8 +21,8 @@ use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::literal;
-use zirbana::names::Name;
-use zirbana::network::Endpoint;
+use zirbana::names::{Endpoint, Name};
+
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_machine::{Machine, facts};

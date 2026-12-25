@@ -9,6 +9,7 @@ use clap::{ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, Valu
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
+use zirbana::decoding::read;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::host::STARTED;
 use zirbana_deployment::requests::{self, History, Request, Visitor, each};
@@ -189,7 +190,7 @@ pub(crate) enum Internal {
     Ready {
         #[arg(help = "The service's name in its manager")]
         name: String,
-        #[arg(help = "The daemon's `keep.ready` as JSON")]
+        #[arg(value_parser = answering, help = "The daemon's `keep.ready` as JSON")]
         ready: Ready<NonZero<u16>>,
     },
     #[command(about = "Relay committed outbox rows or archive the PostgreSQL databases of this machine")]
@@ -200,6 +201,10 @@ pub(crate) enum Internal {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn answering(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> {
+    Ok(read::<Ready>(text.as_bytes())?.at(None).ok_or("its request names no port to ask")?)
+}
 
 fn body_size(text: &str) -> Result<NonZero<u32>, Box<dyn core::error::Error + Send + Sync>> {
     let Size(bytes) = text.parse()?;

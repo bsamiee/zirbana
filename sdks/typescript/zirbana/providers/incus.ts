@@ -10,23 +10,33 @@ export type Endpoint = {
     readonly https: string;
 };
 
-/** Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing. */
+/** Image and network of an Incus VM to create. */
+export type Launch = {
+    /** The image fingerprint or alias. */
+    readonly image: string;
+    /** An existing Incus network. Omit to use the network of the profiles. */
+    readonly network?: string;
+    /** Incus profiles. Omit to use those of the image, or `default`. */
+    readonly profiles?: ReadonlyArray<string>;
+    /** Simple streams server that holds the image. Omit to use an image of the Incus server. */
+    readonly remote?: string;
+};
+
+/** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
 export type Machine = {
     readonly cpus?: number;
     readonly credential?: string;
     readonly endpoint: Endpoint;
-    /** The image fingerprint or alias. */
-    readonly image?: string;
-    /** VM memory limit in bytes. */
-    readonly memoryBytes?: number;
-    readonly network?: string;
+    /** Image and network of the VM to create. */
+    readonly launch?: Launch;
+    /** Memory limit of the VM. */
+    readonly memory?: import("#/definition").Size;
+    /** Storage pool of the machine's independent disks. */
     readonly pool?: string;
-    readonly profiles?: ReadonlyArray<string>;
     readonly project: string;
-    readonly remote?: string;
 };
 
-/** Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing. */
+/** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
 function machine(options: Machine): {
     readonly "incus.machine": Machine;
 };

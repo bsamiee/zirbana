@@ -90,7 +90,7 @@ impl<'app> From<&'app App> for Variables<'app> {
             };
             Entry { key, variable: connection.variable, typed: Typed::Record(record(connection.interface)), fixture }
         });
-        let settings = app.exposed_settings().map(|(key, setting)| Entry { key, variable: VariableName::from(key), typed: Typed::Value(Encoding::from(setting)), fixture: None });
+        let settings = app.settings.iter().map(|(key, setting)| Entry { key, variable: VariableName::from(key), typed: Typed::Value(Encoding::from(setting)), fixture: None });
         Self { app: app.id.name(), browser, entries: connections.chain(settings).collect(), records: app.connections().map(|(_, connection)| record(connection.interface)).collect() }
     }
 }

@@ -2,7 +2,7 @@ use strum::VariantArray;
 
 use crate::app::Setting;
 use crate::app::source::Source;
-use crate::hosting::ServiceKind;
+use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
 use crate::resource::identity::Identity;
 use crate::resource::queue::Queue;
@@ -73,13 +73,13 @@ impl Interface {
     #[must_use]
     pub const fn kind(self) -> ServiceKind {
         match self {
-            Self::RelationalDatabase => ServiceKind::RelationalDatabase,
-            Self::ObjectStorage => ServiceKind::ObjectStorage,
-            Self::Cache => ServiceKind::Cache,
-            Self::KeyValue => ServiceKind::KeyValue,
+            Self::RelationalDatabase => ServiceKind::Resource(ResourceKind::Postgres),
+            Self::ObjectStorage => ServiceKind::Resource(ResourceKind::Bucket),
+            Self::Cache => ServiceKind::Resource(ResourceKind::Cache),
+            Self::KeyValue => ServiceKind::Resource(ResourceKind::Kv),
             Self::Queue | Self::QueueSender | Self::QueueReceiver => ServiceKind::Queue,
-            Self::Stream => ServiceKind::Stream,
-            Self::Identity | Self::IdentityPublicClient | Self::IdentityConfidentialClient => ServiceKind::Identity,
+            Self::Stream => ServiceKind::Resource(ResourceKind::Stream),
+            Self::Identity | Self::IdentityPublicClient | Self::IdentityConfidentialClient => ServiceKind::Resource(ResourceKind::Identity),
             Self::Process => ServiceKind::Process,
         }
     }

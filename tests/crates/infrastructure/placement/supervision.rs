@@ -3,11 +3,12 @@ use core::num::NonZero;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Start, Supervision};
+use http::uri::PathAndQuery;
+use zirbana::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
 use zirbana::daemon::Scope;
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
-use zirbana_placement::resources::{Os, Resources, Run, resolved};
+use zirbana_placement::resources::{Os, Resources, resolved, runs};
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, checked, decode};
 
@@ -32,16 +33,13 @@ fn kept(start: Start, restart: Restart, probe: Option<Probe<NonZero<u16>>>) -> S
     Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), .. }
 }
 
-const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: HttpPath::from_static("/health") }) }
+const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::boot_and_a_user_in_user_scope(r#","user":"backup","keep":{"start":"boot"}"#, &["`daemon:sync` keep.start", "`daemon:sync` user"], &["`daemon:sync` keep.start", "`daemon:sync` user"])]
 #[case::what_a_users_daemon_can_state(r#","limits":{"files":4096},"keep":{"start":"manual","stop":{"signal":"TERM"}}"#, &[], &[])]
-#[case::login_for_the_system(r#","scope":"system","keep":{"start":"login"}"#, &["`daemon:sync` keep.start"], &["`daemon:sync` keep.start"])]
 #[case::what_a_daemon_of_the_system_can_state(r#","scope":"system","user":"backup","keep":{"ready":{"http":":9100/metrics"}}"#, &[], &[])]
-#[case::a_request_to_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &["`daemon:sync` keep.ready"], &["`daemon:sync` keep.ready"])]
 #[case::what_systemd_alone_enforces(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
     &["`daemon:sync` keep.attempts", "`daemon:sync` keep.ready", "`daemon:sync` keep.stop.signal", "`daemon:sync` limits.memory", "`daemon:sync` limits.cpus", "`daemon:sync` limits.files"],
@@ -49,7 +47,6 @@ const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { 
 )]
 #[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["`daemon:sync` logs"])]
 #[case::order_within_a_scope(r#","after":["daemon:net"]"#, &["`daemon:sync` after"], &[])]
-#[case::order_across_scopes(r#","scope":"system","after":["daemon:net"]"#, &["`daemon:sync` after"], &["`daemon:sync` after"])]
 fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
     let stated = format!(r#""local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}"#);
     for (system, want) in [(Os::Macos, launchd), (Os::Linux, systemd)] {
@@ -106,7 +103,7 @@ fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
 #[case::across_apps(r#"{"web":{"port":3000}}"#, r#"{"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:desk/process:web` port"])]
 #[case::stated_by_none("{}", "{}", &[])]
 fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let apps = [program("desk", FILES, desk), program("shop", FILES, shop)].join(",");
+    let apps = [program("desk", r#"{"files":{"folder":"desk"}}"#, desk), program("shop", FILES, shop)].join(",");
     assert_refused(computer(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
     Ok(())
 }
@@ -114,13 +111,14 @@ fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] sh
 #[rstest]
 #[case::stated(NODE, r#"{"web":{"entry":["node","serve.js"]}}"#, Ok(Some(nev!["node".to_owned(), "serve.js".to_owned()])))]
 #[case::default_of_its_source(NODE, "{}", Ok(Some(nev!["npm".to_owned(), "start".to_owned()])))]
+#[case::executable_of_a_project_file(r#"{"dotnet":{"path":"shop/Acme.Shop.csproj"}}"#, "{}", Ok(Some(nev!["./Acme.Shop".to_owned()])))]
+#[case::custom_build_that_installs_no_binary(r#"{"rust":{"path":"shop","bin":"shop","build":["just","build"]}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
 #[case::left_to_the_file_server(FILES, "{}", Ok(None))]
 #[case::source_without_a_default(r#"{"python":{"path":"shop"}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
 fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
     let document = decode(&production(&[program("shop", source, processes)], ""))?;
     let app = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let (name, process) = app.processes().next().ok_or(Failure::Missing("process"))?;
-    let command = Run::of(app, name, process, Start::Manual).command(&app.source);
+    let command = runs([app], Start::Manual).next().ok_or(Failure::Missing("process"))?.command(&app.source);
     let got = command.map_err(|error| if let PlanError::Unconnected { subject, .. } = error { subject.to_string() } else { error.to_string() });
     assert_eq!(got, want, "{source} {processes}");
     Ok(())

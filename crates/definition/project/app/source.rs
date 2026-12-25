@@ -1,28 +1,23 @@
 use core::num::NonZero;
+use core::str::FromStr;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Component, PathBuf};
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, DigestAlgorithm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::errors::InvalidValue;
-use crate::names::{Folder, VariableName};
+use crate::errors::{InvalidValue, Refusal, Site};
+use crate::names::{Folder, VariableName, text};
 use crate::schema::{builder, record};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const SOURCE: &str = "SOURCE";
-
-const IMAGE_DIGEST: &str = "an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits";
-
-pub const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::From)]
 #[schemars(!from, description = "Application source to build, static files to serve, or an existing container image.")]
 #[serde(rename_all = "lowercase", from = "Tagged")]
 pub enum Source {
@@ -86,6 +81,11 @@ impl Source {
             Self::Image(_) => None,
         }
     }
+
+    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
+        let at = if matches!(self, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
+        self.base().map_or_default(|base| base.check(&at.key(<&str>::from(base))))
+    }
 }
 
 // --- [PROJECTS]
@@ -94,13 +94,13 @@ impl Source {
 #[schemars(description = "Source project built with its language toolchain and package manager.")]
 #[strum(serialize_all = "lowercase")]
 pub enum Base {
-    #[schemars(description = "A package folder of a Node project locked by pnpm, npm, Yarn or Bun.", transform = builder(&["path"]))]
+    #[schemars(description = "A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.", transform = builder(&["path"]))]
     Node(Package),
-    #[schemars(description = "A project folder of a uv workspace.", transform = builder(&["path"]))]
+    #[schemars(description = "A project folder of a uv workspace. Each process states its `entry`.", transform = builder(&["path"]))]
     Python(Package),
-    #[schemars(description = "A .NET project file.", transform = builder(&["path"]))]
+    #[schemars(description = "A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.", transform = builder(&["path"]))]
     Dotnet(Package),
-    #[schemars(description = "A crate folder of a Cargo workspace.", transform = builder(&["path"]))]
+    #[schemars(description = "A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.", transform = builder(&["path"]))]
     Rust(Crate),
 }
 
@@ -108,9 +108,10 @@ impl Base {
     #[must_use]
     pub fn default_entry(&self) -> Option<NEVec<String>> {
         match self {
-            Self::Node(_) => Some(NEVec::from(("npm".to_owned(), vec!["start".to_owned()]))),
-            Self::Rust(source) => source.bin.as_deref().filter(|binary| !binary.is_empty()).map(|binary| NEVec::new(binary.to_owned())),
-            Self::Python(_) | Self::Dotnet(_) => None,
+            Self::Node(_) => Some(nev!["npm".to_owned(), "start".to_owned()]),
+            Self::Dotnet(Package { path, build: None, .. }) => Some(nev![format!("./{}", path.file_stem()?.display())]),
+            Self::Rust(Crate { bin: Some(bin), package: Package { build: None, .. } }) => Some(nev![bin.to_string()]),
+            Self::Python(_) | Self::Dotnet(_) | Self::Rust(_) => None,
         }
     }
 
@@ -122,20 +123,35 @@ impl Base {
     }
 
     #[must_use]
-    #[expect(clippy::expect_used, reason = "A folder's parent holds a subset of its normal components, all a folder admits")]
     pub fn folder(&self) -> Folder {
         let Package { path, .. } = self.package();
-        match (self, path.parent()) {
-            (Self::Dotnet(_), Some(parent)) => Folder::try_new(parent.to_path_buf()).expect("a project file's folder"),
-            _ => path.clone(),
+        match self {
+            Self::Dotnet(_) => path.parent().unwrap_or_else(|| path.clone()),
+            Self::Node(_) | Self::Python(_) | Self::Rust(_) => path.clone(),
         }
+    }
+
+    fn check(&self, root: &Site) -> Vec<Refusal> {
+        const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
+        let Package { path, cache, env, .. } = self.package();
+        let plain = |folder: &Folder| folder.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
+        let source = plain(&self.folder());
+
+        let is_project = path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.ends_with("proj"));
+        let unbuildable = matches!(self, Self::Dotnet(_)) && !is_project;
+        let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
+        let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(plain(kept)));
+        let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
+        let owned = env.keys().filter(|name| ENGINE.contains(&name.as_ref()));
+        let owned = owned.map(|name| root.key("env").key(name).refuse(format!("the engine sets `{name}` in every build")));
+        unbuildable.into_iter().chain(hiding).chain(owned).collect()
     }
 }
 
 #[record]
 #[schemars(description = "Build settings for a project of the repository.")]
 pub struct Package {
-    #[schemars(description = "Package folder, or a .NET project file, relative to the repository root.")]
+    #[schemars(description = "Path of the project relative to the repository root.")]
     pub path: Folder,
     #[schemars(description = "Custom build command run after installing dependencies. Replaces the default build command.", with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<NEVec<String>> = None,
@@ -150,8 +166,12 @@ pub struct Package {
 pub struct Crate {
     #[serde(flatten)]
     pub package: Package,
-    #[schemars(description = "Name of the executable to run in the image.")]
-    pub bin: Option<String> = None,
+    #[schemars(description = "Cargo binary to build, and to run in a process without an `entry`. Omit to build every binary of the crate.")]
+    pub bin: Option<BinaryName> = None,
+}
+
+text! {
+    BinaryName("a Cargo binary, such as `worker`: ASCII letters, digits, `_` and `-`, with no `-` first", "[A-Za-z0-9_][A-Za-z0-9_-]*");
 }
 
 #[record]
@@ -163,19 +183,25 @@ pub struct Files {
     pub from: Option<Base> = None,
 }
 
+macro_rules! located {
+    ($($name:ident($field:ident)),+) => {$(
+        impl FromStr for $name {
+            type Err = InvalidValue;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> { Ok(Self { $field: text.parse()?, .. }) }
+        }
+    )+};
+}
+
+located!(Package(path), Crate(package), Files(folder));
+
 // --- [IMAGES]
 
-#[record(derive_more::FromStr)]
+#[record(derive_more::From, derive_more::FromStr)]
 #[schemars(description = "Prebuilt container image.")]
 pub struct Image {
     #[schemars(description = "Container image reference pinned by digest.", with = "String")]
-    #[serde(rename = "reference")]
-    pin: ImageDigest,
-}
-
-impl Image {
-    #[must_use]
-    pub const fn reference(&self) -> &Reference { &self.pin.reference }
+    pub reference: ImageDigest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
@@ -185,13 +211,12 @@ pub struct ImageDigest {
     pub digest: Digest,
 }
 
-impl core::str::FromStr for ImageDigest {
+impl FromStr for ImageDigest {
     type Err = InvalidValue;
 
     fn from_str(image: &str) -> Result<Self, Self::Err> {
-        let (reference, digest) = referenced(image)?;
-        let digest = digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256).ok_or_else(|| InvalidValue::new(IMAGE_DIGEST, image))?;
-        Ok(Self { reference, digest })
+        let pinned = referenced(image).ok().and_then(|(reference, digest)| Some(Self { reference, digest: digest.filter(|digest| *digest.algorithm() == DigestAlgorithm::Sha256)? }));
+        pinned.ok_or_else(|| InvalidValue::withheld("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits"))
     }
 }
 
@@ -200,28 +225,25 @@ impl core::str::FromStr for ImageDigest {
 #[display("{}/{}", _0.registry(), _0.repository())]
 pub struct ImageRepository(Reference);
 
-impl core::str::FromStr for ImageRepository {
+impl FromStr for ImageRepository {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let bare = !text.contains('@') && text.rsplit('/').next().is_some_and(|name| !name.contains(':'));
-        bare.ok_or_else(|| InvalidValue::new("an image repository without a tag, a digest or a credential", text))?;
-        referenced(text).map(|(reference, _)| Self(reference))
+        let is_bare = !text.contains('@') && text.rsplit_once('/').is_some_and(|(_, name)| !name.contains(':'));
+        let named = referenced(text).ok().filter(|_| is_bare).map(|(reference, _)| Self(reference));
+        named.ok_or_else(|| InvalidValue::withheld("an image repository, such as `ghcr.io/acme/shop`: a registry and a lowercase path, with no tag, digest or credential"))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn referenced(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {
-    let invalid = || {
-        InvalidValue::new(
-            "an image reference: an optional registry host, then a repository of lowercase components joined by `/`, then an optional `:<tag>` and an optional `@<algorithm>:<digest>`",
-            text,
-        )
+    let read = || {
+        let reference = text.parse::<Reference>().ok()?;
+        let digest = reference.digest().map(str::parse::<Digest>).transpose().ok()?;
+        let is_reachable = reference.registry().rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<NonZero<u16>>().is_ok());
+        let is_lowercase = !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase());
+        (is_reachable && is_lowercase).then_some((reference, digest))
     };
-    let reference = text.parse::<Reference>().ok().filter(|reference| valid_port(reference.registry()) && !reference.repository().bytes().any(|byte| byte.is_ascii_uppercase())).ok_or_else(invalid)?;
-    let digest = reference.digest().map(str::parse).transpose().map_err(|_| invalid())?;
-    Ok((reference, digest))
+    read().ok_or_else(|| InvalidValue::withheld("an image with its name in lowercase, such as `ghcr.io/acme/shop:1.2` or `nginx@sha256:<64 hexadecimal digits>`"))
 }
-
-pub(crate) fn valid_port(host: &str) -> bool { host.ends_with(']') || host.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<NonZero<u16>>().is_ok()) }

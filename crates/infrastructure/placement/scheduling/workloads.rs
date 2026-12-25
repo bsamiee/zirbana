@@ -4,7 +4,7 @@ use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use zirbana::app::process::Trigger;
+use zirbana::app::process::{Cpus, Trigger};
 use zirbana::container::Logs;
 use zirbana::errors::grouped;
 use zirbana::hosting::{Replicas, ServiceKind};
@@ -14,7 +14,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use super::evidence::{Compute, Evidence, Limits, Resource};
 use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
 use crate::dependencies::Relation;
-use crate::placement::{Candidates, Placement, target};
+use crate::placement::{Candidates, Placement};
 use crate::services::{Hosting, Instance};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -121,7 +121,7 @@ impl Placement<Candidates, Candidates> {
             };
             Demand { workload, copies: on.count(), machines: on.machines.iter().map(|machine| (machine.clone(), bounds.clone())).collect(), compute, .. }
         };
-        let entered = self.routes.iter().filter_map(target).collect::<BTreeSet<_>>();
+        let entered = self.routes.iter().filter_map(|routed| routed.route.target.declared().cloned()).collect::<BTreeSet<_>>();
         let processes = self.processes.iter().map(move |run| {
             let workload = Address::from(&run.process);
             let ports = run.published.filter(|_| !entered.contains(&workload)).into_iter().collect();
@@ -130,7 +130,7 @@ impl Placement<Candidates, Candidates> {
         });
         let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: written(container.logs), .. }));
         let daemons = self.resources.daemons.iter().map(move |daemon| {
-            let stated = Compute { cpus: daemon.limits.cpus, memory: daemon.limits.memory, .. };
+            let stated = Compute { cpus: daemon.limits.cpus.map(Cpus::from), memory: daemon.limits.memory, .. };
             Demand { stated, ..spread((&daemon.id).into(), &daemon.on, stated) }
         });
         let instances = self.resources.instances.iter().filter_map(move |instance| match &instance.placed.hosting {
@@ -160,7 +160,7 @@ impl Placement<Candidates, Candidates> {
                 _ => Either::Right(iter::once(Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false, is_new: !present.contains(&link.from) })),
             }
         });
-        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: target(routed)?, target: self.ingress.as_ref()?.into(), private: true, .. }));
+        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: routed.route.target.declared()?.clone(), target: self.ingress.as_ref()?.into(), private: true, .. }));
         let provided = self.resources.instances.iter().filter(|instance| instance.placed.machine().is_none()).map(Instance::address).collect::<BTreeSet<_>>();
         edges.chain(entries).filter(|edge| edge.workload != edge.target && !provided.contains(&edge.target)).collect()
     }

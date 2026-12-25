@@ -4,7 +4,7 @@
 
 import { build } from "#values";
 
-/** A five-field GitHub Actions cron expression. */
+/** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
 export type Cron = string;
 
 /** GitHub delivery settings. By default, use the Git repository's origin and default branch. */

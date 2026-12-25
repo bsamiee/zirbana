@@ -241,7 +241,7 @@ fn call(site: Site<'_, '_>, built: &Builder<'_>) -> String {
         shared: built.shared(),
         constants: constants.map(|parameter| (parameter.key, site.version)).collect(),
         declarations: built.declarations().map(|(field, shape, single)| (function_name(shape), if single { json!(field) } else { json!([field]) })).collect(),
-        converted: built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node, &built.parameters)?))).collect(),
+        converted: built.parameters.iter().filter_map(|parameter| Some((parameter.key, site.read.conversion(&parameter.node)?))).collect(),
     };
     serde_json::to_string(&call).expect("a call JSON writes")
 }

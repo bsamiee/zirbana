@@ -15,7 +15,8 @@ use secrecy::SecretString;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
 use zirbana::environment::Environment;
-use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, ServerConnection, Ssh};
+use zirbana::machine::{Algorithms, Connection, HostIdentity, Identity, Machine, Reach, ServerConnection};
+use zirbana::names::Host;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
@@ -64,9 +65,10 @@ impl<'environment> Connections<'environment> {
     }
 
     pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
-        match &machine.capacity {
-            Capacity::Ssh(endpoint) => self.dial(machine, endpoint, state).await,
-            capacity => {
+        let capacity = &machine.capacity;
+        match machine.reach() {
+            Reach::Direct(host, login) => self.dial(machine, host, &login, state).await,
+            Reach::Created(_) | Reach::Found(_) | Reach::Priced => {
                 let recorded = state.held(&(&machine.id).into())?;
                 let reference = recorded.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
                 let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, recorded.as_ref()).await?;
@@ -78,33 +80,37 @@ impl<'environment> Connections<'environment> {
     pub(crate) async fn open_instance(&self, machine: &Machine, instance: &Observation<machines::Machine>, state: &Snapshot) -> Result<Client, DeploymentError> {
         let (reference, observed) = (&instance.identity.id, &instance.observed);
         (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
-        let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
-        let family = if policy.private { "private" } else { "public" };
-        let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family} address")))?;
-        self.dial(machine, &Ssh { host: host.to_string().parse()?, port: policy.port, user: policy.user }, state).await
+        let policy = login(machine)?;
+        let family = match policy.private {
+            Some(true) => "private ",
+            Some(false) => "public ",
+            None => "",
+        };
+        let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family}address")))?;
+        self.dial(machine, &host.to_string().parse()?, &policy, state).await
     }
 
-    async fn dial(&self, machine: &Machine, endpoint: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn dial(&self, machine: &Machine, host: &Host, login: &ServerConnection, state: &Snapshot) -> Result<Client, DeploymentError> {
         match self.jumps.get(&machine.id) {
-            None => self.connect(machine, endpoint, state).await,
+            None => self.connect(machine, host, login, state).await,
             Some(Jump { client, .. }) => {
                 let mut held = client.lock().await;
-                let stated = (endpoint.host.as_ref(), endpoint.port, endpoint.user.as_ref());
+                let stated = (host.as_ref(), login.port, login.user.as_ref());
                 match held.as_ref().filter(|open| !open.is_closed() && (open.host(), open.port(), open.user()) == stated) {
                     Some(open) => Ok(open.clone()),
-                    None => Ok(held.insert(self.connect(machine, endpoint, state).await?).clone()),
+                    None => Ok(held.insert(self.connect(machine, host, login, state).await?).clone()),
                 }
             }
         }
     }
 
-    async fn connect(&self, machine: &Machine, Ssh { host, port, user }: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn connect(&self, machine: &Machine, host: &Host, ServerConnection { user, port, .. }: &ServerConnection, state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let (trusted, basis) = match (identity, state.hosts.get(machine.id.name())) {
-            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy::Known(vec![public_key(machine, key)?]), "`connection.host` states"),
-            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key)?]), "`connection.host` states"),
+            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy::Known(vec![public_key(machine, key.as_ref())?]), "`connection.host` states"),
+            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key.as_ref())?]), "`connection.host` states"),
             (None, Some(key)) => (HostKeyPolicy::Known(vec![public_key(machine, key)?]), "an earlier run recorded, which `connection.host` replaces"),
-            (None, None) if machine.capacity.launches() => (HostKeyPolicy::AcceptNew, "it presented first"),
+            (None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy::AcceptNew, "it presented first"),
             (None, None) => {
                 let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
                 (HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?, "`known_hosts` holds, which `connection.host` replaces")
@@ -147,11 +153,11 @@ impl<'environment> Connections<'environment> {
         match &machine.connection.identity {
             None => key().map(Auth::Key),
             Some(Identity::Certificate { certificate }) => {
-                let certificate = Certificate::from_openssh(certificate).map_err(|error| unsupported(machine, format!("the SSH certificate cannot be read: {error}")))?;
+                let certificate = Certificate::from_openssh(certificate.as_ref()).map_err(|error| unsupported(machine, format!("the SSH certificate cannot be read: {error}")))?;
                 Ok(Auth::Certificate { key: key()?, certificate: Arc::new(certificate) })
             }
             Some(Identity::Agent { key: stated, socket }) => {
-                let stated = stated.as_deref().map(|text| public_key(machine, text)).transpose()?;
+                let stated = stated.as_ref().map(|text| public_key(machine, text.as_ref())).transpose()?;
                 let listing = async {
                     let agent = match socket {
                         Some(path) => AgentClient::connect_uds(path).await,
@@ -182,13 +188,25 @@ pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
     }
 }
 
+pub(crate) fn login(machine: &Machine) -> Result<ServerConnection, DeploymentError> {
+    match machine.reach() {
+        Reach::Created(login) | Reach::Found(login) => Ok(login),
+        Reach::Direct(..) | Reach::Priced => Err(unsupported(machine, "the provider server has no SSH connection policy")),
+    }
+}
+
 pub(crate) fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
     let is_link_local = |ip: &IpAddr| match ip {
         IpAddr::V4(ip) => ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),
     };
-    let held = if policy.private { &instance.private } else { &instance.public };
-    held.iter().map(IpAddr::to_canonical).filter(|ip| !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || is_link_local(ip))).min()
+    let is_routable = |ip: &IpAddr| !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || is_link_local(ip));
+    let first = |family: &[IpAddr]| family.iter().map(IpAddr::to_canonical).filter(is_routable).min();
+    match policy.private {
+        Some(true) => first(&instance.private),
+        Some(false) => first(&instance.public),
+        None => first(&instance.public).or_else(|| first(&instance.private)),
+    }
 }
 
 pub(crate) fn enrolled(machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
@@ -202,11 +220,11 @@ fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentErro
 }
 
 fn preferred(machine: &Machine, Algorithms { key_exchange, host_key, cipher, mac, compression }: &Algorithms) -> Result<Preferred, DeploymentError> {
-    fn named<T: AsRef<str> + Clone>(machine: &Machine, stated: &[String], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
+    fn named<T: AsRef<str> + Clone>(machine: &Machine, stated: &[impl AsRef<str>], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
         match stated {
             [] => Ok(library),
             stated => {
-                let chosen = stated.iter().map(|name| read(name).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{name}`"))));
+                let chosen = stated.iter().map(|name| read(name.as_ref()).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{}`", name.as_ref()))));
                 chosen.chain(library.iter().filter(|marker| read((*marker).as_ref()).is_none()).cloned().map(Ok)).collect()
             }
         }

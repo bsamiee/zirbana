@@ -8,7 +8,7 @@ use url::{Host, Origin, ParseError, Url};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Subject;
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
@@ -92,7 +92,7 @@ impl Account<'_> {
             Property::Database | Property::Bucket => Some(self.object.to_owned()),
             Property::Prefix => Some(format!("{}:", self.login)),
             Property::Url => {
-                let database = (!matches!(self.category, ServiceKind::Cache | ServiceKind::KeyValue)).then_some(self.object);
+                let database = (!matches!(self.category, ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv))).then_some(self.object);
                 Some(self.url((host, *port), self.login, database)?)
             }
             Property::PoolUrl => {

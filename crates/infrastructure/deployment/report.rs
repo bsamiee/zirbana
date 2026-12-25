@@ -14,7 +14,7 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::{Backups, Environment, Scheduling};
+use zirbana::environment::{Backups, Environment};
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
@@ -95,7 +95,6 @@ pub enum Scope {
     Named {
         #[serde(skip_serializing_if = "Selection::is_empty")]
         selection: Selection,
-        scheduling: Scheduling,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         choices: BTreeMap<Address, Choice>,
         basis: Option<Fingerprint>,
@@ -299,7 +298,6 @@ impl Plan {
     ) -> Self {
         let scope = Scope::Named {
             selection: Selection::default(),
-            scheduling: environment.scheduling,
             choices: placement.choices.clone(),
             routes: placement.routes.clone(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).collect(),
@@ -355,7 +353,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
     let (source, access) = match &app.source {
         Source::Files(files) => (format!("files at {}", files.folder.display()), "loopback"),
         Source::Base(base) => (format!("build at {}", base.folder().display()), "bridge"),
-        Source::Image(image) => (image.reference().whole(), "bridge"),
+        Source::Image(image) => (image.reference.to_string(), "bridge"),
     };
     let resources = app.connections().map(|(key, need)| {
         let supplier = match bindings.get(app, key) {

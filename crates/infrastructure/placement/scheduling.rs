@@ -25,7 +25,7 @@ use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
-use crate::placement::{Candidates, Placement, target};
+use crate::placement::{Candidates, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
@@ -211,7 +211,7 @@ impl Schedule {
             Some(Run { on: NEBTreeMap::try_from_map(on)?, ..run.clone() })
         });
         let processes = processes.collect();
-        let routes = self.candidates.routes.iter().filter(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some())).cloned().collect();
+        let routes = self.candidates.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(|workload| workloads.get(workload).is_some())).cloned().collect();
 
         let mut dependencies = self.candidates.dependencies.clone();
         let fronted = instances.iter().filter(|instance| is_proxied(instance)).cartesian_product(&proxies).filter(|(instance, (_, on))| instance.placed.machine() == Some(*on));

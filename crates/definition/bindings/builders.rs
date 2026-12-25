@@ -230,7 +230,7 @@ impl<'description> Bindings<'description> {
         }
     }
 
-    pub(crate) fn conversion(&self, node: &SchemaNode<'description>, beside: &[Parameter<'description>]) -> Option<Conversion<'description>> {
+    pub(crate) fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
         let referred = |target: &SchemaNode<'description>| match &target.role {
             Some(Annotation::Reference(kinds)) if !matches!(target.shape, SchemaType::List { .. }) => kinds.iter().find_map(|kind| self.child(kind)),
             _ => None,
@@ -239,7 +239,7 @@ impl<'description> Bindings<'description> {
             (&Some(Annotation::Children { kind, .. }), _) => self.child(kind).map(Conversion::Children),
             (&Some(Annotation::Copied(tag)), SchemaType::Named(copied)) => {
                 let kept = self.shapes.get(copied)?.shape.record()?;
-                Some(Conversion::Copied { tag, dropped: beside.iter().map(|parameter| parameter.key).filter(|key| kept.contains_key(key)).collect() })
+                Some(Conversion::Copied { tag, dropped: self.tagged(tag)?.parameters.iter().map(|parameter| parameter.key).filter(|key| !kept.contains_key(key)).collect() })
             }
             (_, SchemaType::Map(item)) => {
                 let shape = item.shape.named()?;
@@ -327,7 +327,7 @@ impl<'description> Bindings<'description> {
                 NEVec::try_from_vec(self.targets(kind)).map_or_else(|| SchemaNode::bare(SchemaType::Identifier(kind)), SchemaNode::union),
             (_, SchemaType::List { item, non_empty }) => SchemaNode::bare(SchemaType::List { item: within(item, "item").into(), non_empty: *non_empty }),
             (_, SchemaType::Map(item)) => {
-                let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node, &[]) { self.targets(child.kind) } else { Vec::new() };
+                let linked = if let Some(Conversion::Linked { child, .. }) = self.conversion(node) { self.targets(child.kind) } else { Vec::new() };
                 SchemaNode::bare(SchemaType::Map(SchemaNode::union(iter::once(within(item, "value")).chain(linked)).into()))
             }
             (_, SchemaType::Record(fields)) => {

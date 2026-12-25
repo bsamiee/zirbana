@@ -281,7 +281,7 @@ impl<'run> LocalEnvironment<'run> {
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let Self { host, resources, lifetime, bound, .. } = self;
         let owner = session(EngineHome::User(&host.home), &host.engine.version, &self.project.name)?;
-        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| &container.image), host, *bound).await?;
+        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), host, *bound).await?;
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();

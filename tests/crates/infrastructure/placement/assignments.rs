@@ -15,7 +15,8 @@ use proptest::{option, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana::hosting::ServiceKind;
+use zirbana::app::process::Cpus;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::project::{Document, DocumentError};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind};
@@ -111,7 +112,7 @@ impl Fleet {
             Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
         });
         let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work.demand.map(|amount| u16::try_from(amount).ok().and_then(NonZero::new)), work.limit?)));
-        let compute = limited.map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus, memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
+        let compute = limited.map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus: cpus.map(Cpus::from), memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
         let (machines, running) = (machines.collect::<Result<_, Failure>>()?, running.collect::<Result<_, Failure>>()?);
         Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
@@ -382,10 +383,10 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4), .. } if needed.values().copied().collect::<Vec<_>>() == [3, 3])
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000), .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
 #[case::a_port_that_the_ingress_opens(
-    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
+    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
     &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
 )]
@@ -414,7 +415,7 @@ fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
 fn a_service_needs_a_measured_machine_to_hold_what_it_reserves(#[case] short_by: u64, #[case] short: Option<Resource>) -> Result<(), Failure> {
     let document = decode(&backend("", &["box"], &[app("shop", r#""sessions":{"cache":{}}"#)], ""))?;
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let Size(reserved) = service_memory(ServiceKind::Cache, ServiceEngine::Valkey).ok_or(Failure::Missing("the memory of a cache"))?;
+    let Size(reserved) = service_memory(ServiceKind::Resource(ResourceKind::Cache), ServiceEngine::Valkey).ok_or(Failure::Missing("the memory of a cache"))?;
     let mut evidence = observed(environment);
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(reserved.get() - short_by));
     let found = match solved(&document, environment, evidence) {

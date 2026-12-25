@@ -161,13 +161,13 @@ impl<'deployment> Gateway<'deployment> {
                 (format!("{port}/tcp"), Some(bindings))
             })
             .collect::<HashMap<_, _>>();
-        let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
+        let directory = certificates.and_then(|account| account.directory.as_ref()).map(|directory| directory.as_ref().to_string());
         let startup = Startup {
             administration: ADMINISTRATION,
             routes: DIRECTORY,
             entry_points: &[Some(Entry::Private), Some(Entry::Edge), http, https].into_iter().flatten().map(EntryPoint::from).collect::<Vec<_>>(),
             ping: None,
-            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_str(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
+            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_ref(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
         };
         let body = ContainerCreateBody {
             cmd: Some(core::iter::once("traefik".to_owned()).chain(startup.arguments()).collect()),

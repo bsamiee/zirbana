@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
@@ -48,9 +48,9 @@ fn spelled(owner: &Address, separator: &str) -> String { owner.segments().iter()
 #[must_use]
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled(owner, &interface(category).separator.to_string()) }
 
-pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
+pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(pgbouncer::NAME) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(pgbouncer::NAME) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
 pub(super) fn derived(category: ServiceKind, owner: &Address) -> Name {
@@ -91,7 +91,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
         let scope = match instance.placed.provider() {
             Some(HostedService::AwsObjectStorage(_)) => "Amazon S3".to_owned(),
             Some(HostedService::DigitaloceanSpaces(spaces)) => format!("DigitalOcean Spaces in {}", spaces.region),
-            Some(offering) if instance.category == ServiceKind::ObjectStorage => offering.to_string(),
+            Some(offering) if instance.category == ServiceKind::Resource(ResourceKind::Bucket) => offering.to_string(),
             Some(_) | None => format!("`{server}`"),
         };
         let is_exclusive = !share.is_read() || matches!(share.kind, ShareKind::Database { .. });

@@ -156,12 +156,9 @@ pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Sn
 impl<'deployment> Ingress<'deployment> {
     fn destinations(&self) -> Result<BTreeMap<&'deployment Domain, (&'deployment DnsZone, Option<&'deployment Edge>)>, DeploymentError> {
         let owner = self.gateway.owner.name();
-        let public = self.placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public).map(|stated| {
-            let zone = stated.route.zone.as_ref().or(self.environment.zone.as_ref()).filter(|zone| *zone.id() == stated.address.zone);
-            let zone = zone.ok_or_else(|| refused(owner, format!("the DNS authority for {} is absent from the declaration", stated.address.fqdn)))?;
-            Ok::<_, DeploymentError>((&stated.address.fqdn, [(zone, stated.route.edge.as_ref())]))
-        });
-        let agreed = grouped::<_, _, Vec<_>>(public.collect::<Result<Vec<_>, _>>()?).into_iter().map(|(host, stated)| {
+        let public = self.placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
+        let public = public.map(|stated| (&stated.address.fqdn, [(&stated.address.zone, stated.route.edge.as_ref())]));
+        let agreed = grouped::<_, _, Vec<_>>(public).into_iter().map(|(host, stated)| {
             let destination = stated.into_iter().all_equal_value().map_err(|_| refused(owner, format!("{host} has conflicting DNS or edge destinations")))?;
             Ok((host, destination))
         });

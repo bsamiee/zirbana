@@ -10,7 +10,7 @@ use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::network::{Provider, Subnet, Vpc};
+use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 
@@ -104,7 +104,7 @@ impl<'run> Attachments<'run> {
             (None, None) => Some(path(Some(PathKind::Overlay))),
             (Some((network, _)), Some((remote, _))) if self.of(from.machine).iter().any(is_connected) => (is_connected(from) && network.id == remote.id).then(|| path(None)),
             (Some((network, near)), Some((remote, far))) => {
-                let via = gateway(remote, near, far, destination).filter(|via| ![from.machine, to.machine].contains(via));
+                let via = remote.gateway(near, far, destination).filter(|via| ![from.machine, to.machine].contains(via));
                 let peering = (network.id != remote.id).then(|| PathKind::Peering { destination_network: remote.id.name().clone() });
                 let is_joined = peering.is_none() || network.peers.contains(&remote.id) || remote.peers.contains(&network.id);
                 let is_open = is_joined && via.is_none_or(|via| self.forwards(via, network, to));
@@ -158,13 +158,3 @@ pub const fn private_address(address: IpAddr) -> bool {
 }
 
 fn accepts(range: IpNet, address: IpAddr) -> bool { range.contains(&address) && private_address(address) }
-
-fn gateway<'run>(network: &'run Vpc, near: &'run Subnet, far: &Subnet, destination: IpNet) -> Option<&'run Id<{ Kind::Machine }>> {
-    let local = match &network.provider {
-        Some(Provider::Google { .. }) => None,
-        Some(Provider::Digitalocean { .. }) => Some(&far.cidr),
-        None | Some(Provider::Aws { .. } | Provider::Azure { .. }) => network.blocks.iter().find(|block| block.contains(&far.cidr)),
-    }?;
-    let overriding = near.routes.iter().filter(|route| route.to.contains(&destination) && route.to.prefix_len() >= local.prefix_len());
-    overriding.max_by_key(|route| route.to.prefix_len()).map(|route| &route.via)
-}

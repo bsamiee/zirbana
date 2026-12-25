@@ -172,7 +172,7 @@ impl<'run> Deploying<'run> {
         });
         let engines = engines.collect::<Result<Vec<_>, DeploymentError>>()?;
         let declared = match &app.source {
-            Source::Image(source) => Some(self.deployment.artifacts.images.get(source.reference()).ok_or_else(|| DockerError::Missing { subject: source.reference().to_string() })?),
+            Source::Image(source) => Some(self.deployment.artifacts.images.get(&source.reference.reference).ok_or_else(|| DockerError::Missing { subject: source.reference.to_string() })?),
             Source::Base(_) | Source::Files(_) => None,
         };
         let is_shared = declared.is_some() || self.deployment.artifacts.builds.repository.is_some();
@@ -232,7 +232,8 @@ impl<'run> Deploying<'run> {
         let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
-        let workload = Workload { app, name, process, mode, image, configuration: &configuration };
+        let process = self.named.sized(reference, process);
+        let workload = Workload { app, name, process: &process, mode, image, configuration: &configuration };
         let desired = self.wanted().map(|(.., unit)| unit).collect();
         let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
         let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
@@ -253,8 +254,10 @@ impl<'run> Deploying<'run> {
         let (name, process) = app.processes().find(|(declared, _)| *declared == name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() })?;
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
-        let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device };
+        let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
+        let process = self.named.sized(&reference, process);
+        let device = runtime.devices.get(&(reference, NonZero::<usize>::MIN)).cloned();
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
         Box::pin(task.run(ready(identity), prepare, step)).await

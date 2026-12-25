@@ -268,7 +268,7 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
     Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes: vec![servers::Change::Resize(&capacity)] }]).await)
 }
 
-fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.clone(), nodes: None, storage_bytes: None } }
+fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }
 
 pub(crate) async fn major<Machine>(
     instance: &Instance<InstancePlacement<Machine>>,

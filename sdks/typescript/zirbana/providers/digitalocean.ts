@@ -4,18 +4,24 @@
 
 import { build } from "#values";
 
-/** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
+/** A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing. */
 export type Droplet = {
     /** Credential variable prefix for DigitalOcean. */
     readonly credential?: string;
-    /** An image slug or numeric ID in the region. */
-    readonly image?: string;
-    readonly ipv6?: boolean;
-    /** A region slug. Omit it to discover the size in every offered region. Required with `image`. */
+    /** Image and network of the Droplet to create. */
+    readonly launch?: Launch;
+    /** A region slug. Omit it to discover the size in every offered region. Required with `launch`. */
     readonly region?: string;
     /** The size slug of the Droplet. */
     readonly size: string;
-    /** An existing subnet UUID. Omit when a declared subnet assigns this machine. */
+};
+
+/** Image and network of a Droplet to create. */
+export type Launch = {
+    /** An image slug or numeric ID in the region. */
+    readonly image: string;
+    readonly ipv6?: boolean;
+    /** UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine. */
     readonly subnet?: string;
     /** VPC UUID. Omit to use the regional default VPC. */
     readonly vpc?: string;
@@ -24,6 +30,8 @@ export type Droplet = {
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 export type Postgres = {
     readonly credential?: string;
+    /** Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address. */
+    readonly operators?: ReadonlyArray<import("#/definition").IpNet>;
     /** The DigitalOcean region slug. */
     readonly region: string;
     /** The database plan size slug. */
@@ -44,7 +52,7 @@ export type Zone = {
     readonly protect?: boolean;
 };
 
-/** A Droplet size and region. Without `image`, the plan prices the offering and creates nothing. */
+/** A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing. */
 function droplet(options: Droplet): {
     readonly "digitalocean.droplet": Droplet;
 };
@@ -68,6 +76,7 @@ function spaces(...stated: unknown[]): unknown {
     return build({"builder":"digitalocean.spaces","kind":"HostedService","tag":"digitalocean.spaces"}, stated);
 }
 
+/** DigitalOcean VPC network in one region. */
 function vpc(region: string, options?: {
     readonly credential?: string;
 }): {

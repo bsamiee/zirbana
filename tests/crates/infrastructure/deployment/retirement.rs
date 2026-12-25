@@ -106,19 +106,8 @@ impl Fleet {
         let home = TempDir::new_in("/tmp")?;
         let socket = home.path().join("incus.sock");
         let retire = |name, project: &str| {
-            let capacity = Capacity::Incus(Machine {
-                endpoint: Endpoint::Unix(socket.clone()),
-                project: project.to_owned(),
-                cpus: None,
-                memory_bytes: None,
-                image: None,
-                remote: None,
-                pool: None,
-                network: None,
-                profiles: Vec::new(),
-                credential: None,
-            });
-            Ok::<_, Box<dyn Error>>(Retirement { machine: Id::parse_name(name)?, capacity, provider_id: "build-03".to_owned(), storage: StorageDisposition::Delete })
+            let capacity = Capacity::Incus(Machine { endpoint: Endpoint::Unix(socket.display().to_string().parse()?), project: project.parse()?, .. });
+            Ok::<_, Box<dyn Error>>(Retirement { machine: Id::parse_name(name)?, capacity, provider_id: "build-03".parse()?, storage: StorageDisposition::Delete })
         };
         let worker = retire("worker", "fleet")?;
         let spare = retire("spare", "reserve")?;
@@ -156,7 +145,7 @@ impl Fleet {
             })
             .await?;
         claim.release().await?;
-        let named = Environment { retire_machines: vec![worker, spare], ..Environment::new(Id::try_from(environment.clone())?) };
+        let named = Environment { id: Id::try_from(environment.clone())?, retire_machines: vec![worker, spare], .. };
         let document = Document { environments: vec![named], ..Document::new(backend) };
         let incus = Arc::new(Mutex::new(Incus { owner, instance: Instance::Stopped(ORIGINAL), receipt, polled: None, changes: Vec::new() }));
         let peer = Arc::clone(&incus);

@@ -9,22 +9,21 @@ use zirbana::app::App;
 use zirbana::app::process::Start;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
-use zirbana::environment::{Environment, Scheduling};
+use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 pub use zirbana::route::Addressed;
-use zirbana::route::Target;
 
 use crate::catalog::{ServiceEngine, service_memory};
 use crate::connection::{Binding, Bindings};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::PlacementConflict;
 use crate::network::{PrivatePath, Routes};
-use crate::resources::{Os, Resources, Run, runs};
+use crate::resources::{Os, Resources, Run};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
 use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, instances};
@@ -104,23 +103,26 @@ impl Candidates {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
-    let here = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect_vec();
-    let on = |workload: Address| {
-        let workload = Workload::Declared(workload);
-        candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload))
-    };
+    let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
+    let on = |workload: Workload| candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload));
     let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..container(stated) }));
     let daemons = environment.daemons.iter().map(|stated| {
-        let held = daemon(stated, &environment.daemons, Os::Linux, Scope::System);
+        let held = daemon(stated, Os::Linux, Scope::System);
         held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
-    let running = runs(here.iter().copied(), Start::Boot).map(|run| on((&run.process).into()).map(|on| Run { on, ..run })).collect::<Validated<Vec<_>, _>>();
+    let running = here.iter().flat_map(|app| {
+        app.processes().map(move |(name, process)| {
+            let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
+            let (on, process) = (on((&reference).into()), environment.sized(&reference, process));
+            on.map(|on| Run { on, ..Run::of(app, reference, &process, Start::Boot) })
+        })
+    });
+    let running = running.collect::<Validated<Vec<_>, _>>();
     let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
-    let routes = routes.into_iter().map(|(_, routed)| routed).collect_vec();
-    let clustered = (environment.scheduling == Scheduling::Cluster).then(|| Site::from(&environment.id).key("scheduling").refuse("this release schedules on `machine` alone"));
-    let refused = placing.into_iter().chain(clustered).chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
+    let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
+    let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     let resolved = refused.map4(containers.collect(), daemons.collect(), running, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
     let (resources, processes) = resolved.ok()?;
@@ -129,17 +131,10 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        target(routed).map(|answering| Link::new(answering, Relation::Configures, route)).into_iter().chain(entered)
+        routed.route.target.declared().map(|answering| Link::new(answering.clone(), Relation::Configures, route)).into_iter().chain(entered)
     }));
     let (selection, paths, workloads) = (Selection::default(), Routes::default(), Workloads::default());
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })
-}
-
-pub(crate) fn target(Addressed { route, .. }: &Addressed) -> Option<Address> {
-    match &route.target {
-        Target::Declared(address) => Some(address.clone()),
-        Target::Identity => None,
-    }
 }
 
 pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<&Place>) -> Result<Candidates, Refusal> {

@@ -8,7 +8,7 @@ use proptest::property_test;
 use proptest::sample::select;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::hosting::{ServiceKind, Workload};
+use zirbana::hosting::{ResourceKind, ServiceKind, Workload};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
@@ -173,7 +173,7 @@ fn helpers(placement: &Placement) -> Result<Vec<(Address, Address)>, Failure> {
         let relay = format!("{machine}/daemon:outbox-relay").parse::<Address>()?;
         let relayed = instance.shares.iter().filter(|share| share.kind.messages().next().is_some()).map(|share| (share.owner.clone(), relay.clone()));
         let beside = instances.iter().filter(|other| other.category == ServiceKind::ReverseProxy && other.placed.machine() == Some(machine));
-        let proxied = beside.filter(|_| instance.category == ServiceKind::ObjectStorage).map(|proxy| (instance.address(), proxy.address()));
+        let proxied = beside.filter(|_| instance.category == ServiceKind::Resource(ResourceKind::Bucket)).map(|proxy| (instance.address(), proxy.address()));
         Ok(relayed.chain(proxied).collect::<Vec<_>>())
     });
     Ok(helped.collect::<Result<Vec<_>, Failure>>()?.concat())
@@ -294,7 +294,7 @@ fn a_removal_takes_the_processes_and_caches_of_its_app_and_nothing_else(#[strate
     let (before, after) = release.removed()?;
     let after = after?;
     let is_own = |address: &Address| release.chosen.contains(address);
-    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Cache && instance.declared.is_none());
+    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Resource(ResourceKind::Cache) && instance.declared.is_none());
     let caches = caches.filter(|instance| instance.shares.iter().all(|share| is_own(&share.owner))).map(Instance::address).collect::<BTreeSet<_>>();
     let mut kept = hosts(&before);
     kept.retain(|workload, _| !is_own(workload) && !caches.contains(workload));

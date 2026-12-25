@@ -7,7 +7,7 @@ use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana_placement::PlanError;
@@ -54,12 +54,12 @@ fn accepted_names_are_distinct_and_legal_wherever_they_are_read(#[strategy = cro
     let Ok(document) = checked(&crowd)? else { return Ok(()) };
     let Ok(resources) = resolved(&document, Os::Linux, &NativeNames::default()) else { return Ok(()) };
     let instances = resources.instances.iter();
-    let containers = instances.clone().flat_map(|instance| [Some(instance.name.to_string()), (instance.category == ServiceKind::RelationalDatabase).then(|| format!("{}-pgbouncer", instance.name))]);
+    let containers = instances.clone().flat_map(|instance| [Some(instance.name.to_string()), (instance.category == ServiceKind::Resource(ResourceKind::Postgres)).then(|| format!("{}-pgbouncer", instance.name))]);
     let containers = containers.flatten().map(|name| ("a container".to_owned(), name, 1..=63));
     let stored = instances.flat_map(|instance| {
         let (suffixes, limit) = match instance.category {
-            ServiceKind::RelationalDatabase => (&["", "_owner", "_mover", "_read"][..], 1..=63),
-            ServiceKind::ObjectStorage => (&[""][..], 3..=63),
+            ServiceKind::Resource(ResourceKind::Postgres) => (&["", "_owner", "_mover", "_read"][..], 1..=63),
+            ServiceKind::Resource(ResourceKind::Bucket) => (&[""][..], 3..=63),
             _ => (&[""][..], 1..=usize::MAX),
         };
         instance.shares.iter().cartesian_product(suffixes).map(move |(share, suffix)| (instance.name.to_string(), format!("{}{suffix}", share.native_name), limit.clone()))
@@ -142,12 +142,12 @@ fn published_names_never_change() -> Result<(), Failure> {
     let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let shares = resources.instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (share.owner.to_string(), instance.name.as_ref(), share.native_name.as_str())));
     let want = [
-        ("app:ingest2/bucket:THUMBS", "object-storage-app-ingest2-thumbs", "ingest2-thumbs"),
+        ("app:ingest2/bucket:THUMBS", "bucket-app-ingest2-thumbs", "ingest2-thumbs"),
         ("app:ingest2/database:db", "main-app-ingest2-db", "ingest2_db"),
-        ("app:photo-desk/bucket:Files", "object-storage-app-photo-desk-files", "photo-desk-files"),
+        ("app:photo-desk/bucket:Files", "bucket-app-photo-desk-files", "photo-desk-files"),
         ("app:photo-desk/cache:sessionCache", "cache-app-photo-desk-sessioncache", "photo-desk_sessioncache"),
         ("app:photo-desk/database:mainDb", "main-app-photo-desk-maindb", "photo-desk_maindb"),
-        ("app:photo-desk/kv:loginState", "key-value-app-photo-desk-loginstate", "photo-desk_loginstate"),
+        ("app:photo-desk/kv:loginState", "kv-app-photo-desk-loginstate", "photo-desk_loginstate"),
         ("app:photo-desk/stream:orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
     ];
     assert_eq!(shares.sorted_unstable().collect::<Vec<_>>(), want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)), "a derived name is recorded by every deployment that used it");
