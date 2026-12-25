@@ -54,7 +54,7 @@ impl SourceTree<'_> {
                 Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => match base {
                     Base::Node(package) => typescript::locate(workspace, &at(package)).await,
                     Base::Python(package) => python::locate(at(package)).await,
-                    Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
+                    Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
                     Base::Dotnet(package) => dotnet::locate(workspace, &at(package)).await,
                 },
             }?;

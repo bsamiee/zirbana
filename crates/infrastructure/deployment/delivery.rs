@@ -188,7 +188,7 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
         };
         Ok::<_, DeploymentError>(GitHub::open(client, &repository.owner, &repository.name).await?)
     };
-    let valid = |branch: String| github::valid_branch(&branch).then_some(branch.clone()).ok_or(ReconcileError::Branch(branch));
+    let valid = |branch: String| branch.parse::<github::Branch>().map(|branch| branch.to_string()).map_err(|_| ReconcileError::Branch(branch));
     let named = settings.branch.or_else(|| Some(config.as_ref()?.branch.as_ref()?.to_string())).map(valid).transpose()?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         let branch = match named {
