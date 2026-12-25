@@ -1,13 +1,13 @@
 use core::num::NonZero;
 
-use crate::hosting::ServiceKind;
-use crate::names::{Key, Label};
+use crate::hosting::{ResourceKind, ServiceKind};
+use crate::names::{Key, Label, Name};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
 use crate::resource::identity::Identity;
 use crate::resource::postgres::Postgres;
-use crate::resource::queue::{Queue, Receive, Role};
+use crate::resource::queue::{Queue, Receive, Received, Role};
 use crate::resource::stream::Stream;
 use crate::schema::{builder, record};
 
@@ -20,13 +20,9 @@ pub mod postgres;
 pub mod queue;
 pub mod stream;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RETENTION: Duration = Duration::from_secs(NonZero::new(7 * 86_400).unwrap());
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[record(strum::IntoStaticStr)]
+#[record(strum::IntoStaticStr, derive_more::From)]
 #[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]
 #[strum(serialize_all = "lowercase")]
 pub enum Request {
@@ -35,9 +31,11 @@ pub enum Request {
     #[schemars(description = "Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app.", transform = builder(&["name"]))]
     Bucket(Bucket),
     #[schemars(description = "Cache with isolated keys and pub/sub channels. The server can evict cached keys.", transform = builder(&[]))]
-    Cache(KeySpace),
+    #[from(skip)]
+    Cache(ResourceOptions),
     #[schemars(description = "Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.", transform = builder(&[]))]
-    Kv(KeySpace),
+    #[from(skip)]
+    Kv(ResourceOptions),
     #[schemars(description = "Append-only event stream with configurable retention.", transform = builder(&[]))]
     Stream(Stream),
     #[schemars(description = "Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.", transform = builder(&["name"]))]
@@ -50,51 +48,48 @@ pub enum Request {
     Process(ProcessReference),
 }
 
+macro_rules! options {
+    ($request:expr) => {
+        match $request {
+            Self::Postgres(Postgres { options, .. })
+            | Self::Bucket(Bucket { options, .. })
+            | Self::Cache(options)
+            | Self::Kv(options)
+            | Self::Stream(Stream { options, .. })
+            | Self::Queue(Queue { options, .. })
+            | Self::Receive(Receive { queue: Received { options, .. }, .. }) => Some(options),
+            Self::Identity(_) | Self::Process(_) => None,
+        }
+    };
+}
+
 impl Request {
     #[must_use]
     pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
-        let held = |segment: fn(Key) -> Segment| Address::from(app).child(segment(key.clone()));
+        let own = |segment| Address::from(app).child(segment);
+        let shared = |name: Option<&Name>, segment: fn(Label) -> Segment| name.map_or_else(|| own(segment(key.into())), |name| segment(name.into()).into());
         match self {
-            Self::Postgres(_) => held(Segment::Database),
-            Self::Cache(_) => held(Segment::Cache),
-            Self::Kv(_) => held(Segment::Kv),
-            Self::Stream(_) => held(Segment::Stream),
-            Self::Identity(_) => held(Segment::Identity),
-            Self::Bucket(Bucket { name: Some(name), .. }) => Segment::Bucket(Label::from(name)).into(),
-            Self::Bucket(_) => Address::from(app).child(Segment::Bucket(Label::from(key))),
-            Self::Queue(Queue { name: Some(name), .. }) | Self::Receive(Receive { queue: Queue { name: Some(name), .. }, .. }) => Segment::Queue(Label::from(name)).into(),
-            Self::Queue(_) | Self::Receive(_) => Address::from(app).child(Segment::Queue(Label::from(key))),
-            Self::Process(reference) => Address::from(reference),
+            Self::Postgres(_) => own(Segment::Database(key.clone())),
+            Self::Cache(_) => own(Segment::Cache(key.clone())),
+            Self::Kv(_) => own(Segment::Kv(key.clone())),
+            Self::Stream(_) => own(Segment::Stream(key.clone())),
+            Self::Identity(_) => own(Segment::Identity(key.clone())),
+            Self::Bucket(bucket) => shared(bucket.name.as_ref(), Segment::Bucket),
+            Self::Queue(queue) => shared(queue.name.as_ref(), Segment::Queue),
+            Self::Receive(receive) => shared(Some(&receive.queue.name), Segment::Queue),
+            Self::Process(reference) => reference.into(),
         }
     }
+
+    #[must_use]
+    pub const fn options(&self) -> Option<&ResourceOptions> { options!(self) }
 
     #[must_use]
     pub fn managed(mut self, stated: ResourceOptions) -> Self {
-        match &mut self {
-            Self::Postgres(Postgres { options, .. })
-            | Self::Bucket(Bucket { options, .. })
-            | Self::Cache(KeySpace { options })
-            | Self::Kv(KeySpace { options })
-            | Self::Stream(Stream { options, .. })
-            | Self::Queue(Queue { options, .. })
-            | Self::Receive(Receive { queue: Queue { options, .. }, .. }) => *options = stated,
-            Self::Identity(_) | Self::Process(_) => (),
+        if let Some(options) = options!(&mut self) {
+            *options = stated;
         }
         self
-    }
-
-    #[must_use]
-    pub const fn options(&self) -> Option<&ResourceOptions> {
-        match self {
-            Self::Postgres(Postgres { options, .. })
-            | Self::Bucket(Bucket { options, .. })
-            | Self::Cache(KeySpace { options })
-            | Self::Kv(KeySpace { options })
-            | Self::Stream(Stream { options, .. })
-            | Self::Queue(Queue { options, .. })
-            | Self::Receive(Receive { queue: Queue { options, .. }, .. }) => Some(options),
-            Self::Identity(_) | Self::Process(_) => None,
-        }
     }
 
     #[must_use]
@@ -109,7 +104,7 @@ impl Request {
 
     pub(crate) const fn sharing(&self) -> Option<Sharing<'_>> {
         match self {
-            Self::Queue(Queue { name: Some(_), retention, options, .. }) | Self::Receive(Receive { queue: Queue { retention, options, .. }, .. }) => Some(Sharing::Queue(*retention, options)),
+            Self::Queue(Queue { name: Some(_), retention, options, .. }) | Self::Receive(Receive { queue: Received { retention, options, .. }, .. }) => Some(Sharing::Queue(*retention, options)),
             Self::Bucket(options @ Bucket { name: Some(_), .. }) => Some(Sharing::Bucket(options)),
             _ => None,
         }
@@ -119,23 +114,16 @@ impl Request {
 impl From<&Request> for ServiceKind {
     fn from(value: &Request) -> Self {
         match value {
-            Request::Postgres(_) => Self::RelationalDatabase,
-            Request::Bucket(_) => Self::ObjectStorage,
-            Request::Cache(_) => Self::Cache,
-            Request::Kv(_) => Self::KeyValue,
-            Request::Stream(_) => Self::Stream,
+            Request::Postgres(_) => Self::Resource(ResourceKind::Postgres),
+            Request::Bucket(_) => Self::Resource(ResourceKind::Bucket),
+            Request::Cache(_) => Self::Resource(ResourceKind::Cache),
+            Request::Kv(_) => Self::Resource(ResourceKind::Kv),
+            Request::Stream(_) => Self::Resource(ResourceKind::Stream),
             Request::Queue(_) | Request::Receive(_) => Self::Queue,
-            Request::Identity(_) => Self::Identity,
+            Request::Identity(_) => Self::Resource(ResourceKind::Identity),
             Request::Process(_) => Self::Process,
         }
     }
-}
-
-#[record(Default)]
-#[schemars(description = "Isolated keys and channels on a shared key-value server.")]
-pub struct KeySpace {
-    #[serde(flatten)]
-    pub options: ResourceOptions,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,3 +131,7 @@ pub(crate) enum Sharing<'request> {
     Queue(Duration, &'request ResourceOptions),
     Bucket(&'request Bucket),
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn retention() -> Duration { const { Duration::from_secs(NonZero::new(7 * 86_400).unwrap()) } }

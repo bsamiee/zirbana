@@ -55,13 +55,12 @@ impl fmt::Display for Plan {
             write!(out, "{id} in {scope} scope")?;
             on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?;
             if !after.is_empty() {
-                write!(out, " after {}", after.iter().map(AsRef::as_ref).format(", "))?;
+                write!(out, " after {}", after.iter().format(", "))?;
             }
             let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
             writeln!(out, "{} ({keep})", stated(limits))
         })?;
-        if let Scope::Named { scheduling, choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
-            writeln!(out, "Scheduling {scheduling}")?;
+        if let Scope::Named { choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
             choices.iter().try_for_each(|(workload, choice)| write!(out, "{workload} {choice}"))?;
             basis.iter().try_for_each(|basis| writeln!(out, "State revision {basis}"))?;
             ingress.iter().try_for_each(|ingress| writeln!(out, "Ingress on {ingress}"))?;
