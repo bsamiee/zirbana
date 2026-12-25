@@ -136,7 +136,7 @@ impl ZoneProvider for Account {
             let answer = request.send().await.map_err(write_error("change Route 53 record sets"))?;
             Ok(Some(answer.change_info().map(submitted).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the DNS change").unconfirmed())?))
         });
-        sequence(requests.collect()).await
+        sequence(vec![requests.collect()]).await
     }
 }
 

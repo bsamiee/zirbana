@@ -1,10 +1,11 @@
 use core::fmt::Display;
+use std::error::Report;
 
 use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
 use zirbana::errors::Refusal;
 use zirbana::literal;
-use zirbana::machine::Machine;
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -62,15 +63,25 @@ impl<'project> Operator<'project> {
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
         let opened = self.store.get_or_try_init(async || match self.environment {
             Some(_) => ClaimStore::declared(self.document, self.host, &self.held).await,
-            None => Ok(ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)),
+            None => Ok(ClaimStore::local(self.document, self.host)),
         });
         opened.await
     }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
+    pub(crate) async fn known_state(&self) -> Result<Snapshot, DeploymentError> {
+        match (self.environment, self.state().await) {
+            (None, Err(error)) => {
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so they answer without their credentials");
+                Ok(Snapshot::default())
+            }
+            (_, state) => state,
+        }
+    }
+
     pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await
+        run.bounded(async || self.store().await).await?.claimed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
@@ -85,7 +96,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {
         match self.environment.zip(machine) {
-            None => Ok(guest::connect(EngineHome::User(&self.host.home)).await?),
+            None => guest::reached(EngineHome::User(&self.host.home)).await?.map_err(|(refused, _)| refused.into()),
             Some((named, name)) => {
                 let declared = named.machines.iter().find(|declared| declared.id.name() == name);
                 let declared = declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} declares no machine with this name", named.id) })?;
@@ -101,7 +112,7 @@ impl<'project> Operator<'project> {
 
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-        machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
+        (machine.reach() != Reach::Priced).ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
         self.open(machine, state.into()).await
     }
 

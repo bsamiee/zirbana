@@ -36,15 +36,8 @@
           # --- [ENVIRONMENTS]
 
           devEnvs = {
-            pack = sdk // {
-              packages = [ pkgs.jq ];
-            };
-            publish = sdk // {
-              node.packageManager = null;
-              packages = [
-                pkgs.jq
-                pkgs.local.uv
-              ];
+            release = sdk // {
+              packages = [ pkgs.local.uv ];
             };
             engine = {
               python.sync = false;
@@ -101,6 +94,7 @@
             ];
             definition = {
               project.name = "zirbana";
+              run.shards."cargo nextest run" = [ ];
               build.output_dirs = [
                 ".cache/.build"
                 "target"

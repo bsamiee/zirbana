@@ -77,8 +77,6 @@ export const placeOrder = (id: string) => sql.begin(async transaction => {
 });
 ```
 
-If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
-
 | [INDEX] | [CLIENT]                 | [TRANSACTION]                                                                                            |
 | :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
 |  [01]   | Postgres.js, PGlite      | Argument of the `begin` or `transaction` callback                                                        |
@@ -98,12 +96,11 @@ await work(getReceipts(), async (job, signal) => {
 }, { slots: 10, timeout: '2m' });
 ```
 
-Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
+Jobs run at least once. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers lost commits, retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
 
 - Handlers that return nothing complete their job. A throw repeats it after a wait, with the error as its reason
 - Return `{ retry: { delay: '10m' } }` to choose the wait, or `{ failed: { reason } }` to keep the job as a dead letter without another attempt
 - `signal` aborts when the `timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
-- State a `timeout`. Without one, a handler that hangs keeps its slot forever
 - After SIGTERM or SIGINT, running handlers have 8 seconds to finish, which `grace` changes. A second one ends the process
 - Pass an `AbortSignal` as `signal` to start this shutdown yourself. `work` then leaves SIGTERM and SIGINT to you
 - `work` resolves after that shutdown. It rejects when the database refuses it or its engine ends, so let the process exit and start again
@@ -133,7 +130,7 @@ await test('finds a similar word', async () => {
 
 For the tables, extensions and settings of an app, pass `fixtures.db` from its `zirbana/resources.ts` in place of `postgres(...)`.
 
-Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains.
+[Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
 - Fixtures hold no rows and no queue, so `send` fails in them. Run such a test under `npx zirbana exec app:shop -- <command>`
 - `{ instance: 'own' }` starts a server for one fixture, to count connections or change logins
@@ -166,8 +163,8 @@ Install `@types/node` to compile code that uses `zirbana/engine`, `zirbana/jobs`
 
 The `zirbana` command, `work`, `fixture` and `Engine` all start the engine. They take the first of these:
 1. `executable` of the `Engine`, as a path or a name on `PATH`
-2. Package `@zirbana/cli-<platform>-<arch>`, an optional dependency of this one
-3. `zirbana` on `PATH`, in a checkout of the repository alone
+2. `zirbana` on `PATH`, in a checkout of the repository alone
+3. Package `@zirbana/cli-<platform>-<arch>`, an optional dependency of this one
 
 Without the package of its platform, a command fails and names it. This happens after an installation with `--omit=optional` and on platforms without an engine.
 

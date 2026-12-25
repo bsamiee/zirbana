@@ -15,7 +15,7 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, 
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::{labels, name_of};
@@ -70,7 +70,9 @@ pub fn declared(
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
     let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, &name, observed, deadlines, now)));
-    spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
+    let former = container.options.aliases.iter().filter_map(|former| if let [Segment::Container(former)] = former.segments() { Some(project.container_name(former)) } else { None });
+    let replaces = former.max_by_key(|former| observed.iter().any(|held| name_of(held) == Some(former)));
+    Ok(ContainerSpec { replaces, ..spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])? })
 }
 
 pub(crate) fn spec<I>(
@@ -125,7 +127,7 @@ pub(crate) fn spec<I>(
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew).map(Some),
         Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }
@@ -161,9 +163,9 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
+        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
-        if routed.is_some() || handed.contains(&container.id) {
+        if routed.is_some() || handed.iter().any(|former| *former == container.id || container.options.aliases.contains(&former.into())) {
             row.retention = Retention::KeepRunning;
         }
         if let (Some(address), Some(port)) = (routed.and_then(|routed| routed.origin), container.port) {

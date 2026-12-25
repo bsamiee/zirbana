@@ -29,56 +29,41 @@ After `zirbana apply production`, `web` answers at `https://example.com` and `ap
 
 ## [01]-[HOSTNAMES]
 
-Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone. Evaluation refuses a hostname that more than one environment states.
+Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone.
 
-- If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname
-- If more than one listens, state a route for each one the outside reaches. Zones without any route are then refused
-- Without a `zone` nothing has a hostname. Processes listen on `127.0.0.1` of its machine alone
+If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches. Environments with routes need an `ingress`, and evaluation refuses them without one.
 
 Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
 
-Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. Uploads have no time limit. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
+Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
 
 `visibility: 'private'` publishes neither a DNS record nor a certificate. Such a route answers plain HTTP on port 8081 of the ingress machine, at its addresses in the subnets of a [`vpc`](networks.md#03-provider_networks). Callers need the hostname in the request, so add it to your own resolver.
 
 ## [02]-[CERTIFICATES]
 
-Without `acme(...)`, public routes speak plain HTTP on port 80. With it, the proxy orders a certificate for each hostname from Let's Encrypt, or from the `directory` you state. It also renews them and redirects port 80 to HTTPS.
+Without `acme(...)`, public routes speak plain HTTP on port 80. With it, the proxy orders and renews a certificate for each hostname, from Let's Encrypt or the `directory` you state, and redirects port 80 to HTTPS. Wildcard certificates and certificate files of your own are not supported.
 
 Certificate authorities check the hostname over port 80. Orders therefore start once the DNS records lead to the ingress, and port 80 has to be open to the internet. Until the certificate arrives, visitors of a new hostname see a self-signed one and a browser warning.
 
-DNS and certificate of a hostname have 15 minutes together. Zirbana repeats a failed order at growing distances to stay within the limits of the authority. If the time ends, the error holds the authority's reason, and the app returns to its [previous version](processes.md#03-handover). Hostnames that already had records from the engine get them back. Records of a new hostname stay. Correct the cause and run `apply` again.
+DNS and certificate of a hostname have 15 minutes together. If the time ends, the app returns to its [previous version](processes.md#03-handover). Correct the cause that the error states and run `apply` again.
 
-Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Until the next one, nobody watches the renewal, so point a [probe](observability.md) at the hostname. Wildcard certificates and certificate files of your own are not supported.
+Every `apply` checks that a valid certificate covers each hostname and orders another one if not. Until the next one, nobody watches the renewal, so point a [probe](observability.md) at the hostname.
 
 ## [03]-[DNS_RECORDS]
 
-Zirbana creates no zone. It finds one in your account and writes a record for each public hostname: `A` or `AAAA` with the addresses of the ingress, or `CNAME` for a tunnel.
+Zirbana creates no zone. It finds one in your account and writes a record for each public hostname: `A` or `AAAA` with the addresses of the ingress, or `CNAME` for a tunnel. With `externalZone`, you write the records. Do it first, as `apply` waits up to 15 minutes for them and then fails.
 
-| [INDEX] | [ZONE]              | [FOUND_BY]                             | [TTL]                |
-| :-----: | :------------------ | :------------------------------------- | :------------------- |
-|  [01]   | `cloudflare.zone`   | Domain, and `account` if more match    | Automatic            |
-|  [02]   | `digitalocean.zone` | Domain                                 | Required, 30 or more |
-|  [03]   | `azure.dns`         | Domain in its resource group           | Required             |
-|  [04]   | `aws.route53`       | Zone ID as `existing` or `adopt`       | Required             |
-|  [05]   | `google.dns`        | Zone name or ID as `existing`, `adopt` | Required             |
-|  [06]   | `externalZone`      | Its name servers                       | You write the record |
+State `ttl` of `ingress` in seconds unless the zone is at Cloudflare. Without it, `apply` fails late, when the routes of the app already moved, and the app returns to its previous version.
 
-State the TTL in seconds as `ttl` of `ingress`. Without one, `apply` fails late, when the routes of the app already moved, and the app returns to its previous version.
-
-State `addresses` of `ingress` unless the engine reaches the machine over SSH at its public IP address. Otherwise the record gets the address that SSH uses, also a private one. Hostnames in `ssh({ host })` are refused without `addresses`.
+State `addresses` of `ingress` unless the engine reaches the machine over SSH at its public IP address. Otherwise the record gets the address that SSH uses, also a private one.
 
 - Records at other names, or of another type, are never touched. Delete an old `AAAA`, or IPv6 visitors go elsewhere
 - Records of that name and type from somebody else stop `apply`, even with the right address, as does a `CNAME`. Delete them first
 - If somebody changed a record of the engine, `apply` refuses it too. Restore the value, or delete the record and `apply` writes it again
 
-Cloudflare records hold their owner in the comment, as `owning-request=<id>`. Elsewhere the engine compares a record with what it published last.
-
-Every `apply` reads the records at the supplier and asks all name servers of the zone. One that does not answer holds back each app with a hostname there. Resolvers of visitors can return the old record until its TTL has passed. For an `externalZone`, write the records first, as `apply` waits up to 15 minutes for them and then fails.
-
 ## [04]-[NEW_VERSIONS]
 
-[Handover](processes.md#03-handover) describes how requests move from old copies to new ones. Routes of one app change together, and its hostnames are checked before the old copies stop. If one hostname fails, all routes of the app lead back to the previous version. Other apps are not affected.
+[Handover](processes.md#03-handover) describes how requests move from old copies to new ones. If one hostname of an app fails, all its routes lead back to the previous version.
 
 Requests are spread evenly over the copies of a process. No visitor is bound to one copy, and no share of the traffic can be set. Copies that stopped answering keep their share, and a [restarted copy](processes.md#06-restarts_and_reboots) can need an `apply`.
 
@@ -92,24 +77,19 @@ Tunnels publish a route without an open port. One `cloudflared` container beside
 route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 ```
 
-- Tunnel routes have to be public, with their zone at Cloudflare. All tunnel routes of a zone share one tunnel
 - Cloudflare holds the certificate for visitors. `acme` and `addresses` of `ingress` do not apply
-- `cache: true` lets Cloudflare cache what `Cache-Control` of the app permits. Responses without that header are not cached
+- `cache: true` caches what `Cache-Control` of the app permits. Responses without that header are not cached
 - Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
 Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
 
 ## [06]-[MOVES_AND_REMOVAL]
 
-When `ingress` names another machine, one `apply` moves all routes. Its new proxy starts with the certificates of the old one and takes the routes, then the DNS records change. Until then, the old proxy and the containers behind it serve on until the TTL of the replaced records has passed, and `apply` waits for that. Then the old proxy goes with its certificates.
+When `ingress` names another machine, one `apply` moves all routes. The new proxy starts with the certificates of the old one, then the DNS records change. The old proxy and the containers behind it serve on until the TTL of the replaced records has passed, and `apply` waits for that.
 
 Keep the old machine in the definition for that `apply`. Without it the engine cannot copy the certificates, and new ones can be ordered only after DNS has moved.
 
-To remove a route:
-1. Remove the route and run `apply`, which takes the hostname from the proxy. With the last route go the proxy and its certificates
-2. Run `zirbana destroy production --apply`. It deletes the DNS record, the cache rule and an unused tunnel, and waits until all name servers agree
-
-Until then the record still leads to the machine. `destroy` refuses a record while the proxy serves its hostname, and also while the ingress machine cannot be reached. Adopted zones stay unless you name it with `--delete`, and go only when empty, once their parent no longer delegates to them.
+After you remove a route, the next `apply` takes its hostname from the proxy. The DNS record still leads to the machine until you run `zirbana destroy production --apply`, which also deletes the cache rule and an unused tunnel. It refuses the record while the ingress machine cannot be reached.
 
 ## [07]-[NOT_BUILT]
 
@@ -119,4 +99,3 @@ Until then the record still leads to the machine. `destroy` refuses a record whi
 - Forwarded headers are accepted from the tunnel or a declared edge alone, as any other client could invent its address
 - Model gateways try another model only until the caller sees a part of the answer or a tool call, as it can have acted on that
 - Spending limits for models reserve the highest possible charge before a call. Calls without a reply keep it until the supplier states their usage
-- Signed grants for playback cover a path prefix, so that one grant plays a manifest and its segments. They are checked before the cache answers

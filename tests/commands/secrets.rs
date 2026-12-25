@@ -35,10 +35,11 @@ const MARK: &str = "confidential-";
 
 const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
-const REQUESTS: [(&str, &[&str]); 32] = [
+const REQUESTS: [(&str, &[&str]); 33] = [
     ("apply", &["production"]),
     ("backup create", &["production"]),
     ("backup list", &["production"]),
+    ("backup remove", &["production", "main", "shop_db", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55"]),
     ("backup test", &["production", "main", "shop_db"]),
     ("config", &[]),
     ("connect", &["machine:web", "production"]),
@@ -66,7 +67,7 @@ const REQUESTS: [(&str, &[&str]); 32] = [
     ("telemetry query", &[]),
     ("telemetry releases", &["production", "--otlp"]),
     ("telemetry retention", &[]),
-    ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
+    ("telemetry slo", &["pages", "--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
     ("up", &[]),
 ];
 
@@ -140,11 +141,13 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
     let plain = [("AWS_ACCESS_KEY_ID", "trial"), ("S3_ACCESS_KEY_ID", "trial"), ("ZIRBANA_LOG", "trace")].map(|(name, value)| (name, value.to_owned()));
     let secrets = [
         ("AWS_SECRET_ACCESS_KEY", "aws"),
+        ("AWS_SESSION_TOKEN", "aws-session"),
         ("DIGITALOCEAN_TOKEN", "digitalocean"),
         ("GITHUB_TOKEN", "github"),
         ("HOSTINGER_API_TOKEN", "hostinger\n"),
         ("PGPASSWORD", "store"),
         ("S3_SECRET_ACCESS_KEY", "archives"),
+        ("S3_SESSION_TOKEN", "archives-session"),
         ("TAILSCALE_API_KEY", "tailscale"),
         ("ZIRBANA_APP_WEB__STRIPE_KEY", "stripe"),
         ("ZIRBANA_MACHINE_WEB_KEY", "machine"),
@@ -163,7 +166,10 @@ fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
 fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
     let shares = json!({ "shop_db": { "login": { "password": format!("{MARK}login") } } });
     let server = json!({ "secrets": { "password": format!("{MARK}administrator") }, "ports": {}, "shares": shares });
-    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
+    let launch = json!({ "image": "debian/13", "remote": format!("https://trial:{MARK}images@images.invalid") });
+    let guest = json!({ "id": "machine:guest", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "trial", "launch": launch } } });
+    let declared = json!({ "id": "environment:production", "machines": [guest] });
+    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } }, "declared": declared }))?;
     let database = state.records.entry("app:shop/database:db".parse()?).or_default();
     database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
     database.complete(Outputs::default().with_secret("password", format!("{MARK}output").into()));
@@ -230,6 +236,34 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     Ok(())
 }
 
+#[rstest]
+fn a_store_that_repeats_a_refused_token_is_quoted_without_it_under_every_directive(
+    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
+    #[values("trace", "[try_attempt]=trace", "aws_smithy_runtime::client::orchestrator::http[{response}]=trace")] directives: &str,
+) -> io::Result<()> {
+    let peer = answering("400 Bad Request")?;
+    let is_shared = arguments.first() == Some(&"state");
+    let project = Project::declaring(&format!("...{}", declared(peer, &is_shared.into())))?;
+    let answer = Answer::of(project.engine(arguments).envs(supplied(peer)).env("ZIRBANA_LOG", directives))?;
+    let is_explained = ["BadRequest", "The request is refused."].iter().all(|stated| answer.stderr.contains(stated));
+    assert_eq!((is_explained, marked(answer.stderr.as_bytes())), (true, BTreeSet::new()), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_refused_role_login_repeats_no_token_at_the_level_a_person_starts_with() -> io::Result<()> {
+    let peer = answering("403 Forbidden")?;
+    let project = Project::declaring(r#"state: { "aws.s3": { bucket: "studio", region: "us-west-2" } }"#)?;
+    let login = format!(
+        "[default]\nrole_arn = arn:aws:iam::123456789012:role/trial\nsource_profile = base\n[profile base]\naws_access_key_id = trial\naws_secret_access_key = {MARK}source\naws_session_token = {MARK}source-session\n"
+    );
+    fs_err::create_dir_all(project.home.path().join(".aws"))?;
+    fs_err::write(project.home.path().join(".aws/config"), login)?;
+    let answer = Answer::of(project.engine(&["state", "inspect", "production"]).envs([("AWS_ENDPOINT_URL_STS", format!("http://{peer}")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())]))?;
+    assert_eq!((answer.status, marked(answer.stderr.as_bytes())), (Some(77), BTreeSet::new()), "{}", answer.stderr);
+    Ok(())
+}
+
 #[test]
 fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
@@ -270,10 +304,22 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
     &["state", "inspect", "production"],
     "journal"
 )]
+#[case::store_url(json!({ "state": { "postgresStore": { "url": "postgresql://trial:confidential-word/x@state.invalid/studio" } } }), &["plan"], "state.postgresStore.url")]
+#[case::login_in_a_repository(json!({ "registry": "trial:confidential-word@registry.invalid/shop" }), &["plan"], "registry")]
+#[case::secret_in_place_of_its_reference(
+    json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": "confidential-word" } } }] }),
+    &["plan"],
+    "settings.stripeKey"
+)]
+#[case::variable_no_process_can_hold(
+    json!({ "local": { "containers": [{ "id": "container:cache", "image": "busybox", "env": { "TOKEN": "confidential-word\0" } }] } }),
+    &["plan"],
+    "env.TOKEN"
+)]
 #[case::store_in_an_argument(json!({}), &["state", "move", "--to", r#"{"postgresStore":{"url":"postgresql://trial:confidential-word@state.invalid/studio"}}"#], "--to")]
 #[case::header_without_a_name(json!({}), &["telemetry", "probe", "http://127.0.0.1:1", "--header", "confidential-word"], "--header")]
 #[case::endpoint(json!({}), &["telemetry", "probe", "http://trial:confidential-word@127.0.0.1:99999"], "<ENDPOINT>")]
-#[case::webhook(json!({}), &["telemetry", "slo", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
+#[case::webhook(json!({}), &["telemetry", "slo", "pages", "--target", "0.9", "--webhook", "http://127.0.0.1:99999/confidential-word"], "--webhook")]
 #[case::duty_of_a_service(json!({}), &["internal", "maintain", "--help"], "ZIRBANA_MAINTENANCE")]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;

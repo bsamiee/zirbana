@@ -2,7 +2,9 @@ mod definition;
 mod exec;
 mod generate;
 mod interruption;
+mod logs;
 mod mcp;
+mod objectives;
 mod outcomes;
 mod prune;
 mod secrets;
@@ -49,7 +51,11 @@ impl Project {
         Ok(project)
     }
 
-    fn declaring(definition: &str) -> io::Result<Self> { Self::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {definition} }};"#))]) }
+    fn declaring(definition: &str) -> io::Result<Self> {
+        let project = Self::new(&[("backend.ts", &format!(r#"export default {{ schema: "<version>", backend: "tools", {definition} }};"#))])?;
+        ["site", "web", "worker"].into_iter().try_for_each(|app| fs_err::create_dir(project.path(app)))?;
+        Ok(project)
+    }
 
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
@@ -123,7 +129,9 @@ fn answering(status: &'static str) -> io::Result<SocketAddr> {
         listener.incoming().flatten().for_each(|mut asked| {
             thread::spawn(move || {
                 let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
-                write!(asked, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}", head.len())
+                let code = status.split(' ').skip(1).collect::<String>();
+                let body = format!("<Error><Code>{code}</Code><Message><![CDATA[The request is refused. It said {head}]]></Message></Error>");
+                write!(asked, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
             });
         });
     });

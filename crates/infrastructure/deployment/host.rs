@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use zirbana::app::process::Signal;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
+use zirbana_accounts::look_once;
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
@@ -38,6 +39,8 @@ pub const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     target_os = "linux" => Os::Linux,
 };
+
+const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -114,7 +117,7 @@ impl Run {
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let received = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?.map(|kind| match kind {
+        let received = wait_for_signal(STOPPING)?.map(|kind| match kind {
             kind if kind == SignalKind::interrupt() => Signal::Int,
             _ => Signal::Term,
         });
@@ -134,6 +137,8 @@ impl Run {
             done = Box::pin(work()) => done,
         }
     }
+
+    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || look_once(work()).await).await }
 
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
@@ -169,6 +174,14 @@ impl Run {
     pub(crate) fn advanced(&self, step: impl Display) { self.progress.as_ref().map(|progress| progress.send(step.to_string())); }
 
     pub(crate) const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
+
+    pub(crate) async fn signalled(&self) {
+        match self.signals.peek().map(|_| wait_for_signal(STOPPING)) {
+            None => drop(self.signals.clone().await),
+            Some(Ok(again)) => drop(again.await),
+            Some(Err(_)) => pending().await,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

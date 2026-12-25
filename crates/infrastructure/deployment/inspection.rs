@@ -22,7 +22,6 @@ use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
-use crate::ownership::checkout;
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -66,10 +65,6 @@ impl fmt::Display for Inspection {
         for (address, record) in &contents.records {
             record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
             contents.held(address).ok().flatten().iter().try_for_each(|held| writeln!(out, "{address} is {}", held.identity.id))?;
-            record.left().try_for_each(|request| {
-                let left = request.owned().map_or_else(|fault| fault.to_string(), |owned| owned.iter().map(|held| &held.identity.id).join(", "));
-                writeln!(out, "{address} still has what the failed request {} left: {left}", request.id)
-            })?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
                 writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)
@@ -156,7 +151,7 @@ fn placed(store: Option<&Store>) -> String { store.map_or_else(|| "the files of 
 
 pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
-        let storage = stored(document, host, environment).await?;
+        let storage = stored(document, host, environment, ClaimStore::declared).await?;
         let named = storage.environment(environment);
         let (inspected, readers) = tokio::join!(storage.inspect(environment), named.readers());
         let ((state, holders), readers) = (inspected?, readers?);
@@ -170,17 +165,14 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
 }
 
 pub async fn history(run: &Run, document: &Document, host: &Host, environment: &Name, limit: Option<NonZero<usize>>) -> Result<History, DeploymentError> {
-    let state = run.bounded(async || Ok::<_, DeploymentError>(stored(document, host, environment).await?.read(environment).await?)).await?;
+    let state = run.bounded(async || Ok::<_, DeploymentError>(stored(document, host, environment, ClaimStore::declared).await?.read(environment).await?)).await?;
     Ok(History { environment: environment.clone(), revisions: state.history().take(limit.map_or(usize::MAX, NonZero::get)).collect() })
 }
 
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
     let scope = if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) };
     run.bounded(async || {
-        let storage = match environment.as_ref() {
-            LOCAL => stored(document, host, &environment).await?,
-            _ => ClaimStore::unread(document, host, &held(document, host, &environment).await?).await?,
-        };
+        let storage = stored(document, host, &environment, ClaimStore::unread).await?;
         let removed = storage.environment(&environment).take_over(&scope).await?;
         Ok(ClaimRemoval { environment, addresses: addresses.to_vec(), removed })
     })
@@ -188,7 +180,7 @@ pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Na
 }
 
 pub(crate) async fn readers(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Option<Readers>, DeploymentError> {
-    run.bounded(async || Ok(stored(document, host, environment).await?.environment(environment).readers().await?)).await
+    run.bounded(async || Ok(stored(document, host, environment, ClaimStore::declared).await?.environment(environment).readers().await?)).await
 }
 
 pub(crate) async fn unsealed(run: &Run, document: &Document, host: &Host, environment: &Name, sealed: &[u8]) -> Result<SecretSlice<u8>, DeploymentError> {
@@ -258,10 +250,15 @@ async fn each<Beside>(
 
 // --- [ACCESS]
 
-async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
+async fn stored(
+    document: &Document,
+    host: &Host,
+    environment: &Name,
+    open: impl AsyncFnOnce(&Document, &Host, &Secrets) -> Result<ClaimStore, DeploymentError>,
+) -> Result<ClaimStore, DeploymentError> {
     match environment.as_ref() {
-        LOCAL => Ok(ClaimStore::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document)),
-        _ => ClaimStore::declared(document, host, &held(document, host, environment).await?).await,
+        LOCAL => Ok(ClaimStore::local(document, host)),
+        _ => open(document, host, &held(document, host, environment).await?).await,
     }
 }
 

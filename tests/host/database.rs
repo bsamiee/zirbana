@@ -14,5 +14,5 @@ mod recovery;
 mod relay;
 mod roles;
 pub(crate) mod server;
-mod settings;
+pub(crate) mod settings;
 mod worker_process;

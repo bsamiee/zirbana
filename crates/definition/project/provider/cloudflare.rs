@@ -1,4 +1,5 @@
 use crate::names::VariableName;
+use crate::provider::ProviderName;
 use crate::reference::{Origin, ResourceOptions};
 use crate::schema::record;
 
@@ -12,14 +13,14 @@ pub struct Tunnel {
     #[schemars(description = "Credential prefix for the account managing this tunnel.")]
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
-    pub origin: Origin,
+    pub origin: Origin = Origin::Create,
     #[serde(flatten)]
-    pub options: ResourceOptions,
+    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "cloudflare.Zone")]
 pub struct Zone {
     #[schemars(description = "The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain.")]
-    pub account: Option<String> = None,
+    pub account: Option<ProviderName> = None,
 }

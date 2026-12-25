@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stop = CancellationToken::new();
     let interrupted = stop.clone();
     tokio::spawn(async move { tokio::signal::ctrl_c().await.map(|()| interrupted.cancel()) });
-    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: (&claim).into(), .. };
+    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let made = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
@@ -146,7 +146,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 - Nothing stands: `Create`, with the basis of the record. An open order for the same work is continued by this
 - It stands as wanted: `Keep`. Its recorded outputs go to the changes that need them
 - It stands and differs: `Update`, `Replace` or `Remove`, with the ID from its outputs, which `Step::standing` returns
-- Failed request left an object there: `Record::left` returns the request. Remove the object or take it over, as it can cost money
+- Failed order left its object there: `Record::basis` is set and `Record::outputs` is empty. Remove or replace the object, as it can cost money
 
 `Create` for something that stands orders a second one. The library cannot tell this from a wish for another object, because `basis` says that you saw the first.
 
@@ -154,7 +154,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 
 Interruption, data and cost show as `unknown` until you state them, and one unknown price makes the total unknown.
 
-`Graph::new` refuses a graph that cannot run as it stands: a missing producer, an output of another type, a circle, or removal and replacement of something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
+`Graph::new` refuses to remove or replace something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
 
 To run part of a graph, call `select`. It adds what the chosen changes need and names the others they can affect.
 
@@ -166,7 +166,7 @@ State does not show what somebody changed at the supplier. When you make the pla
 
 ## [03]-[RUNS]
 
-Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` returns the completed changes with their outputs, the failed ones with their errors, and the withheld ones with what they waited for. An empty list there means that the run stopped before their turn.
+Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` names what each withheld change waited for. An empty list there means that the run stopped before its turn.
 
 A change can also follow another one through `after` without needing it. `Step::earlier` returns an output of that one, or nothing if it did not complete. The record does not keep the value, so a resumed change reads it again.
 
@@ -196,11 +196,9 @@ Cancel `Run::stop` to end a run. No further change starts, waiting ends, and cal
 
 With `Run::settles`, a run asks suppliers about recorded orders and sends nothing. Use it to find out what became of them after a crash.
 
-Await `execute` where you called it, or in a `LocalSet`, because its future can borrow what `tokio::spawn` would have to own.
-
 ## [04]-[SUPPLIERS]
 
-`create`, `adopt`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.
+`create`, `adopt`, `release`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.
 
 Store `identity` and the ID of the request that created or adopted the object, as the example does. Later changes prove with both that it is yours. When an update writes new outputs, repeat the owner in them.
 
@@ -212,23 +210,21 @@ Creation is the one call that can buy twice. The others read the object first, a
 
 ## [05]-[DECISIONS]
 
-| [INDEX] | [FAULT]      | [MEANING]                                               | [NEXT]                                 |
-| :-----: | :----------- | :------------------------------------------------------ | :------------------------------------- |
-|  [01]   | `Unresolved` | No reply, no object, and a second order could buy twice | Look at the supplier, then decide      |
-|  [02]   | `Open`       | Order for something else is not finished                | Run the former plan again, or decide   |
-|  [03]   | `Unfinished` | Stopped, out of time, or waiting for somebody           | Run again                              |
-|  [04]   | `Stale`      | Record or object changed since the plan                 | Plan again                             |
-|  [05]   | `Rejected`   | Supplier accepted the order and then failed it          | Correct the change, clear what it left |
-|  [06]   | `Unrecorded` | State cannot be written, or the claim ended             | Claim again, then run again            |
-|  [07]   | `Unusable`   | Input, output or receipt is missing or has another type | Correct the program                    |
+| [INDEX] | [FAULT]      | [MEANING]                                               | [NEXT]                                     |
+| :-----: | :----------- | :------------------------------------------------------ | :----------------------------------------- |
+|  [01]   | `Unresolved` | No reply, no object, and a second order could buy twice | Look at the supplier, then decide          |
+|  [02]   | `Open`       | Order for something else is not finished                | Run the former plan again, or decide       |
+|  [03]   | `Unfinished` | Stopped, out of time, or waiting for somebody           | Run again                                  |
+|  [04]   | `Stale`      | Record or object changed since the plan                 | Plan again                                 |
+|  [05]   | `Rejected`   | Supplier accepted the order and then failed it          | Correct the change, look for a left object |
+|  [06]   | `Unrecorded` | State cannot be written, or the claim ended             | Claim again, then run again                |
+|  [07]   | `Unusable`   | Input, output or receipt is missing or has another type | Correct the program                        |
 
 What the supplier itself refuses arrives as `Failure::Effect` with its `ProviderError`. If it refused the order, the next run sends a new one. After a timeout or a server error the order stays open, and the next run looks for the object.
 
-When the supplier fails an order, or refuses a later call of its change, the request ends and its object stays recorded. What stood before stays recorded too: `Record::outputs` and `Step::standing` still return it. Nothing is removed on its own. Plan again from the new basis, as the former plan gets `Stale`.
+If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
 
-`Step::take_left` hands the left objects to your change. Pass each one to `remove`, or keep it in your outputs. Once the change is complete, the record forgets the objects you took. If it fails, or you never took them, they stay in `Record::left`.
-
-`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
+`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
 ```rust
 use std::error::Error;
@@ -256,7 +252,7 @@ After a removal, the record stays and says that it is done, so an interrupted pl
 
 No feature is on by default.
 
-- `suppliers` adds the calls of [04](#04-suppliers), `Step::take_left`, `Request::owned` and `Record::decide`
+- `suppliers` adds the calls of [04](#04-suppliers) and `Record::decide`
 - `state` lets a claim of `zirbana-state` keep the records. For another store, implement `Ledger`, which must refuse a writer that lost its claim
 
 [Releases](../../../docs/design/releases.md#03-interruption) describes what a Zirbana deployment does with this package.

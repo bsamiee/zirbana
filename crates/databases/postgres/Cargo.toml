@@ -19,7 +19,7 @@ name = "postgres"
 path = "../../../tests/crates/databases/postgres/main.rs"
 
 [features]
-docker = ["dep:bollard", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry"]
+docker = ["dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -31,7 +31,7 @@ derive_more = { workspace = true, features = ["display", "from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
-hmac-sha256.workspace = true
+hmac.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
@@ -40,7 +40,8 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "met
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 pbkdf2.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
-rand = { workspace = true, features = ["alloc"] }
+postgres-protocol.workspace = true
+rand = { workspace = true, features = ["alloc"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -59,6 +60,7 @@ zirbana-docker = { workspace = true, optional = true }
 zirbana-filesystem = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
+zirbana-terminal = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

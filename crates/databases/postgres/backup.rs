@@ -48,7 +48,16 @@ pub struct InventoryDifference {
 }
 
 impl fmt::Display for InventoryDifference {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "restored {} holds {}, and its source {}", self.object, self.actual, self.expected) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { object, expected, actual } = self;
+        let [expected, actual] = [expected, actual].map(|held| {
+            fmt::from_fn(move |text| match held {
+                Value::Null => text.write_str("nothing"),
+                _ => write!(text, "{held}"),
+            })
+        });
+        write!(out, "restored {object} holds {actual}, and its source {expected}")
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -68,17 +77,17 @@ impl Inventory {
         let is_supplied = |&(name, _): &(&String, &u64)| restored.supplied.contains(name);
         let [(expected_supplied, expected), (supplied, rows)] = [self, restored].map(|held| held.relations.iter().partition::<BTreeMap<_, _>, _>(is_supplied));
         let lost = [
-            differences("large object", &expected_objects, &objects),
-            differences("database setting", &self.locale, &restored.locale),
-            differences("position of sequence", &self.sequences, &reached),
-            differences("rows of", &expected, &rows),
+            differences("large object", &expected_objects, &objects, |count| json!(count)),
+            differences("database setting", &self.locale, &restored.locale, |setting| json!(setting)),
+            differences("position of sequence", &self.sequences, &reached, |position| json!(position)),
+            differences("rows of", &expected, &rows, |count| json!(count)),
         ];
         NEVec::try_from_vec(lost.concat()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
         let changed = [
-            differences("extension", &self.extensions, &restored.extensions),
-            differences("extension rows of", &expected_supplied, &supplied),
-            differences("materialized view", &self.views, &restored.views),
-            differences("subscription", &self.subscriptions, &restored.subscriptions),
+            differences("extension", &self.extensions, &restored.extensions, |(version, definition)| json!({ "version": version, "definition": definition })),
+            differences("extension rows of", &expected_supplied, &supplied, |count| json!(count)),
+            differences("materialized view", &self.views, &restored.views, |populated| json!({ "populated": populated })),
+            differences("subscription", &self.subscriptions, &restored.subscriptions, |slot| json!({ "slot": slot })),
         ];
         Ok(VerifiedRestore {
             relations: restored.relations.len() + restored.views.len(),
@@ -89,8 +98,8 @@ impl Inventory {
     }
 }
 
-fn differences<K: Ord + fmt::Display, T: PartialEq + Serialize>(kind: &str, source: &BTreeMap<K, T>, restored: &BTreeMap<K, T>) -> Vec<InventoryDifference> {
+fn differences<K: Ord + fmt::Display, T: PartialEq>(kind: &str, source: &BTreeMap<K, T>, restored: &BTreeMap<K, T>, stated: impl Fn(&T) -> Value) -> Vec<InventoryDifference> {
     let compared = source.keys().merge(restored.keys()).dedup().map(|name| (name, source.get(name), restored.get(name)));
     let differing = compared.filter(|(_, expected, actual)| expected != actual);
-    differing.map(|(name, expected, actual)| InventoryDifference { object: format!("{kind} {name}"), expected: json!(expected), actual: json!(actual) }).collect()
+    differing.map(|(name, expected, actual)| InventoryDifference { object: format!("{kind} {name}"), expected: expected.map_or_default(&stated), actual: actual.map_or_default(&stated) }).collect()
 }

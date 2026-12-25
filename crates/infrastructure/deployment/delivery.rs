@@ -1,8 +1,11 @@
+
 use core::num::NonZero;
 use std::env;
 use std::ffi::OsString;
 
+use itertools::Itertools;
 use jiff::Timestamp;
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,7 @@ use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::provider::github;
 use zirbana::quantities::Duration;
+use zirbana::reference::Address;
 use zirbana_accounts::Provider;
 use zirbana_accounts::http::Client;
 use zirbana_code_hosts::{Commit, GitHub, GitHubError, PullRequest};
@@ -95,8 +99,8 @@ pub enum ReconcileError {
     EventPayload(#[source] serde_path_to_error::Error<serde_json::Error>),
     #[error("the selected GitHub revision changed while delivery prepared it")]
     RevisionAdvanced,
-    #[error("the applied release has no GitHub source receipt")]
-    UnrecordedRelease,
+    #[error("{environment} differs from commit {} in {}", commit.id, changes.iter().format(", "))]
+    Drifted { environment: Name, commit: Commit, changes: NEVec<Address> },
     #[error("the checkout read backend {actual}, expected {expected}")]
     CheckoutBackend { expected: Name, actual: Name },
     #[error("a preview template and lifetime must be provided together")]
@@ -187,7 +191,7 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
         };
         Ok::<_, DeploymentError>(GitHub::open(client, &repository.owner, &repository.name).await?)
     };
-    let valid = |branch: String| github::valid_branch(&branch).then_some(branch.clone()).ok_or(ReconcileError::Branch(branch));
+    let valid = |branch: String| branch.parse::<github::Branch>().map(|branch| branch.to_string()).map_err(|_| ReconcileError::Branch(branch));
     let named = settings.branch.or_else(|| Some(config.as_ref()?.branch.as_ref()?.to_string())).map(valid).transpose()?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         let branch = match named {
@@ -293,7 +297,7 @@ impl Delivery<'_> {
         (self.head(&prepared.run).await? == source).ok_or(ReconcileError::RevisionAdvanced)?;
         let applied = async {
             let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), &self.environment, &Apps::new(), &prepared.host).await?;
-            deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
+            deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), restores: None, expected: Some(state.basis) }))).await, reply)
         };
         Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
     }
@@ -354,12 +358,18 @@ impl Delivery<'_> {
             failures.extend(expiry.await.err());
         }
         let drift = async {
-            let applied = self.prepare(state.applied.ok_or(ReconcileError::UnrecordedRelease)?, Some(trusted)).await?;
+            let applied = self.prepare(state.applied.unwrap_or(trusted.source), Some(trusted)).await?;
             let (document, actual) = (applied.definition.document(), &applied.definition.document().backend);
             (*actual == state.backend).ok_or_else(|| ReconcileError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
             let inspected = crate::plan::inspect(&applied.run, document, &Target::Named(self.environment.clone()), &Apps::new(), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
-            reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
+            reply.send_partial(plan, |plan| {
+                let changes = plan.changes.iter().flat_map(|graph| graph.changes()).map(|change| change.address.clone()).collect();
+                match NEVec::try_from_vec(changes) {
+                    _ if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
+                    changes => changes.map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into()),
+                }
+            })
         };
         let drift = drift.await;
         DeploymentError::all(drift.err().into_iter().chain(failures))

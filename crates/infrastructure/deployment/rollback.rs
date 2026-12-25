@@ -94,7 +94,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let selected = selected(&state, release, &apps)?;
     let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let proposal = Proposal::restoring(run, &restored, environment, host, &contents, &selected).await?;
-    let basis = proposal.basis().cloned().unwrap_or_default();
+    let basis = proposal.basis().cloned().map_or_else(|| state.parts(&zirbana_state::Scope::everything()), Ok)?;
     Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis, apps, plan: Some(Box::new(proposal.into_report())) })
 }
 
@@ -110,12 +110,15 @@ impl Rollback {
         let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &self.environment, &state, (&chosen, &selected))?;
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
+        let restores = self.release.map(|release| release.id).or_else(|| self.apps.values().find(|app| app.from != app.to)?.to);
         let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
         if proposal.report().partial() {
             return Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())));
         }
-        proposal.basis().is_none_or(|basis| *basis == self.basis).ok_or_else(changed)?;
-        Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await
+        let mut basis = state.parts(&zirbana_state::Scope::write(self.basis.keys()))?;
+        basis.extend(proposal.basis().cloned().into_iter().flatten());
+        (basis == self.basis).ok_or_else(changed)?;
+        Box::pin(proposal.apply(run, Some(Promotion { source, restores, expected: None }))).await
     }
 }
 
@@ -136,7 +139,7 @@ async fn recorded(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>, BTreeMap<Name, Uuid>), RestoreError> {
     let current = state.history().next().ok_or(RestoreError::Unapplied)?;
-    let committed = match requested {
+    let committed = match requested.or_else(|| state.pending()?.restores) {
         None if state.pending().is_some() => current,
         None => state.earlier().ok_or(RestoreError::NoHistory)?,
         Some(wanted) => match state.history().find(|committed| committed.release.revision.id == wanted) {
@@ -184,7 +187,8 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, (chosen, 
     restored.apps.extend(held.values().map(|(contents, _)| contents.app.clone()));
     let named = restored.environments.iter_mut().find(|declared| declared.id.name() == environment).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
     *named = without_apps(named);
-    named.apps = Some(NEVec::try_from_vec(held.keys().map(|app| Id::try_from(app.clone())).collect::<Result<_, _>>()?).ok_or(RestoreError::NoHistory)?);
+    let apps = held.keys().map(|app| Id::try_from(app.clone())).collect::<Result<_, _>>()?;
+    named.apps = Some(NEVec::try_from_vec(apps).ok_or(RestoreError::NoHistory)?.into());
     for (Contents { place, overrides, routes, .. }, _) in held.values() {
         named.place.extend_from_slice(place);
         named.overrides.extend_from_slice(overrides);

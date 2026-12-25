@@ -146,10 +146,13 @@ pub async fn follows(environment: &Environment, steps: impl IntoIterator<Item = 
             }
             Step::Write { by, changes } =>
                 if let Some((user, claim)) = open.get(by) {
+                    let before = values(&claim.state());
                     let answer = claim.update(|draft| changes.iter().try_for_each(|(address, value)| draft.set((*address).to_owned(), *value))).await;
                     let drafted = model.claims.get(*user).map(|held| (held.drafted(&model.state, changes), held.standing));
+                    let is_empty = model.claims.get(*user).and_then(|held| held.drafted(&before, changes)).as_ref() == Some(&before);
                     match (answer, drafted) {
                         (Ok(()), Some((Some(next), Standing::Live))) => model.state = next,
+                        (Ok(()), Some((_, Standing::Ended))) if is_empty => (),
                         (Err(StateFailure::Conflict { .. }), Some((None, Standing::Live))) | (Err(StateFailure::Conflict { .. } | StateFailure::Ended { .. }), Some((_, Standing::Ended))) => (),
                         (answer, _) => return Err(format!("{step:?} answered {answer:?} beside {model:?}").into()),
                     }

@@ -4,16 +4,20 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_path_to_error::Track;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::runtime::{Fault, LoadedConfiguration, document, marked};
 use super::{Administration, FILE_PROVIDER, Routes};
 use crate::routes::RouteError;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -172,16 +176,16 @@ impl<H: Host> Proxy<H> {
 
 pub(super) async fn until<T, E: From<RouteError>>(within: Duration, look: impl AsyncFn() -> Result<T, E>, is_settled: impl Fn(&T) -> bool) -> Result<T, E> {
     let started = Instant::now();
-    let answers_within = (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5));
-    let attempt = async || match timeout(answers_within, look()).await {
-        Ok(Ok(seen)) if is_settled(&seen) => Ok(seen),
-        Ok(last) => Err(last),
-        Err(_) => Err(Err(RouteError::Unanswered { within: answers_within }.into())),
-    };
     let longest = (within / 100).clamp(Duration::from_secs(1), Duration::from_secs(5));
-    let waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(longest).without_max_times();
-    let waits = waits.build().map_while(|wait| Some(wait.min(within.saturating_sub(started.elapsed()))).filter(|wait| !wait.is_zero()));
-    attempt.retry(waits).await.or_else(|last| last)
+    let mut waits = ExponentialBuilder::default().with_min_delay(Duration::from_millis(50)).with_max_delay(longest).without_max_times().build();
+    loop {
+        let last = timeout(ANSWERS_WITHIN, look()).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: ANSWERS_WITHIN }.into()));
+        let left = within.saturating_sub(started.elapsed());
+        if left.is_zero() || last.as_ref().is_ok_and(&is_settled) {
+            return last;
+        }
+        sleep(waits.next().unwrap_or(longest).min(left)).await;
+    }
 }
 
 // --- [ANSWERS]

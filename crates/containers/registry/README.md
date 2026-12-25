@@ -27,26 +27,24 @@ async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
 
 ## [01]-[READ]
 
-- `find` returns the digest a tag names, or `None` where the registry answers that it does not exist
 - `resolve` also returns the platforms, and `resolve_all` does so for many images, each with its own answer
 - `platforms::compare` tells which machine runs which image: `linux/amd64/v3` runs `v2` and `v1`, and never `v4`
-- `referrers` lists what refers to an image, such as signatures
 - `unpack` reads configuration and files of an image with one layer, as `Layout::pack` makes it. It refuses layers compressed with zstd
 
-Registries answer 404 for a repository they hide as well, so `None` does not prove that a private image is absent.
+Registries answer 404 for a repository they hide as well, so `None` from `find` does not prove that a private image is absent.
 
 ## [02]-[WRITE]
 
 - `copy` writes an image under another tag or into another repository, there with what refers to it. `publish` writes a layout
 - `join` makes one index of images the repository holds, one for each platform, and returns its digest. `copy` gives it a tag
-- `claim` writes an image under a tag unless the tag exists, and returns the image the tag names
+- `claim` returns the image a tag names. If the tag is free, it asks you for the digest of an image the repository holds, and writes the tag
 - `attach` refers an artifact, such as a signature, to an image
 
 `copy` and `publish` move an existing tag without a question. The image it named before stays reachable by digest until the registry cleans up. This library deletes nothing from a registry.
 
 Every write sends what the repository lacks and sets the tag last, so a tag never names an incomplete image. After an interruption or a lost reply, repeat the call, which skips what arrived. Without a repetition, the content stays there without a tag.
 
-Registries have no conditional write, so `claim` is a convention among its callers. It writes the tag if it is free, waits 2 seconds in either case and returns what the tag names then. All callers get one image, unless one of them needs longer than that between its last look and its write. Then the later write moves the tag.
+Registries offer no condition on a write, so `claim` is a convention among its callers. It looks again right before it writes, waits 2 seconds in either case and returns what the tag names then. All callers get one image, unless the write of one takes effect more than 2 seconds after its look, as when the registry refuses it with 503 twice and accepts the third. That write moves the tag, and earlier callers keep another answer. A repository with immutable tags refuses it, so every caller gets the first image.
 
 Where a registry has no referrers API, a list under a tag replaces it. Writers that `attach` to one image there at the same time can lose an entry, so attach in turn.
 
@@ -54,7 +52,7 @@ Where a registry has no referrers API, a list under a tag replaces it. Writers t
 
 Reads ask without a credential first, and sign in when the registry refuses or limits requests. Writes sign in at once. Reading needs the right to pull, writing to push and pull.
 
-`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
+`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. In one source, a login of the registry itself comes before the general credential helper, also after it expired. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
 
 `RegistryError::Unauthorized` means that no credential was found. If one was refused, the `status` of the error is 401 or 403.
 
@@ -86,11 +84,10 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 
 ## [05]-[LIMITS]
 
-- Requests that end with 408, 429, 5xx or a lost connection are repeated up to 3 times, after about 1, 2 and 4 seconds. 501 is final
+- Requests that end with 408, 429, 5xx or a lost connection are repeated up to 3 times, after about 1, 2 and 4 seconds
 - `Client::new` waits 30 seconds for a connection and ends a read after 2 minutes of silence. Uploads have no limit, so set a deadline
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request. A proxy in front of the registry has to accept its whole size
-- When Docker Hub limits requests, `Client::new` reads an image named by digest from Google's mirror
 - Registries on a loopback address are reached over HTTP, and all others over HTTPS
 
 | [INDEX] | [FEATURE] | [ADDS]                                            |

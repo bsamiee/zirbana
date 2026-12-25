@@ -10,7 +10,7 @@ use std::net::TcpListener;
 use futures::future::join3;
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{Connection, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::time::timeout;
 use zirbana::app::source::ImageDigest;
 use zirbana_deployment::ownership::NAMESPACE;
@@ -39,8 +39,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) struct Own {
-    pub(super) ports: [NonZero<u16>; 2],
+pub(crate) struct Own {
+    pub(crate) ports: [NonZero<u16>; 2],
     docker: Docker,
     project: Project,
     image: PinnedImage,
@@ -48,7 +48,7 @@ pub(super) struct Own {
 }
 
 impl Own {
-    pub(super) async fn start(purpose: &str, image: &ImageDigest, settings: &BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn start(purpose: &str, image: &ImageDigest, settings: &BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
         let (docker, project) = (local_docker().await?, Project::new(NAMESPACE, unique(purpose)));
         own_project(&docker, &project.to_string())?;
         let mut own = Self { ports: unused()?, docker, project, image: PinnedImage::new(&image.reference, image.digest.clone(), None), password: "zirbana\"trial".into() };
@@ -61,15 +61,15 @@ impl Own {
         }
     }
 
-    pub(super) const fn server(&self) -> Server<'_> {
+    pub(crate) const fn server(&self) -> Server<'_> {
         let [server, pooler] = self.ports;
         let container = Container { docker: &self.docker, project: &self.project, name: "postgres" };
         Server { endpoints: Endpoints { server, pooler: Some(pooler), password: &self.password, container: Some(container), .. }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. }
     }
 
-    pub(super) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
+    pub(crate) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
 
-    pub(super) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
+    pub(crate) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
 
     async fn connected(&self, port: NonZero<u16>, role: &str, database: &str) -> Result<PgConnection, sqlx::Error> { login(port, role, &self.password, database).await }
 
@@ -149,7 +149,18 @@ async fn settings_hold_or_the_former_ones_stay(own: &Own) -> Result<(), Box<dyn 
     }
     let third = with(&second, &[("max_connections", "60")]);
     Box::pin(server.run(&own.configuration(&third))).await?;
-    own.serves(&third, "after a restart").await
+    own.serves(&third, "after a restart").await?;
+
+    let mut open = own.login(own.ports[0], "postgres").await?;
+    for (changed, reason) in [(&[("shared_preload_libraries", "nope")][..], "nope"), (&[("archive_mode", "on"), ("wal_level", "minimal")], "wal_level")] {
+        let refused = Box::pin(server.run(&own.configuration(&with(&third, changed)))).await;
+        assert!(matches!(&refused, Err(failure) if Report::new(failure).to_string().contains(reason)), "{refused:?} for {changed:?}");
+        open.ping().await.map_err(|ended| format!("{changed:?} was tried by a restart: {ended}"))?;
+    }
+    own.docker.api().stop_container(&own.project.container_name("postgres"), None).await?;
+    let fourth = with(&third, &[("max_locks_per_transaction", "128")]);
+    Box::pin(server.run(&own.configuration(&fourth))).await?;
+    own.serves(&fourth, "of a server that was stopped").await
 }
 
 async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> Result<(), Box<dyn Error>> {
@@ -172,21 +183,22 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
 }
 
 async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Result<(), Box<dyn Error>> {
+    const COURIER: &str = "côté $1";
     let ([direct, pooled], server) = (own.ports, own.server());
     let (shop, blog, bounded) = (RoleNames::derived("shop"), RoleNames::derived("blog"), stated(&[("temp_file_limit", "1GB")]));
     let databases = [requested(&shop, &bounded, 2), requested(&blog, &bounded, 0)];
-    let logins = [LoginSpec { role: "courier", direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into() }];
+    let logins = [LoginSpec { role: COURIER, direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into() }];
     let [planned, left] = own.reconciled(&ServerSpec { databases: &databases, logins: &logins, recorded: &[] }, PATIENCE).await?;
     assert_eq!(left, ServerPlan::default(), "a plan of the applied limits");
     let administrator = PgPoolOptions::new().max_connections(1).connect_lazy_with(options(direct, "postgres", &own.password, "shop"));
-    sqlx::raw_sql("GRANT CONNECT ON DATABASE blog, shop TO courier").execute(&administrator).await?;
+    sqlx::raw_sql(AssertSqlSafe(format!("GRANT CONNECT ON DATABASE blog, shop TO \"{COURIER}\""))).execute(&administrator).await?;
 
     let users = planned.pooler_limits.ok_or("a plan without limits of PgBouncer")?.users;
     let mut sessions = BTreeMap::new();
     for change in &planned.changes {
         let DatabaseChange::LimitConnections { role, connections } = change else { continue };
         let (total, through) = (usize::try_from(*connections)?, usize::try_from(users.get(role).ok_or("a role PgBouncer does not limit")?.connections)?);
-        let homes = if role == "courier" { ["blog", "shop"] } else { [role.trim_end_matches("_read"); 2] };
+        let homes = if role == COURIER { ["blog", "shop"] } else { [role.trim_end_matches("_read"); 2] };
         let mut held = Vec::with_capacity(total);
         for (index, home) in homes.iter().cycle().take(total).enumerate() {
             let (port, statement) = if index < through { (pooled, "BEGIN") } else { (direct, "SELECT 1") };
@@ -197,7 +209,7 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
         assert_eq!(sqlstate(own.connected(direct, role, homes[0]).await)?.as_deref(), Some("53300"), "a session of {role} past its {total}");
         sessions.insert(role.as_str(), held);
     }
-    assert_eq!(sessions.keys().copied().collect::<Vec<_>>(), ["blog", "blog_read", "courier", "shop", "shop_read"], "roles with a share");
+    assert_eq!(sessions.keys().copied().collect::<Vec<_>>(), ["blog", "blog_read", COURIER, "shop", "shop_read"], "roles with a share");
 
     let mut held = sessions.remove("shop").ok_or("no sessions of shop")?;
     let [freed, .., holder, blocked] = held.as_mut_slice() else { return Err("shop has fewer than three sessions".into()) };

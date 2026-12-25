@@ -1,16 +1,23 @@
 use core::error::Error;
-use std::collections::BTreeSet;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::process::{Command, Stdio};
 
 use bollard::models::VolumeCreateRequest;
+use jiff::Timestamp;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tokio::time::Instant;
 use zirbana::literal;
 use zirbana::reference::{Address, Segment};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
 use zirbana_deployment::development::guest::Needed;
+use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inventory::Inventory;
+use zirbana_deployment::plan::{Apps, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::{DeploymentError, Recovery};
@@ -111,8 +118,8 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         &["run app:shop/process:migrate", "app:shop", "unknown", "after: app:shop/database:db"],
         &["remove app:old/release", "service", "after: app:shop/process:migrate"],
         &["total", "30 USD"],
-        &["affected app:blog/database:db", "instance:main"],
-        &["affected app:blog", "app:blog/database:db"],
+        &["affected app:blog/database:db: ", "instance:main"],
+        &["affected app:blog: ", "app:blog/database:db"],
         &["app shop", "ZIRBANA_BANNER from environment", "ZIRBANA_TITLE from declaration", "ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE"],
         &["image ghcr.io/acme/search:2", "credential of ghcr.io"],
     ];
@@ -140,6 +147,103 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
     Ok(())
 }
 
+// --- [SUPPLIERS]
+
+fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Plan, Duration) -> Outcome) -> Outcome {
+    let home = TempDir::new_in("/tmp")?;
+    let host = Host {
+        root: home.path().to_owned(),
+        home: home.path().to_owned(),
+        path: env::var_os("PATH").unwrap_or_default(),
+        engine: Engine::read(env::current_exe()?)?,
+        auth_config: None,
+        doppler_token: None,
+        started: Timestamp::now(),
+    };
+    let document = decode(&json!({ "schema": "<version>", "backend": "studio", "environments": [production] }).to_string())?;
+    temp_env::with_vars(["DIGITALOCEAN_TOKEN", "HOSTINGER_API_TOKEN", "ZIRBANA_MACHINE_EDGE_KEY", "ZIRBANA_MACHINE_VPS_KEY"].map(|name| (name, Some("trial"))), || {
+        online(peer, async |_| {
+            let (run, began) = (Run::new("plan", Timestamp::now()), Instant::now());
+            let plan = inspect(&run, &document, &Target::Named(literal!(Name, "production")), &Apps::new(), &host, false).await?;
+            read(&plan, began.elapsed())
+        })
+    })
+}
+
+fn hosting(existing: Option<&str>, operators: &[&str]) -> Value {
+    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "operators": operators } } });
+    server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
+    server
+}
+
+fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
+    let attributes = [("cpu_type", "Shared"), ("vcpu", "2"), ("memory_gb", "4")].map(|(name, value)| json!({ "name": name, "value": value }));
+    let size = json!({ "sku": "1-DO-PG", "attributes": attributes,
+        "prices": [{ "currency": "USD", "rate": "0.08", "unit": "ITEM_PER_HOUR" }] });
+    match request.uri().path() {
+        "/v2/account" => Some(json!({ "account": { "status": "active", "team": { "uuid": "1" } } })),
+        "/v2/databases" => Some(json!({ "databases": [] })),
+        "/v2/databases/options" => Some(json!({
+            "options": { "pg": { "regions": ["nyc3"], "versions": ["18"], "layouts": [{ "num_nodes": 2, "sizes": ["db-s-2vcpu-4gb"] }] } },
+            "version_availability": { "pg": [] }
+        })),
+        "/v2/catalog/product-groups/pg/skus" => Some(json!({ "skus": [size], "next_page_token": "" })),
+        path => {
+            let id = path.strip_prefix("/v2/databases/").filter(|id| ["open", "closed"].contains(id))?;
+            let rules = if id == "open" { json!([]) } else { json!([{ "type": "ip_addr", "value": "203.0.113.7" }]) };
+            Some(json!({ "database": { "id": id, "name": "ledger", "engine": "pg", "version": "18", "size": "db-s-2vcpu-4gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": rules } }))
+        }
+    }
+}
+
+fn hostinger(request: &Request<Bytes>) -> Option<Value> {
+    let price = json!({ "id": "kvm-2-usd-1m", "currency": "USD", "price": 1099, "first_period_price": 1099, "period": 1, "period_unit": "month" });
+    match request.uri().path() {
+        "/api/billing/v1/catalog" => Some(json!([{ "id": "kvm-2", "name": "KVM 2", "category": "VPS", "prices": [price], "metadata": { "cpus": "2", "memory": "8192", "disk_space": "102400" } }])),
+        "/api/vps/v1/data-centers" => Some(json!([{ "id": 9, "name": "phx", "location": "us", "city": "Phoenix", "continent": "North America" }])),
+        "/api/vps/v1/virtual-machines" => Some(json!([])),
+        _ => None,
+    }
+}
+
+#[rstest]
+#[case::ordered(None, &[], "  accepts: connections from every address", 1)]
+#[case::ordered_for_stated_ranges(None, &["203.0.113.0/24"], "", 0)]
+#[case::standing_without_a_rule(Some("open"), &[], "note: instance:main accepts connections from every address", 1)]
+#[case::standing_with_a_rule(Some("closed"), &[], "", 0)]
+fn a_plan_says_once_that_every_address_reaches_a_managed_database(#[case] existing: Option<&str>, #[case] operators: &[&str], #[case] want: &str, #[case] times: usize) -> Outcome {
+    planned(&json!({ "id": "environment:production", "instances": [hosting(existing, operators)] }), Answers(digitalocean), |plan, _| {
+        let shown = plan.to_string();
+        let told = shown.lines().filter(|line| line.contains("every address")).collect::<Vec<_>>();
+        assert_eq!((told.len(), told.iter().all(|line| line.starts_with(want))), (times, true), "{shown}");
+        Ok(())
+    })
+}
+
+#[test]
+fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
+    let vps = json!({ "id": "machine:vps", "capacity": { "hostinger.vps": { "plan": "kvm-2", "dataCenter": 9, "order": { "price": "kvm-2-usd-1m", "template": 1 } } } });
+    planned(&json!({ "id": "environment:production", "machines": [vps] }), Answers(hostinger), |plan, _| {
+        let orders = plan.changes.iter().flat_map(|graph| graph.changes()).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
+        assert_eq!((plan.partial(), orders), (false, vec![Action::Create]), "{plan}");
+        assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
+        Ok(())
+    })
+}
+
+#[test]
+fn what_depends_on_an_unreachable_supplier_says_so_once_after_one_look() -> Outcome {
+    let edge = json!({ "id": "machine:edge", "adopt": "7", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } });
+    planned(&json!({ "id": "environment:production", "machines": [edge], "instances": [hosting(None, &[])] }), Unplugged, |plan, waited| {
+        let shown = plan.to_string();
+        let told = shown.lines().skip_while(|line| *line != "Inventory").filter(|line| line.contains("DigitalOcean cannot be reached")).collect::<Vec<_>>();
+        let once = ["machine:edge", "instance:main"].map(|subject| told.iter().filter(|line| line.contains(subject)).count());
+        assert_eq!((once, told.len()), ([1, 1], 2), "{shown}");
+        assert!(waited < Duration::from_secs(20), "the plan waited {waited:?} for one supplier");
+        Ok(())
+    })
+}
+
 // --- [LOCAL]
 
 #[rstest]
@@ -149,7 +253,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 #[case::removal_beside_smaller_changes(
     [
         plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
-        plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
+        plan::Change::Settle { name: "web".to_owned(), transactions: BTreeMap::from([("web-1".to_owned(), Handover::Complete)]) },
         plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
     ].iter().flat_map(Effect::of).collect(),
     Reason::Requested,

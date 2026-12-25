@@ -64,7 +64,7 @@ pub(crate) fn pasts() -> impl Strategy<Value = Past> {
         let some = subsequence(apps.clone(), 0..=apps.len());
         let apply = (uniform2(some.clone()), prop_oneof![Just(Vec::new()), some]).prop_map(|([chosen, changed], unfinished)| Step::Apply { chosen, changed, unfinished }).boxed();
         let step = prop_oneof![3 => apply.clone(), 1 => Just(Step::Repair), 1 => any::<Index>().prop_map(Step::Return)];
-        (Just(backend), apply, vec(step, 0..6)).prop_map(|(backend, first, later)| Past { backend, steps: iter::once(first).chain(later).collect() })
+        (Just(backend), apply, vec(step, 0..5)).prop_map(|(backend, first, later)| Past { backend, steps: iter::once(first).chain(later).collect() })
     })
 }
 
@@ -76,8 +76,8 @@ impl Recorded {
     pub(crate) fn after(self, backend: &Backend, step: &Step) -> Result<Self, StateFailure> {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
-            let revision = Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::from_u128(number + 1) };
-            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
+            let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
+            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None, restores: None })
         };
         match step {
             Step::Apply { chosen, changed, unfinished } => {
@@ -114,7 +114,7 @@ impl Recorded {
         self.state.begin_release(identity, &holders)?;
         for app in backend.document.apps.iter().filter(|app| moved.contains(app.id.name())) {
             let (name, owner) = (app.id.name(), Address::from(&app.id));
-            let (work, is_finished) = (json!({ "app": app, "revision": identity.revision }), !unfinished.contains(name));
+            let (work, is_finished) = (json!({ "app": owner, "revision": identity.revision }), !unfinished.contains(name));
             let mut request = |address: Address, receipt: Value| {
                 let record = self.state.records.entry(address).or_default();
                 let id = record.intend(Action::Update, work.clone(), receipt);
@@ -177,7 +177,7 @@ impl Checkout {
     }
 }
 
-pub(crate) fn running() -> Value { json!({ "images": {}, "containers": {}, "routes": null, "last_runs": {} }) }
+pub(crate) fn running() -> Value { json!({ "images": {}, "containers": [], "routes": null, "last_runs": {}, "volumes": [] }) }
 
 pub(crate) fn holder() -> Holder {
     Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }

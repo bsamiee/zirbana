@@ -76,7 +76,6 @@ Each supplier is a feature, and none is on by default. They differ in what a tea
 - Cloud SQL leaves `postgres` without a password when you state none. Set one before you connect. It needs a stated version
 - Azure refuses `sources` in the order. Send `Change::Admit` once the server is ready. A server on a private network has no firewall
 - Empty `sources` close a server at Azure and Google. RDS and DigitalOcean refuse it, as they cannot close one
-- DigitalOcean servers without rules read as `0.0.0.0/0`
 - `Request::network` puts a server on a private network. At RDS it is a subnet group, at Azure a delegated subnet with its DNS zone
 - RDS gets 20 GiB when you state no storage. Elsewhere the supplier chooses
 - Every supplier runs PostgreSQL, and DigitalOcean runs Valkey too. A server of any other engine can be read and changed, and not ordered
@@ -90,15 +89,7 @@ Each supplier is a feature, and none is on by default. They differ in what a tea
 - `Change::Admit` replaces the whole set of `sources`. Azure opens new rules before it closes old ones, so an interruption leaves both
 - Servers busy with an earlier change refuse the next one. Read them until they are `ready`
 
-When a reply is lost, `ProviderError::rejected` is false and the supplier may have done the work:
-
-| [INDEX] | [LOST_REPLY_OF] | [WHAT_TO_DO]                                                                             |
-| :-----: | :-------------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | `create`        | Ask `made` with the same request and owner. If it finds nothing, send the order again    |
-|  [02]   | `change`        | Send it again. It does nothing if the server has the change, and is refused during it    |
-|  [03]   | `remove`        | Send it again with the same request ID. It does nothing once the server is gone or going |
-
-Suppliers accept a name once, so an order repeated under its name buys no second server.
+When a reply is lost, `ProviderError::rejected` is false and the supplier may have done the work. Repeat `change` and `remove`, which do nothing once it is done. For `create`, ask `made` with the same request and owner first. If it finds nothing, send the order again. Suppliers accept a name once, so it buys no second server.
 
 ## [04]-[RESTORE_AND_REMOVE]
 
@@ -116,7 +107,7 @@ Restoring creates another server and leaves the source as it is. Order it with `
 
 DigitalOcean has connection pools for PostgreSQL. `Supplier<Pool>` creates one in transaction mode for a server, database and user. Its size is the one thing you can change. Pools take no tag, and their name holds the owner instead. `pools::held` lists the pools of one server.
 
-`offers::Catalog::offer` describes a size before you order it: versions, zones, storage, extensions and price of one node. Suppliers leave gaps, which `Offer::warnings` names. Cloud SQL lists neither price nor zones.
+`offers::Catalog::offer` describes a size before you order it: versions, zones, storage, extensions and price of one node. Suppliers leave gaps, which `Offer::notes` names, and `versions` is `None` where the releases were not read. `Offer::doubts` says why the supplier can refuse the order. Cloud SQL lists neither price nor zones.
 
 ## [06]-[PERMISSIONS]
 

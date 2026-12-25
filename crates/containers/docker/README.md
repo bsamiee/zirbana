@@ -51,11 +51,11 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 
 After a failure, independent steps still finish. `apply_plan` returns the failures alone, and `advance_plan` also what completed. Observe and plan again to continue.
 
-Nothing locks a project. A second caller takes a running replacement for an interrupted one and can undo it, so let one change it at a time.
+Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time. If you keep a lock or lease for that, pass a closure that asks for it to `Docker::fenced`. It is asked before each write, and its error stops that write as `DockerError::Fenced`. Reads pass, and a replacement that fails is still undone.
 
 ## [02]-[REPLACEMENT]
 
-New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `AutoRemove`, `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
+New versions start beside a running old one, unless both need the same fixed host port, writable volume or folder, stated address or device. Volumes that an image declares count as well. `volumes_from`, the network of the host or of another container, and a set with more than one changed member also rule it out. Then the versions run in turn:
 
 | [INDEX] | [STEP]        | [BESIDE]                                            | [IN_TURN]                                    |
 | :-----: | :------------ | :-------------------------------------------------- | :------------------------------------------- |
@@ -72,7 +72,9 @@ From the moment the new one is ready until the old one gives them up, aliases re
 
 - Files outside volumes go with the old container. Volumes your request names always stay
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
-- Old containers with `AutoRemove` are deleted when they stop. If the new one fails, neither is left
+- Containers that stay get a named volume for each path that their image or request declares and nothing is mounted on. It belongs to the `identity` in the project, and serves the container again when it returns, also under another name
+- Containers of a session, with a deadline or with `AutoRemove` get anonymous volumes, and so does each container of `Docker::create`
+- Old containers with `AutoRemove` go when they stop, with their unnamed volumes. If one has to stop first, a copy takes its place in case the new version fails: its settings, its volumes, and the uploads that the new version has too. If Docker refuses the copy, a warning says so and there is no way back
 - First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
 
 What an interruption leaves:
@@ -80,12 +82,13 @@ What an interruption leaves:
 - Process killed before the name moved -> Next plan goes back. Nothing serves until then if the old one had to stop
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
+- Process killed while an old one with `AutoRemove` stops -> Next plan goes back to its copy, without the files outside volumes
 
-Await `Docker::finished` before your process ends or plans again, as a dropped replacement goes on in the runtime. `recover_replacements` does what the next plan would do.
+Dropped replacements go on in the runtime, so await `Docker::finished` before your process ends. `Docker::release_later` starts a release of your own once such work has ended, and `finished` waits for it too. Within the process, observing, applying and settling the project wait for them, through any `Docker`. A task you abort counts as dropped once you have joined it.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
-`Retention::Keep` leaves the old container until `Docker::settle` decides. `KeepRunning` refuses a replacement that would have to stop it.
+`Retention::Keep` leaves the old container until `Docker::settle` decides. It takes the ID of the new container, so a version that somebody installed since stays as it is. `KeepRunning` refuses a replacement that would have to stop it.
 
 - `Complete` drains and removes the old container, and `RollBack` returns to it and removes the new one
 - `Archive` drains and stops it, and renames it to `<namespace>.retained.<id>`. `Docker::launch` starts it again, with its aliases
@@ -102,7 +105,7 @@ Settle before you plan the next version. A plan that finds both goes by `Observa
 
 HTTP and TCP probes dial the container's network address, so its program has to listen on more than `127.0.0.1`. `Probe::within` bounds the wait, one minute by default.
 
-Each plan asks these probes again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A running container that fails its probe is reported and left as it is.
+Each plan asks these probes again for a running container. State the IDs of containers you saw ready in `Observation::ready` to spare that. Plans then ask only after a restart within the last `Probe::within`, and do not notice a container that stopped answering. A command runs again while Docker does not call its container healthy. A running container that fails its probe is reported and left as it is.
 
 ## [04]-[REMOVAL]
 
@@ -114,7 +117,7 @@ Each plan asks these probes again for a running container. State the IDs of cont
 |  [04]   | `remove_expired`                  | Containers past their deadline, and ended helpers        | Named volumes                            |
 |  [05]   | `prune_images`                    | Names of images that `keep` refuses, on the whole engine | Images of running or stopped containers  |
 
-Removing a container for good also deletes its anonymous volumes, those its image declares included, unless another container uses them. Only a replacement keeps them. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
+Removing a container for good also deletes its anonymous volumes, unless another container uses them. Only a replacement keeps them. `Observation::storage` says which volumes of a container a removal keeps and which go. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
 
 ### [04.1]-[SESSIONS_AND_DEADLINES]
 
@@ -124,12 +127,11 @@ Removing a container for good also deletes its anonymous volumes, those its imag
 
 ### [04.2]-[IMAGES]
 
-`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. An image goes with its last name, and one without a name is asked about by its ID. `keep` answers for the listed image, and again for its present names before one is removed. A pattern limits the images, not the names of each.
+`prune_images` asks `keep` about each name of each unused image, also of those that other programs pulled, so return `true` for names that are not yours. `keep` answers for the listed image, and again for its present names before one is removed.
 
 ## [05]-[FILES_AND_IMAGES]
 
 - `ContainerSpec::uploads` are written before the start. New content replaces the container, unless `UploadChange::Keep` leaves it to `replace_file`
-- Uploads into storage that the old version still uses are refused as `DockerError::Occupied`
 - `export_image` writes an image to the [temporary folder](../registry/README.md#05-limits), and `import_image` gives it to another engine with its names
 - Engines behind SSH pull the layers they lack, or get the whole image where the server forwards no port
 

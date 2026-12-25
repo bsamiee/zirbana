@@ -1,8 +1,5 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
-
-use itertools::Itertools;
-use nonempty_collections::NEVec;
+use std::collections::BTreeMap;
 use zirbana::app::App;
 use zirbana::names::Key;
 use zirbana::reference::{Address, ProcessReference};
@@ -55,13 +52,6 @@ impl<'definition, P> Bindings<'definition, P> {
         self.served.get(owner).copied().filter(|(_, share)| share.kind.messages().any(|message| message.name == *owner))
     }
 
-    #[must_use]
-    pub fn transfer_counts(&self) -> BTreeMap<&'definition Address, usize> {
-        let homes = self.served.values().flat_map(|&(_, share)| share.kind.messages().filter_map(move |message| Some([&share.owner, &self.served.get(&message.name)?.1.owner])));
-        let transfers = homes.filter(|[outbox, home]| outbox != home).collect::<BTreeSet<_>>();
-        transfers.into_iter().flatten().sorted_unstable().dedup_with_count().map(|(count, owner)| (owner, count)).collect()
-    }
-
     pub fn resolve(&self, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, need)| {
             let binding = self.bind(app, key, need.request);
@@ -80,7 +70,7 @@ impl<'definition, P> Bindings<'definition, P> {
 
     fn service(&self, app: &App, key: &Key, request: &Request) -> Result<ServiceBinding<'definition, P>, PlanError> {
         let address = request.address(&app.id, key);
-        let database = app.publishing_database(key).map_err(|refused| PlanError::Refused(NEVec::new(refused)))?.and_then(|database| app.address(database));
+        let database = app.publishing_database(key).and_then(|database| app.address(database));
         let (owner, sender) = match (request.queue_role(), database) {
             (Some(Role::Sender), Some(outbox)) => (outbox, None),
             (Some(Role::Sender), None) => (address.clone(), Some(sender_role(&owned(app, key, request)))),

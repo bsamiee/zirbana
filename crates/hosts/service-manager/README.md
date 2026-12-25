@@ -43,7 +43,7 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
 }
 ```
 
-`recover` undoes what an interrupted run left, `observe` reads the host, `plan` compares, and `apply` changes the host. `ServiceManager::reconcile` makes all four calls when nobody reviews the plan. For a reviewer, `ServiceManager::compare` names each setting and variable that differs, and `Plan::of` keeps the services that were accepted. `parallel` bounds how many services start at the same time.
+`recover` undoes what an interrupted run left, `observe` reads the host, `plan` compares, and `apply` changes the host. `ServiceManager::reconcile` makes all four calls when nobody reviews the plan. For a reviewer, `ServiceManager::compare` names each setting and variable that differs and a change that was interrupted, and `Plan::of` keeps the services that were accepted. `parallel` bounds how many services start at the same time.
 
 `Machine::Local` is this computer, and `Machine::from` takes an SSH client. Create the client with `Client::open`, as the lock and the return from a lost connection need connections of their own.
 
@@ -57,16 +57,7 @@ Scope decides when a service starts. `Scope::System` starts it at boot, as `root
 
 Services get the variables they state and a default `PATH`, nothing of your shell. Values lie in a file that its owner alone can read. Create the `working` folder, in which a service without a schedule runs unless it states another.
 
-`plan` refuses every setting the supervisor has no form for, all in one answer. `Manager::honors` tells most of them before.
-
-| [INDEX] | [SUPERVISOR] | [REFUSED]                                                                                                          |
-| :-----: | :----------- | :----------------------------------------------------------------------------------------------------------------- |
-|  [01]   | launchd      | Limits of memory and processors, `after`, counted attempts, `Readiness::Notify`, signals beside `TERM`, time zones |
-|  [02]   | launchd      | Working folder in `Desktop`, `Documents` or `Downloads`                                                            |
-|  [03]   | launchd      | `limits.files` in system scope, where it changes the limit of the whole Mac                                        |
-|  [04]   | systemd      | `logs`, as its journal has no limit for one service                                                                |
-|  [05]   | systemd      | `limits.files` in user scope above the limit of the user's manager                                                 |
-|  [06]   | Both         | `user` in user scope, `after` with a service of the prefix that the list lacks                                     |
+`plan` refuses every setting the supervisor has no form for, all in one answer.
 
 ## [02]-[CHANGES]
 
@@ -84,7 +75,7 @@ No second copy runs beside the old one, so a service is away until its new proce
 
 When `systemctl edit`, `systemctl mask` or a package put another file over a unit, that service is left as it is. `apply` changes the others and returns `ServiceError::Overridden` with the paths, at each run until that file is gone.
 
-`apply` does what the plan says and does not compare the host again. If time passed since `observe`, observe and plan again.
+`apply` does what the plan says. It looks at the host again for such files alone. If time passed since `observe`, observe and plan again.
 
 ## [03]-[FAILURE_AND_INTERRUPTION]
 
@@ -97,7 +88,7 @@ When `systemctl edit`, `systemctl mask` or a package put another file over a uni
 
 Services that do not depend on a failed one are changed all the same, and `apply` returns every error. It does not wait until a restored service is ready.
 
-After a kill, or when no new connection was possible, call `recover`. Until then, an `apply` that changes a service in the same scope is refused with `ServiceError::Interrupted`, and `Plan::interrupted` lists the services concerned. `recover` returns each of them to its former version, also one that already runs the new version. Then observe and plan again. `recover` can be interrupted and repeated. A cut while a program is sent needs no `recover`.
+After a kill, or when no new connection was possible, call `recover`. Until then, an `apply` that changes a service in the same scope is refused with `ServiceError::Interrupted`, and `Plan::interrupted` lists the services concerned. `recover` keeps a service that started in its new version and answers its readiness check once, as `apply` does too. It returns every other one to its former version. Then observe and plan again. `recover` can be interrupted and repeated. A cut while a program is sent needs no `recover`.
 
 `apply` holds a lock for its prefix and scope, and a second caller waits for it without a limit. The plan of the second is older than the changes of the first, so let one caller at a time work on a prefix.
 
@@ -148,20 +139,18 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Under launchd, every `background` service also runs at each load
 - Missed calendar times are made up by one run: under systemd at the next boot, under launchd after sleep alone
 - Times that come during a run start no second one. `within` ends a run that takes longer, so one that hangs holds no later run back
-- Under systemd, `stop` states how a run past `within` is ended
 - Under launchd, the program starts through `/usr/bin/perl`, whose alarm sends `ALRM`. It has to leave that signal alone
-- `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
-- launchd knows whole minutes, and patterns it cannot follow exactly are refused
+- `Restart::OnFailure` repeats a failed run until it succeeds
 
 ## [07]-[CONTROL_AND_LOGS]
 
 `control` starts, restarts, stops, enables, disables or signals one service at once. Your list still decides, so the next plan starts a service that you stopped. For a timer, `Control::Start` runs the program now, and under systemd returns after the run, with its failure. `Control::Stop` also ends a run under way.
 
-`status` returns `None` when no supervisor runs in that scope. Under systemd it holds the state, restarts, and the next and last time of a timer. Under launchd it holds the process or its last exit, and whether the service is disabled.
+`status` returns `None` when no supervisor runs in that scope.
 
-`logs` streams entries from the last lines, a time or a cursor. The journal of systemd gives each a time, a severity and a cursor, with which a reader continues after a lost connection. Under launchd, entries are lines of text and start at the last lines alone.
+`logs` streams entries from the last lines, a time or a cursor. The journal of systemd gives each a time, a severity and a cursor, with which a reader continues after a lost connection.
 
-Log files of launchd grow without end. Call `rotate_logs` on a schedule on that Mac, with the rights to write them. It keeps `Logs::max_files` files of about `Logs::max_size`, by default the live file and 50 MB, and deletes logs of services that are gone. A line written in the moment the live file is emptied is lost, and an interrupted rotation can store lines twice.
+Log files of launchd grow without end. Call `rotate_logs` on a schedule on that Mac, with the rights to write them. It keeps `Logs::max_files` files of about `Logs::max_size`, by default the live file and 50 MB, and deletes logs of services that are gone.
 
 ## [08]-[REQUIREMENTS]
 

@@ -11,13 +11,13 @@ __all__ = ["Network", "network"]
 
 
 class Network(Declaration):
-    """Declaration that `netbird.network()` makes."""
+    """NetBird network that already connects the machines."""
 
     __slots__ = ()
 
 
 def network(endpoint: str, /, *, credential: str | None = None) -> Network:
-    """Declaration that `netbird.network()` makes.
+    """NetBird network that already connects the machines.
 
     Args:
         endpoint: Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.

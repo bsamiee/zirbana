@@ -5,6 +5,7 @@ use backon::RetryableWithContext;
 use itertools::Itertools;
 use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
@@ -67,7 +68,7 @@ impl SettingsFile<'_> {
             .chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str())))
             .format_with("", |(name, value), out| out(&format_args!("{name} = '{}'\n", literal(value))));
         let body = parameters.to_string();
-        let revision = hex::encode(hmac_sha256::Hash::hash(body.as_bytes()));
+        let revision = hex::encode(Sha256::digest(&body));
         format!("{body}{} = '{revision}'\n", self.revision_setting).into_bytes()
     }
 

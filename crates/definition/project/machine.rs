@@ -4,9 +4,9 @@ use serde::Serialize;
 
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, led};
-use crate::names::{Host, UserName, VariableName};
+use crate::names::{Host, UserName, VariableName, text};
 use crate::project::cycles;
-use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
+use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
@@ -33,39 +33,64 @@ pub struct Machine {
 
 impl Machine {
     #[must_use]
-    pub const fn new(id: Id<{ Kind::Machine }>, capacity: Capacity) -> Self { Self { id, capacity, .. } }
-
-    #[must_use]
-    pub fn uses_ssh(&self) -> bool { self.origin.id().is_some() || self.capacity.offering().is_none_or(|offering| offering.launches) }
-
-    #[must_use]
-    pub fn server_connection(&self) -> Option<ServerConnection> {
-        let Connection { user, port, private, .. } = &self.connection;
-        let offering = self.capacity.offering().filter(|_| self.uses_ssh())?;
-        let private = private.unwrap_or(offering.private && self.origin == Origin::Create);
-        Some(ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private })
+    pub fn reach(&self) -> Reach<'_> {
+        let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
+        let server = |private| ServerConnection { private, ..login(&self.connection.user, self.connection.port) };
+        match (&self.capacity, &self.origin) {
+            (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, *port)),
+            (_, Origin::Existing(_) | Origin::Adopt(_)) => Reach::Found(server(self.connection.private)),
+            (capacity, Origin::Create) => match capacity.offering().filter(|offering| offering.launches) {
+                Some(offering) => Reach::Created(server(self.connection.private.or(Some(offering.private)))),
+                None => Reach::Priced,
+            },
+        }
     }
 
     pub(crate) fn check(&self, at: &Site, scope: &Scope<'_>) -> impl Iterator<Item = Refusal> + use<> {
-        let (capacity, connection) = (at.key("capacity"), Site::from(&self.id).key("connection"));
-        let Connection { user, port, private, .. } = &self.connection;
-        let attached = || scope.environment.subnets_for(&self.id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(&self.capacity)));
-        let faults = match (self.capacity.offering(), &self.origin) {
-            (None, origin) => [
-                (*origin != Origin::Create).then(|| capacity.refuse("is reached over SSH, where no provider issues a native ID")),
-                (user.is_some() || port.is_some() || private.is_some()).then(|| connection.refuse("`ssh` states the login and port of a machine no provider supplies")),
-                None,
-            ],
-            (Some(Offering { launches: true, .. }), Origin::Existing(_) | Origin::Adopt(_)) => [Some(capacity.refuse("states launch options for a server that already exists")), None, None],
-            (Some(offering @ Offering { launches: true, .. }), Origin::Create) => [
-                offering.lacks.map(|lacks| capacity.clone().refuse(format!("needs {lacks}"))),
-                offering.login.refuses(user.as_ref()).map(|reason| connection.key("user").refuse(reason)),
-                (offering.unattached && !attached()).then(|| capacity.refuse("needs a native subnet or a network this environment attaches it to")),
-            ],
-            (Some(_), _) => [const { None }; 3],
-        };
-        faults.into_iter().flatten()
+        let Self { id, capacity, connection: Connection { user, port, private, .. }, origin, .. } = self;
+        let (is_direct, exists) = (matches!(capacity, Capacity::Ssh(_)), origin.id().is_some());
+        let launched = capacity.offering().filter(|offering| offering.launches);
+        let created = launched.filter(|_| !exists);
+        let is_attached = || scope.environment.subnets_for(id).any(|(network, _)| network.provider.as_ref().is_some_and(|provider| provider.hosts(capacity)));
+
+        let issued = (is_direct && exists).then(|| format!("`{id}` is reached over SSH, where no provider issues a native ID. Drop `existing` or `adopt`"));
+        let relaunched = launched.filter(|_| exists).map(|_| format!("`{id}` names a server that exists. Drop its `launch` or `order`, or its native ID"));
+        let lacking = created.and_then(|offering| offering.lacks).map(|lacks| format!("`{id}` needs {lacks} to launch in"));
+        let loose = created.filter(|offering| offering.unattached && !is_attached());
+        let loose = loose.map(|_| format!("`{id}` has no network to launch in. State one in `launch`, or list `{id}` in a subnet of a network at its provider"));
+        let unpaired = created.is_some() && matches!(capacity, Capacity::Digitalocean(digitalocean::Droplet { launch: Some(digitalocean::Launch { subnet: Some(_), vpc: None, .. }), .. }));
+        let unpaired = (unpaired && !is_attached()).then(|| format!("`{id}` states a subnet without the VPC that holds it. State `vpc` beside it"));
+        let doubled = (is_direct && (user.is_some() || port.is_some() || private.is_some()))
+            .then(|| format!("`{id}` is reached over SSH. State its `user` and `port` in `ssh`, and drop `private`, which is for a provider's server"));
+        let unnamed = created.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
+
+        let faults: [(&[&str], _); 7] = [
+            (&["capacity"], issued),
+            (&["capacity"], relaunched),
+            (&["capacity"], lacking),
+            (&["capacity"], loose),
+            (&["capacity", "digitalocean.droplet", "launch", "subnet"], unpaired),
+            (&["connection"], doubled),
+            (&["connection", "user"], unnamed),
+        ];
+        let at = at.clone();
+        faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reach<'machine> {
+    Direct(&'machine Host, ServerConnection),
+    Created(ServerConnection),
+    Found(ServerConnection),
+    Priced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConnection {
+    pub user: UserName,
+    pub port: NonZero<u16>,
+    pub private: Option<bool>,
 }
 
 #[record(PartialOrd, Ord)]
@@ -74,11 +99,9 @@ pub struct Ssh {
     #[schemars(description = "Hostname or IP address of the SSH server.")]
     pub host: Host,
     #[schemars(description = "SSH username. Defaults to `root`.")]
-    #[serde(default)]
-    pub user: UserName,
+    pub user: Option<UserName> = None,
     #[schemars(description = "SSH port. Defaults to 22.")]
-    #[serde(default = "Ssh::default_port")]
-    pub port: NonZero<u16>,
+    pub port: Option<NonZero<u16>> = None,
 }
 
 impl Ssh {
@@ -86,23 +109,17 @@ impl Ssh {
     pub const fn default_port() -> NonZero<u16> { const { NonZero::new(22).unwrap() } }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct ServerConnection {
-    pub user: UserName,
-    pub port: NonZero<u16>,
-    pub private: bool,
-}
-
 // --- [CONNECTION]
 
 #[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 pub struct Connection {
-    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, \
+                              which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
     #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
     pub port: Option<NonZero<u16>> = None,
-    #[schemars(description = "Use a private address reachable from the engine. Defaults to the kind of address the server has.")]
+    #[schemars(description = "Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one.")]
     pub private: Option<bool> = None,
     #[schemars(description = "SSH login identity. Defaults to the private key stored under the machine name.")]
     pub identity: Option<Identity> = None,
@@ -129,7 +146,7 @@ pub enum Identity {
     #[schemars(description = "Authenticate through a local SSH agent.", transform = builder(&[]))]
     Agent {
         #[schemars(description = "OpenSSH public key to select when the agent holds several identities. The engine prefers a matching certificate from the agent.")]
-        key: Option<String>,
+        key: Option<PublicKey>,
         #[schemars(description = "SSH agent socket path. Defaults to `SSH_AUTH_SOCK`.")]
         socket: Option<String>,
     },
@@ -137,7 +154,7 @@ pub enum Identity {
     #[schemars(description = "OpenSSH user certificate for the private key stored under the machine name.", transform = builder(&["certificate"]))]
     Certificate {
         #[schemars(description = "Contents of the OpenSSH user certificate file, usually named `-cert.pub`.")]
-        certificate: String,
+        certificate: Certificate,
     },
 }
 
@@ -146,29 +163,55 @@ pub enum Identity {
 pub enum HostIdentity {
     #[schemars(description = "Expected OpenSSH host public key.")]
     #[serde(rename = "hostKey")]
-    Key(String),
+    Key(PublicKey),
     #[schemars(description = "OpenSSH public key of the authority trusted to sign host certificates.")]
     #[serde(rename = "hostAuthority")]
-    Authority(String),
+    Authority(PublicKey),
 }
 
 #[record(Default)]
 #[schemars(rename = "SshAlgorithms", description = "SSH algorithm preferences by category. Empty lists use the engine defaults.")]
 pub struct Algorithms {
-    pub key_exchange: Vec<String> = Vec::new(),
-    pub host_key: Vec<String> = Vec::new(),
-    pub cipher: Vec<String> = Vec::new(),
-    pub mac: Vec<String> = Vec::new(),
-    pub compression: Vec<String> = Vec::new(),
+    pub key_exchange: Vec<KeyExchange> = Vec::new(),
+    pub host_key: Vec<HostKeyAlgorithm> = Vec::new(),
+    pub cipher: Vec<Cipher> = Vec::new(),
+    pub mac: Vec<Mac> = Vec::new(),
+    pub compression: Vec<Compression> = Vec::new(),
+}
+
+text! {
+    PublicKey(withheld "the content of an OpenSSH public key file, such as `ssh-ed25519 AAAAC3Nza… ops@example.com`", r"[a-z0-9@.-]+ AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*")
+        where |key: &str| !key.split_once(' ').is_some_and(|(algorithm, _)| algorithm.contains("-cert"));
+    Certificate(
+        withheld "the content of an OpenSSH certificate file, such as `ssh-ed25519-cert-v01@openssh.com AAAAIHNza… ops`",
+        r"[a-z0-9-]+-cert(?:-v01@openssh\.com)? AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
+    );
+    KeyExchange(
+        named "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
+        concat!(
+            r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)",
+            "|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
+        )
+    );
+    HostKeyAlgorithm(
+        named "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
+        "ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|rsa-sha2-(?:256|512)|ssh-rsa|ssh-mldsa(?:44-ed25519|87-p384)"
+    );
+    Cipher(
+        named "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
+        r"chacha20-poly1305@openssh\.com|aes(?:128|256)-gcm@openssh\.com|aes(?:128|192|256)-(?:ctr|cbc)"
+    );
+    Mac(named "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
+    Compression(named "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
 }
 
 // --- [CAPACITY]
 
-#[record(PartialOrd, Ord, derive_more::Display)]
+#[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
 #[schemars(description = "Server at a provider, or an existing machine reached over SSH.")]
 pub enum Capacity {
     #[schemars(description = "Existing machine reached over SSH.", transform = builder(&[]))]
-    #[display("SSH {}@{}", _0.user, _0.host)]
+    #[display("SSH {}{}", _0.host, led(" as ", _0.user.as_ref()))]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.droplet")]
     #[schemars(transform = builder(&[]))]
@@ -210,10 +253,10 @@ impl Capacity {
     }
 
     #[must_use]
-    pub fn launches(&self) -> bool { self.offering().is_some_and(|offering| offering.launches) }
+    pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
     #[must_use]
-    pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
+    pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
     #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
@@ -240,24 +283,30 @@ pub(crate) enum Login {
 }
 
 impl Login {
-    fn refuses(self, user: Option<&UserName>) -> Option<&'static str> {
+    fn refused(self, user: Option<&UserName>) -> Option<&'static str> {
         let is_root = user.is_none_or(|user| *user == UserName::default());
         match self {
             Self::Any => None,
-            Self::Root => (!is_root).then_some("needs a post-install script in the order that creates it"),
-            Self::Stated => user.is_none().then_some("needs the login its image or launch supplies"),
-            Self::Unprivileged => is_root.then_some("needs a login other than `root`, which a new server of this provider does not accept"),
+            Self::Root => (!is_root).then_some("launches with `root` alone. Another login needs a post-install script in the order that creates it"),
+            Self::Stated => user.is_none().then_some("needs the login its image or launch supplies, such as `ubuntu`"),
+            Self::Unprivileged => is_root.then_some("needs a login other than `root`, such as `deploy`, as a new server of this provider accepts no `root`"),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub(crate) enum AssetOption {
+    #[display("a resource group")]
     ResourceGroup,
+    #[display("a storage pool")]
     StoragePool,
+    #[display("a device name")]
     Device,
+    #[display("a LUN")]
     Lun,
+    #[display("a network interface")]
     Interface,
+    #[display("the IPv6 family")]
     Ipv6,
 }
 
@@ -267,13 +316,30 @@ pub struct ProviderScope<'machine> {
     pub location: ProviderLocation<'machine>,
 }
 
+impl ProviderScope<'_> {
+    #[must_use]
+    pub fn shares_region(self, other: Self) -> bool {
+        self.credential == other.credential
+            && match (self.location, other.location) {
+                (ProviderLocation::Aws { region, .. }, ProviderLocation::Aws { region: other, .. }) => region == other,
+                (ProviderLocation::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: account, region: other, .. }) =>
+                    subscription.eq_ignore_ascii_case(account) && region.eq_ignore_ascii_case(other),
+                (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: other }) => region.zip(other).is_none_or(|(region, other)| region == other),
+                (ProviderLocation::Google { project, .. }, ProviderLocation::Google { project: other, .. }) => project == other,
+                (ProviderLocation::Hostinger { data_center }, ProviderLocation::Hostinger { data_center: other }) => data_center.zip(other).is_none_or(|(center, other)| center == other),
+                (ProviderLocation::Incus { .. }, ProviderLocation::Incus { .. }) => self.location == other.location,
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ProviderLocation<'machine> {
     Aws { region: &'machine str, zone: Option<&'machine str> },
     Azure { subscription: &'machine str, region: &'machine str, zone: Option<&'machine str> },
     Digitalocean { region: Option<&'machine str> },
-    Google { project: &'machine str, zone: &'machine str },
+    Google { project: &'machine str, zone: Option<&'machine str> },
     Hostinger { data_center: Option<NonZero<u64>> },
     Incus { endpoint: &'machine incus::Endpoint, project: &'machine str },
 }
@@ -282,8 +348,7 @@ impl<'machine> ProviderLocation<'machine> {
     #[must_use]
     pub const fn zone(self) -> Option<&'machine str> {
         match self {
-            Self::Aws { zone, .. } | Self::Azure { zone, .. } => zone,
-            Self::Google { zone, .. } => Some(zone),
+            Self::Aws { zone, .. } | Self::Azure { zone, .. } | Self::Google { zone, .. } => zone,
             Self::Digitalocean { .. } | Self::Hostinger { .. } | Self::Incus { .. } => None,
         }
     }
@@ -292,14 +357,27 @@ impl<'machine> ProviderLocation<'machine> {
 // --- [RETIREMENT]
 
 #[record]
-#[schemars(rename = "RetireMachine", transform = builder(&["machine", "capacity", "providerId"]))]
+#[schemars(rename = "RetireMachine", description = "Server to remove from its provider account, declared where its machine was.", transform = builder(&["machine", "capacity", "providerId"]))]
 pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
     #[schemars(description = "Account and location of the server to retire.")]
     pub capacity: Capacity,
     #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
-    pub provider_id: String,
+    pub provider_id: ProviderName,
+    #[schemars(description = "What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there.")]
     pub storage: StorageDisposition = StorageDisposition::Retain,
+}
+
+impl Retirement {
+    pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
+        let (field, reason) = match (&self.capacity, self.storage) {
+            (Capacity::Ssh(_), _) => ("capacity", "is reached over SSH, so no provider can retire it"),
+            (Capacity::Hostinger(_), _) => ("capacity", "ends with its Hostinger subscription, which the engine does not cancel"),
+            (Capacity::Digitalocean(_) | Capacity::Incus(_), StorageDisposition::Retain) => ("storage", "loses its root disk with the server. State `delete` to accept that"),
+            (Capacity::Digitalocean(_) | Capacity::Incus(_), StorageDisposition::Delete) | (Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_), _) => return None,
+        };
+        Some(at.key(field).refuse(format!("`{}` {reason}", self.machine)))
+    }
 }
 
 #[words(Default)]
@@ -315,7 +393,7 @@ pub(crate) fn check_jumps(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
     let jumps = || scope.environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
     let looped = cycles(jumps());
     jumps().filter_map(move |(id, jump)| {
-        let circular = || looped.contains(&id).then(|| "its jump machines lead back to itself".to_owned());
+        let circular = || looped.contains(&id).then(|| format!("`{id}` is reached through itself, over the machines its `jump` leads to"));
         Some(Site::from(id).keys(&["connection", "jump"]).refuse(scope.absent(jump).or_else(circular)?))
     })
 }

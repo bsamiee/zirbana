@@ -179,7 +179,7 @@ where
             (Source::Read(id) | Source::Adopt(id), _) => self.supplier.find(Lookup::Id(id)).await?,
         };
         let is_unmarked = matches!(self.source, Source::Adopt(_)) && !self.supplier.marks();
-        Ok(found.map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
+        Ok(found.map(Observation::without_released_mark).map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
     }
 
     fn action(&self, goal: Goal, found: Option<&Observation<Resource>>) -> Result<Option<Action>, ProviderError> {
@@ -196,11 +196,12 @@ where
         };
         let standing = self.request.as_ref().map_or(Standing::Differs, |request| T::compare(&found, request, provider));
         match (standing, self.source) {
+            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
             (_, Source::Adopt(_)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
+            (_, Source::Read(_)) if self.supplier.marks() && found.is_owned_by(self.owner) => Ok(Some(Action::Read)),
             (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
             (Standing::Refused(refusal), _) => refused(refusal),
             (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
-            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
             _ if self.known().is_none() => Ok(Some(Action::Update)),
             (Standing::Settled, _) => Ok(None),
             (Standing::Differs, Source::Read(_)) => refused(Refusal::Foreign),
@@ -214,6 +215,7 @@ where
             (Action::Create, _, Some(wanted)) => return self.supplier.create(wanted.clone(), self.owner).await,
             (Action::Create | Action::Update, _, None) => return Err(provider.refuse(self.key, Refusal::State("a resource it refers to does not exist yet"))),
             (Action::Adopt, Some(found), _) => self.supplier.mark(found, self.owner).await?,
+            (Action::Read, Some(found), _) => self.supplier.mark(found, Owner::NOBODY).await?,
             (Action::Remove, Some(found), _) if T::removal(found) == Standing::Differs => self.supplier.delete(found, request).await?,
             (Action::Update, Some(found), Some(wanted)) if T::compare(found, wanted, provider) == Standing::Differs => self.supplier.apply(found, wanted, request).await?,
             _ => None,
@@ -410,6 +412,13 @@ impl Topology {
             return Ok(observed);
         }
 
+        let gone = dropped.iter().filter_map(|key| leaving.get(key)).map(|found| &found.identity.id).collect_vec();
+        let emptied = dropped.iter().filter(|key| key.part == Part::Network).filter_map(|key| Some((key, earlier.supplier(&key.network)?, leaving.get(key)?)));
+        let emptied = join_all(emptied.map(async |(key, networks, found)| {
+            let mut others = networks.contents(&found.identity.id).await?.into_iter().map(|held| held.identity.id).filter(|id| !gone.contains(&id)).peekable();
+            others.peek().is_none().ok_or_else(|| networks.provider().refuse(format_args!("{} inside {key}", others.join(", ")), Refusal::Foreign))
+        }));
+        emptied.await.into_iter().collect::<Result<(), ProviderError>>()?;
         stated.converge(Goal::Stated, &pending, observed, limit).await?;
         earlier.converge(Goal::Absent, &dropped, leaving, limit).await?;
         if dropped.is_empty() { stated.observe(kept).await } else { Box::pin(stated.reconcile(None, limit)).await }

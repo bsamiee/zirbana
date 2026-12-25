@@ -1,23 +1,19 @@
 use core::error::Error;
 use core::fmt::{self, Debug, Display};
-use core::mem;
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::nonpoison::Mutex;
+use std::error::Report;
 
-use futures::StreamExt;
-use futures::future::{BoxFuture, OptionFuture, join, join_all, select};
-use futures::stream::FuturesUnordered;
+use futures::future::{BoxFuture, OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{SerializeAs, serde_as};
-use tokio::sync::{Semaphore, SemaphorePermit, SetOnce};
+use tokio::sync::{Semaphore, SemaphorePermit, SetOnce, mpsc};
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -140,14 +136,6 @@ impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<A
     }
 }
 
-#[derive(derive_more::Debug)]
-#[debug("Records")]
-pub struct Records<'run, Address, E>(Option<(&'run dyn Ledger<Address>, fn(&E) -> String)>);
-
-impl<'run, Address, E: Error, L: Ledger<Address>> From<&'run L> for Records<'run, Address, E> {
-    fn from(ledger: &'run L) -> Self { Self(Some((ledger, |error| std::error::Report::new(error).to_string()))) }
-}
-
 // --- [RUNS]
 
 #[derive(Debug)]
@@ -164,7 +152,7 @@ pub struct Run<'run, Address, E> {
     pub limit: NonZero<usize>,
     pub stop: CancellationToken,
     pub limits: BTreeMap<Option<String>, NonZero<usize>> = BTreeMap::new(),
-    pub records: Records<'run, Address, E> = Records(None),
+    pub records: Option<&'run dyn Ledger<Address>> = None,
     pub events: Option<&'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync)> = None,
     pub settles: bool = false,
 }
@@ -180,17 +168,11 @@ pub struct Execution<Address, E> {
     pub withheld: BTreeMap<Address, BTreeSet<Address>>,
 }
 
-type Part<E> = SetOnce<Mutex<Option<Result<Outputs, E>>>>;
-
 struct Scheduler<'run, Address, E> {
-    stop: &'run CancellationToken,
-    settles: bool,
-    ledger: Option<&'run dyn Ledger<Address>>,
-    #[cfg_attr(not(feature = "suppliers"), expect(dead_code, reason = "supplier calls alone submit"))]
-    submitted: &'run (dyn Fn(&Address, Option<&str>) + Send + Sync),
+    run: &'run Run<'run, Address, E>,
     places: BTreeMap<&'run Option<String>, Semaphore>,
-    finished: BTreeMap<&'run Address, SetOnce<Option<Outputs>>>,
-    parts: BTreeMap<&'run Address, Part<E>>,
+    finished: BTreeMap<&'run Address, SetOnce<Result<Outputs, Either<E, BTreeSet<Address>>>>>,
+    parts: BTreeMap<&'run Address, Option<mpsc::Sender<Result<Outputs, E>>>>,
 }
 
 #[derive(derive_more::Debug)]
@@ -198,8 +180,7 @@ struct Scheduler<'run, Address, E> {
 pub struct Step<'run, Address, E> {
     pub change: &'run Change<Address>,
     pub request: Request<Address>,
-    pub(crate) left: Vec<Request<Address>>,
-    record: Record<Address>,
+    pub(crate) standing: Option<Request<Address>>,
     #[debug(skip)]
     scheduler: &'run Scheduler<'run, Address, E>,
     pub(crate) deadline: Option<Instant>,
@@ -213,36 +194,35 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub fn secret(&self, name: &str) -> Result<&SecretString, ChangeError<Address>> { self.request.inputs.secrets.get(name).ok_or_else(|| self.missing(name)) }
 
-    fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
+    pub(crate) fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
         value.map(serde_path_to_error::deserialize).transpose().map_err(|source| self.refused(Fault::unusable(name, source)))
     }
 
     fn missing(&self, name: &str) -> ChangeError<Address> { self.refused(Fault::Unusable { name: name.to_owned(), source: None }) }
 
     #[must_use]
-    pub fn incomplete(&self) -> BTreeSet<&Address> {
-        let has_outputs = |earlier: &&Address| self.scheduler.finished.get(earlier).and_then(SetOnce::get).is_none_or(Option::is_some);
-        self.change.after.iter().filter(|earlier| !has_outputs(earlier)).collect()
-    }
+    pub fn incomplete(&self) -> BTreeSet<&Address> { self.scheduler.incomplete(&self.change.after) }
 
     pub fn earlier<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, ChangeError<Address>> {
         let finished = self.scheduler.finished.get(address).filter(|_| self.change.after.contains(address)).and_then(SetOnce::get);
-        self.decoded(name, finished.and_then(|outputs| outputs.as_ref()?.values.get(name)))
+        self.decoded(name, finished.and_then(|outcome| outcome.as_ref().ok()?.values.get(name)))
     }
 
-    pub fn settle_part(&self, part: &Address, result: Result<Outputs, E>) {
-        if let Some(settled) = self.scheduler.parts.get(part) {
-            drop(settled.set(Mutex::new(Some(result))));
-        }
-    }
+    pub fn settle_part(&self, part: &Address, result: Result<Outputs, E>) { drop(self.scheduler.parts.get(part).and_then(Option::as_ref).map(|part| part.try_send(result))); }
+
+    pub fn submitted(&self, object: Option<&str>) { self.scheduler.report(&self.change.address, Event::Submitted { object }); }
 
     pub fn remaining(&self) -> Result<Duration, ChangeError<Address>> {
+        (!self.scheduler.run.settles).ok_or_else(|| self.unfinished(Pending::Unobserved))?;
+        self.left()
+    }
+
+    fn left(&self) -> Result<Duration, ChangeError<Address>> {
         let left = self.deadline.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()));
-        match (self.scheduler.settles, self.scheduler.stop.is_cancelled(), left) {
-            (true, ..) => Err(self.unfinished(Pending::Unobserved)),
-            (_, true, _) => Err(self.unfinished(Pending::Stopped)),
-            (.., Duration::ZERO) => Err(self.unfinished(Pending::Expired)),
-            _ => Ok(left),
+        match (self.scheduler.run.stop.is_cancelled(), left) {
+            (true, _) => Err(self.unfinished(Pending::Stopped)),
+            (false, Duration::ZERO) => Err(self.unfinished(Pending::Expired)),
+            (false, left) => Ok(left),
         }
     }
 
@@ -254,169 +234,179 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
         self.remaining()?;
         self.permit = None;
-        let waited = self.bounded(waiting).await?;
-        self.permit = self.scheduler.place(self.change).await;
+        let (waited, permit) = self.bounded(async { (waiting.await, self.scheduler.place(self.change).await) }).await?;
+        self.permit = permit;
         Ok(waited)
     }
 
     pub async fn bounded<T>(&self, work: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
+        self.left()?;
         let expired = OptionFuture::from(self.deadline.map(sleep_until));
         tokio::select! {
             biased;
             worked = work => Ok(worked),
-            () = self.scheduler.stop.cancelled() => Err(self.unfinished(Pending::Stopped)),
+            () = self.scheduler.run.stop.cancelled() => Err(self.unfinished(Pending::Stopped)),
             Some(()) = expired => Err(self.unfinished(Pending::Expired)),
         }
     }
 
     pub(crate) fn unfinished(&self, pending: Pending) -> ChangeError<Address> { self.refused(Fault::Unfinished(pending)) }
 
-    #[cfg(feature = "suppliers")]
-    pub(crate) fn submitted(&self, object: Option<&str>) { (self.scheduler.submitted)(&self.change.address, object); }
-
     pub(crate) fn refused(&self, fault: Fault) -> ChangeError<Address> { ChangeError { address: self.change.address.clone(), request: Some(self.request.id), fault } }
 
-    async fn save(&self) -> Result<(), ChangeError<Address>> {
-        match self.scheduler.ledger(self.change) {
-            Some(ledger) => ledger.write(&self.change.address, self.record.clone()).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
+    async fn save(&self, record: Record<Address>) -> Result<(), ChangeError<Address>> {
+        match self.scheduler.records(self.change) {
+            Some(records) => records.write(&self.change.address, record).await.map_err(|source| self.refused(Fault::Unrecorded(source))),
             None => Ok(()),
         }
     }
 
     #[must_use]
-    pub fn standing(&self) -> Option<&Outputs> { self.record.outputs() }
+    pub fn standing(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
     pub fn receipt<T: DeserializeOwned>(&self) -> Result<Option<T>, ChangeError<Address>> { self.decoded("receipt", self.request.receipt.as_ref()) }
 
     pub async fn submit(&mut self, receipt: &impl Serialize) -> Result<(), ChangeError<Address>> {
         self.request.receipt = Some(serde_json::to_value(receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?);
-        self.record.latest = self.request.outcome.is_none().then(|| self.request.clone()).or_else(|| self.record.latest.take());
-        self.save().await
+        self.save(Record { standing: self.standing.clone(), latest: Some(self.request.clone()) }).await
     }
 
     fn is_unchanged(&self, outputs: &Outputs) -> bool {
-        let Request { action, work, dependencies, scope, protected, receipt, .. } = &self.request;
+        let Request { action, work, inputs, dependencies, scope, protected, receipt, .. } = &self.request;
         let is_same = |held: &Request<Address>| {
-            (&held.work, &held.dependencies, &held.scope, held.protected) == (work, dependencies, scope, *protected) && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
+            (&held.work, &held.dependencies, &held.scope, held.protected) == (work, dependencies, scope, *protected)
+                && (self.change.inputs.is_empty() || held.inputs == *inputs)
+                && matches!(&held.outcome, Some(Ok(standing)) if standing == outputs)
         };
-        receipt.is_none() && *action != Action::Remove && self.record.beside.len() == self.left.len() && self.record.standing.as_ref().is_some_and(is_same)
+        let recorded = || self.scheduler.records(self.change)?.read(&self.change.address);
+        receipt.is_none() && *action != Action::Remove && recorded().is_some_and(|record| record.latest.is_none() && record.standing.as_ref().is_some_and(is_same))
     }
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
-        if self.request.outcome.is_some() {
-            return Ok(());
-        }
-        let Record { standing, beside, .. } = mem::take(&mut self.record);
-        let kept = if outcome.is_ok() { mem::take(&mut self.left) } else { standing.into_iter().chain(beside).collect() };
+        let is_removed = outcome.is_ok() && !stands;
         self.request.settle(outcome);
-        let (made, latest) = if stands { (Some(self.request.clone()), None) } else { (None, Some(self.request.clone())) };
-        let mut held = made.into_iter().chain(kept);
-        self.record = Record { standing: held.next(), beside: held.collect(), latest };
-        self.save().await
+        let request = self.request.clone();
+        let earlier = self.standing.as_ref().filter(|_| !is_removed);
+        let record = if stands { Record { standing: Some(request), latest: None } } else { Record { standing: earlier.cloned(), latest: Some(request) } };
+        self.save(record).await
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Work> {
-    pub async fn execute<E: From<ChangeError<Address>>>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
+    pub async fn execute<E: Error + From<ChangeError<Address>>>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
         let split = |change: Change<Address, Work>| {
             let work = change.work;
             (Change { work: (), ..change }, work)
         };
         let (changes, works): (Vec<Change<Address>>, Vec<Work>) = self.0.into_iter().map(split).unzip();
-        let report = |address: &Address, event: Event<'_, Address, E>| run.events.map_or((), |events| events(address, event));
-        let submitted = |address: &Address, object: Option<&str>| report(address, Event::Submitted { object });
-        let (ledger, describe) = run.records.0.unzip();
         let places = |scope| Semaphore::new(run.limits.get(scope).unwrap_or(&run.limit).get().min(Semaphore::MAX_PERMITS));
+        let (parts, settling): (_, Vec<_>) = changes
+            .iter()
+            .map(|change| {
+                let (settle, settled) = change.part_of.as_ref().map(|_| mpsc::channel(1)).unzip();
+                ((&change.address, settle), settled)
+            })
+            .unzip();
         let scheduler = Scheduler {
-            stop: &run.stop,
-            settles: run.settles,
-            ledger,
-            submitted: &submitted,
+            run,
             places: changes.iter().map(|Change { scope, .. }| (scope, places(scope))).collect(),
             finished: changes.iter().map(|change| (&change.address, SetOnce::new())).collect(),
-            parts: changes.iter().filter(|change| change.part_of.is_some()).map(|change| (&change.address, SetOnce::new())).collect(),
+            parts,
         };
-        let perform = async |change: &Change<Address>, work: Work| {
-            let whole = change.part_of.as_ref();
-            let waiting = change.needs().into_iter().filter(|needed| Some(*needed) != whole).map(async |needed| scheduler.finished.get(needed)?.wait().await.is_none().then(|| needed.clone()));
-            let earlier = change.after.iter().filter_map(|earlier| scheduler.finished.get(earlier)).map(SetOnce::wait);
-            let (needs, _) = join(join_all(waiting), join_all(earlier)).await;
-            let needs = needs.into_iter().flatten().collect::<BTreeSet<_>>();
-            needs.is_empty().ok_or(Either::Right(needs))?;
-            let settled = scheduler.part(change).await.map_err(Either::Right)?;
-            let (mut step, resumed) = match scheduler.prepare(change, &work, settled.is_some()).await.map_err(|error| Either::Left(error.into()))? {
-                ControlFlow::Continue(prepared) => prepared,
-                ControlFlow::Break(applied) => return applied.ok_or(Either::Right(BTreeSet::new())),
+        let perform = async |change: &Change<Address>, work: Work, part| {
+            let earlier = change.needs().into_iter().filter(|needed| change.part_of.as_ref() != Some(*needed)).chain(&change.after);
+            join_all(earlier.filter_map(|earlier| scheduler.finished.get(earlier)).map(SetOnce::wait)).await;
+            let settled = scheduler.settled(change, part).await;
+            let needs = scheduler.incomplete(change.needs());
+            (settled.is_some() || needs.is_empty()).ok_or_else(|| Either::Right(needs.into_iter().cloned().collect::<BTreeSet<_>>()))?;
+            let mut step = match scheduler.prepare(change, &work, settled.is_some()).await {
+                Ok(ControlFlow::Continue(step)) => step,
+                Ok(ControlFlow::Break(held)) => return settled.transpose().map_err(Either::Left).and_then(|_| held.ok_or_else(|| Either::Right(BTreeSet::new()))),
+                Err(error) => return Err(Either::Left(settled.and_then(Result::err).unwrap_or_else(|| error.into()))),
             };
-            report(&change.address, Event::Started { request: step.request.id, resumed });
+            scheduler.report(&change.address, Event::Started { request: step.request.id, resumed: step.request.receipt.is_some() });
             let result = match settled {
                 Some(settled) => settled,
                 None => apply(&mut step, work).await,
             };
-            step.conclude(result, describe).await.map_err(Either::Left)
+            step.conclude(result).await.map_err(Either::Left)
         };
-        let executing = changes.iter().zip(works).map(async |(change, work)| {
-            let outcome = perform(change, work).await;
+        let executing = changes.iter().zip(works).zip(settling).map(async |((change, work), part)| {
+            let outcome = perform(change, work, part).await;
             let event = match &outcome {
                 Ok(outputs) => Event::Completed(outputs),
                 Err(Either::Left(failure)) => Event::Failed(failure),
                 Err(Either::Right(needs)) => Event::Withheld { needs },
             };
-            report(&change.address, event);
-            let (outputs, incomplete) = outcome.map_or_else(|incomplete| (None, Some(incomplete)), |outputs| (Some(outputs), None));
-            scheduler.finished.get(&change.address)?.set(outputs).ok()?;
-            Some(incomplete?.map_either(|failure| (change.address.clone(), failure), |needs| (change.address.clone(), needs)))
+            scheduler.report(&change.address, event);
+            drop(scheduler.finished.get(&change.address).map(|finished| finished.set(outcome)));
         });
-        let incomplete = executing.collect::<FuturesUnordered<_>>().collect::<Vec<_>>().await;
-        let (failed, withheld) = incomplete.into_iter().flatten().partition_map(core::convert::identity);
-        let completed = scheduler.finished.into_iter().filter_map(|(address, outputs)| Some((address.clone(), outputs.into_inner()??))).collect();
+        join_all(executing).await;
+        let finished = scheduler.finished.into_iter().filter_map(|(address, finished)| Some((address.clone(), finished.into_inner()?)));
+        let (completed, incomplete): (_, Vec<_>) = finished.partition_map(|(address, outcome)| match outcome {
+            Ok(outputs) => Either::Left((address, outputs)),
+            Err(incomplete) => Either::Right(incomplete.map_either_with(address, |address, failure| (address, failure), |address, needs| (address, needs))),
+        });
+        let (failed, withheld) = incomplete.into_iter().partition_map(core::convert::identity);
         Execution { completed, failed, withheld }
     }
 }
 
 impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
-    async fn part(&self, change: &Change<Address>) -> Result<Option<Result<Outputs, E>>, BTreeSet<Address>> {
-        let Some((whole, part, ended)) = change.part_of.as_ref().and_then(|whole| Some((whole, self.parts.get(&change.address)?, self.finished.get(whole)?))) else { return Ok(None) };
-        _ = select(pin!(part.wait()), pin!(ended.wait())).await;
-        match (part.get(), ended.get()) {
-            (Some(settled), _) => Ok(settled.lock().take()),
-            (None, Some(Some(_))) => Ok(None),
-            (None, _) => Err(BTreeSet::from([whole.clone()])),
+    fn report(&self, address: &Address, event: Event<'_, Address, E>) { self.run.events.map_or((), |events| events(address, event)) }
+
+    fn records(&self, change: &Change<Address>) -> Option<&dyn Ledger<Address>> { self.run.records.filter(|_| change.recorded) }
+
+    fn incomplete<'held>(&self, earlier: impl IntoIterator<Item = &'held Address>) -> BTreeSet<&'held Address>
+    where Address: 'held {
+        earlier.into_iter().filter(|earlier| self.finished.get(*earlier).and_then(SetOnce::get).is_some_and(Result::is_err)).collect()
+    }
+
+    async fn settled(&self, change: &Change<Address>, part: Option<mpsc::Receiver<Result<Outputs, E>>>) -> Option<Result<Outputs, E>> {
+        let (mut part, ended) = part.zip(self.finished.get(change.part_of.as_ref()?))?;
+        tokio::select! {
+            biased;
+            settled = part.recv() => settled,
+            _ = ended.wait() => part.try_recv().ok(),
         }
     }
+
+    async fn place(&self, change: &Change<Address>) -> Option<SemaphorePermit<'_>> { self.places.get(&change.scope)?.acquire().await.ok() }
 
     async fn prepare<'step>(
         &'step self,
         change: &'step Change<Address>,
         work: &impl Serialize,
-        is_done: bool,
-    ) -> Result<ControlFlow<Option<Outputs>, (Step<'step, Address, E>, bool)>, ChangeError<Address>> {
+        is_settled: bool,
+    ) -> Result<ControlFlow<Option<Outputs>, Step<'step, Address, E>>, ChangeError<Address>> {
         let refused = |(request, fault)| ChangeError { address: change.address.clone(), request, fault };
-        let permit = self.place(change).await;
+        let record = self.records(change).and_then(|records| records.read(&change.address)).unwrap_or_default();
+        if change.action == Action::Keep {
+            let outputs = record.standing.and_then(|standing| standing.outcome?.ok());
+            return Ok(ControlFlow::Break(Some(outputs.unwrap_or_default())));
+        }
         let work = serde_json::to_value(work).map_err(|source| refused((None, Fault::unusable("work", source))))?;
-        let supplied = change.inputs.iter().filter_map(|(name, input)| Some((name.clone(), self.finished.get(&input.producer)?.get()?.as_ref()?.get(&input.name)?)));
+        let supplied = change.inputs.iter().filter_map(|(name, input)| Some((name.clone(), self.finished.get(&input.producer)?.get()?.as_ref().ok()?.get(&input.name)?)));
         let (values, secrets) = supplied.partition_map(|(name, supplied)| match supplied {
             Either::Left(value) => Either::Left((name, value.clone())),
             Either::Right(secret) => Either::Right((name, secret.clone())),
         });
         let inputs = Outputs { values, secrets };
-        let record = self.ledger(change).and_then(|ledger| ledger.read(&change.address)).unwrap_or_default();
-        if change.action == Action::Keep {
-            return Ok(ControlFlow::Break(Some(record.outputs().cloned().unwrap_or_default())));
-        }
-        let held = record.answer(change, &work, Some(&inputs)).map_err(refused)?.cloned();
-        if let Some(Request { outcome: Some(Ok(outputs)), .. }) = &held {
+        let held = record.answer(change, &work, Some(&inputs)).map_err(refused)?;
+        let applied = held.filter(|_| !is_settled && change.action != Action::Check).and_then(|held| held.outcome.as_ref()?.as_ref().ok());
+        if let Some(outputs) = applied {
             return Ok(ControlFlow::Break(Some(outputs.clone())));
         }
-        let is_sent = is_done || held.as_ref().is_some_and(|held| held.receipt.is_some());
-        if !is_sent && (self.stop.is_cancelled() || self.settles && change.recorded) {
+        let open = held.filter(|held| held.outcome.is_none()).cloned();
+        let is_sent = is_settled || open.as_ref().is_some_and(|open| open.receipt.is_some());
+        let permit = if is_settled { None } else { self.place(change).await };
+        if !is_sent && (self.run.stop.is_cancelled() || self.run.settles && change.recorded) {
             return Ok(ControlFlow::Break(None));
         }
-        let resumed = held.is_some();
-        let request = match held {
-            Some(held) => Request { inputs: if change.inputs.is_empty() { held.inputs } else { inputs }, protected: change.protected, ..held },
+        let request = match open {
+            Some(open) => Request { inputs: if change.inputs.is_empty() { open.inputs } else { inputs }, protected: change.protected, ..open },
             None => Request {
                 inputs,
                 dependencies: change.needs().into_iter().cloned().collect(),
@@ -425,38 +415,33 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
                 ..Request::<Address>::opened(change.action, work, change.basis)
             },
         };
-        let step = Step {
+        Ok(ControlFlow::Continue(Step {
             change,
             request,
-            left: record.left().cloned().collect(),
-            record,
+            standing: record.standing,
             scheduler: self,
-            deadline: change.within.and_then(|within| Instant::now().checked_add(within.unsigned_abs())),
+            deadline: change.within.and_then(|within| Instant::now().checked_add(Duration::try_from(within).unwrap_or_default())),
             permit,
             #[cfg(feature = "suppliers")]
             calls: crate::supplier::Calls::default(),
-        };
-        Ok(ControlFlow::Continue((step, resumed)))
+        }))
     }
-
-    fn ledger(&self, change: &Change<Address>) -> Option<&dyn Ledger<Address>> { self.ledger.filter(|_| change.recorded) }
-
-    async fn place(&self, change: &Change<Address>) -> Option<SemaphorePermit<'_>> { self.places.get(&change.scope)?.acquire().await.ok() }
 }
 
-impl<Address: Clone + Ord, E: From<ChangeError<Address>>> Step<'_, Address, E> {
-    async fn conclude(mut self, result: Result<Outputs, E>, describe: Option<fn(&E) -> String>) -> Result<Outputs, E> {
+impl<Address: Clone + Ord, E: Error + From<ChangeError<Address>>> Step<'_, Address, E> {
+    async fn conclude(mut self, result: Result<Outputs, E>) -> Result<Outputs, E> {
+        self.permit = None;
         let result = result.and_then(|outputs| match self.change.outputs.keys().find(|name| outputs.get(name).is_none()) {
             Some(name) => Err(self.missing(name).into()),
             None => Ok(outputs),
         });
-        match (&result, &self.request.receipt) {
-            (Ok(outputs), _) if !self.is_unchanged(outputs) => {
-                let stands = self.request.action != Action::Remove;
+        match (&result, &self.request) {
+            (Ok(outputs), Request { outcome: None, action, .. }) if !self.is_unchanged(outputs) => {
+                let stands = *action != Action::Remove;
                 self.settle(Ok(outputs.clone()), stands).await?;
             }
-            (Err(failure), None) => {
-                drop(self.settle(Err(describe.map_or_default(|describe| describe(failure))), false).await);
+            (Err(failure), Request { outcome: None, receipt: None, .. }) => {
+                drop(self.settle(Err(Report::new(failure).to_string()), false).await);
             }
             _ => (),
         }

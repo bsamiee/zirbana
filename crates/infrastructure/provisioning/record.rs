@@ -10,7 +10,7 @@ use crate::graph::{Action, Change, Reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Request<Address> {
     pub id: Uuid,
@@ -27,16 +27,15 @@ pub struct Request<Address> {
     pub ended: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Record<Address> {
     pub standing: Option<Request<Address>>,
-    pub beside: Vec<Request<Address>>,
     pub latest: Option<Request<Address>>,
 }
 
 impl<Address> Default for Record<Address> {
-    fn default() -> Self { Self { standing: None, beside: Vec::new(), latest: None } }
+    fn default() -> Self { Self { standing: None, latest: None } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -45,38 +44,35 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn basis(&self) -> Option<Uuid> { self.standing.as_ref().map(|request| request.id) }
 
-    pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.held().chain(&self.latest) }
+    pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.latest) }
 
-    pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.held().chain(self.open()) }
-
-    pub fn left(&self) -> impl Iterator<Item = &Request<Address>> { self.held().filter(|request| request.outputs().is_none()) }
-
-    pub(crate) fn held(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.beside) }
+    pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(self.open()) }
 
     #[must_use]
     pub fn open(&self) -> Option<&Request<Address>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
 
     #[must_use]
-    pub fn removed(&self) -> Option<&Outputs> { self.latest.as_ref().filter(|request| self.standing.is_none() && request.action == Action::Remove)?.outputs() }
+    pub fn removed(&self) -> Option<&Outputs> {
+        let ended = self.latest.as_ref().filter(|request| self.standing.is_none() && request.action == Action::Remove)?;
+        ended.outcome.as_ref()?.as_ref().ok()
+    }
 
     #[must_use]
     pub fn is_vacant(&self) -> bool { self.live().next().is_none() }
 
     #[must_use]
-    pub fn is_protected(&self) -> bool { self.held().any(|request| request.protected) }
+    pub fn is_protected(&self) -> bool { self.standing.as_ref().is_some_and(|request| request.protected) }
 
     #[must_use]
-    pub fn redacted(self) -> Self {
-        Self { standing: self.standing.map(Request::redacted), beside: self.beside.into_iter().map(Request::redacted).collect(), latest: self.latest.map(Request::redacted) }
-    }
+    pub fn redacted(self) -> Self { Self { standing: self.standing.map(Request::redacted), latest: self.latest.map(Request::redacted) } }
 
     #[must_use]
-    pub fn outputs(&self) -> Option<&Outputs> { self.held().find_map(Request::outputs) }
+    pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
     where Address: Ord {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
-        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(|| Request::opened(action, work, self.basis())) };
+        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(|| Request { protected: self.is_protected(), ..Request::opened(action, work, self.basis()) }) };
         self.latest.insert(request).id
     }
 
@@ -87,7 +83,7 @@ impl<Address> Record<Address> {
         }
     }
 
-    pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.beside).chain(&mut self.latest).for_each(|request| request.protected = protected); }
+    pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
 
     pub fn reject(&mut self, reason: String) {
         if let Some(open) = self.latest.as_mut().filter(|request| request.outcome.is_none()) {
@@ -108,11 +104,13 @@ impl<Address> Record<Address> {
                 && inputs.is_none_or(|inputs| change.inputs.is_empty() || request.inputs == *inputs)
                 && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
         };
-        let sent = self.latest.as_ref().filter(|request| request.outcome.is_none() && request.receipt.is_some()).map(|request| request.id);
-        match self.latest.iter().chain(self.held()).find(is_answer) {
-            None if sent.is_some() => Err((sent, Fault::Open)),
-            None if self.basis() != change.basis => Err((None, Fault::Stale)),
-            answer => Ok(answer),
+        match self.open() {
+            Some(sent) if is_answer(&sent) => Ok(Some(sent)),
+            Some(sent) => Err((Some(sent.id), Fault::Open)),
+            None => match self.requests().find(is_answer) {
+                None if self.basis() != change.basis => Err((None, Fault::Stale)),
+                answer => Ok(answer),
+            },
         }
     }
 }
@@ -127,8 +125,6 @@ impl<Address> Request<Address> {
         let public = |held: Outputs| Outputs { secrets: BTreeMap::new(), ..held };
         Self { inputs: public(self.inputs), outcome: self.outcome.map(|outcome| outcome.map(public)), ..self }
     }
-
-    fn outputs(&self) -> Option<&Outputs> { self.outcome.as_ref()?.as_ref().ok() }
 
     pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }
 }

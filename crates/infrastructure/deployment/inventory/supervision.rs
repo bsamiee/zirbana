@@ -1,11 +1,10 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::{Either, Itertools};
 use oci_spec::image::Arch;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
-use zirbana::app::process::{Restart, Start, Supervision};
-use zirbana::daemon::{Daemon, OUTBOX_RELAY, Scope};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -14,7 +13,7 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
-use zirbana_service_manager::plan::{Action, Change, Comparison};
+use zirbana_service_manager::plan::{Action, Change, Comparison, Difference};
 use zirbana_service_manager::{Manager, Observation, ProcessState, Service, ServiceError, ServiceManager, ServiceStatus};
 
 use super::{Inventory, Reached, each};
@@ -48,8 +47,9 @@ struct Host<'plan> {
 
 impl Live {
     fn supervised(services: &ServiceManager, wanted: &Service, observed: &Observation, change: &Change) -> Result<Self, ServiceError> {
-        let effects = (if matches!(change.action, Action::Restart(_)) { Interruption::Service } else { Interruption::None }, DataEffect::None);
         let Comparison { status, program, is_installed, differences } = services.compare(wanted, observed)?;
+        let is_interrupted = differences.contains(&Difference::Interrupted);
+        let effects = (if is_interrupted || matches!(change.action, Action::Restart(_)) { Interruption::Service } else { Interruption::None }, DataEffect::None);
         let process = match status {
             _ if observed.offline.contains(&wanted.id.scope) => "unknown, as its manager does not run".to_owned(),
             Some(ServiceStatus { process: ProcessState::Running { .. }, .. }) => "running".to_owned(),
@@ -60,7 +60,7 @@ impl Live {
         let differs = differences.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
         let program = program.map(hex::encode);
         Ok(match change.action {
-            Action::Unchanged => Self { standing: Standing::Same, effects, shown: Value::Null },
+            Action::Unchanged if !is_interrupted => Self { standing: Standing::Same, effects, shown: Value::Null },
             _ if !is_installed => Self { standing: Standing::Absent, effects, shown: json!({ "installed": program }) },
             _ => Self { standing: Standing::Differs(differs.clone()), effects, shown: json!({ "process": process, "differs": differs, "installed": program }) },
         })
@@ -99,35 +99,38 @@ impl Host<'_> {
         });
         let instances = here.collect::<Vec<_>>();
         let relay = self.relay(&services, &architecture, &instances).await;
-        let (supervised, archived) = tokio::join!(self.daemons(&services, relay), self.archive(&services, &instances));
-        Ok(supervised?.joined(archived?))
+        let archive = schedule::service(&self.planner.operator, self.planner.named, &instances, &self.state.services);
+        self.daemons(&services, [(literal!(Name, OUTBOX_RELAY), relay), (literal!(Name, BACKUP), archive)]).await
     }
 
-    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
+    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Service>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
         let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
-        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| relays.needs_engine(record)) else { return Ok(None) };
+        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
-        Ok(relays.daemon(id, record, &version)?.map(|daemon| Daemon { on: (), ..daemon }))
+        Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
     }
 
-    async fn daemons(&self, services: &ServiceManager, relay: Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError>) -> Result<Supervised, DeploymentError> {
+    async fn daemons(&self, services: &ServiceManager, duties: [(Name, Result<Option<Service>, DeploymentError>); 2]) -> Result<Supervised, DeploymentError> {
         let Self { planner: Planner { operator, named, bound, .. }, placement, id, .. } = self;
         let (prefix, target) = (service_prefix(&operator.project), Some(named.id.name()));
-        let (relay, unread) = relay.map_or_else(|error| (None, Some(error)), |relay| (relay, None));
+        let (duties, unread): (Vec<_>, Vec<_>) = duties.into_iter().partition_map(|(name, duty)| duty.map_or_else(|error| Either::Right((name, error)), Either::Left));
         let here = placement.resources.daemons.iter().filter(|daemon| daemon.on == **id).cloned().map(|daemon| Daemon { on: (), ..daemon });
-        let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.chain(relay).collect(), target, *bound).await?;
-        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).collect::<Vec<_>>();
+        let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.collect(), target, *bound).await?;
+        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).chain(duties.into_iter().flatten()).collect::<Vec<_>>();
         let (observed, plan) = planned(services, &prefix, &wanted).await.map_err(|failures| refused(failures, &prefix, target))?;
-        let relayed = machine(id.name(), Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY))));
-        let address = |change: &Change| match change.service.name.strip_prefix(&prefix)?.parse().map(Segment::Daemon).ok()? {
-            Segment::Daemon(name) if name.as_ref() == OUTBOX_RELAY => unread.is_none().then(|| relayed.clone()),
-            daemon => Some(daemon.into()),
+        let duty = |name: &Name| machine(id.name(), Some(Segment::Daemon(name.clone())));
+        let address = |change: &Change| {
+            let name = change.service.name.strip_prefix(&prefix)?.parse::<Name>().ok()?;
+            match name.as_ref() {
+                BACKUP | OUTBOX_RELAY => unread.iter().all(|(held, _)| *held != name).then(|| duty(&name)),
+                _ => Some(Segment::Daemon(name).into()),
+            }
         };
         let read = plan.stages().flatten().filter_map(|change| Some((address(change)?, change)));
         let supervised = Supervised::read(services, &wanted, &observed, read)?;
-        Ok(unread.into_iter().map(|error| self.unread(&relayed, error)).fold(supervised, Supervised::joined))
+        Ok(unread.into_iter().map(|(name, error)| self.unread(&duty(&name), error)).fold(supervised, Supervised::joined))
     }
 
     fn unread(&self, address: &Address, error: DeploymentError) -> Supervised {
@@ -137,18 +140,6 @@ impl Host<'_> {
         } else {
             Supervised { failures: vec![error.at(address.clone())], ..Supervised::default() }
         }
-    }
-
-    async fn archive(&self, services: &ServiceManager, instances: &[Instance]) -> Result<Supervised, DeploymentError> {
-        let Self { planner: Planner { operator, named, .. }, state, id, .. } = self;
-        let (archive, project) = (machine(id.name(), Some(Segment::Daemon(literal!(Name, schedule::TIMER)))), &operator.project);
-        let wanted = schedule::service(&operator.document.backend, named, instances, &state.services, &operator.held.names);
-        let wanted = match wanted {
-            Ok(wanted) => wanted,
-            Err(error) => return Ok(self.unread(&archive, error)),
-        };
-        let (observed, plan) = planned(services, &schedule::name(project), wanted.as_slice()).await?;
-        Ok(Supervised::read(services, wanted.as_slice(), &observed, plan.stages().flatten().map(|change| (archive.clone(), change)))?)
     }
 }
 

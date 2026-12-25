@@ -5,17 +5,16 @@ use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use futures::future::join_all;
 use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::{Acquisition, ServerPlan};
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, ServerPlan};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
-use zirbana_postgres::statements::describe;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};
+use zirbana_terminal::process::CommandError;
 
 use super::server::{cut_at_each_statement, described, until};
 use crate::support::shared::{self, Shared};
@@ -160,7 +159,7 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     for (edit, reason) in change.impossible {
         let refused = declared.reconcile(folder(&declared, &[*edit], kinds.clone()).spec(&declared)).await;
         let stated = match &refused {
-            Err(PostgresError::Refused { reason: stated, .. } | PostgresError::Docker(deref!(DockerError::Exited { stderr: stated, .. }))) => stated.as_str(),
+            Err(PostgresError::Refused { reason: stated, .. } | PostgresError::Docker(deref!(DockerError::Exited { source: CommandError { diagnostic: stated, .. }, .. }))) => stated.as_str(),
             _ => "",
         };
         assert!(stated.contains(reason), "{refused:?} for {edit:?}, where {reason} is at fault");
@@ -291,7 +290,7 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
 #[case::a_policy_for_a_role_of_the_database(Change {
     first: "CREATE TABLE note (body text); ALTER TABLE note ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON note TO WRITER USING (body > 'a');",
     edits: &[("'a'", "'b'")],
-    losses: &[],
+    losses: &[(HazardKind::ExposeRows, "public.note.own")],
     impossible: &[],
     rows: "INSERT INTO note VALUES ('kept')",
     kept: ("SELECT string_agg(body, ' ') FROM note", "kept"),
@@ -367,6 +366,20 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     Ok(declared.dropped().await?)
 }
 
+#[tokio::test]
+async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<Vec<_>>().concat();
+    let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
+    declared.reconcile(first.spec(&declared)).await?;
+    let plan = declared.plan(second.spec(&declared)).await?;
+    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+    let statements = compared.ok_or("the changed folder was not compared")??.changes.statements().cloned().collect::<Vec<_>>();
+    assert!(matches!(statements.as_slice(), [statement] if statement.contains("stock_7") && statement.contains("size")), "{statements:?}");
+    Ok(declared.dropped().await?)
+}
+
 // --- [APPS]
 
 #[tokio::test]
@@ -414,22 +427,12 @@ async fn the_copies_of_a_release_connect_beside_the_ones_they_replace() -> Resul
     Ok(declared.dropped().await?)
 }
 
-// --- [STATEMENTS]
-
-#[tokio::test]
-async fn a_column_that_its_grouping_empties_is_described_as_nullable() -> Result<(), Box<dyn Error>> {
-    let server = shared::postgres().await?;
-    let mut connection = server.connected("postgres").acquire().await?;
-    for (grouping, is_emptied) in [("relname", false), ("CUBE (relname)", true), ("GROUPING SETS ((relname), ())", true)] {
-        let columns = describe(&mut connection, "grouped", AssertSqlSafe(format!("SELECT relname FROM pg_class GROUP BY {grouping}"))).await?.columns;
-        assert_eq!(columns.iter().map(|column| column.is_nullable).collect::<Vec<_>>(), [is_emptied], "the column grouped by {grouping}");
-    }
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_statement_that_blocks_nobody_outlasts_a_writer_whatever_the_lock_timeout() -> Result<(), Box<dyn Error>> {
-    outlasts(["CREATE TABLE line (n bigint);", "CREATE TABLE line (n bigint); CREATE INDEX line_n ON line (n);"], "INSERT INTO line VALUES (17)", None).await
+    const FIRST: &str =
+        "CREATE TABLE line (n bigint); CREATE TABLE trip (n bigint DEFAULT 7 CHECK (n >= 0)) PARTITION BY RANGE (n); CREATE TABLE trip_low PARTITION OF trip FOR VALUES FROM (0) TO (10);";
+    let second = format!("{FIRST} CREATE INDEX line_n ON line (n); CREATE TABLE trip_high PARTITION OF trip FOR VALUES FROM (10) TO (20);");
+    outlasts([FIRST, &second], "INSERT INTO line VALUES (17); INSERT INTO trip VALUES (7)", None).await
 }
 
 #[tokio::test]
@@ -446,24 +449,104 @@ async fn a_time_without_a_zone_means_what_the_time_zone_of_the_database_makes_of
 }
 
 #[tokio::test]
-async fn a_change_that_shows_hidden_rows_names_what_it_opens_and_one_that_hides_more_names_nothing() -> Result<(), Box<dyn Error>> {
-    const TABLE: &str = "CREATE TABLE note (body text, hour int);";
-    const GUARDS: [(&str, Option<&str>); 4] = [
-        ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", Some("public.note")),
-        ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", Some("public.note")),
-        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > 8);", Some("public.note.hours")),
-        ("CREATE POLICY own ON note USING (body = current_user);", None),
+async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_database() -> Result<(), Box<dyn Error>> {
+    const HELD: &str = "SELECT concat_ws(' ', to_char(due AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(day, 'MM-DD'), (SELECT to_char(day, 'MM-DD') FROM dated)) FROM visit WHERE at IS NOT NULL";
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let mut declared = Declared::new(&shared, "tests", &password);
+    let first = "CREATE TABLE visit (at timestamp, day text, due timestamptz DEFAULT '2026-01-02');";
+    let second = format!("{} CREATE MATERIALIZED VIEW dated AS SELECT at::date AS day FROM visit WHERE at IS NOT NULL;", first.replace("at timestamp", "at timestamptz").replace("day text", "day date"));
+    let [first, second] = [first, &second].map(|sql| Folder::new(sql, BTreeSet::from([HazardKind::AlterColumnType])));
+    declared.reconcile(first.spec(&declared)).await?;
+    let pool = shared.connected(&declared.name);
+    declared.settings = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
+    declared.reconcile(first.spec(&declared)).await?;
+    assert_eq!(declared.plan(first.spec(&declared)).await?.changes, [], "a plan of the same folder in its new time zone");
+    sqlx::raw_sql("INSERT INTO visit VALUES ('2026-01-02', '03/02/2026')").execute(&pool).await?;
+    declared.reconcile(second.spec(&declared)).await?;
+    assert_eq!(sqlx::query_scalar::<_, String>(HELD).fetch_one(&pool).await?, "01-01 20:30 01-01 20:30 02-03 01-02", "the default, the converted columns and the materialized view");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hides_more_names_nothing() -> Result<(), Box<dyn Error>> {
+    const WHOLE: &str =
+        "CREATE FUNCTION opening() RETURNS int RETURN 8; CREATE TABLE note (body text, hour int); ALTER TABLE note ENABLE ROW LEVEL SECURITY; ALTER TABLE note FORCE ROW LEVEL SECURITY;
+        CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening()); CREATE POLICY own ON note USING (body = current_user);
+        CREATE VIEW page WITH (security_invoker) AS SELECT body FROM note; CREATE TABLE board (body text);";
+    const EDITS: [(&str, &str, &[(&str, &str)]); 15] = [
+        ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
+        ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
+        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening());", "", &[("expose-rows", "public.note.hours")]),
+        ("hour > opening()", "hour > 6", &[("expose-rows", "public.note.hours")]),
+        ("RETURN 8", "RETURN 6", &[("expose-rows", "public.note.hours")]),
+        ("AS RESTRICTIVE ", "", &[("expose-rows", "public.note.hours")]),
+        ("body = current_user", "true", &[("expose-rows", "public.note.own")]),
+        ("CREATE VIEW", "CREATE POLICY shared ON note USING (body = 'shared'); CREATE VIEW", &[("expose-rows", "public.note.shared")]),
+        ("CREATE VIEW", "CREATE POLICY adding ON note FOR INSERT WITH CHECK (true); CREATE VIEW", &[]),
+        ("WITH (security_invoker) ", "", &[("expose-rows", "public.page")]),
+        ("CREATE POLICY own ON note USING (body = current_user);", "", &[]),
+        ("own ON note USING", "own ON note AS RESTRICTIVE USING", &[]),
+        ("board (body text);", "board (body text); ALTER TABLE board ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON board USING (true);", &[]),
+        ("hour int", "hour bigint", &[("alter-column-type", "public.note.hour")]),
+        (WHOLE, "", &[("drop-table", "public.board"), ("drop-table", "public.note")]),
     ];
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
-    let guarded = |table: &str, omitted: Option<&str>| core::iter::once(table).chain(GUARDS.iter().map(|(guard, _)| *guard).filter(|guard| Some(*guard) != omitted)).collect::<String>();
-    let omissions = GUARDS.iter().map(|(guard, opened)| (guarded(TABLE, Some(*guard)), opened.map(|path| ("expose-rows", path))));
-    let kept = [(String::new(), Some(("drop-table", "public.note"))), (guarded(&TABLE.replace("int", "bigint"), None), Some(("alter-column-type", "public.note.hour")))];
-    let whole = Folder::new(&guarded(TABLE, None), BTreeSet::new());
-    let changes = omissions.chain(kept).map(|(sql, hazard)| (Folder::new(&sql, BTreeSet::new()), hazard)).collect::<Vec<_>>();
-    declared.reconcile(whole.spec(&declared)).await?;
-    let answers = join_all(changes.iter().map(async |(folder, _)| named(declared.plan(folder.spec(&declared)).await))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let expected = changes.iter().map(|(_, hazard)| hazard.iter().map(|(kind, path)| ((*kind).to_owned(), (*path).to_owned())).collect::<BTreeSet<_>>()).collect::<Vec<_>>();
-    assert_eq!(answers, expected, "hazards of leaving out each of {GUARDS:?}, then the table, then of changing the column a policy reads");
+    declared.reconcile(Folder::new(WHOLE, BTreeSet::new()).spec(&declared)).await?;
+    let changes = EDITS.map(|(former, next, _)| Folder::new(&WHOLE.replace(former, next), BTreeSet::new()));
+    let answers = stream::iter(&changes).map(async |folder| named(declared.plan(folder.spec(&declared)).await)).buffered(4).try_collect::<Vec<_>>().await?;
+    for ((former, next, hazards), found) in EDITS.into_iter().zip(answers) {
+        let expected = hazards.iter().map(|(kind, path)| ((*kind).to_owned(), (*path).to_owned())).collect::<BTreeSet<_>>();
+        assert_eq!(found, expected, "hazards of {next:?} in place of {former:?}");
+    }
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_before_and_after_the_first_schema() -> Result<(), Box<dyn Error>> {
+    const DECLARING: &str =
+        "CREATE SEQUENCE ticket; CREATE TABLE note (body text); CREATE TABLE shape AS SELECT body FROM note WITH NO DATA; CREATE TEMP TABLE draft (n int); INSERT INTO draft VALUES (1);
+        CREATE FUNCTION fill() RETURNS void BEGIN ATOMIC INSERT INTO note VALUES ('filled'); END;";
+    const EFFECTS: [(&str, &str, &[(&str, Effect)]); 8] = [
+        ("05.sql", "SELECT setval('ticket', 7);", &[("SELECT setval('public.ticket', 7)", Effect::Rows)]),
+        ("10.sql", "/* a\ncomment */\nINSERT INTO note\nVALUES ('new');", &[("/* a comment */ INSERT INTO note VALUES ('new')", Effect::Rows)]),
+        ("20.sql", "UPDATE note SET body = 'changed';\nDELETE FROM note; ALTER TABLE note DISABLE TRIGGER USER; TRUNCATE note", &[
+            ("UPDATE note SET body = 'changed';", Effect::Rows),
+            ("DELETE FROM note;", Effect::Rows),
+            ("TRUNCATE note", Effect::Rows),
+        ]),
+        ("30.sql", "DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$;", &[("DO $$ BEGIN PERFORM fill(); PERFORM fill(); END $$;", Effect::Rows)]),
+        ("40.sql", "CREATE TABLE copied AS SELECT 'row' AS body;", &[("CREATE TABLE copied AS SELECT 'row' AS body;", Effect::Rows)]),
+        ("50.sql", "GRANT CONNECT ON DATABASE NAME TO PUBLIC;", &[("GRANT ON DATABASE NAME", Effect::Privileges)]),
+        ("60.sql", "ALTER DATABASE NAME SET timezone = 'Asia/Tehran';", &[("ALTER DATABASE NAME SET", Effect::Settings)]),
+        ("it's.sql", "GRANT SELECT ON note TO PUBLIC; REVOKE ALL ON FUNCTION fill() FROM PUBLIC; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;", &[
+            ("GRANT SELECT ON note TO PUBLIC;", Effect::Privileges),
+            ("REVOKE ALL ON FUNCTION fill() FROM PUBLIC;", Effect::Privileges),
+            ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;", Effect::Privileges),
+        ]),
+    ];
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let files = |stated: &[(&str, &str)]| stated.iter().map(|(path, sql)| (PathBuf::from(path), sql.replace("NAME", &declared.name).into_bytes())).collect();
+    let stated = core::iter::once(("00.sql", DECLARING)).chain(EFFECTS.map(|(path, sql, _)| (path, sql))).collect::<Vec<_>>();
+    let [whole, plain] = [files(&stated), files(&[("00.sql", DECLARING)])].map(|files| Folder { files, ..Folder::new("", BTreeSet::new()) });
+    let refusal = |path: &str, statement: &str, effect| DatabaseRefusal::SchemaStatement {
+        database: declared.name.clone(),
+        path: path.into(),
+        statement: statement.trim_end_matches(';').replace("NAME", &declared.name),
+        effect,
+    };
+    let expected = EFFECTS.iter().flat_map(|(path, _, effects)| effects.iter().map(|(statement, effect)| refusal(path, statement, *effect))).collect::<Vec<_>>();
+    let refused = async || match declared.reconcile(whole.spec(&declared)).await {
+        Err(PostgresError::Independent(failures)) =>
+            Ok(failures.into_iter().filter_map(|failure| if let PostgresError::Database(named) = failure { Some(named) } else { None }).collect::<Vec<_>>()),
+        other => Err(format!("{other:?} for a folder that writes")),
+    };
+    assert_eq!(refused().await?, expected, "statements of the first schema");
+    declared.reconcile(plain.spec(&declared)).await?;
+    assert_eq!(declared.plan(plain.spec(&declared)).await?.changes, [], "a plan of the statements a catalog holds");
+    let before = described(&shared, &declared.name, SCHEMAS).await?;
+    assert_eq!(refused().await?, expected, "statements of a later schema");
+    assert_eq!(described(&shared, &declared.name, SCHEMAS).await?, before, "the schema after the refusal");
     Ok(declared.dropped().await?)
 }

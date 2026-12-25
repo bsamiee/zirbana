@@ -163,7 +163,7 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
         for (states, removal) in [(UNABLE, [None, Some("true"), Some("false")]), (ABLE, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
                 let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
-                servers.remove(&Recorded { identity, owner: Some(OWNER) }, REMOVAL).await?;
+                servers.remove(&Recorded { identity, owner: Some(OWNER), account: None }, REMOVAL).await?;
                 assert_eq!(removals.try_recv()?, removal.map(|field| field.map(str::to_owned)), "{state}: the copy, no copy, and whether automated backups go");
             }
         }
@@ -194,7 +194,8 @@ fn a_cluster_runs_the_engine_it_was_ordered_with() -> Outcome {
     online(Shelf::digitalocean(clusters), async |_| {
         let (team, order) = (&team()?, &Order::new("db-s-1vcpu-1gb", None));
         for &engine in Catalog::engines(team) {
-            let found = bought::<Server>(team, servers::Request { engine, ..order.request() }, Uuid::new_v4()).await?;
+            let name = &engine.to_string();
+            let found = bought::<Server>(team, servers::Request { name, engine, ..order.request() }, Uuid::new_v4()).await?;
             assert_eq!(found.observed.engine, Software::Known(engine));
         }
         Ok(())

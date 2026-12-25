@@ -156,12 +156,6 @@ pub struct Change<Address, Work = ()> {
 impl<Address: Ord, Work> Change<Address, Work> {
     #[must_use]
     pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
-
-    pub fn require(&mut self, by: &impl Display, basis: Option<Uuid>) {
-        if self.action == Action::Check {
-            (self.action, self.reason, self.basis, self.recorded) = (Action::Update, Reason::Required(by.to_string()), basis, true);
-        }
-    }
 }
 
 // --- [GRAPHS]
@@ -194,16 +188,17 @@ pub enum Invalid<Address> {
 impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     pub fn new<'record>(changes: impl IntoIterator<Item = Change<Address, Work>>, records: impl IntoIterator<Item = (&'record Address, &'record Record<Address>)>) -> Result<Self, Invalid<Address>>
     where Address: 'record {
-        let mut known = changes.into_iter().try_fold(BTreeMap::new(), |mut known, change| match known.try_insert(change.address.clone(), change) {
+        let mut changes = changes.into_iter().map(|change| Change { basis: change.basis.filter(|_| change.recorded), ..change });
+        let mut known = changes.try_fold(BTreeMap::new(), |mut known, change| match known.try_insert(change.address.clone(), change) {
             Ok(_) => Ok(known),
             Err(repeated) => Err(Invalid::Repeated(repeated.value.address)),
         })?;
         let records = records.into_iter().collect::<BTreeMap<_, _>>();
         let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && records.get(&change.address).is_some_and(|record| record.is_protected()));
         disposed.map_or(Ok(()), |change| Err(Invalid::Protected(change.address.clone())))?;
-        let consumers = records.into_iter().flat_map(|(consumer, record)| record.held().flat_map(|held| &held.dependencies).map(move |needed| (needed, consumer)));
+        let consumers = records.into_iter().flat_map(|(consumer, record)| record.live().flat_map(|request| &request.dependencies).map(move |needed| (needed, consumer)));
         let released = consumers.filter(|&(needed, _)| known.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match known.get(consumer) {
-            Some(change) if change.action == Action::Remove || !change.needs().contains(removed) => Ok((removed, consumer)),
+            Some(change) if change.action == Action::Remove || change.action != Action::Keep && !change.needs().contains(removed) => Ok((removed, consumer)),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone() }),
         });
         let released = released.collect::<Result<Vec<_>, _>>()?;
@@ -249,9 +244,10 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
 impl<Address: Ord, Work> Graph<Address, Work> {
     #[must_use]
     pub fn waits(&self) -> BTreeMap<&Address, BTreeSet<&Address>> {
+        let known = self.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
         self.iter().fold(BTreeMap::new(), |mut waits, change| {
-            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| Some((earlier, self.iter().find(|held| held.address == *earlier)?)));
-            let nearest = earlier.flat_map(|(address, held)| if held.action.is_change() { BTreeSet::from([address]) } else { waits.get(address).cloned().unwrap_or_default() }).collect();
+            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| known.get(earlier));
+            let nearest = earlier.flat_map(|held| if held.action.is_change() { BTreeSet::from([&held.address]) } else { waits.get(&held.address).cloned().unwrap_or_default() }).collect();
             waits.insert(&change.address, nearest);
             waits
         })
@@ -261,7 +257,7 @@ impl<Address: Ord, Work> Graph<Address, Work> {
 impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
     #[must_use]
     pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
-        self.iter().filter(|change| change.address == *address).any(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
+        self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
     }
 }
 

@@ -2,6 +2,7 @@ use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use futures::future::join_all;
 use rstest::rstest;
@@ -10,7 +11,7 @@ use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain};
 
-use super::{Failure, ROOT};
+use super::{Failure, ROOT, passed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -70,11 +71,11 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile
 #[rstest]
 #[case::folder_an_inherited_config_includes_before_it_exists(
     &[("tsconfig.json", r#"{ "extends": "../../tsconfig.base.json" }"#), ("../../tsconfig.base.json", r#"{ "include": ["${configDir}/src", "${configDir}/tests"] }"#)],
-    "src/zirbana/resources.ts"
+    "src/zirbana/resources.ts", Some("tsconfig.json")
 )]
 #[case::folder_a_stricter_build_shares(
     &[("tsconfig.json", "{}"), ("tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#)],
-    "src/zirbana/resources.ts"
+    "src/zirbana/resources.ts", Some("tsconfig.build.json")
 )]
 #[case::variant_for_the_app_beside_one_for_tooling(
     &[
@@ -83,14 +84,14 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile
         ("tsconfig.node.json", r#"{ "include": ["config/*.ts"] }"#),
         ("config/setup.ts", ""),
     ],
-    "src/zirbana/resources.ts"
+    "src/zirbana/resources.ts", Some("tsconfig.app.json")
 )]
 #[case::referenced_leaf_project(
     &[
         ("tsconfig.json", r#"{ "files": [], "references": [{ "path": "./worker" }] }"#),
         ("worker/tsconfig.json", r#"{ "compilerOptions": { "composite": true }, "include": ["src"] }"#),
     ],
-    "worker/src/zirbana/resources.ts"
+    "worker/src/zirbana/resources.ts", Some("worker/tsconfig.json")
 )]
 #[case::app_before_the_package_it_references(
     &[
@@ -98,16 +99,26 @@ async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile
         ("../../packages/ui/tsconfig.json", r#"{ "compilerOptions": { "composite": true } }"#),
         ("../../packages/ui/button.ts", ""),
     ],
-    "src/zirbana/resources.ts"
+    "src/zirbana/resources.ts", Some("tsconfig.json")
 )]
-#[case::entry_file_that_cannot_import_it_yet(&[("tsconfig.worker.json", r#"{ "files": ["worker/main.ts"] }"#), ("worker/main.ts", "")], "worker/zirbana/resources.ts")]
-#[case::folder_a_workspace_project_includes(&[("../../tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("src/main.ts", "")], "src/zirbana/resources.ts")]
-#[case::workspace_project_that_leaves_the_app_out(&[("../../tsconfig.json", r#"{ "include": ["packages/*/src"] }"#), ("main.ts", "")], "zirbana/resources.ts")]
-#[case::project_of_javascript_alone(&[("jsconfig.json", r#"{ "include": ["lib"] }"#)], "lib/zirbana/resources.js")]
+#[case::entry_file_that_cannot_import_it_yet(&[("tsconfig.worker.json", r#"{ "files": ["worker/main.ts"] }"#), ("worker/main.ts", "")], "worker/zirbana/resources.ts", None)]
+#[case::folder_a_workspace_project_includes(&[("../../tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("src/main.ts", "")], "src/zirbana/resources.ts", Some("../../tsconfig.json"))]
+#[case::workspace_project_that_leaves_the_app_out(&[("../../tsconfig.json", r#"{ "include": ["packages/*/src"] }"#), ("main.ts", "")], "zirbana/resources.ts", None)]
+#[case::project_of_javascript_alone(&[("jsconfig.json", r#"{ "include": ["lib"] }"#)], "lib/zirbana/resources.js", Some("jsconfig.json"))]
 #[tokio::test]
-async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: &[(&str, &str)], #[case] want: &str) -> Result<(), Failure> {
-    assert_eq!(located(files, &source("tsconfig.json")).await?.path, Path::new(FOLDER).join(want), "{files:?}");
-    Ok(())
+async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: &[(&str, &str)], #[case] want: &str, #[case] config: Option<&str>) -> Result<(), Failure> {
+    let ((_temp, root), app) = (tree(files)?, app("portfolio", &source("tsconfig.json"))?);
+    let GeneratedFile { path, target } = source_tree(&root).locate([&app]).await?.pop().map(|(_, file)| file).transpose()?.ok_or_else(|| Failure::Unplaced { project: root.clone() })?;
+    assert_eq!(path, Path::new(FOLDER).join(want), "{files:?}");
+    let path = root.join(path);
+    fs_err::create_dir_all(path.with_file_name(""))?;
+    fs_err::write(&path, target.render(&app))?;
+    config.map_or(Ok(()), |config| {
+        let mut compiler = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"));
+        let printed = passed(compiler.current_dir(root.join(FOLDER)).args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]))?;
+        assert!(printed.lines().any(|file| Path::new(file) == path), "{config} omitted {} from its source files", path.display());
+        Ok(())
+    })
 }
 
 #[rstest]
@@ -213,6 +224,25 @@ async fn a_project_that_fits_no_app_file_is_refused_by_name_with_the_reason(#[ca
         Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER).join(stated) && words.iter().all(|word| reason.contains(word)),
         "{files:?}"
     );
+}
+
+#[rstest]
+#[case::node(json!({ "node": { "path": "apps/absent" } }), "apps/absent")]
+#[case::python(json!({ "python": { "path": "apps/absent" } }), "apps/absent")]
+#[case::rust(json!({ "rust": { "path": "apps/absent" } }), "apps/absent/Cargo.toml")]
+#[case::crate_without_a_manifest(json!({ "rust": { "path": FOLDER } }), "apps/portfolio/Cargo.toml")]
+#[case::dotnet(json!({ "dotnet": { "path": "apps/portfolio/Absent.csproj" } }), "apps/portfolio/Absent.csproj")]
+#[case::static_files(json!({ "files": { "folder": "apps/absent" } }), "apps/absent")]
+#[case::static_files_of_a_build(json!({ "files": { "folder": "dist", "from": { "node": { "path": "apps/absent" } } } }), "apps/absent")]
+#[tokio::test]
+async fn a_path_that_leads_nowhere_is_named(#[case] source: Value, #[case] want: &str) {
+    assert_matches!(located(&[], &source).await, Err(Failure::Placed(ProjectError::Inaccessible { path, source })) if path == Path::new(want) && source.kind() == io::ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_folder_is_no_project_file_of_dotnet() {
+    let refused = located(&[], &json!({ "dotnet": { "path": FOLDER } })).await;
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER) && reason.contains("`.csproj`"));
 }
 
 #[tokio::test]

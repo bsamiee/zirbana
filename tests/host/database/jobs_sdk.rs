@@ -1,12 +1,18 @@
 use core::error::Error;
-use core::num::NonZero;
+use core::time::Duration;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Stdio;
 
 use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::json;
 use sqlx::ConnectOptions;
 use tempfile::TempDir;
 use tokio::process::Command;
+use tokio::time::{sleep, timeout};
+use zirbana_jobs::NewJob;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{DeadLetterCause, NewJob};
 
 use super::queue::{installed, local, remote};
 use crate::support::shared;
@@ -14,7 +20,99 @@ use crate::support::shared;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
+const PATIENCE: Duration = Duration::from_secs(30);
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
+
+const TYPESCRIPT: &[&str] = &[
+    "node",
+    "--input-type=module",
+    "--eval",
+    "import { appendFileSync } from 'node:fs';
+import { Engine } from 'zirbana/engine';
+import { work } from 'zirbana/jobs';
+
+const [url, executable, log] = process.argv.slice(1);
+const noted = line => appendFileSync(log, `${line}\\n`);
+await work({ role: 'receiver', name: 'uploads', url, poolUrl: url }, async job => {
+    if (job.payload.kind === 'reject') return { failed: { reason: 'no such upload' } };
+    if (job.payload.kind === 'settle') return;
+    const quote = await job.step('quote', () => { noted('quote'); return { amount: 7 }; });
+    await job.step('charge', () => {
+        noted(`charge ${quote.amount}`);
+        if (job.attempt === 1) process.kill(process.pid, 'SIGKILL');
+    });
+}, { engine: new Engine({ executable }), retry: { initial: '10ms' } });",
+    "--",
+];
+const PYTHON: &[&str] = &[
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"),
+    "-B",
+    "-c",
+    "import asyncio, os, signal, sys
+from datetime import timedelta
+from types import SimpleNamespace
+from zirbana.engine import Engine
+from zirbana.jobs import Failed, work
+
+url, executable, log = sys.argv[1:]
+
+def noted(line):
+    with open(log, 'a') as notes:
+        print(line, file=notes)
+
+async def handle(job):
+    async def quote():
+        noted('quote')
+        return {'amount': 7}
+
+    async def charge():
+        noted(f'charge {quoted[\"amount\"]}')
+        if job.attempt == 1:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    match job.payload['kind']:
+        case 'reject':
+            return Failed('no such upload')
+        case 'steps':
+            quoted = await job.step('quote', quote)
+            await job.step('charge', charge)
+
+queue = SimpleNamespace(role='receiver', name='uploads', url=url, pool_url=url)
+asyncio.run(work(queue, handle, engine=Engine(executable=executable), retry={'initial': timedelta(milliseconds=10)}))",
+];
+
+const CSHARP: &[&str] = &["dotnet", "bin/Debug/net11.0/Worker.dll"];
+const CSHARP_FILES: [(&str, &str); 2] = [
+    (
+        "Worker.csproj",
+        concat!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+            <ItemGroup><ProjectReference Include=""#,
+            env!("CARGO_MANIFEST_DIR"),
+            r#"/../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup></Project>"#
+        ),
+    ),
+    (
+        "Program.cs",
+        r#"using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Zirbana;
+
+QueueConnection queue = new("postgres", args[0], args[0], "uploads", false);
+using CancellationTokenSource stop = new();
+using PosixSignalRegistration drain = PosixSignalRegistration.Create(PosixSignal.SIGTERM, signal => { signal.Cancel = true; stop.Cancel(); });
+WorkerOptions options = new() { Retry = new(Initial: TimeSpan.FromMilliseconds(10)) };
+await new Engine { Executable = args[1] }.WorkAsync(queue, async (job, cancelled) =>
+{
+    if (job.Payload.GetProperty("kind").GetString() == "reject") return Outcome.Failed("no such upload");
+    if (job.Payload.GetProperty("kind").GetString() == "settle") return Outcome.Completed;
+    await File.AppendAllTextAsync(args[2], "charge 7\n", cancelled);
+    if (job.Attempt == 1) Process.GetCurrentProcess().Kill();
+    return Outcome.Completed;
+}, options, stop.Token);
+"#,
+    ),
+];
 
 async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn Error>> {
     let app = [
@@ -191,40 +289,57 @@ async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error
     .await
 }
 
+#[rstest]
+#[case::typescript("typescript", TYPESCRIPT, "quote\ncharge 7\ncharge 7\n")]
+#[case::python("python", PYTHON, "quote\ncharge 7\ncharge 7\n")]
+#[case::csharp_without_steps("csharp", CSHARP, "charge 7\ncharge 7\n")]
 #[tokio::test]
-async fn a_job_a_csharp_handler_rejects_is_kept_after_one_attempt_with_its_reason() -> Result<(), Box<dyn Error>> {
-    const PROJECT: &str = concat!(
-        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost></PropertyGroup>
-        <ItemGroup><ProjectReference Include=""#,
-        env!("CARGO_MANIFEST_DIR"),
-        r#"/../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup></Project>"#
-    );
-    const WORKER: &str = r#"using Zirbana;
+async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends_once(#[case] language: &str, #[case] command: &[&str], #[case] effects: &str) -> Result<(), Box<dyn Error>> {
+    const ENDED: &str = "SELECT message->>'kind', outcome::text, failure, attempt FROM jobs.job WHERE finished_at IS NOT NULL ORDER BY enqueued_at";
+    type Ended = Vec<(String, String, Option<String>, i32)>;
 
-QueueConnection queue = new("postgres", args[1], args[1], args[2], false);
-using CancellationTokenSource stop = new();
-await new Engine { Executable = args[0] }.WorkAsync(queue, async (job, cancelled) =>
-{
-    if (job.Payload.GetString() == "paid") return Outcome.Failed("order 29 is paid");
-    await stop.CancelAsync();
-    return Outcome.Completed;
-}, stopping: stop.Token);
-"#;
-    let (queue, _) = LOCAL;
-    let folder = TempDir::new()?;
-    fs_err::write(folder.path().join("Worker.csproj"), PROJECT)?;
-    fs_err::write(folder.path().join("Program.cs"), WORKER)?;
-    let (server, schema) = (shared::postgres().await?, Schema::default());
-    let pool = installed(&server, "rejected", &[local(queue)]).await?;
-    let rejected = schema.send(&pool, queue, &NewJob::new(&"paid")?).await?;
-    schema.send(&pool, queue, &NewJob::new(&"last")?).await?;
+    let (program, arguments) = command.split_first().ok_or("a program")?;
+    let (folder, sdk) = (TempDir::new()?, Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks")));
+    let home = if command == CSHARP { folder.path().to_owned() } else { sdk.join("typescript/zirbana") };
+    if command == CSHARP {
+        CSHARP_FILES.into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
+        Command::new("dotnet").args(["build", "--nologo", "--disable-build-servers"]).current_dir(folder.path()).status().await?.exit_ok()?;
+    }
+    let server = shared::postgres().await?;
+    let pool = installed(&server, language, &[local(LOCAL.0)]).await?;
+    for kind in ["settle", "reject", "steps"] {
+        Schema::default().send(&pool, LOCAL.0, &NewJob::new(&json!({ "kind": kind }))?).await?;
+    }
     let mut url = pool.connect_options().to_url_lossy();
     url.set_query(None);
-    let mut worker = Command::new("dotnet");
-    worker.args(["run", "--project"]).arg(folder.path()).args(["--", env!("CARGO_BIN_EXE_zirbana"), url.as_str(), queue]);
-    worker.kill_on_drop(true).status().await?.exit_ok()?;
-    let letters = schema.dead_letters(&pool, queue, NonZero::<u16>::MAX).await?;
-    let kept = letters.iter().map(|letter| (letter.id, letter.attempt.get(), letter.cause, letter.failure.as_deref())).collect::<Vec<_>>();
-    assert_eq!(kept, [(rejected, 1, DeadLetterCause::Failed, Some("order 29 is paid"))]);
+    let log = folder.path().join("effects");
+    let worker = || {
+        let mut started = Command::new(program);
+        started.args(arguments).args([url.as_str(), env!("CARGO_BIN_EXE_zirbana")]).arg(&log);
+        started.current_dir(&home).env("PYTHONPATH", sdk.join("python/zirbana/python")).stdin(Stdio::null()).kill_on_drop(true).spawn()
+    };
+    let killed = timeout(PATIENCE, worker()?.wait()).await??;
+    assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()), "the first worker dies in the middle of its job");
+
+    let mut second = worker()?;
+    let ended = async {
+        loop {
+            match sqlx::query_as(ENDED).fetch_all(&pool).await? {
+                rows if Ended::len(&rows) == 3 => break Ok::<_, sqlx::Error>(rows),
+                _ => sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let ended = timeout(PATIENCE, ended).await??;
+    kill_process(second.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the second worker ended by itself")?, Signal::TERM)?;
+    assert!(timeout(PATIENCE, second.wait()).await??.success(), "SIGTERM drains the worker");
+
+    let row = |kind: &str, outcome: &str, failure: Option<&str>, attempt| (kind.to_owned(), outcome.to_owned(), failure.map(str::to_owned), attempt);
+    assert_eq!(ended.iter().map(|(kind, outcome, failure, attempt)| row(kind, outcome, failure.as_deref().filter(|_| outcome != "done"), *attempt)).collect::<Vec<_>>(), [
+        row("settle", "done", None, 1),
+        row("reject", "failed", Some("no such upload"), 1),
+        row("steps", "done", None, 2)
+    ]);
+    assert_eq!(fs_err::read_to_string(&log)?, effects, "a recorded step gives its result back, and the one cut off runs again");
     Ok(server.dropped(&pool).await?)
 }
