@@ -57,7 +57,7 @@ pub async fn point(token: &str, owner: Uuid) -> Result<Publication, DnsError> {
 - `settle` sends the plan and confirms it until all servers agree or the time ends. `DnsError::Unconfirmed` names each server and its answer
 - `apply` sends a plan you stored, and refuses it when a record changed since
 - Records are read again after a failure, so a change whose answer was lost succeeds
-- `DnsError::Partial` counts the changes in place before a failure and can be resumed, and `Stale` asks for a new plan
+- `DnsError::Partial` names the records that stand as planned after a failure and can be resumed, and `Stale` asks for a new plan
 - `present_challenge` and `clean_up_challenge` add and remove one TXT value beside others of its name, as ACME needs
 
 ## [04]-[RECORDS]
