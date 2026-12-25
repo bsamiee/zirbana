@@ -16,12 +16,13 @@ cfg_select! {
         mod systemd;
         mod transaction;
 
-        pub use errors::{Field, ServiceError};
-        pub use logs::{LogEntry, Severity};
-        pub use manager::{Control, Folders, InstalledService, Manager, ServiceManager};
+        pub use errors::ServiceError;
+        pub use logs::{LogEntry, LogStart, Severity};
+        pub use manager::{Control, Folders, InstalledService, ServiceManager};
         pub use schedule::Schedule;
         pub use service::{FileKind, Readiness, Service, ServiceId};
         pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
+        pub use supervision::{Field, Manager};
     }
     _ => {}
 }

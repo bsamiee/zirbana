@@ -1,0 +1,316 @@
+use core::error::Error;
+use core::num::NonZero;
+use core::pin::pin;
+use core::time::Duration;
+use std::collections::BTreeMap;
+
+use futures::{StreamExt, stream};
+use itertools::iproduct;
+use rstest::rstest;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use tokio::time::timeout;
+use zirbana_jobs::postgres::schema::{Privileges, QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
+use zirbana_jobs_tests::work;
+use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
+
+use super::queue::{installed, local, remote};
+use super::server::{sqlstate, until};
+use crate::support::shared;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const ORDERS: &str = "orders";
+
+fn purposes(name: &str) -> [QueueDefinition; 4] {
+    let elsewhere = RemoteQueue { app: "mail".to_owned(), database: Some(RemoteDatabase { instance: "main".to_owned(), name: "spare".to_owned() }) };
+    let moved = QueueDefinition { location: QueueLocation::Remote { destination: elsewhere, senders: Vec::new() }, ..local(name) };
+    [local(name), QueueDefinition { stream: Some(StreamStorage::default()), ..local(name) }, remote(name), moved]
+}
+
+fn code<T>(answer: Result<T, JobsError>) -> Option<ErrorCode> { answer.err().and_then(|refusal| refusal.code()) }
+
+async fn defined(pool: &PgPool, name: &str) -> Result<Option<QueueDefinition>, JobsError> { Ok(Schema::default().queues(pool).await?.into_iter().find(|queue| queue.name == name)) }
+
+async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(connection).await }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [PURPOSE]
+
+#[tokio::test]
+async fn a_queue_changes_its_purpose_only_once_no_open_or_committed_send_remains() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "purpose", &[]).await?;
+    let rows = iproduct!(0..4_usize, 0..4_usize, [true, false]).filter(|(from, to, _)| from != to);
+    let changed = stream::iter(rows).map(async |(from, to, commits)| {
+        let name = format!("queue-{from}-{to}-{commits}");
+        let [held, wanted] = [from, to].map(|purpose| purposes(&name).into_iter().nth(purpose).unwrap_or_else(|| local(&name)));
+        schema.define(&pool, &held).await?;
+        let (mut sending, mut changing) = (pool.acquire().await?, pool.acquire().await?);
+        let (sender, changer) = (pid(&mut sending).await?, pid(&mut changing).await?);
+        let mut open = sending.begin().await?;
+        schema.send(&mut *open, &name, &NewJob::new(&1)?).await?;
+        let answer = {
+            let mut change = pin!(schema.define(&mut *changing, &wanted));
+            tokio::select! {
+                early = &mut change => return Err(format!("{early:?} while a send to {name} was open").into()),
+                waiting = until(&pool, format!("{sender} = ANY(pg_blocking_pids({changer}))")) => waiting?,
+            }
+            if commits {
+                open.commit().await?
+            } else {
+                open.rollback().await?
+            }
+            change.await
+        };
+        assert_eq!(code(answer), commits.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}");
+        assert_eq!(defined(&pool, &name).await?, Some(if commits { held } else { wanted }), "the definition afterwards");
+        Ok::<_, Box<dyn Error>>(())
+    });
+    for outcome in changed.buffer_unordered(3).collect::<Vec<_>>().await {
+        outcome?;
+    }
+    Ok(server.dropped(&pool).await?)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Remains {
+    DeadLetter,
+    Signal,
+    Schedule,
+    Receipt,
+}
+
+#[rstest]
+#[case::a_dead_letter(Remains::DeadLetter, false)]
+#[case::a_signal(Remains::Signal, false)]
+#[case::the_receipt_of_a_relayed_message(Remains::Receipt, false)]
+#[case::the_position_of_a_schedule(Remains::Schedule, true)]
+#[tokio::test]
+async fn what_a_queue_still_holds_keeps_its_purpose_and_a_retired_schedule_does_not(#[case] remains: Remains, #[case] is_released_by_retirement: bool) -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "remains", &[local(ORDERS)]).await?;
+    let worker = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig::default());
+    match remains {
+        Remains::DeadLetter => {
+            schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+            worker.complete(work(&worker).await?.lease.completion(Outcome::Failed)).await?;
+        }
+        Remains::Signal => _ = schema.signal(&pool, ORDERS, "paid", &1).await?,
+        Remains::Schedule => {
+            let schedule = Some(Schedule::from("0 3 * * *".parse::<zirbana_jobs::Cron>()?));
+            let scheduled = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig { schedule, ..WorkerConfig::default() });
+            scheduled.complete(work(&scheduled).await?.lease.completion(Outcome::Completed)).await?;
+            sqlx::query("DELETE FROM jobs.job").execute(&pool).await?;
+        }
+        Remains::Receipt => {
+            sqlx::query("INSERT INTO jobs.inbox (id, origin, queue, outbox_position, digest) VALUES (uuidv7(), uuidv7(), $1, 1, '')").bind(ORDERS).execute(&pool).await?;
+        }
+    }
+    assert_eq!(code(schema.define(&pool, &remote(ORDERS)).await), Some(ErrorCode::WrongQueueKind), "while {remains:?} remains");
+    assert!(schema.retire(&pool, ORDERS).await?, "retiring the queue");
+    assert_eq!(code(schema.define(&pool, &remote(ORDERS)).await).is_none(), is_released_by_retirement, "after retirement with {remains:?}");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_retired_queue_refuses_sends_and_schedules_drains_what_it_took_and_reopens_where_it_was() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "retired", &[local(ORDERS)]).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    let scheduled = || Ok::<_, Box<dyn Error>>(jobs.queue(ORDERS.to_owned(), WorkerConfig { schedule: Some("0 3 * * *".parse::<zirbana_jobs::Cron>()?.into()), ..WorkerConfig::default() }));
+    let opening = scheduled()?;
+    let due = work(&opening).await?;
+    let waiting = schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    assert!(schema.retire(&pool, ORDERS).await?, "retiring the queue");
+    assert_eq!(code(schema.send(&pool, ORDERS, &NewJob::new(&2)?).await), Some(ErrorCode::QueueRetired), "a send after retirement");
+    sqlx::query("UPDATE jobs.schedule SET last_scheduled_at = last_scheduled_at - interval '1 day'").execute(&pool).await?;
+    assert!(schema.has_worker_work(&pool).await?, "a leased and a waiting job remain");
+    opening.complete(due.lease.completion(Outcome::Completed)).await?;
+    opening.close().await?;
+    let draining = scheduled()?;
+    until(&pool, "(SELECT last_scheduled_at > now() - interval '1 day' FROM jobs.schedule)").await?;
+    let last = work(&draining).await?;
+    assert_eq!(last.lease.id, waiting, "the job taken before retirement");
+    draining.complete(last.lease.completion(Outcome::Completed)).await?;
+    assert!(!schema.has_worker_work(&pool).await?, "the time that passed while retired sent a job");
+    schema.define(&pool, &local(ORDERS)).await?;
+    let marker = schema.send(&pool, ORDERS, &NewJob::new(&3)?).await?;
+    let reopened = scheduled()?;
+    assert_eq!(work(&reopened).await?.lease.id, marker, "the schedule goes on from its last time");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_paused_queue_accepts_sends_and_hands_them_over_when_it_resumes() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "paused", &[local(ORDERS)]).await?;
+    let worker = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig::default());
+    assert_eq!([schema.pause(&pool, ORDERS, true).await?, schema.pause(&pool, ORDERS, true).await?], [true, false], "pausing twice");
+    let sent = schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
+    assert!(timeout(Duration::from_millis(500), worker.poll(1)).await.is_err(), "a paused queue handed work over");
+    assert!(schema.pause(&pool, ORDERS, false).await?, "resuming");
+    assert_eq!(work(&worker).await?.lease.id, sent);
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [VERSIONS]
+
+#[tokio::test]
+async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "versions", &[local(ORDERS)]).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    let worker = |version: &str| jobs.queue(ORDERS.to_owned(), WorkerConfig { version: Some(version.to_owned()), ..WorkerConfig::default() });
+    let (first, second) = (worker("v1"), worker("v2"));
+    schema.send(&pool, ORDERS, &NewJob::new(&"finished")?).await?;
+    first.complete(work(&first).await?.lease.completion(Outcome::Completed)).await?;
+    schema.send(&pool, ORDERS, &NewJob::new(&"started")?).await?;
+    let started = work(&second).await?;
+    second.step(&started.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
+    second.complete(started.lease.completion(Outcome::Retry { delay: zirbana_jobs::PositiveDuration::new(Duration::from_millis(1)) })).await?;
+    schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
+    let taken = work(&first).await?;
+    assert_eq!(taken.decode::<&str>()?, "fresh", "an older version passes a run it cannot read");
+    first.complete(taken.lease.completion(Outcome::Completed)).await?;
+    schema.route_to_version(&pool, ORDERS, "v1").await?;
+    assert_eq!(work(&first).await?.lease.id, started.lease.id, "the run after it was routed to v1");
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [ACCESS]
+
+#[tokio::test]
+async fn a_sender_reaches_the_queues_that_admit_it_and_a_worker_everything_but_the_schema_itself() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "access", &[]).await?;
+    let database = pool.connect_options().get_database().unwrap_or_default().to_owned();
+    let [sender, worker] = ["sender", "worker"].map(|role| format!("{database}_{role}"));
+    let admitting = |name: &str, admits: bool| {
+        let QueueLocation::Local { retention, .. } = local(name).location else { return local(name) };
+        QueueDefinition { location: QueueLocation::Local { retention, senders: admits.then(|| sender.clone()).into_iter().collect() }, ..local(name) }
+    };
+    for queue in [admitting("open", true), admitting("private", false), remote("elsewhere")] {
+        schema.define(&pool, &queue).await?;
+    }
+    for role in [&sender, &worker] {
+        server.administered(format!("CREATE ROLE {role} LOGIN PASSWORD '{}'", shared::PASSWORD)).await?;
+    }
+    let [produces, works] = [Privileges::PRODUCER, Privileges::WORKER].map(|Privileges { tables, sequences, routines }| SchemaGrant { tables, sequences, routines });
+    grant_schema(&mut *pool.acquire().await?, "jobs", "tests", (&BTreeMap::from([(sender.as_str(), produces), (worker.as_str(), works)]), &[])).await?;
+    let mut answers = Vec::new();
+    for role in [&sender, &worker] {
+        let mut connection = PgConnection::connect_with(&PgConnectOptions::clone(&pool.connect_options()).username(role)).await?;
+        for statement in [
+            "SELECT jobs.send('open', '1')",
+            "SELECT jobs.signal('open', 'paid', '1')",
+            "SELECT jobs.send('private', '1')",
+            "SELECT jobs.signal('private', 'paid', '1')",
+            "SELECT jobs.send('elsewhere', '1')",
+            "SELECT FROM jobs.lease('open', 5, 1, '1 min', NULL)",
+            "SELECT FROM jobs.job",
+            "DROP TABLE jobs.job",
+            "CREATE TABLE jobs.mine ()",
+        ] {
+            answers.push(sqlstate(sqlx::query(AssertSqlSafe(statement)).execute(&mut connection).await)?);
+        }
+        connection.close().await?;
+    }
+    let refused = Some("42501".to_owned());
+    let expected = [[true, true, false, false, false, false, false, false, false], [true, true, true, true, true, true, true, false, false]];
+    assert_eq!(answers, expected.concat().into_iter().map(|is_allowed| if is_allowed { None } else { refused.clone() }).collect::<Vec<_>>(), "nine statements of the sender, then of the worker");
+    server.dropped(&pool).await?;
+    Ok(server.administered(format!("DROP ROLE {sender}; DROP ROLE {worker}")).await?)
+}
+
+// --- [RETENTION]
+
+#[rstest]
+#[case::just_inside("-1 hour", 6)]
+#[case::just_past("1 hour", 0)]
+#[tokio::test]
+async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps_its_steps_and_signals(#[case] beyond: &str, #[case] kept: i64) -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let events = QueueDefinition { stream: Some(StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None }), ..local("events") };
+    let pool = installed(&server, "retention", &[local(ORDERS), local("idle"), events, remote("mail")]).await?;
+    let jobs = Postgres::new(pool.clone(), Schema::default());
+    let worker = jobs.queue(ORDERS.to_owned(), WorkerConfig::default());
+    for (number, outcome) in [Some(Outcome::Completed), Some(Outcome::Failed), None].into_iter().enumerate() {
+        schema.send(&pool, ORDERS, &NewJob::new(&number)?).await?;
+        let held = work(&worker).await?;
+        worker.step(&held.lease, "charge", Some(serde_json::value::to_raw_value(&number)?)).await?;
+        if let Some(outcome) = outcome {
+            worker.complete(held.lease.completion(outcome)).await?;
+        }
+    }
+    for queue in [ORDERS, "idle"] {
+        schema.signal(&pool, queue, "paid", &1).await?;
+    }
+    for number in 0..2 {
+        schema.send(&pool, "events", &NewJob::new(&number)?).await?;
+    }
+    schema.send(&pool, "mail", &NewJob::new(&1)?).await?;
+    while schema.statistics(&pool).await?.outboxes.is_empty() || sqlx::query_scalar("SELECT EXISTS (SELECT FROM jobs.stream_buffer)").fetch_one(&pool).await? {
+        schema.maintain(&pool).await?;
+    }
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "UPDATE jobs.job SET finished_at = now() - interval '7 days' - interval '{beyond}' WHERE finished_at IS NOT NULL;
+         UPDATE jobs.job SET enqueued_at = now() - interval '30 days';
+         UPDATE jobs.signal SET sent_at = now() - interval '8 days', expires_at = now() - interval '{beyond}';
+         UPDATE jobs.stream_record SET sent_at = now() - interval '7 days' - interval '{beyond}';
+         UPDATE jobs.outbox SET acknowledged_at = now() - interval '1 day' - interval '{beyond}';"
+    )))
+    .execute(&pool)
+    .await?;
+    until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await?;
+    let finished = sqlx::query_scalar::<_, i64>(
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT count(*) FROM jobs.outbox)",
+    );
+    assert_eq!(finished.fetch_one(&pool).await?, kept, "a done and a dead job, a signal, two records and a delivered message, {beyond} past their windows");
+    let unfinished = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT count(*) FROM jobs.signal WHERE queue = $1)",
+    );
+    assert_eq!(unfinished.bind(ORDERS).fetch_one(&pool).await?, (1, 1, 1), "the unfinished job, its step, and the signal it may still wait for");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_how_many() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let stored = |max_bytes| QueueDefinition { stream: Some(StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes }), ..local("events") };
+    let pool = installed(&server, "size", &[stored(None)]).await?;
+    for number in 0..25 {
+        schema.send(&pool, "events", &NewJob::new(&number)?).await?;
+    }
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let first = work(&reader).await?;
+    until(&pool, "NOT EXISTS (SELECT FROM jobs.stream_buffer)").await?;
+    schema.define(&pool, &stored(Some(NonZero::<u64>::MIN))).await?;
+    while sqlx::query_scalar::<_, i64>("SELECT min(position) FROM jobs.stream_record").fetch_one(&pool).await? < 20 {
+        schema.maintain(&pool).await?;
+    }
+    reader.complete(first.lease.completion(Outcome::Completed)).await?;
+    let next = work(&reader).await?;
+    let groups = schema.statistics(&pool).await?.consumer_groups;
+    assert_eq!((next.position, groups.iter().map(|group| group.dropped).sum::<u64>()), (Some(20), 19), "the next position and the records the group never read");
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [BATCHES]
+
+#[tokio::test]
+async fn a_batch_of_large_messages_stays_within_the_memory_of_one_operation() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "batches", &[local(ORDERS), remote("mail")]).await?;
+    let large = NewJob::new(&"a".repeat(100_000))?;
+    schema.send_batch(&pool, (0..200).map(|number| (if number % 2 == 0 { ORDERS } else { "mail" }, &large))).await?;
+    let sizes = sqlx::query_as::<_, (i64, i64, i64)>(
+        r#"SELECT (SELECT sum(octet_length(message::text)) FROM jobs.lease('orders', 5, 100, '1 min', NULL)), octet_length(jobs.read_outbox('{"queues":[{"name":"mail","stream":false}]}')::text)::bigint,
+                  pg_size_bytes(current_setting('work_mem'))"#,
+    );
+    let (leased, relayed, most) = sizes.fetch_one(&pool).await?;
+    assert!((100_000..=most).contains(&leased) && (100_000..=most + 4_096).contains(&relayed), "{leased} bytes leased and {relayed} relayed at once, where an operation may take {most}");
+    Ok(server.dropped(&pool).await?)
+}

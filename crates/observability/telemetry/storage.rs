@@ -22,7 +22,7 @@ use self::records::Rows;
 pub(crate) use self::records::{Record, RecordRow};
 pub use self::series::{Sample, StoredSeries};
 use crate::metrics::families;
-use crate::signals::{Batch, Protocol, Signal, read};
+use crate::signals::{Batch, Protocol, ServiceIdentity, Signal, read};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -126,15 +126,6 @@ impl FromRow<'_, SqliteRow> for StoredBatch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, sqlx::FromRow)]
-pub struct ServiceIdentity {
-    pub namespace: Option<String>,
-    #[serde(rename = "service")]
-    #[sqlx(rename = "service")]
-    pub name: Option<String>,
-    pub environment: Option<String>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("open observation store `{}`", path.display())]
@@ -171,9 +162,9 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> Result<(), 
         DELETE FROM telemetry_batch WHERE sequence IN (
             SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ?1 - age
             WHERE NOT EXISTS (
-                    SELECT 1 FROM delivery AS owed WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled AND ?1 - age <= (
-                        SELECT latest.received FROM delivery AS named JOIN telemetry_batch AS latest ON latest.sequence = named.item ->> 1
-                        WHERE (named.topic, named.destination) = (owed.topic, owed.destination) ORDER BY named.sequence DESC LIMIT 1
+                    SELECT 1 FROM delivery AS owed WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled AND EXISTS (
+                        SELECT 1 FROM delivery AS named JOIN telemetry_batch AS latest ON latest.sequence = named.item ->> 1
+                        WHERE (named.topic, named.destination) = (owed.topic, owed.destination) AND latest.received >= ?1 - age ORDER BY named.sequence DESC LIMIT 1
                     )
                 )
                 AND NOT EXISTS (

@@ -1,5 +1,10 @@
-CREATE TABLE IF NOT EXISTS retention AS
-SELECT column1 AS subject, column2 * 24 * 3600 * 1000000000 AS age FROM (VALUES ('metrics', 7), ('logs', 7), ('traces', 7), ('checks', 90));
+CREATE TABLE IF NOT EXISTS retention (
+    subject TEXT PRIMARY KEY,
+    age INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+INSERT OR IGNORE INTO retention
+SELECT column1, column2 * 24 * 3600 * 1000000000 FROM (VALUES ('metrics', 7), ('logs', 7), ('traces', 7), ('checks', 90));
 
 CREATE TABLE IF NOT EXISTS delivery (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tiny_http::{Method, Response, Server};
 use tokio::net::TcpStream;
 use tokio::time;
-use zirbana::machine::Docker;
+use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::{configuration, connect, provision};
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
@@ -91,7 +91,7 @@ fn text(output: Output) -> io::Result<String> { String::from_utf8(completed(outp
 
 async fn prepare(home: &GuestHome) -> io::Result<()> {
     let root = EngineHome::User(home.path()).path(Location::LimaRelease);
-    time::timeout(Duration::from_secs(120), Lima::install(&reqwest::Client::new(), &root)).await?.map_err(io::Error::other)
+    time::timeout(Duration::from_secs(120), Lima::install(&root)).await?.map_err(io::Error::other)
 }
 
 // --- [CASES] ---------------------------------------------------------------------------
@@ -131,7 +131,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let resized = sized(1, 3 << 29);
 
     prepare(&home).await?;
-    let script = String::from_utf8(INSTALLER.read(&reqwest::Client::new()).await?)?;
+    let script = String::from_utf8(INSTALLER.read().await?)?;
     home.apply(&initial, &script).await?;
     let docker = connect(EngineHome::User(home.path())).await?.with_request_timeout(Duration::from_secs(20));
     assert_eq!(home.size().await?, "Running 2 2147483648");

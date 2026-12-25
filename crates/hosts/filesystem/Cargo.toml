@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Durable directories, atomic replacement, advisory locks, verified downloads and expiring caches"
+description = "Durable directories, atomic replacement, advisory locks, verified downloads and caches kept by need"
 keywords = ["filesystem", "atomic", "lock", "download", "cache"]
 categories = ["filesystem", "os::unix-apis"]
 
@@ -21,8 +21,8 @@ required-features = ["cache", "downloads"]
 
 [features]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
-cache = ["async-locks", "dep:hex", "dep:hmac-sha256", "dep:itertools", "dep:jiff", "fs-err/tokio"]
-downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:rustix", "dep:tar", "dep:thiserror", "dep:tokio", "dep:walkdir"]
+cache = ["async-locks", "dep:hex", "dep:hmac-sha256", "dep:itertools"]
+downloads = ["async-locks", "dep:flate2", "dep:hex", "dep:hmac-sha256", "dep:reqwest", "dep:tar", "dep:thiserror", "fs-err/tokio", "tokio/io-util"]
 
 [dependencies]
 atomic-write-file.workspace = true
@@ -32,14 +32,13 @@ fs-err.workspace = true
 hex = { workspace = true, optional = true }
 hmac-sha256 = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_alloc"], optional = true }
-jiff = { workspace = true, features = ["std"], optional = true }
 reqwest = { workspace = true, features = ["rustls"], optional = true }
-rustix = { workspace = true, optional = true }
+rustix.workspace = true
 tar = { workspace = true, optional = true }
 tempfile.workspace = true
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"], optional = true }
-walkdir = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
+walkdir.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "time"] }

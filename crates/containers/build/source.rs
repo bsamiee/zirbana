@@ -290,14 +290,16 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceErro
 
 impl WorkingTree {
     pub async fn prune(cache: PathBuf, oldest: Timestamp) -> io::Result<(usize, Vec<SourceError>)> {
-        cache::prune(cache, oldest, |repository, kind| {
-            if !kind.is_dir() {
-                return Ok(None);
-            }
-            let Some(bytes) = existing(fs_err::read(repository.join("config")))? else { return Ok(Some(cache::Entry::Aging)) };
+        cache::prune(cache, move |repository, kind| {
+            let is_abandoned = || match existing(fs_err::metadata(repository))? {
+                Some(held) => Ok(Timestamp::try_from(held.modified()?).map_err(io::Error::other)? < oldest),
+                None => Ok(false),
+            };
+            let Some(bytes) = kind.is_dir().then(|| existing(fs_err::read(repository.join("config")))).transpose()? else { return Ok(false) };
+            let Some(bytes) = bytes else { return is_abandoned() };
             let config = gix::config::File::from_bytes_no_includes(&bytes, gix::config::file::Metadata::from(gix::config::Source::Local), gix::config::file::init::Options::default())?;
-            let Some(worktree) = config.string(Core::WORKTREE) else { return Ok(Some(cache::Entry::Aging)) };
-            Ok((!fs_err::exists(gix::path::from_bstring(worktree)?)?).then_some(cache::Entry::Orphaned))
+            let Some(worktree) = config.string(Core::WORKTREE) else { return is_abandoned() };
+            Ok(existing(fs_err::metadata(gix::path::from_bstring(worktree)?))?.is_none())
         })
         .await
     }
