@@ -1,10 +1,11 @@
 use core::error::Error;
+use core::fmt;
 #[cfg(feature = "transfers")]
 use std::sync::Arc;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Builder, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::error::{ErrorMetadata, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
 use http::StatusCode;
@@ -107,14 +108,6 @@ impl ObjectStorage {
         aws_sdk::read_error(self.provider, operation)
     }
 
-    pub(crate) fn setting<T, E>(&self, answer: Result<T, SdkError<E>>, absent: &str, operation: &'static str) -> Result<Option<T>, ProviderError>
-    where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
-        match answer {
-            Err(error) if has_code(&error, absent) => Ok(None),
-            answer => answer.map(Some).map_err(self.read_error(operation)),
-        }
-    }
-
     pub(crate) fn write_error<E>(&self, operation: &'static str) -> impl Fn(SdkError<E>) -> ProviderError + use<E>
     where E: ProvideErrorMetadata + Error + Send + Sync + 'static {
         aws_sdk::write_error(self.provider, operation)
@@ -133,23 +126,21 @@ pub(crate) async fn settled<T: PartialEq, Reading, Writing>(
     read: impl Fn() -> Reading,
     merged: impl Fn(&T) -> Result<Option<T>, ProviderError>,
     write: impl Fn(T) -> Writing,
-) -> Result<(), ProviderError>
+) -> Result<bool, ProviderError>
 where
     Reading: Future<Output = Result<T, ProviderError>>,
     Writing: Future<Output = Result<(), ProviderError>>,
 {
-    let (mut answered, mut outcome) = (Vec::new(), Ok(()));
-    loop {
-        match read().await.and_then(|held| Ok((merged(&held)?, held))) {
-            Ok((None, _)) => return Ok(()),
-            Ok((Some(stated), held)) if !answered.iter().any(|earlier| merged(earlier).is_ok_and(|written| written.as_ref() == Some(&stated))) => {
-                outcome = write(stated).await;
-                answered.push(held);
-            }
-            Ok(_) => return outcome,
-            Err(error) => return outcome.and(Err(error)),
-        }
-    }
+    let first = read().await?;
+    let Some(stated) = merged(&first)? else { return Ok(false) };
+    let written = write(stated).await;
+    let settled = match read().await.and_then(|held| Ok((merged(&held)?, held))) {
+        Ok((None, _)) => Ok(()),
+        Ok((Some(_), held)) if held == first => written,
+        Ok((Some(again), _)) => write(again).await,
+        Err(unread) => written.and(Err(unread.unconfirmed())),
+    };
+    settled.map(|()| true)
 }
 
 pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aws_types::sdk_config::Builder {
@@ -164,7 +155,12 @@ pub(crate) fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>) -> aw
 
 // --- [FAILURES]
 
-pub(crate) fn has_code<E: ProvideErrorMetadata>(error: &SdkError<E>, expected: &str) -> bool { error.code() == Some(expected) }
+pub(crate) fn named<E: ProvideErrorMetadata>(subject: impl fmt::Display, error: SdkError<E>) -> SdkError<ErrorMetadata> {
+    error.map_service_error(|error| {
+        let reason = format!("{subject}: {}", error.message().or(error.code()).unwrap_or("the store gave no reason"));
+        error.meta().clone().into_builder().message(reason).build()
+    })
+}
 
 pub(crate) fn is_unsupported(error: &ProviderError) -> bool {
     matches!(error.status(), Some(StatusCode::NOT_IMPLEMENTED | StatusCode::METHOD_NOT_ALLOWED)) || matches!(error.refusal(), Some(Refusal::Unsupported(_)))
