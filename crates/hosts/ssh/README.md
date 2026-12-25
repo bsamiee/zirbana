@@ -73,7 +73,7 @@ Connections stay open until their last `Client`, process, forward and stream is 
 
 - `run` returns stdout, stderr and status. `exec` returns stdout and requires status zero. Both send their input from any `AsyncRead`
 - `process` and `subsystem` return a [`Process`](../terminal/README.md#03-run_with_pipes) with open streams
-- `attach` joins the local terminal to a login shell or a command
+- `attach` joins the local terminal to a login shell or a command. As with a pipe, the command ends when the reader of its output leaves, and `attach` returns `SIGPIPE`
 
 Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and keep the first and last 512 KiB of stderr.
 
