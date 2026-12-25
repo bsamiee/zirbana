@@ -1,17 +1,22 @@
+use core::future::ready;
+use core::num::NonZero;
 use core::pin::{Pin, pin};
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::io;
 
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
-use bollard::query_parameters::{LogsOptions, WaitContainerOptions};
+use bollard::query_parameters::{EventsOptions, LogsOptions, WaitContainerOptions};
 use futures::future::{self, OptionFuture};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use zirbana_terminal::capture::Capture;
 
-use crate::client::{Docker, pauses, within};
+use crate::client::{Docker, within};
+use crate::containers::is_active;
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -93,11 +98,20 @@ impl Docker {
                 input.write_all(bytes).await?;
                 input.shutdown().await
             }));
-            let (written, captured) = future::join(writing, collect(output, container, limits.bytes)).await;
-            let captured = captured?;
-            match self.finished_exec(&id).await? {
-                0 => written.transpose().map(|_| captured).map_err(DockerError::from),
-                status => Ok(Output { status, ..captured }),
+            let (mut stdout, mut stderr) = (Vec::new(), Capture::default());
+            let reading = output.map_err(DockerError::from).try_for_each(|frame| {
+                match frame {
+                    LogOutput::StdErr { message } => stderr.push(&message),
+                    LogOutput::StdOut { message } | LogOutput::Console { message } => stdout.extend(message),
+                    LogOutput::StdIn { message: _ } => (),
+                }
+                ready((stdout.len() <= limits.bytes).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit: limits.bytes }))
+            });
+            let (written, read) = future::join(writing, reading).await;
+            read?;
+            match (self.finished_exec(&id).await?, written) {
+                (0, Some(Err(failure))) if !is_unread(&failure) => Err(DockerError::from(failure)),
+                (status, _) => Ok(Output { stdout, stderr: stderr.finish().into(), status }),
             }
         })
         .await
@@ -106,58 +120,52 @@ impl Docker {
     pub async fn exit_status(&self, id: &str) -> Result<i64, DockerError> { within(Limits { .. }.within, id, self.finished_exec(id)).await }
 
     async fn finished_exec(&self, id: &str) -> Result<i64, DockerError> {
-        let mut pauses = pin!(pauses(Duration::from_secs(1), stream::pending::<()>()));
-        loop {
-            match self.api().inspect_exec(id).await? {
-                ExecInspectResponse { running: Some(true), .. } => pauses.next().await,
-                ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => break Ok(status),
-                _ => break Err(DockerError::missing(id)),
-            };
+        match self.api().inspect_exec(id).await? {
+            ExecInspectResponse { running: Some(false), exit_code: Some(status), .. } => Ok(status),
+            ExecInspectResponse { running: Some(true), .. } => {
+                let filters = HashMap::from([("event".to_owned(), vec!["exec_die".to_owned()]), ("label".to_owned(), vec![format!("execID={id}")])]);
+                let options = EventsOptions { since: Some("0".to_owned()), filters: Some(filters), ..EventsOptions::default() };
+                let ended = pin!(self.api().events(Some(options))).try_next().await?;
+                let status = ended.and_then(|event| event.actor?.attributes?.get("exitCode")?.parse().ok());
+                status.ok_or_else(|| DockerError::missing(format!("exit status of command {id}")))
+            }
+            _ => Err(DockerError::missing(format!("exit status of command {id}"))),
         }
     }
 
     pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
+        loop {
+            let Exit { status, cause } = self.next_exit(container, options.clone()).await?;
+            match self.container(container).await? {
+                Some(held) if is_active(&held) => (),
+                held => {
+                    let recorded = held.as_ref().and_then(|held| held.state.as_ref()).filter(|_| status != 0).and_then(|state| Exit::from(state).cause);
+                    break Ok(Exit { status, cause: cause.or(recorded) });
+                }
+            }
+        }
+    }
+
+    async fn next_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
         let (status, error) = match pin!(self.api().wait_container(container, options)).try_next().await {
             Ok(Some(result)) => (result.status_code, result.error.and_then(|error| error.message)),
             Err(Error::DockerContainerWaitError { error, code }) => (code, Some(error)),
             Ok(None) => return Err(DockerError::missing(container)),
             Err(source) => return Err(source.into()),
         };
-        let cause = match (status, error.filter(|error| !error.is_empty())) {
-            (_, Some(error)) => Some(ExitCause::Engine(error)),
-            (0, None) => None,
-            (_, None) => self.container(container).await?.and_then(|held| Exit::from(held.state.as_ref()?).cause),
-        };
-        Ok(Exit { status, cause })
+        Ok(Exit { status, cause: error.filter(|error| !error.is_empty()).map(ExitCause::Engine) })
     }
 
-    pub async fn tail_logs(&self, container: &str, lines: usize, bytes: usize, limit: Duration) -> Result<String, DockerError> {
+    pub async fn tail_logs(&self, container: &str, lines: usize, limits: Limits) -> Result<String, DockerError> {
+        let each_end = NonZero::new(limits.bytes / 2).unwrap_or(NonZero::<usize>::MIN);
         let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
-        let collected = self.api().logs(container, Some(options)).try_fold(VecDeque::new(), async |mut tail, frame| {
-            let frame = frame.into_bytes();
-            let kept = frame.iter().skip(frame.len().saturating_sub(bytes));
-            let over = tail.len().saturating_add(kept.len()).saturating_sub(bytes);
-            tail.drain(..over);
-            tail.extend(kept);
-            Ok(tail)
+        let reading = self.api().logs(container, Some(options)).map_ok(LogOutput::into_bytes).try_fold(Capture::new(each_end), |mut printed, bytes| {
+            printed.push(&bytes);
+            ready(Ok(printed))
         });
-        Ok(String::from_utf8_lossy(within(limit, container, collected).await?.make_contiguous()).trim_end().to_owned())
+        let printed = within(limits.within, container, reading).await?;
+        Ok(String::from_utf8_lossy(&Vec::from(printed.finish())).trim_end().to_owned())
     }
 }
 
-pub(super) async fn collect(output: impl Stream<Item = Result<LogOutput, Error>>, container: &str, limit: usize) -> Result<Output, DockerError> {
-    output
-        .map_err(DockerError::from)
-        .try_fold(Output::default(), async |mut result, event| {
-            let used = result.stdout.len().saturating_add(result.stderr.len());
-            let (target, message) = match event {
-                LogOutput::StdErr { message } => (&mut result.stderr, message),
-                LogOutput::StdOut { message } | LogOutput::Console { message } => (&mut result.stdout, message),
-                LogOutput::StdIn { message: _ } => return Ok(result),
-            };
-            (message.len() <= limit.saturating_sub(used)).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit })?;
-            target.extend(message);
-            Ok(result)
-        })
-        .await
-}
+fn is_unread(failure: &io::Error) -> bool { matches!(failure.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected) }

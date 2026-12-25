@@ -30,11 +30,7 @@ const api = app('api', node('./api'), {
     processes: { web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } } },
 });
 
-const web = machine('web', ssh({
-    host: process.env.GUESTBOOK_HOST ?? '127.0.0.1',
-    port: Number(process.env.GUESTBOOK_PORT ?? 22),
-    user: process.env.GUESTBOOK_USER ?? 'root',
-}));
+const web = machine('web', ssh({ host: '203.0.113.7' }));
 
 export default backend('guestbook', api, environment('production', web));
 ```
@@ -98,10 +94,9 @@ await using db = await fixture(fixtures.db, { engine });
 
 ## [03]-[DEPLOY]
 
-To deploy the guestbook, supply the address and private key of a Linux machine you reach over SSH. Sign in as `root` or as a user with passwordless `sudo`. The engine installs Docker there if it is missing. Run the commands in `examples/guestbook` and read the plan before you apply it.
+To deploy the guestbook, put the address of a Linux machine in place of `203.0.113.7` and supply its private key. The engine signs in as `root`. Add `user` beside `host` for a login with passwordless `sudo`. The engine installs Docker there if it is missing. Run the commands in `examples/guestbook` and read the plan before you apply it.
 
 ```sh
-export GUESTBOOK_HOST=203.0.113.7 GUESTBOOK_USER=root
 export ZIRBANA_MACHINE_WEB_KEY="$(cat ~/.ssh/id_ed25519)"
 zirbana plan production
 zirbana apply production

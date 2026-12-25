@@ -6,11 +6,10 @@ use itertools::{Either, Itertools};
 use rust_decimal::Decimal;
 use serde::{Serialize, Serializer};
 use strum::VariantArray;
-use zirbana::errors::grouped;
 use zirbana::reference::{Address, Id, Kind};
 
 use super::evidence::{Evidence, Price, incomparable};
-use super::model::{Eligible, Model};
+use super::model::{Eligible, Model, by_machine};
 use super::workloads::{Demand, Workloads};
 use crate::errors::PlacementConflict;
 
@@ -76,7 +75,6 @@ impl Goal {
 
 struct Comparison<'model> {
     model: Model<'model>,
-    solved: &'model Workloads,
     placed: BTreeMap<&'model Id<{ Kind::Machine }>, Vec<(&'model Demand, usize)>>,
     prices: BTreeMap<&'model Id<{ Kind::Machine }>, Option<&'model Price>>,
 }
@@ -91,9 +89,8 @@ impl<'model> Comparison<'model> {
     fn conflict(&self, moved: &Demand, to: &Id<{ Kind::Machine }>) -> Option<PlacementConflict> {
         let here = self.beside(to, &moved.workload).chain(moved.hosts().filter(|(machine, _)| *machine == to).map(|(_, copies)| (moved, copies))).collect_vec();
         let used = self.placed.keys().copied().filter(|machine| self.beside(machine, &moved.workload).next().is_some()).chain(moved.machines.keys()).collect::<BTreeSet<_>>();
-        let model = Model { workloads: self.model.workloads, evidence: self.model.evidence, paths: self.model.paths, provisional: self.model.provisional };
-        let crowded = model.crowded(to, &here).next().or_else(|| model.charged(used.iter().copied()).next());
-        crowded.or_else(|| Model { workloads: &self.solved.around(moved.clone()), ..self.model }.misplaced().into_iter().next())
+        let crowded = self.model.crowded(to, &here).next().or_else(|| self.model.charged(used.iter().copied()).next());
+        crowded.or_else(|| Model { workloads: &self.model.workloads.around(moved.clone()), ..self.model }.misplaced().next())
     }
 
     fn added(&self, placed: &Demand, (from, copies): (&Id<{ Kind::Machine }>, usize), to: &Id<{ Kind::Machine }>) -> Option<Decimal> {
@@ -133,10 +130,9 @@ impl<'model> Comparison<'model> {
 impl<'model> Model<'model> {
     pub(super) fn choices(&self, solved: &'model Workloads) -> BTreeMap<Address, Choice> {
         let eligible = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
-        let vacant = eligible.iter().flat_map(|eligible| eligible.active.keys().copied()).filter(|machine| self.neighbors(machine).next().is_none());
-        let prices = vacant.filter_map(|machine| Some((machine, self.evidence.machines.get(machine.name())?.cost.as_ref()))).collect();
-        let placed = grouped::<_, _, Vec<_>>(solved.requested.values().flat_map(|demand| demand.hosts().map(move |(machine, copies)| (machine, [(demand, copies)]))));
-        let comparison = Comparison { model: *self, solved, placed, prices };
+        let prices = self.prices(eligible.iter().flat_map(|eligible| eligible.active.keys().copied()));
+        let model = Model { workloads: solved, ..*self };
+        let comparison = Comparison { model, placed: by_machine(model.placed()), prices };
         let choices = eligible.into_iter().filter_map(|Eligible { demand, active, omitted }| {
             let assigned = solved.requested.get(&demand.workload)?;
             let refused = omitted.into_iter().map(|(machine, (_, conflict))| (machine.clone(), Passed::Refused(conflict)));

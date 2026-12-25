@@ -27,7 +27,7 @@ use crate::development::cleanup::entries;
 use crate::development::{guest, sessions};
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
-use crate::services::postgres::schemas::SchemaInput;
+use crate::services::postgres::schemas::CapturedSchema;
 use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
 use crate::{DeploymentError, Exchange, ownership};
 
@@ -44,7 +44,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
     };
     let name = instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
-    let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| SchemaInput::new(Arc::new(files), structure))))
+    let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| CapturedSchema::new(Arc::new(files), structure))))
         .await
         .transpose()?;
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
@@ -60,7 +60,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         name: DATABASE,
         extensions: &extensions,
         settings: &settings,
-        schema: files.as_ref().map(SchemaInput::declared),
+        schema: files.as_ref().map(CapturedSchema::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
         temp_file_percent: postgres.limits.temp_file_percent,

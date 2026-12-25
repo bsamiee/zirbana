@@ -111,11 +111,10 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 
 // --- [APPLICATION]
 
-pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
     let target = named.id.name();
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
-    let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
@@ -123,7 +122,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
-        if is_reviewed && state.pending().is_none() && graph.changes().next().is_none() {
+        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
@@ -140,8 +139,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    claim.retain().await?;
-    let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
+    let release = begin(&planning, deployment, &protected, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -340,6 +338,7 @@ impl Deploying<'_> {
 async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
+    protected: &BTreeSet<Address>,
     revision: Revision,
     source: Option<Commit>,
     covered: &BTreeSet<Address>,
@@ -365,8 +364,11 @@ async fn begin(
         }
         let stated = (declared, services, &placement.ingress, &schemas, &images);
         let fingerprint = state.fingerprint(&(stated, identities, artifacts.builds.repository.map(ToString::to_string)))?;
-        let held = state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source)));
-        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision, fingerprint, source });
+        let held = match deployment.reviewed {
+            Some(reviewed) => state.release(reviewed),
+            None => state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source))),
+        };
+        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision: deployment.reviewed.unwrap_or(revision), fingerprint, source });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {
             let [Segment::App(app), Segment::Release] = address.segments() else { continue };
             if !is_resumed(record, contents.get(app))? && !is_switched(record)? {
@@ -374,6 +376,7 @@ async fn begin(
             }
         }
         state.begin_release(&identity, covered)?;
+        state.guard(protected, |address| claim.writes(address));
         state.services = core::mem::take(&mut state.services).place(owned(placement)).0;
         Ok(identity)
     });

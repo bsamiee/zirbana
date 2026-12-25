@@ -10,6 +10,8 @@ public sealed class EngineException(string message, Exception? source = null) : 
 
 public sealed partial class Engine
 {
+    private static readonly TimeSpan Held = TimeSpan.FromSeconds(1);
+
     public string Directory { get; init; } = "";
 
     public IReadOnlyDictionary<string, string> Environment { get; init; } = ReadOnlyDictionary<string, string>.Empty;
@@ -39,11 +41,22 @@ public sealed partial class Engine
         (command.StandardInputHandle, command.RedirectStandardOutput, command.RedirectStandardError) = (input, true, true);
         using Process engine = Process.Start(command)!;
         using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
-        (string output, string error) = await engine.ReadAllTextAsync(CancellationToken.None).ConfigureAwait(false);
+        using CancellationTokenSource stopped = new();
+        Task<string> output = TextAsync(engine.StandardOutput, stopped.Token);
+        Task<string> error = TextAsync(engine.StandardError, stopped.Token);
         ProcessExitStatus ended = await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
+        stopped.CancelAfter(cancellationToken.IsCancellationRequested ? Held : Timeout.InfiniteTimeSpan);
+        string reported = await error.ConfigureAwait(false);
         return ended.ExitCode is 0 || !cancellationToken.IsCancellationRequested
-            ? new ProcessTextOutput(ended, output, error, engine.Id)
-            : throw new OperationCanceledException(error, cancellationToken);
+            ? new ProcessTextOutput(ended, await output.ConfigureAwait(false), reported, engine.Id)
+            : throw new OperationCanceledException(reported, cancellationToken);
+    }
+
+    private static async Task<string> TextAsync(StreamReader stream, CancellationToken stopped)
+    {
+        using MemoryStream read = new();
+        await stream.BaseStream.CopyToAsync(read, stopped).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return stream.CurrentEncoding.GetString(read.GetBuffer(), 0, (int)read.Length);
     }
 
     private Process Attach(string exchange)

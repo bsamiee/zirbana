@@ -33,16 +33,13 @@ zirbana-accounts.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 fs-err.workspace = true
 http.workspace = true
-percent-encoding.workspace = true
 rstest.workspace = true
-serde_json.workspace = true
 temp-env.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
 walkdir.workspace = true
 zirbana-accounts-tests.workspace = true
+zirbana-code-hosts-tests.workspace = true
 zirbana-faults.workspace = true
 
 [lints]

@@ -4,10 +4,11 @@ use core::{fmt, iter};
 use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
-use proptest::array::uniform3;
+use proptest::array::{uniform3, uniform4};
+use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
-use proptest::prelude::{Strategy, any};
+use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::subsequence;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Supervision, Trigger};
@@ -29,6 +30,9 @@ use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana::resource::{KeySpace, Request};
 use zirbana::route::{Ingress, Route, Target};
+use zirbana_placement::scheduling::Evidence;
+
+use crate::solutions::observed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -94,6 +98,22 @@ pub fn backends() -> impl Strategy<Value = Backend> {
         surroundings.prop_map(move |(machines, receiver, servers, parts)| {
             #[expect(clippy::expect_used, reason = "Each draw names what the same draw declares")]
             backend(&members, &Surroundings { machines, receiver, servers, parts }).expect("a drawn backend compiles")
+        })
+    })
+}
+
+pub fn partly_read() -> impl Strategy<Value = (Backend, Evidence)> {
+    backends().prop_flat_map(|backend| {
+        let machines = vec(uniform4(weighted(0.7)), backend.environment.machines.len());
+        (Just(backend), machines).prop_map(|(backend, machines)| {
+            let mut evidence = observed(&backend.environment);
+            for (limits, [cpus, memory, gpus, disk]) in evidence.machines.values_mut().zip(machines) {
+                limits.cpus = limits.cpus.filter(|_| cpus);
+                limits.memory_bytes = limits.memory_bytes.filter(|_| memory);
+                limits.gpus = limits.gpus.filter(|_| gpus);
+                limits.disk_bytes = limits.disk_bytes.filter(|_| disk);
+            }
+            (backend, evidence)
         })
     })
 }

@@ -15,7 +15,7 @@ const mail = app('mail', node('./mail'), { resources: { receipts: receive(receip
 export default backend('orders', shop, mail);
 ```
 
-Install `zirbana` in both Node apps and `postgres` in the shop. Pass the shop transaction to `send`. It writes to that connection by queue name. The order and outbox entry commit together. The returned ID identifies acceptance in the shop. Delivery can assign another ID.
+Install `zirbana` in both Node apps, and a PostgreSQL client in the shop. Pass the shop transaction to `send`. It writes to that connection by queue name. The order and outbox entry commit together. The returned ID identifies acceptance in the shop. Delivery can assign another ID.
 
 ```ts
 import postgres from 'postgres';
@@ -30,6 +30,8 @@ const submit = (id: string) => sql.begin(async transaction => {
 });
 ```
 
+`send` takes a transaction of Postgres.js, node-postgres or PGlite as it is, and [other clients](../../sdks/typescript/zirbana/README.md#02-app_access) in one line. Its statement stays unnamed, so it works through a transaction pooler.
+
 Give the mail process a receiver. Its handler finishes after the effect succeeds.
 
 ```ts
@@ -43,24 +45,36 @@ await work(getReceipts(), async (job, signal) => {
 
 Here `deliverReceipt` is the app's delivery function. Use a business identifier such as the order ID to make an external effect safe to repeat after a lost reply. An exception requests a retry. If the engine cancels an attempt, stop the effect and release its resources before returning.
 
-For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and use Psycopg's default async cursor for `send`. For [named queries](postgresql.md) in that transaction, open `AsyncRawCursor(db)` on the same connection. An exception rolls back both writes.
+Handlers with more than one effect record each as a step, and can suspend between them. `signal` answers a wait from an app's transaction.
+
+```ts
+await work(getReceipts(), async job => {
+    const charge = await job.step('charge', () => chargeOrder(job.payload));
+    const approval = await job.wait(`approved ${charge.id}`, { timeout: '2d' });
+    if (approval === 'timeout') return { failed: { reason: 'Nobody approved the charge' } };
+    await job.sleep('1h');
+    await job.step('mail', () => mailReceipt(charge));
+});
+```
+
+For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and pass `send` a Psycopg connection. On an `AsyncConnection` it returns an awaitable. For [named queries](postgresql.md) in that transaction, open a `RawCursor` on the same connection. An exception rolls back both writes.
 
 ```python
-from psycopg import AsyncConnection
+import psycopg
 from shop.app_resources import get_db, get_receipts
 from zirbana.jobs import send
 
-async def submit(order_id: str):
-    async with await AsyncConnection.connect(get_db().pool_url) as db:
-        await db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
-        return await send(db, get_receipts(), {"order": order_id})
+def submit(order_id: str):
+    with psycopg.connect(get_db().pool_url) as db:
+        db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
+        return send(db, get_receipts(), {"order": order_id})
 ```
 
-In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Set `handler_timeout` and delays with `timedelta`. The engine cancels the handler task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.
+In Python, `await work(get_receipts(), handler)` of `zirbana.jobs` runs an async handler, with the same [steps, waits and outcomes](../../sdks/python/zirbana/README.md#03-jobs). Durations are `timedelta` values. The engine cancels the handler's task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.
 
-Pass `slots` to `work` to run that many handlers at once in Python or TypeScript. One delivery runs at a time unless stated. The packaged Rust engine leases through the pooled URL and listens through the direct URL. Request a drain with an `asyncio.Event` in Python or an `AbortSignal` in TypeScript. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
+Pass `slots` to `work` to run that many handlers at once in Python or TypeScript. One delivery runs at a time unless stated. The packaged Rust engine leases through the pooled URL and listens through the direct URL. SIGTERM drains a worker, unless the program passes an `asyncio.Event` in Python or an `AbortSignal` in TypeScript to request it. A drain stops new leases. Loss of the parent during delivery counts as a failed attempt. If the engine exits before confirming settlement, consult the queue before repeating external work.
 
-In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay)` or `Outcome.Failed`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
+In C#, `SendAsync` of [Zirbana](../../sdks/dotnet/Zirbana/README.md#02-jobs) writes to an open `DbConnection`, and `WorkAsync` of [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/README.md#01-work) runs a handler until its token is cancelled and the drain ended. A handler can also return `Outcome.Retry(delay, reason)` or `Outcome.Failed(reason)`. Clients in other languages can speak the same [worker protocol](../../crates/messaging/jobs/README.md#05-other_languages).
 
 Local `up` runs the relay for the session. Local `apply` alone leaves cross-database work in its outbox. Place both databases on one machine for a named deployment. The engine installs the relay there. Relays retry a failing database and keep delivering for the others.
 
@@ -72,7 +86,9 @@ For a queue in the same database, PostgreSQL reuses the waiting job's ID for the
 
 ## [02]-[DELIVERY]
 
-Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. Retry, failure and dead lettering retain the cause and identity for inspection or replay.
+Jobs run at least once. A handler has to stand a repeat after a retry, a lost worker, an outage, a restore or an upgrade of the queue's schema. Rows that commit with the completion are written once, recorded steps are read back, and an idempotency key names an outside effect alike on every attempt.
+
+Leases name job, attempt, token and a deadline measured by the lease owner. Workers lease against free slots, renew outstanding work and report settlement per delivery. Only the active token can settle an attempt. A lapsed token stays active until another worker leases the job, so work finished during an outage is kept. A lease whose reply was lost is asked for again by its token. Retry, failure and dead lettering retain cause, reason and identity for inspection or replay.
 
 [Rust apps](../../crates/messaging/jobs/README.md#012-declared_queues) can import `Sender`, `Receiver` and `Subscriber` with the `resources` feature. `Delivery::complete_in_transaction` commits app writes and job completion together in PostgreSQL. Its transaction can outlast the lease, as the worker renews over connections of its own. Workers and relays remove finished work past its retention. Due times follow a clock in the database that never runs backwards, so setting the machine's clock back delays no job.
 
@@ -97,13 +113,13 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust, TypeScript and Python workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. A run stays with the worker version that recorded its first step while a worker of that version is present, then goes to the newest version present. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
-Rust queue workers enqueue jobs by schedule and due time. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
+Queue workers enqueue jobs by schedule and due time, on the clock of the database. In TypeScript and Python, `work` takes `schedules`, each with a `cron` like `0 4 * * * [Europe/Vienna]` and a `name`. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 
-PostgreSQL streams retain records for independent consumer groups. Workers append sent records in commit order as they read. The Rust jobs library provides delivery, durable positions and seeking. The Python and TypeScript `work` functions currently consume queues. Extending the clients to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
+PostgreSQL streams retain records for independent consumer groups. Workers append sent records in commit order as they read. The Rust jobs library provides delivery, durable positions and seeking. In TypeScript, `subscribe(getEvents(), 'thumbnails', handler, { from: 'end' })` reads a stream under a name of the app, from its start unless stated. In Python, that is `subscribe(get_events(), "thumbnails", handler, position="end")`.
 
 Planned broker clients cover NATS JetStream, Kafka, Kinesis and Event Hubs. Keep the native cursor, source generation and partition. Preserve same-key order across replicas and hold back the affected ordering scope through retries.
 
