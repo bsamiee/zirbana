@@ -47,7 +47,7 @@ begin
     perform from jobs.stream h where h.name = resolve_position.stream and not resolve_position.from_start and resolve_position.at_position is null for update;
     while found and jobs.append_records(resolve_position.stream) > 0 loop
     end loop;
-    return (select coalesce(resolve_position.at_position, case when resolve_position.from_start then h.first_position else h.next_position end)
+    return (select coalesce(resolve_position.at_position, case when resolve_position.from_start then (select min(p.first_position) from jobs.stream_partition p where p.stream = h.name) end, h.next_position)
             from jobs.stream h where h.name = resolve_position.stream);
 end $$;
 
@@ -89,7 +89,8 @@ begin
     )
     update jobs.consumer_group g
         set position = advanced.position, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
-        from (select coalesce(max(u.position) + 1, (select greatest(s.first_position, held.position) from jobs.stream s where s.name = held.stream)) as position, count(*) as retained
+        from (select coalesce(max(u.position) + 1, (select greatest(held.position, coalesce((select min(p.first_position) from jobs.stream_partition p where p.stream = s.name and p.end_position > held.position), s.next_position))
+                                                    from jobs.stream s where s.name = held.stream)) as position, count(*) as retained
               from unread u) advanced
         where g.stream = held.stream and g.name = held.name;
 end $$;
