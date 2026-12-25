@@ -77,7 +77,6 @@ One key can have many holders, and its resource goes after the last one.
 - `ReleaseMode::Immediate` skips the grace. When nobody else holds the key, it returns after the cleanup, with its failure
 - `ReleaseMode::Timed` ends a timed hold, from any connection
 - Holds that arrive during a cleanup wait for its end, and their callers create the resource anew
-- Dropped calls are cancelled. A hold granted in that moment stays until release or the end of the connection
 
 Paused processes keep their connection and their leases.
 
@@ -101,7 +100,7 @@ After a kill, `Client::closed` returns to each holder. The next caller starts a 
 
 `connect` reaches a running server without starting one, for `status`. A connection that asks for no hold is closed after `connection_timeout`, which is `idle` if you state none. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
 
-When the server has no file descriptor left, it runs on and new callers wait. Raise its limit, as every connection takes one. Unix limits the path of a socket to about 100 bytes, and `claim` refuses a longer one.
+Every connection takes a file descriptor of the server. When none is left, new callers wait, so raise its limit for many of them.
 
 ## [05]-[EXCLUSIVE_LEASES]
 
@@ -114,7 +113,7 @@ When the server has no file descriptor left, it runs on and new callers wait. Ra
 
 If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources, and pass `Client::closed` of that lease as `lost`. When the other server goes, `serve` then releases everything and ends with `LeaseError::LeaseLost`.
 
-In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back. `acquire` fails as a whole if one request cannot be encoded, before any is sent, or if the connection breaks.
+In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back.
 
 ## [06]-[PROTOCOL]
 
@@ -130,4 +129,4 @@ Clients in other languages exchange JSON-RPC 2.0, one message for each line of a
 |  [06]   | `fixture` | Exclusive | `request`, optional `instance`: `shared`, `own`, `ttl_ms` | `handle`, `values`      |
 |  [07]   | `release` | Exclusive | `handle`                                                  | `null`                  |
 
-Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800. Unanswered requests of a connection can take `max_pending` times `frame_limit`, 16 MiB by default. Beyond that, the server reads nothing until one is answered, cancellations and releases included.
+Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800.

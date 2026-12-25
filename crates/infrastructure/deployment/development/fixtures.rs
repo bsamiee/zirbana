@@ -10,17 +10,17 @@ use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use secrecy::ExposeSecret;
 use tokio::sync::OnceCell;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Address;
 use zirbana::resource::Request;
-use zirbana::resource::postgres::Postgres;
+use zirbana::resource::postgres::{Percent, Postgres};
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::Cache;
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest};
 use zirbana_placement::catalog::{ServiceEngine, instance};
-use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::installation;
+use zirbana_placement::connection::{Credential, outputs};
+use zirbana_placement::postgres::{EngineRole, engine_role, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::{Declaration, read};
@@ -67,7 +67,7 @@ async fn schema(root: impl Future<Output = Result<PathBuf, DeploymentError>>, po
 }
 
 async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres: &Postgres, schema: Option<&CapturedSchema>, isolation: Isolation) -> Result<Fixture, DeploymentError> {
-    let name = instance(ServiceKind::RelationalDatabase);
+    let name = instance(ServiceKind::Resource(ResourceKind::Postgres));
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
     let installed = InstalledServer::new(&requested, &BTreeMap::new(), None).map_err(invalid)?;
@@ -86,16 +86,17 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
         schema: schema.map(CapturedSchema::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
-        temp_file_percent: postgres.limits.temp_file_percent,
+        temp_file_percent: postgres.limits.temp_file_percent.map(Percent::get),
     };
     Ok(Box::pin(Fixture::lease(docker, &project, &installed.configuration(), &declared, isolation)).await?)
 }
 
-fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {
-    let category = ServiceKind::RelationalDatabase;
+ fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {
+    let category = ServiceKind::Resource(ResourceKind::Postgres);
     let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
-    let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
-    let supplied = outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?;
+    let (login, reader) = (fixture.database.as_str(), engine_role(&fixture.database, EngineRole::Reader));
+    let credentials = [(login, Credential::Password(&fixture.password)), (reader.as_str(), Credential::Password(&fixture.reader_password))].into();
+    let supplied = outputs(category, &instance(category), ServiceEngine::Postgres, &ports, (login, login), &credentials)?;
     Ok(supplied.into_iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect())
 }
 
@@ -134,8 +135,7 @@ pub(crate) async fn describe(
         let produce = async || {
             let (docker, owner, _) = session.get_or_init(open).await.as_ref().map_err(|unopened| DeploymentError::Reported(Report::new(unopened).to_string()))?;
             let mut fixture = database(docker, home, owner, &postgres, schema.as_ref(), Isolation::Shared).await?;
-            let lock_timeout = declared.map_or_default(|declared| declared.lock_timeout);
-            let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
+            let described = fixture.describe(statements).await.map_err(DeploymentError::from);
             let described = DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))?;
             Ok::<_, DeploymentError>(serde_json::to_vec(&described)?)
         };

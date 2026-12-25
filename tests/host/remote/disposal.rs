@@ -12,7 +12,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::process::Command;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
@@ -86,7 +86,7 @@ fn removal(machine: &Machine, data: &[&str]) -> Command {
 fn printed(Output { status, stdout, stderr }: &Output) -> String { format!("{status}\n{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)) }
 
 fn on_its_volume(unit: &str, script: &str, input: &str) -> Result<String, Box<dyn Error>> {
-    let (engine, category) = (ServiceEngine::Postgres, ServiceKind::RelationalDatabase);
+    let (engine, category) = (ServiceEngine::Postgres, ServiceKind::Resource(ResourceKind::Postgres));
     let folder = requirements(category, engine).and_then(|held| held.volume).ok_or("PostgreSQL keeps no volume")?;
     let (volume, image) = (format!("--volume={unit}:{folder}"), engine.image().to_string());
     Ok(native(&["run", "--rm", "--interactive", "--user=postgres", "--entrypoint=sh", &volume, &image, "-ec", script], input)?)

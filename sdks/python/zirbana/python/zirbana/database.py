@@ -75,7 +75,13 @@ class fixtures:
     database = Fixture(
         app="fixture",
         request=loads(r"""{
-  "postgres": {}
+  "postgres": {
+    "extensions": [],
+    "limits": {
+      "reservedConnections": 1
+    },
+    "settings": {}
+  }
 }"""),
         record=RelationalDatabase,
     )

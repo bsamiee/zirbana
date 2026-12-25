@@ -26,7 +26,7 @@ use zirbana_filesystem::locks::{Access, Lock};
 use super::containers::{self, PASSWORD};
 use super::helpers::draw;
 use super::{Configuration, Container, Ports};
-use crate::connection::{Endpoints, execute, execute_formatted, identifier, literal, milliseconds};
+use crate::connection::{Endpoints, LOCK_TIMEOUT, execute, execute_formatted, identifier, literal, milliseconds};
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
 use crate::pgbouncer;
@@ -84,6 +84,7 @@ pub struct Fixture {
     pub ports: Ports,
     pub password: SecretString,
     pub reader_password: SecretString,
+    lock_timeout: Duration,
     allocation: Allocation,
 }
 
@@ -151,15 +152,16 @@ impl Fixture {
             }
         };
         let [password, reader_password] = passwords;
-        Ok(Self { database, ports, password, reader_password, allocation })
+        let lock_timeout = declared.schema.map_or(LOCK_TIMEOUT, |schema| schema.lock_timeout);
+        Ok(Self { database, ports, password, reader_password, lock_timeout, allocation })
     }
 
     pub async fn release(&mut self) -> Result<(), PostgresError> { self.allocation.release().await }
 
-    pub async fn describe(&self, statements: BTreeMap<String, String>, lock_timeout: Duration) -> Result<Vec<(String, Description)>, PostgresError> {
+    pub async fn describe(&self, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, PostgresError> {
         let Allocation { docker, project, .. } = &self.allocation;
         let endpoints = Endpoints { server: self.ports.server, password: &self.password, container: Some(Container { docker, project, name: NAME }), .. };
-        let limits = [("statement_timeout", STATEMENT_TIMEOUT), ("lock_timeout", lock_timeout.min(STATEMENT_TIMEOUT))].map(|(name, limit)| (name, format!("{}ms", milliseconds(limit))));
+        let limits = [("statement_timeout", STATEMENT_TIMEOUT), ("lock_timeout", self.lock_timeout.min(STATEMENT_TIMEOUT))].map(|(name, limit)| (name, format!("{}ms", milliseconds(limit))));
         let options = endpoints.login(&self.database, &self.password, &self.database)?.statement_cache_capacity(0).options(limits);
         let describing = endpoints.opened(options, async |connection| {
             let named = statements.iter().map(|(name, sql)| (name.as_str(), AssertSqlSafe(sql.as_str()))).collect::<Vec<_>>();

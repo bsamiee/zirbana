@@ -4,7 +4,7 @@ use bollard::models::ContainerThrottlingData;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::metrics::v1::{Metric, NumberDataPoint};
-use opentelemetry_semantic_conventions::attribute::{CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_DEVICE, SYSTEM_PAGING_FAULT_TYPE};
+use opentelemetry_semantic_conventions::attribute::{CPU_MODE, DISK_IO_DIRECTION, NETWORK_INTERFACE_NAME, NETWORK_IO_DIRECTION, SYSTEM_PAGING_FAULT_TYPE};
 use opentelemetry_semantic_conventions::metric::{
     CONTAINER_CPU_TIME, CONTAINER_CPU_USAGE, CONTAINER_DISK_IO, CONTAINER_MEMORY_AVAILABLE, CONTAINER_MEMORY_PAGING_FAULTS, CONTAINER_MEMORY_RSS, CONTAINER_MEMORY_USAGE, CONTAINER_MEMORY_WORKING_SET,
     CONTAINER_NETWORK_IO, CONTAINER_UPTIME,
@@ -67,7 +67,7 @@ impl Measurements {
             })
         });
         let transfers = self.disk_bytes.iter().flatten().filter_map(move |row| {
-            let attributes = [KeyValue::new(SYSTEM_DEVICE, device(row)?), KeyValue::new(DISK_IO_DIRECTION, row.op.clone()?)];
+            let attributes = [KeyValue::new("system.device.number", device(row)?), KeyValue::new(DISK_IO_DIRECTION, row.op.clone()?)];
             Some(series(CONTAINER_DISK_IO, "By", Counter).point(number(row.value?), attributes))
         });
         let mode = |kind| Some(KeyValue::new(CPU_MODE, kind));

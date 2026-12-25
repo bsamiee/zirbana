@@ -1,10 +1,9 @@
 use core::iter;
-use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, ResourcesUlimits};
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana_docker::containers::files::{Upload, UploadChange};
@@ -91,36 +90,14 @@ pub(super) fn specs(
     const USERS: &str = "/etc/pgbouncer/userlist.txt";
     let disposable = published.is_none();
     let secret = password.expose_secret();
-    let spec = |alias: String, (port, listen): (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
-        let (network, target) = (project.network().name, format!("{port}/tcp"));
-        let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: listen.map(|listen| listen.to_string()) };
-        let host = HostConfig {
-            port_bindings: Some(HashMap::from([(target.clone(), Some(vec![binding]))])),
-            network_mode: Some(network.clone()),
-            restart_policy: Some(RestartPolicy { name: Some(if disposable { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED }), maximum_retry_count: Some(0) }),
-            auto_remove: disposable.then_some(true),
-            init: Some(true),
-            ..body.host_config.unwrap_or_default()
-        };
-        ContainerSpec {
-            project: project.clone(),
-            name: project.container_name(&alias),
-            identity: alias.clone(),
-            image: configuration.image.clone(),
-            body: ContainerCreateBody {
-                exposed_ports: Some(vec![target]),
-                networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(network, EndpointSettings { aliases: Some(vec![alias]), ..EndpointSettings::default() })])) }),
-                host_config: Some(host),
-                ..body
-            },
-            probe: Probe { check: Some(Check::Command(readiness(port))), within: READY },
-            uploads,
-            ..
-        }
+    let spec = |alias: &str, ports: (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
+        let host = HostConfig { auto_remove: disposable.then_some(true), init: Some(true), ..body.host_config.unwrap_or_default() };
+        let service = ContainerSpec::service(project, alias, configuration.image.clone(), &[ports], ContainerCreateBody { host_config: Some(host), ..body });
+        ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY }, uploads, ..service }
     };
     let storage = if disposable { Storage::Memory { settings: &[] } } else { Storage::Volume(project.container_name(name)) };
     let (body, uploads) = server(password, &configuration.parameters()?, configuration.planned().unwrap_or(1 << 30), storage);
-    let primary = spec(name.to_owned(), (PORT, published.map(|(server, _)| server)), uploads, body);
+    let primary = spec(name, (PORT, published.map(|(server, _)| server)), uploads, body);
     let ini = format!(
         "[databases]
 * = host={name} port={PORT}
@@ -144,7 +121,7 @@ dns_nxdomain_ttl = 1
     let descriptors = i64::try_from(Container::OPEN_FILES).ok();
     let limits = PoolerLimits { clients: Container::OPEN_FILES / 2, ..PoolerLimits::default() };
     let pooler = spec(
-        format!("{name}-{}", pgbouncer::NAME),
+        &format!("{name}-{}", pgbouncer::NAME),
         (pgbouncer::PORT, published.and_then(|(_, pooler)| pooler)),
         vec![upload(INI, ini), upload(USERS, format!("\"postgres\" \"{}\"\n", secret.replace('"', "\"\""))), upload(LIMITS, limits.to_string())],
         ContainerCreateBody {
