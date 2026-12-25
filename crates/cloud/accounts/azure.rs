@@ -1,3 +1,4 @@
+use core::error;
 use core::time::Duration;
 use std::env;
 use std::path::Path;
@@ -7,6 +8,7 @@ use async_trait::async_trait;
 use azure_core::cloud::CloudConfiguration;
 use azure_core::cloud::resource_manager::CloudConfigurationExt;
 use azure_core::credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions};
+use azure_core::error::{Error, ErrorKind};
 use azure_core::http::{ClientOptions, Method, Url};
 use azure_core::time::OffsetDateTime;
 use azure_identity::{
@@ -23,8 +25,8 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::cache::Cache;
-use crate::errors::ProviderError;
-use crate::http::{self, Response, linked, present, stating};
+use crate::errors::{Answer, ProviderError, causes, present};
+use crate::http::{self, Response, linked, stating};
 use crate::provider::{Operation, Provider};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -199,6 +201,16 @@ fn workload_identity(client_options: ClientOptions, settings: Option<(&str, &str
     let (tenant_id, client_id, token_file_path) = settings.map_or_default(|(tenant, client, path)| (Some(tenant.to_owned()), Some(client.to_owned()), Some(path.to_path_buf())));
     let options = WorkloadIdentityCredentialOptions { credential_options: ClientAssertionCredentialOptions { client_options }, tenant_id, client_id, token_file_path, ..Default::default() };
     Ok(WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?)
+}
+
+pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
+    let failure = cause.downcast_ref::<Error>()?;
+    let origin = causes(failure).filter_map(<dyn error::Error>::downcast_ref::<Error>).last().unwrap_or(failure);
+    Some(match origin.kind() {
+        ErrorKind::Credential => Answer::unissued(true),
+        ErrorKind::HttpResponse { status, .. } => Answer::unissued(matches!(u16::from(*status), 400 | 401 | 403)),
+        _ => Answer::unissued(false),
+    })
 }
 
 fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {
