@@ -31,6 +31,7 @@ pub struct Terms<'input> {
     pub size: &'input str,
     pub tier: Option<&'input str>,
     pub major: Option<NonZero<u16>>,
+    pub nodes: Option<NonZero<u32>>,
     pub at: Timestamp,
 }
 

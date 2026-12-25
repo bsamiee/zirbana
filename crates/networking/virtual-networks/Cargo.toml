@@ -39,7 +39,7 @@ google-cloud-compute-v1 = { workspace = true, features = ["firewalls", "instance
 async-trait.workspace = true
 backon.workspace = true
 derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "from", "from_str", "try_into"] }
-futures = { workspace = true, features = ["async-await", "std"] }
+futures = { workspace = true, features = ["alloc"] }
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 reqwest = { workspace = true, optional = true }
@@ -48,7 +48,7 @@ serde_json.workspace = true
 serde_with.workspace = true
 strum.workspace = true
 tokio = { workspace = true, features = ["time"] }
-uuid = { workspace = true, features = ["serde", "std", "v4", "v5"] }
+uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts.workspace = true
 
 [dev-dependencies]
