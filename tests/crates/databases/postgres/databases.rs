@@ -69,15 +69,17 @@ fn structured() -> DatabaseChange {
     true, Some(BTreeMap::from([("Extension_Control_Path".to_owned(), "/srv/extensions".to_owned()), ("jit".to_owned(), "false".to_owned())])),
     vec![
         extensions("/srv/extensions"),
+        grant(true),
         DatabaseChange::Configure { database: PORTFOLIO.to_owned(), settings: [("Extension_Control_Path".to_owned(), "/srv/extensions".to_owned()), ("jit".to_owned(), "false".to_owned())].into() },
-        grant(true), structured()
+        structured()
     ]
 )]
 #[case::reapplying_the_settings_of_a_new_extension(
     true, Some(held(MIGRATOR, SchemaState::Applied(DIGEST.to_owned()))), true, Some(BTreeMap::from([("hnsw.ef_search".to_owned(), "80".to_owned())])),
     vec![
-        extensions("$system"), DatabaseChange::Configure { database: PORTFOLIO.to_owned(), settings: [("hnsw.ef_search".to_owned(), "80".to_owned())].into() },
-        grant(true), structured()
+        extensions("$system"), grant(true),
+        DatabaseChange::Configure { database: PORTFOLIO.to_owned(), settings: [("hnsw.ef_search".to_owned(), "80".to_owned())].into() },
+        structured()
     ]
 )]
 #[case::fresh_without_structure(false, None, false, None, vec![
@@ -87,8 +89,8 @@ fn structured() -> DatabaseChange {
 #[case::explicit_temporary_file_limit_supersedes_the_disk_budget(
     false, None, false, Some([("temp_file_limit".to_owned(), "15MB".to_owned())].into()), vec![
         DatabaseChange::CreateDatabase { database: PORTFOLIO.to_owned(), owner: PORTFOLIO.to_owned() },
-        DatabaseChange::Configure { database: PORTFOLIO.to_owned(), settings: [("temp_file_limit".to_owned(), "15MB".to_owned())].into() },
-        grant(false)
+        grant(false),
+        DatabaseChange::Configure { database: PORTFOLIO.to_owned(), settings: [("temp_file_limit".to_owned(), "15MB".to_owned())].into() }
     ]
 )]
 #[case::explicit_temporary_file_limit_removes_the_earlier_budget(
@@ -185,7 +187,7 @@ fn login_reconciliation_preserves_foreign_roles_and_precedes_database_work() -> 
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         limited,
-        [("adoptable_db", 16), ("adoptable_db_read", 3), ("new_db", 16), ("new_db_read", 3), ("occupied_db_read", 3), (MIGRATOR, 2), ("portfolio_db_read", 3), ("shop_db_read", 3)].into(),
+        [("adoptable_db_read", 3), ("new_db", 16), ("new_db_read", 3), ("occupied_db_read", 3), (MIGRATOR, 2), ("portfolio_db_read", 3), ("shop_db_read", 3)].into(),
         "distribute the remaining slots among runtime roles and retain matching limits"
     );
     assert!(

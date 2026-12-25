@@ -25,6 +25,7 @@ opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:openteleme
 [dependencies]
 backon.workspace = true
 bollard = { workspace = true, optional = true }
+bytesize.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
@@ -36,12 +37,14 @@ nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+pbkdf2.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 rand = { workspace = true, features = ["sys_rng"], optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+sha2.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 sqlx-core = { workspace = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, features = ["json"] }

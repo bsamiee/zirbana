@@ -1,93 +1,96 @@
 with recursive target as (
-    select oid as database, datdba as owner, quote_ident(pg_get_userbyid(datdba)) as owner_name from pg_database where datname = current_database()
-), roles(part, name, oid) as (
-    select part, quote_ident(name), (select oid from pg_roles where rolname::text = name) from (values ('writer', $1), ('reader', $2)) given(part, name)
-    union all select 'public', 'PUBLIC', 0
-    union all select 'previous', quote_ident(rolname), oid from pg_roles where rolname::text = any($5)
-        or $5::text[] is null and not starts_with(rolname, 'pg_') and oid in (select owner from objects) and oid <> (select owner from target)
-), wanted(code, kind, writer, reader) as (values
-    ('d'::"char", 'DATABASE', '{CONNECT,TEMPORARY}'::text[], '{CONNECT}'::text[]),
-    ('n', 'SCHEMA', '{USAGE}', '{USAGE}'),
-    ('r', 'TABLE', '{SELECT,INSERT,UPDATE,DELETE,MAINTAIN}', '{SELECT}'),
-    ('S', 'SEQUENCE', '{USAGE,SELECT}', '{SELECT}'),
-    ('f', 'ROUTINE', '{EXECUTE}', '{}')
-), extension_members(classid, objid) as (
+    select oid as database, datdba as owner, datacl as acl from pg_database where datname = current_database()
+), schemas(oid, name, owner, acl) as (
+    select oid, nspname::text, nspowner, nspacl from pg_namespace where nspname <> 'information_schema' and not starts_with(nspname, 'pg_')
+), extension_members(classid, oid) as (
     select classid, objid from pg_depend where refclassid = 'pg_extension'::regclass and deptype = 'e'
-    union
-    select d.classid, d.objid from extension_members m join pg_depend d on d.refclassid = m.classid and d.refobjid = m.objid where d.deptype = 'i'
-), objects as (
-    select o.*, n.nspname, (pg_identify_object(o.classid, o.oid, 0)).identity as name
-    from (
-        select 'pg_database'::regclass::oid as classid, database as oid, 'd'::"char" as code, owner, (select datacl from pg_database where oid = database) as acl, null::oid as namespace, false as is_query from target
-        union all select 'pg_namespace'::regclass, oid, 'n', nspowner, nspacl, oid, false from pg_namespace
-            where nspname = 'public' or nspowner = (select owner from target) or oid not in (select extnamespace from pg_extension)
-        union all select 'pg_class'::regclass, oid, case relkind when 'S' then 'S' else 'r' end::"char", relowner, relacl, relnamespace, false
-            from pg_class where relkind in ('r', 'p', 'v', 'm', 'f', 'S')
-        union all select 'pg_proc'::regclass, oid, 'f', proowner, proacl, pronamespace, provolatile <> 'v' and not prosecdef from pg_proc
-    ) o left join pg_namespace n on n.oid = o.namespace
-    where (n.oid is null or n.nspname <> 'information_schema' and not starts_with(n.nspname, 'pg_')) and (o.classid, o.oid) not in (select classid, objid from extension_members)
-), grants(scope, command, columns, object, code, is_query, owner, acl) as (
-    select case when nspname = any($6) then 'reserved' else 'granted' end, '', '', format('%s %s', kind, name), code, is_query, owner, coalesce(acl, acldefault(lower(code::text)::"char", owner))
-    from objects join wanted using (code)
+    union all select 'pg_namespace'::regclass, extnamespace from pg_extension join schemas s on s.oid = extnamespace cross join target t where s.name <> 'public' and s.owner <> t.owner
+), former(oid, role, name, is_superuser) as materialized (
+    select r.oid, rolname::text, quote_ident(rolname), rolsuper from pg_roles r cross join target t
+    where r.oid <> t.owner and ($6 = 'adopted' and not starts_with(rolname, 'pg_') or $6 = 'managed' and rolname::text in ($1, $2))
+      and (not rolsuper or pg_has_role(r.oid, 'USAGE'))
+      and (r.oid = 10 or exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = t.database))
+), owned(classid, oid, schema, owner) as (
+    select 'pg_namespace'::regclass::oid, oid, oid, nspowner from pg_namespace
+    union all select 'pg_class'::regclass, oid, relnamespace, relowner from pg_class where relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+    union all select 'pg_proc'::regclass, oid, pronamespace, proowner from pg_proc
+    union all select 'pg_type'::regclass, y.oid, typnamespace, typowner from pg_type y left join pg_class c on c.oid = typrelid
+        where typtype in ('d', 'e', 'r') or typtype = 'b' and typcategory <> 'A' or relkind = 'c'
+    union all select 'pg_collation'::regclass, oid, collnamespace, collowner from pg_collation
+    union all select 'pg_conversion'::regclass, oid, connamespace, conowner from pg_conversion
+    union all select 'pg_operator'::regclass, oid, oprnamespace, oprowner from pg_operator
+    union all select 'pg_opclass'::regclass, oid, opcnamespace, opcowner from pg_opclass
+    union all select 'pg_opfamily'::regclass, oid, opfnamespace, opfowner from pg_opfamily
+    union all select 'pg_statistic_ext'::regclass, oid, stxnamespace, stxowner from pg_statistic_ext
+    union all select 'pg_ts_config'::regclass, oid, cfgnamespace, cfgowner from pg_ts_config
+    union all select 'pg_ts_dict'::regclass, oid, dictnamespace, dictowner from pg_ts_dict
+    union all select 'pg_language'::regclass, oid, null, lanowner from pg_language where oid >= 16384
+    union all select 'pg_foreign_server'::regclass, oid, null, srvowner from pg_foreign_server
+    union all select 'pg_publication'::regclass, oid, null, pubowner from pg_publication
+    union all select 'pg_largeobject'::regclass, oid, null, lomowner from pg_largeobject_metadata where $6 = 'adopted'
+), moved(classid, oid, holder, successor) as materialized (
+    select o.classid, o.oid, coalesce(a.refobjid, o.oid), s.oid
+    from former f join owned o on o.owner = f.oid cross join target t left join schemas n on n.oid = o.schema
+    left join pg_depend a on a.classid = o.classid and a.objid = o.oid and a.classid = 'pg_class'::regclass and a.refclassid = a.classid and a.refobjsubid > 0 and a.deptype in ('a', 'i')
+    join pg_roles s on case o.classid when 'pg_largeobject'::regclass then s.rolname::text = $1 else s.oid = t.owner end
+    where s.oid <> f.oid and (o.schema is null or n.name <> all($5) or n.name = any($5) and f.role <> all($3))
+      and not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)
+), roles(part, oid, name) as (
+    select part, oid, quote_ident(rolname) from (values ('writer', $1), ('reader', $2)) given(part, role) join pg_roles on rolname::text = role
+    union all select 'none', 0, 'PUBLIC' where $6 <> 'access'
+    union all select 'none', oid, name from former where $6 = 'adopted' and role <> all($3 || array[$1, $2])
+), allowed(wish, type, kind, writer, reader) as (values
+    ('database', 'd'::"char", 'DATABASE', '{CONNECT,TEMPORARY}'::text[], '{CONNECT}'::text[]),
+    ('schema', 'n', 'SCHEMA', '{USAGE}', '{USAGE}'),
+    ('table', 'r', 'TABLE', '{SELECT,INSERT,UPDATE,DELETE,MAINTAIN}', '{SELECT}'),
+    ('column', 'r', 'TABLE', '{}', '{}'),
+    ('sequence', 'S', 'SEQUENCE', '{USAGE,SELECT}', '{SELECT}'),
+    ('routine', 'f', 'ROUTINE', '{EXECUTE}', '{}'),
+    ('query', 'f', 'ROUTINE', '{EXECUTE}', '{EXECUTE}')
+), objects(classid, oid, columns, wish, schema, owner, acl) as (
+    select 'pg_database'::regclass::oid, database, '', 'database', null, owner, acl from target
+    union all select 'pg_namespace'::regclass, oid, '', 'schema', name, owner, acl from schemas
+    union all select 'pg_class'::regclass, c.oid, '', case relkind when 'S' then 'sequence' else 'table' end, name, relowner, relacl from pg_class c join schemas n on n.oid = relnamespace where relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+    union all select 'pg_class'::regclass, c.oid, format(' (%I)', attname), 'column', name, relowner, attacl from pg_attribute join pg_class c on c.oid = attrelid join schemas n on n.oid = relnamespace where attacl is not null
+    union all select 'pg_proc'::regclass, p.oid, '', case when provolatile <> 'v' and not prosecdef then 'query' else 'routine' end, name, proowner, proacl from pg_proc p join schemas n on n.oid = pronamespace
+), granted(classid, oid, holder, command, kind, columns, wish, owner, successor, acl) as (
+    select o.classid, o.oid, coalesce(m.holder, o.oid), '', kind, columns, case when schema = any($5) then 'reserved' else wish end, owner, coalesce(successor, owner), coalesce(acl, acldefault(lower(type::text)::"char", owner))
+    from objects o join allowed using (wish) left join moved m on m.classid = o.classid and m.oid = o.oid
+    where not exists (select from extension_members e where e.classid = o.classid and e.oid = o.oid)
     union all
-    select 'reserved', '', format(' (%I)', attname), 'TABLE ' || name, code, false, owner, attacl
-    from objects join pg_attribute on attrelid = oid where classid = 'pg_class'::regclass and attacl is not null
+    select 0, 0, 0, format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s ', pg_get_userbyid(t.owner), ' IN SCHEMA ' || quote_ident(n.name)), kind || 'S', '', case when n.name is null then wish else '' end, t.owner, t.owner,
+           coalesce(defaclacl, acldefault(lower(type::text)::"char", t.owner))
+    from target t cross join allowed cross join (select 0::oid as oid, null as name union all select oid, name from schemas) n
+    left join pg_default_acl d on defaclrole = t.owner and defaclobjtype = type and defaclnamespace = n.oid
+    where wish in ('schema', 'table', 'sequence', 'routine') and (n.name is null or d.oid is not null) and $6 <> 'access'
+), wishes(id, role, name, privileges, is_exact) as (
+    select id, r.oid, r.name, case part when 'writer' then coalesce(writer, '{}') when 'reader' then coalesce(reader, '{}') else '{}' end, $6 <> 'access'
+    from acls left join allowed using (wish) cross join roles r where part <> 'writer' or wish <> 'reserved'
+), others(rank, classid, holder, step, statement) as (
+    select 0, 0::oid, oid, 0, format('GRANT %s TO %I WITH SET TRUE, INHERIT TRUE', name, current_user) from former where not (pg_has_role(oid, 'SET') and pg_has_role(oid, 'USAGE'))
     union all
-    select case when s.oid = 0 then 'granted' else 'revoked' end, format('ALTER DEFAULT PRIVILEGES FOR ROLE %s%s ', t.owner_name, ' IN SCHEMA ' || s.name), '', w.kind || 'S', w.code, false, t.owner,
-           coalesce(d.defaclacl, acldefault(lower(w.code::text)::"char", t.owner))
-    from target t cross join wanted w cross join (select 0::oid as oid, null as name union all select oid, name from objects where code = 'n') s
-    left join pg_default_acl d on d.defaclrole = t.owner and d.defaclobjtype = w.code and d.defaclnamespace = s.oid
-    where w.code <> 'd' and (s.oid = 0 or d.oid is not null)
-), permissions as (
-    select g.*, r.part, r.name, r.oid,
-           case when g.scope <> 'granted' then '{}' when r.part = 'writer' then w.writer when r.part = 'reader' and g.is_query then '{EXECUTE}' when r.part = 'reader' then w.reader else '{}' end as privileges
-    from grants g join wanted w using (code) cross join roles r
-), changes(priority, statement) as (
-    select 0, format('ALTER ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', rolname) from pg_roles r
-    where (rolsuper or rolcreatedb or rolcreaterole or rolreplication or rolbypassrls)
-      and (rolname::text in ($1, $2) or rolname::text = any($3) and shobj_description(oid, 'pg_authid') = $4)
+    select case classid when 'pg_namespace'::regclass then 2 else 3 end, classid, holder, null,
+           format('ALTER %s %s OWNER TO %I', case classid when 'pg_proc'::regclass then 'ROUTINE' when 'pg_statistic_ext'::regclass then 'STATISTICS' else upper(type) end, identity, pg_get_userbyid(successor))
+    from moved cross join pg_identify_object(classid, oid, 0) where oid = holder
     union all
-    select 0, format('REVOKE %I FROM %s GRANTED BY %I CASCADE', pg_get_userbyid(m.roleid), r.name, pg_get_userbyid(m.grantor))
-    from target t cross join roles r join pg_auth_members m on m.member = r.oid where r.part in ('writer', 'reader') and r.oid <> t.owner
-    union all
-    select 1, format('ALTER %s %s OWNER TO %s', k.keyword, o.identity, t.owner_name)
-    from target t cross join roles r cross join lateral (
-        select classid, objid from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = t.database
-        union select classid, oid from objects where owner = r.oid and code <> 'd'
-        union select 'pg_type'::regclass, y.oid from pg_type y join objects s on s.code = 'n' and s.oid = y.typnamespace where y.typowner = r.oid and y.typtype in ('d', 'e', 'r')
-    ) d
-    left join pg_class c on d.classid = 'pg_class'::regclass and c.oid = d.objid
-    left join pg_type y on d.classid = 'pg_type'::regclass and y.oid = d.objid
+    select 4, 0, f.oid, step, format('ALTER DEFAULT PRIVILEGES FOR ROLE %s%s %s', f.name, ' IN SCHEMA ' || quote_ident(n.nspname), action)
+    from former f join pg_default_acl on defaclrole = f.oid left join pg_namespace n on n.oid = defaclnamespace
+    join (values ('r'::"char", 'TABLES'), ('S', 'SEQUENCES'), ('f', 'ROUTINES'), ('T', 'TYPES'), ('n', 'SCHEMAS'), ('L', 'LARGE OBJECTS')) k(type, kind) on type = defaclobjtype
     cross join lateral (
-        select case d.classid
-            when 'pg_namespace'::regclass then 'SCHEMA'
-            when 'pg_proc'::regclass then 'ROUTINE'
-            when 'pg_type'::regclass then case y.typtype when 'd' then 'DOMAIN' else 'TYPE' end
-            when 'pg_class'::regclass then case c.relkind
-                when 'r' then 'TABLE' when 'p' then 'TABLE' when 'c' then 'TYPE'
-                when 'v' then 'VIEW' when 'm' then 'MATERIALIZED VIEW' when 'S' then 'SEQUENCE' when 'f' then 'FOREIGN TABLE'
-            end
-        end
-    ) k(keyword)
-    cross join lateral pg_identify_object(d.classid, d.objid, 0) o
-    where r.part in ('reader', 'previous') and k.keyword is not null
-      and (d.classid, d.objid) not in (select classid, objid from extension_members)
-      and not exists (select from pg_depend c where c.classid = d.classid and c.objid = d.objid and c.refclassid = 'pg_class'::regclass and c.refobjsubid > 0 and c.deptype in ('a', 'i'))
+        select 0, format('REVOKE ALL ON %s FROM %s CASCADE', kind, string_agg(distinct case grantee when 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(grantee)) end, ', ')) from aclexplode(defaclacl)
+        union all select 1, format('GRANT %s ON %s TO %s', string_agg(privilege_type, ', '), kind, case grantee when 0 then 'PUBLIC' else f.name end)
+        from aclexplode(acldefault(lower(type::text)::"char", f.oid)) where n.oid is null group by grantee
+    ) reset(step, action) where $6 = 'adopted'
     union all
-    select case when a.grantor = p.owner then 2 else 3 end,
-           format('%sREVOKE %s%s%s ON %s FROM %s%s CASCADE', p.command, case when a.privilege_type = any(p.privileges) then 'GRANT OPTION FOR ' end, a.privilege_type, p.columns, p.object, p.name,
-                  case when p.command = '' then format(' GRANTED BY %I', pg_get_userbyid(a.grantor)) end)
-    from target t cross join permissions p cross join lateral aclexplode(p.acl) a
-    where a.grantee = p.oid and p.oid <> t.owner and (p.part <> 'writer' or p.scope <> 'reserved') and (a.privilege_type <> all(p.privileges) or a.is_grantable)
+    select 4, 0, f.oid, 2, format('REASSIGN OWNED BY %s TO %I', name, pg_get_userbyid(t.owner)) from former f cross join target t
+    where $6 = 'adopted' and not is_superuser and role <> $1 and exists (select from pg_extension where extowner = f.oid)
+      and not exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = f.oid and deptype = 'o' and dbid = 0)
     union all
-    select 4, format('%sGRANT %s ON %s TO %s', p.command, privilege, p.object, p.name) from permissions p cross join lateral unnest(p.privileges) privilege
-    where not exists (select from aclexplode(p.acl) a where a.grantee = p.oid and a.privilege_type = privilege)
+    select 5, 0, r.oid, step, action from pg_roles r cross join lateral (
+        select 0, format('ALTER ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', rolname) where rolsuper or rolcreatedb or rolcreaterole or rolreplication or rolbypassrls
+        union all select 1, format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor)) from pg_auth_members where member = r.oid and pg_has_role(grantor, 'USAGE')
+    ) own(step, action) where $6 <> 'access' and (rolname::text in ($1, $2) or rolname::text = any($3) and shobj_description(oid, 'pg_authid') = $4)
     union all
-    select 5, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', r.name, current_database()) from target t cross join roles r
-    where r.part = 'reader' and not exists (
-        select from pg_db_role_setting where setdatabase = t.database and setrole = r.oid and 'default_transaction_read_only=on' = any(setconfig))
+    select 5, 0, r.oid, 2, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', name, current_database()) from roles r cross join target t
+    where part = 'reader' and not exists (select from pg_db_role_setting where setdatabase = t.database and setrole = r.oid and 'default_transaction_read_only=on' = any(setconfig))
 )
-select statement from (
-    select distinct priority, statement, case when priority = 3 then statement end as delegated from changes
-    where not $7 or priority = 5 or priority = 4 and starts_with(statement, 'GRANT') order by priority, delegated fetch first row with ties
-) batch order by statement

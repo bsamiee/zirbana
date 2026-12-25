@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use itertools::{EitherOrBoth, Itertools};
 use secrecy::{ExposeSecret, SecretString};
-use sqlx::{FromRow, PgConnection};
+use sqlx::PgConnection;
+use tokio::task::spawn_blocking;
 
 use crate::connection::{execute, execute_formatted, identifier, literal};
-use crate::databases::DatabaseChange;
+use crate::databases::{Claim, DatabaseChange};
 use crate::errors::PostgresError;
-use crate::ownership::role_mark;
+use crate::ownership::{HeldRole, Verifier, role_mark};
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -52,72 +54,49 @@ pub enum RoleState {
     Disabled,
 }
 
-impl RoleState {
-    pub(crate) const fn is_marked(self) -> bool { matches!(self, Self::Active | Self::PasswordMismatch | Self::Terminating | Self::Disabled) }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Role {
     pub state: RoleState,
     pub connection_limit: Option<i32>,
 }
 
-#[derive(Debug, FromRow)]
-pub(crate) struct Account {
-    pub(crate) name: String,
-    pub(crate) enabled: bool,
-    connections: Option<i32>,
-    comment: Option<String>,
-    expiring: bool,
-    pub(crate) active: bool,
-}
-
-impl Account {
-    pub(crate) fn is_marked(&self, owner: &str) -> bool { self.comment.as_deref() == Some(role_mark(owner).as_str()) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [OBSERVATION]
 
-pub(crate) async fn accounts(connection: &mut PgConnection, names: &[&str]) -> Result<Vec<Account>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT rolname::text AS name, rolcanlogin AS enabled, nullif(rolconnlimit, -1) AS connections, shobj_description(oid, 'pg_authid') AS comment,
-                coalesce(rolvaliduntil <> 'infinity'::timestamptz, false) AS expiring, EXISTS (SELECT FROM pg_stat_activity a WHERE a.usesysid = r.oid) AS active
-         FROM pg_roles r WHERE rolname = ANY($1)",
-    )
-    .bind(names)
-    .fetch_all(connection)
-    .await
-}
-
 impl Server<'_> {
-    pub(crate) async fn role(&self, account: &Account, (database, password): (&str, Option<&SecretString>), required: bool, libraries_drifted: bool) -> Result<Role, PostgresError> {
-        let (role, marked) = (account.name.as_str(), account.is_marked(self.owner));
-        let (accepted, rejected) = match (marked, account.expiring) {
-            (true, false) => (RoleState::Active, RoleState::PasswordMismatch),
-            (true, true) => (RoleState::PasswordMismatch, RoleState::PasswordMismatch),
-            (false, _) => (RoleState::Unmanaged, RoleState::Foreign),
+    pub(crate) async fn role(&self, name: &str, held: &HeldRole, password: Option<&SecretString>, (required, adopted): (&BTreeSet<&str>, &BTreeSet<&str>)) -> Result<Role, PostgresError> {
+        let state = match held.claim(self.owner) {
+            Claim::Another => RoleState::Foreign,
+            Claim::Nobody if adopted.contains(name) => RoleState::PasswordMismatch,
+            Claim::Nobody => RoleState::Unmanaged,
+            Claim::Own if !held.is_enabled && held.is_connected => RoleState::Terminating,
+            Claim::Own if !held.is_enabled => RoleState::Disabled,
+            Claim::Own if !required.contains(name) => RoleState::Active,
+            Claim::Own => match password {
+                Some(password) if !held.is_expiring => self.opens(name, password, held.verifier.as_ref()).await?,
+                _ => RoleState::PasswordMismatch,
+            },
         };
-        let state = match (account.enabled, password) {
-            (false, _) if !marked => RoleState::Foreign,
-            (false, _) if account.active => RoleState::Terminating,
-            (false, _) => RoleState::Disabled,
-            (true, _) if !required && marked => RoleState::Active,
-            (true, _) if !required => RoleState::Foreign,
-            (true, None) => rejected,
-            (true, Some(password)) => match self.endpoints.verify_login(role, password, database).await {
-                Ok(()) => accepted,
+        Ok(Role { state, connection_limit: held.connection_limit })
+    }
+
+    async fn opens(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<RoleState, PostgresError> {
+        let is_accepted = match verifier {
+            Some(verifier) if password.expose_secret().is_ascii() => {
+                let (verifier, password) = (verifier.clone(), password.clone());
+                spawn_blocking(move || verifier.accepts(&password)).await.map_err(io::Error::from)?
+            }
+            _ => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
+                Ok(()) => true,
                 Err(failure) => match failure.answer().map(|answer| (answer.code(), answer.routine())) {
-                    Some(("28P01", _)) => rejected,
-                    Some(("42501", Some("CheckMyDatabase"))) if marked => accepted,
-                    Some(("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => accepted,
-                    Some((_, Some("internal_load_library"))) if libraries_drifted => accepted,
+                    Some(("28P01", _)) => false,
+                    Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => true,
                     _ => return Err(failure),
                 },
             },
         };
-        Ok(Role { state, connection_limit: account.connections })
+        Ok(if is_accepted { RoleState::Active } else { RoleState::PasswordMismatch })
     }
 }
 
@@ -134,8 +113,7 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
                 RoleState::PasswordMismatch => [Some(DatabaseChange::ResetPassword { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
                 RoleState::Terminating | RoleState::Disabled => [Some(DatabaseChange::EnableLogin { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
                 RoleState::Active => [None, limit(role, connections, held.connection_limit)],
-                RoleState::Unmanaged => [None, limit(role, connections, None)],
-                RoleState::Foreign => [None, None],
+                RoleState::Unmanaged | RoleState::Foreign => [None, None],
             },
             EitherOrBoth::Right((role, held)) =>
                 [matches!(held.state, RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating).then(|| DatabaseChange::DisableRole { role: role.clone() }), None],
@@ -160,11 +138,6 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
 }
 
 impl Server<'_> {
-    pub(crate) async fn limit_connections(&self, connection: &mut PgConnection, role: &str, connections: i32) -> Result<(), sqlx::Error> {
-        let (role, mark) = (identifier(role), literal(&role_mark(self.owner)));
-        execute(connection, format!("ALTER ROLE {role} CONNECTION LIMIT {connections}; COMMENT ON ROLE {role} IS {mark}")).await
-    }
-
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
         execute(connection, format!("ALTER ROLE {} NOLOGIN PASSWORD NULL", identifier(role))).await?;

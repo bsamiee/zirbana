@@ -41,7 +41,7 @@ async fn a_server_configuration_tells_restarts_from_reloads_and_refuses_what_it_
         for (file, content) in [(&inherited, held), (&path, FILE.render(&inherited, &applied))] {
             docker.replace_file(&NAMESPACE, &server.container, Upload { path: file.to_owned(), uid: 999, gid: 999, bytes: content.into(), .. }).await?;
         }
-        assert!(!FILE.is_loaded(&mut session).await?);
+        assert!(!FILE.plan(&mut session, &applied, None).await?.loaded);
         FILE.reload(&mut session, Duration::from_secs(20)).await?;
         let kept = FILE.plan(&mut session, &applied, None).await?;
         assert!(kept.loaded && [&kept.reload, &kept.restart, &kept.reconnect].iter().all(|names| names.is_empty()), "{kept:?}");

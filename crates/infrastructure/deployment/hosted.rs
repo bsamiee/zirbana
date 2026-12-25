@@ -30,7 +30,7 @@ use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
-use zirbana_postgres::{DatabaseSpec, Endpoints};
+use zirbana_postgres::{DatabaseSpec, Endpoints, connection};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
@@ -216,7 +216,7 @@ pub(crate) async fn share(
     let open = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
     let (sizes, stored) = (spec.pooled_connections(&observed, bound), InstanceRecord { name, instance: record });
     let pooled = async |database: &str, user: &str| {
-        let size = sizes.get(database).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
+        let size = sizes.get(user).and_then(|&connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
         let (holder, settings) = (Uuid::new_v5(&owner, user.as_bytes()), pools::Settings { database, user: Some(user), size, .. });
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
             Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &settings, owner).await,
@@ -372,8 +372,7 @@ fn administered<'access>(name: &Name, access: &'access Connection) -> Result<End
     Ok(Endpoints {
         host: &access.endpoint.host,
         server: endpoint(name, &access.endpoint)?.1,
-        ssl_mode: PgSslMode::Require,
-        authority: access.authority.as_deref(),
+        tls: access.authority.as_deref().map_or(connection::Tls::Mode(PgSslMode::Require), |authority| connection::Tls::Verified { authority }),
         administrator: &administrator.user,
         superuser: false,
         password: &administrator.password,

@@ -8,7 +8,7 @@ use zirbana_postgres::backup::Inventory;
 
 fn inventory(changes: &Value) -> Result<Inventory, serde_path_to_error::Error<serde_json::Error>> {
     let mut stated = json!({
-        "large_objects": {"count": 7, "pages": 11}, "locale": {"collation": "en_US", "icu_rules": null}, "sequences": {"public.ticket": [40, true]},
+        "large_objects": {"count": 7, "bytes": 11}, "locale": {"collation": "en_US", "icu_rules": null}, "sequences": {"public.ticket": [40, true]},
         "relations": {"audit.changes": 41, "public.events": 23}, "extensions": {"citext": ["1.6", "a1"]}, "views": {"audit.daily": true}, "subscriptions": {}
     });
     stated.as_object_mut().into_iter().zip(changes.as_object()).for_each(|(held, given)| held.extend(given.clone()));
@@ -34,10 +34,10 @@ fn a_restore_reports_what_only_its_server_changed_beside_the_verified_data() -> 
 
 #[test]
 fn a_restore_that_lost_data_is_refused_with_each_difference() -> Result<(), Box<dyn core::error::Error>> {
-    let lost = json!({"large_objects": {"count": 7, "pages": 10}, "locale": {"collation": "C", "icu_rules": null}, "sequences": {"public.ticket": [39, true]}, "relations": {"audit.changes": 40}});
+    let lost = json!({"large_objects": {"count": 7, "bytes": 10}, "locale": {"collation": "C", "icu_rules": null}, "sequences": {"public.ticket": [39, true]}, "relations": {"audit.changes": 40}});
     let outcome = inventory(&json!({}))?.verify(&inventory(&lost)?);
     assert_matches!(&outcome, Err(PostgresError::Restore(differences)) if differences.iter().map(|difference| difference.object.as_str()).eq([
-        "large object pages", "database setting collation", "position of sequence public.ticket", "rows of audit.changes", "rows of public.events"
+        "large object bytes", "database setting collation", "position of sequence public.ticket", "rows of audit.changes", "rows of public.events"
     ]), "{outcome:?}");
     Ok(())
 }

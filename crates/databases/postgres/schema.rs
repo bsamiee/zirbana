@@ -139,7 +139,7 @@ impl Server<'_> {
         };
         let Changes { before, together, online } = self.schema_changes(database, wanted, allowed_hazards).await?;
         let options = self.endpoints.maintaining(owner, password, (database, *lock_timeout))?.options([("check_function_bodies", "off")]);
-        let applied = self.endpoints.opened((self.endpoints.server, options), (owner, database), async |connection| {
+        let applied = self.endpoints.opened(options, async |connection| {
             let run = async |held: &mut PgConnection, statement: &String| {
                 let ran = sqlx::raw_sql(AssertSqlSafe(statement.as_str())).execute(held).await;
                 ran.map(drop).map_err(|source| PostgresError::SchemaApply { database: database.clone(), statement: statement.clone(), source: Box::new(source.into()) })

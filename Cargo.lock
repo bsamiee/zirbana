@@ -10490,6 +10490,7 @@ version = "0.0.0"
 dependencies = [
  "backon",
  "bollard",
+ "bytesize",
  "derive_more",
  "fs-err",
  "futures",
@@ -10501,6 +10502,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "pbkdf2",
  "petgraph",
  "proptest",
  "rand 0.10.5",
@@ -10509,6 +10511,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",

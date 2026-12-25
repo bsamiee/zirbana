@@ -51,7 +51,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `Configuration::memory` sizes shared buffers, the cache estimate and maintenance memory where `settings` states none
 - `Installation` derives preloaded libraries, background worker databases and replication settings from the extensions each database requests
 - `Server::containers` returns container definitions for a caller with its own Docker plan
-- `Server::needs_restart` names the container a change restarts. `Server::reload` applies the rest in place and restores the former file on failure
+- `Server::needs_restart` names the container a change restarts. `Server::reload` checks the file first, applies the rest in place, and restores the former file on failure. Pooled sessions older than the load are retired
 - `Server::observe`, `plan` and `apply` are the steps of `reconcile`. Unreadable, refused and failed databases are returned by name, and `apply` finishes the others independently
 - Sessions use a forwarded port when Docker is reached over SSH
 
@@ -71,32 +71,36 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `switch` refuses while the serving database has a replication slot or a subscription, as either would follow the retired database
 - After a `switch`, the former database stays under the third name. It holds each write the archive lacks
 - Databases holding `pg_cron` recover through `contrib_regression`, the one other name `pg_cron` accepts
-- When an interruption leaves `contrib_regression`, `recover` refuses until you drop it
+- A failed `recover` removes the copy and the roles it created. Repeating an interrupted one finishes both
 
 ## [03]-[DISPOSABLE_DATABASES]
 
-`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases and copies each database from a template. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project.
+`Fixture::lease` starts a server in memory and returns a database with the declared extensions, settings and schema. `Isolation::Shared` keeps the server for later leases of the same package version, and copies each database from a template without connection limits. `Isolation::Exclusive` removes the server on release. Release a shared server by removing its project.
 
 `Fixture::describe` returns the parameters and columns of named SQL statements as the application role.
 
 ## [04]-[ADMINISTRATION]
 
-`Endpoints` states a server's host, TLS, database and administrator. Set `superuser` to false and omit `pooler` for a server a provider runs. `authority` takes the provider's certificate authority as PEM text and verifies the server's certificate and host name. `zirbana_postgres::Server` marks each role and database with the owner you pass and refuses unmarked ones.
+`Endpoints` states a server's host, TLS, database and administrator. Set `superuser` to false and omit `pooler` for a server a provider runs. `Tls::Verified` takes the provider's certificate authority as PEM text and verifies the server's certificate and host name. `zirbana_postgres::Server` marks each role and database with the owner you pass and refuses unmarked ones.
 
 - `DatabaseSpec::acquisition` creates, adopts or reads a database. Adopting and reading refuse a missing one
-- `Adopt` gives every object to the owner role and resets the logins in `roles`. It refuses a database another owner marked
+- `Adopt` gives every object to the owner role, large objects to the writer, and resets the logins in `roles`. It refuses a database another owner marked
+- Roles made by hand are taken by a first adoption alone. Every other operation refuses them
 - `Read` grants `roles` access to the present objects and changes nothing else
 - `Server::drop_database` drops a database with its roles. It refuses both without the owner's mark, and repeating it finishes an interrupted drop
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
 - `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order, and drops what an interrupted rebuild left
-- `ServerSpec::pooled_connections` returns how many connections each database leaves to a provider's pool
+- `ServerSpec::pooled_connections` returns how many connections the writer of each database can take from a provider's pool
 - `Endpoints::reconnect_pooler` retires server connections and returns whether they drained in time
 - `schema::installation` installs and repairs the schema of a library from its statements
-- `Server::repack` rewrites a table while it serves traffic. `lock_timeout` bounds the wait for the exclusive lock that ends it
+- `Server::repack` rewrites a table while it serves traffic, with free space for a second copy. `lock_timeout` bounds the wait for its last, exclusive lock
+- `Server::extension_indexes` lists the indexes that use an extension, and which were built before its last update
+- `Server::rebuild_indexes` rebuilds the ones you name without blocking writes, except behind an exclusion constraint
 - `Server::vacuum_priorities` lists the tables autovacuum will visit first
 - `Endpoints::with_session` waits up to 30 seconds for a connection and 3 seconds for a lock. PostgreSQL cancels a statement within seconds of losing its client
 - `roles::privileges::grant_schema` gives roles their stated privileges in one schema and revokes the rest
-- `statistics` samples the server and `pgbouncer::PoolerSample` its pools. The `opentelemetry` feature maps both to metrics
+- `statistics::ServerSample` reads one sample, and its `problems` name what an operator has to act on. `DatabaseSizes` reads the files of every database, so take it less often
+- `pgbouncer::PoolerSample` samples the pools. The `opentelemetry` feature maps every sample to metrics
 
 Writers read, change and maintain tables, so they can refresh a materialized view. Readers select and call functions that neither write nor run with their owner's rights.
 
