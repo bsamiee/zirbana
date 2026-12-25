@@ -485,8 +485,11 @@ impl<'plan> Relations<'plan> {
         });
         let unused = planning.hosts().map(|name| Wanted::step(machine(name, Some(Segment::Artifacts)), Action::Check));
         let kept = deployed.chain(unused).collect::<Vec<_>>();
+        let created = planning.topology.provided().filter(|network| network.origin == Origin::Create);
+        let closing = created.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
         if !planning.is_complete() {
-            return kept;
+            let refused = planning.inventory.unresolved().filter_map(|(subject, _)| subject).collect::<BTreeSet<_>>();
+            return kept.into_iter().chain(closing.filter(|step| refused.contains(&step.address))).collect();
         }
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
@@ -500,10 +503,8 @@ impl<'plan> Relations<'plan> {
             let action = if self.unclaimed.contains_key(name) { Action::Remove } else { Action::Check };
             (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
         });
-        let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
-        let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
         let entrances = self.leaving.iter().map(|left| Wanted::step(machine(left, Some(Segment::Ingress)).child(Segment::Release), Action::Remove));
-        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(networks).chain(entrances).collect()
+        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(closing).chain(entrances).collect()
     }
 
     // --- [ORDER]

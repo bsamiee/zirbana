@@ -240,4 +240,4 @@ pub(crate) fn unrouted(word: &str) -> Value {
 
 pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
-fn internet() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+fn internet() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "DIGITALOCEAN_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
