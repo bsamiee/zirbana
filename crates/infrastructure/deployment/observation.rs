@@ -124,7 +124,7 @@ pub(crate) fn identity(document: &Document, environment: Option<&Environment>, a
 }
 
 #[must_use]
-pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, destinations: &Destinations, source: &Source) -> Vec<(&'static str, String)> {
+pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, destinations: &Destinations, source: &Source) -> Vec<(String, String)> {
     let runtime = match source {
         Source::Base(Base::Node(_)) => Some(("OTEL_NODE_RESOURCE_DETECTORS", "host,os,process,env".to_owned())),
         Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
@@ -132,5 +132,6 @@ pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, destina
     };
     let name = service.name.clone().map(|name| ("OTEL_SERVICE_NAME", name));
     let attributes = resource_attributes(service.attributes().chain(process.map(|process| KeyValue::new(APPLICATION, process.to_owned()))));
-    name.into_iter().chain([(RESOURCE_ATTRIBUTES, attributes)]).chain(runtime).chain(destinations.variables()).collect()
+    let own = name.into_iter().chain([(RESOURCE_ATTRIBUTES, attributes)]).chain(runtime);
+    own.map(|(variable, value)| (variable.to_owned(), value)).chain(destinations.variables()).collect()
 }

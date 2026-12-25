@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use axum::serve::Listener;
 use flate2::bufread::MultiGzDecoder;
 use futures::future::{Either, join_all, select};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{TryStreamExt, stream};
 use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use jiff::Timestamp;
 use prometheus_client::encoding::prometheus_text;
@@ -26,7 +26,6 @@ use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::{Registry, Unit};
-use prost::bytes::Bytes;
 use reqwest::Url;
 use serde_json::json;
 use strum::VariantArray;
@@ -35,17 +34,16 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, timeout};
-use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOverride, Streaming};
+use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOverride};
 use tonic::service::Routes;
 use tonic::transport::Server;
 use tonic::{Code, Status};
 use tonic_types::{BadRequest, StatusExt};
 
-use self::partial::{Partial, received, reply};
-use crate::export::{OtlpExporter, is_loopback};
-use crate::http::EncodedMessage;
-use crate::protocol::Protocol;
-use crate::signals::{Signal, read};
+use self::partial::{received, reply};
+use crate::Protocol;
+use crate::export::{EncodedMessage, OtlpExporter, Receipt, is_loopback, unframed};
+use crate::signals::{Signal, excerpt, read};
 use crate::storage::{Query, QueryKind, QueryResult, StoreError, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -76,7 +74,6 @@ struct Shared {
     destinations: BTreeMap<String, OtlpExporter>,
     exports: Arc<Semaphore>,
     queries: Semaphore,
-    registry: Registry,
     accepted: Family<[(&'static str, &'static str); 1], Counter>,
     rejected: Family<[(&'static str, &'static str); 1], Counter>,
     refused: Family<[(&'static str, &'static str); 2], Counter>,
@@ -93,10 +90,8 @@ struct Refusal {
 impl Refusal {
     fn new(reason: &'static str, code: Code, message: impl Into<String>) -> Self { Self { reason, status: Status::with_error_details_vec(code, message, None) } }
 
-    fn oversized(limit: NonZero<u32>) -> Self { Self::new("size", Code::ResourceExhausted, format!("Expected at most {limit} bytes, packed and unpacked")) }
-
     fn malformed(error: impl fmt::Display) -> Self {
-        let problem = excerpt(error);
+        let problem = excerpt(&error.to_string()).unwrap_or_default();
         let details = BadRequest::with_violation("", &problem);
         Self { reason: "content", status: Status::with_error_details_vec(Code::InvalidArgument, problem, [details.into()]) }
     }
@@ -113,15 +108,9 @@ impl OtlpReceiver {
     #[must_use]
     pub fn new(store: TelemetryStore, limits: Limits, destinations: impl IntoIterator<Item = (String, OtlpExporter)>) -> Self {
         let [exports, queries] = [(); 2].map(|()| Semaphore::new(NonZero::<usize>::from(limits.requests).get()));
-        let (accepted, rejected, refused) = <(Family<_, _>, Family<_, _>, Family<_, _>)>::default();
         let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
-        let mut registry = Registry::with_prefix("otlp_receiver");
-        registry.register("accepted_records", "Metric points, log records or spans accepted into storage", accepted.clone());
-        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
-        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
-        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
-        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
-        Self(Arc::new(Shared { store, limits, destinations: destinations.into_iter().collect(), exports: Arc::new(exports), queries, registry, accepted, rejected, refused, waiting, duration }))
+        let ([accepted, rejected], refused, destinations) = ([(); 2].map(|()| Family::default()), Family::default(), destinations.into_iter().collect());
+        Self(Arc::new(Shared { store, limits, destinations, exports: Arc::new(exports), queries, accepted, rejected, refused, waiting, duration }))
     }
 
     pub async fn serve(self, listener: TcpListener, shutdown: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
@@ -180,8 +169,13 @@ impl Shared {
 // --- [QUERIES]
 
 async fn exposition(State(receiver): State<Arc<Shared>>) -> Result<impl IntoResponse, StatusCode> {
-    let mut body = String::new();
-    prometheus_text::encode(&mut body, &receiver.registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (mut body, mut registry) = (String::new(), Registry::with_prefix("otlp_receiver"));
+    registry.register("accepted_records", "Metric points, log records or spans accepted into storage", receiver.accepted.clone());
+    registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", receiver.rejected.clone());
+    registry.register("refused_batches", "Batches refused before storage, by reason", receiver.refused.clone());
+    registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, receiver.waiting.clone());
+    registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, receiver.duration.clone());
+    prometheus_text::encode(&mut body, &registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(([(CONTENT_TYPE, prometheus_text::CONTENT_TYPE)], body))
 }
 
@@ -201,87 +195,68 @@ async fn run_query(State(receiver): State<Arc<Shared>>, Path(kind): Path<QueryKi
 
 async fn receive(State(receiver): State<Arc<Shared>>, signal: Signal, request: Request) -> Response {
     let (started, (head, mut body)) = (Instant::now(), request.into_parts());
+    let (limits, label) = (receiver.limits, ("signal", signal.into()));
     let is_grpc = head.uri.path() == signal.grpc_path();
-    let media = head.headers.get(CONTENT_TYPE).and_then(|media| Protocol::from_content_type(media.to_str().ok()?));
-    let protocol = media.filter(|stated| (*stated == Protocol::Grpc) == is_grpc);
+    let protocol = Protocol::from_headers(&head.headers).filter(|stated| (*stated == Protocol::Grpc) == is_grpc);
     let coding = match head.headers.get(if is_grpc { "grpc-encoding" } else { "content-encoding" }).map(HeaderValue::as_bytes) {
         None | Some(b"identity") => Some(None),
         Some(b"gzip") => Some(Some(CompressionEncoding::Gzip)),
         Some(_) => None,
     };
-    let outcome = match protocol.zip(coding) {
-        Some((protocol, coding)) => receiver.ingest(started, signal, protocol, coding, &mut body).await,
-        None => Err(Refusal::new("format", Code::Unimplemented, "Expected OTLP in protobuf or JSON, plain or packed with gzip")),
+    let ingested = async {
+        let (protocol, coding) = protocol.zip(coding).ok_or_else(|| Refusal::new("format", Code::Unimplemented, "Expected OTLP in protobuf or JSON, plain or packed with gzip"))?;
+        let (limit, late) = (limits.body_bytes, |_| Refusal::new("time", Code::Unavailable, "Timed out receiving and storing OTLP telemetry"));
+        let oversized = move || Refusal::new("size", Code::ResourceExhausted, format!("Expected at most {limit} bytes, packed and unpacked"));
+        let turn = timeout(limits.remaining(started), Arc::clone(&receiver.exports).acquire_owned()).await;
+        let slot = turn.ok().and_then(Result::ok).ok_or_else(|| Refusal::new("capacity", Code::Unavailable, "Telemetry receiver is busy"))?;
+        receiver.waiting.get_or_create(&[label]).observe(started.elapsed().as_secs_f64());
+        let arriving = async {
+            match protocol {
+                Protocol::Grpc => unframed(mem::take(&mut body), coding, limit.get() as usize).await.map_err(|refused| refused.map_or_else(oversized, |status| Refusal::malformed(status.message()))),
+                Protocol::HttpProtobuf | Protocol::HttpJson => Limited::new(&mut body, limit.get() as usize).collect().await.map(Collected::to_bytes).map_err(|error| {
+                    if error.is::<LengthLimitError>() { oversized() } else { Refusal::new("interrupted", Code::Unavailable, "Request ended before its body") }
+                }),
+            }
+        };
+        let arrived = timeout(limits.remaining(started), arriving).await.map_err(late)??;
+        let shared = Arc::clone(&receiver);
+        let stored = spawn_blocking(move || -> Result<Option<Receipt>, Refusal> {
+            let _slot = slot;
+            let plain = match coding {
+                Some(_) if protocol != Protocol::Grpc => read(MultiGzDecoder::new(&*arrived).take(u64::from(limit.get()) + 1)).map_err(Refusal::malformed)?.into(),
+                _ => arrived,
+            };
+            (plain.len() <= limit.get() as usize).ok_or_else(oversized)?;
+            let (batch, message, partial) = received(signal, protocol, plain).map_err(Refusal::malformed)?;
+            let owed = shared.destinations.keys().map(String::as_str).collect::<Vec<_>>();
+            let record = async { timeout(limits.remaining(started), shared.store.record_encoded(&batch, message, Timestamp::now(), None, &owed)).await };
+            Handle::current().block_on(record).map_err(late)?.map_err(Refusal::unstored)?;
+            shared.accepted.get_or_create(&[label]).inc_by(batch.record_count() as u64);
+            shared.rejected.get_or_create(&[label]).inc_by(partial.as_ref().map_or(0, |held| held.rejected.cast_unsigned()));
+            Ok(partial)
+        });
+        stored.await.map_err(Refusal::unstored)?
     };
-    let label = ("signal", signal.into());
+    let outcome = ingested.await;
     match &outcome {
         Ok(_) => receiver.duration.get_or_create(&[label]).observe(started.elapsed().as_secs_f64()),
         Err(Refusal { reason, .. }) => {
             receiver.refused.get_or_create(&[label, ("reason", *reason)]).inc();
             let unread = body.into_data_stream().try_for_each(|_| future::ready(Ok(())));
-            drop(timeout(receiver.limits.remaining(started), unread).await);
+            drop(timeout(limits.remaining(started), unread).await);
         }
     }
-    answer(protocol.unwrap_or_default(), outcome)
+    answer(signal, protocol.unwrap_or_default(), outcome)
 }
 
-impl Shared {
-    async fn ingest(self: &Arc<Self>, started: Instant, signal: Signal, protocol: Protocol, coding: Option<CompressionEncoding>, body: &mut Body) -> Result<Option<Partial>, Refusal> {
-        let (receiver, limits, label) = (Arc::clone(self), self.limits, [("signal", signal.into())]);
-        let late = |_| Refusal::new("time", Code::Unavailable, "Timed out receiving and storing OTLP telemetry");
-        let turn = timeout(limits.remaining(started), Arc::clone(&self.exports).acquire_owned()).await;
-        let slot = turn.ok().and_then(Result::ok).ok_or_else(|| Refusal::new("capacity", Code::Unavailable, "Telemetry receiver is busy"))?;
-        self.waiting.get_or_create(&label).observe(started.elapsed().as_secs_f64());
-        let payload = timeout(limits.remaining(started), payload(protocol, coding, limits.body_bytes, body)).await.map_err(late)??;
-        let stored = spawn_blocking(move || {
-            let _slot = slot;
-            let plain = if protocol == Protocol::Grpc || coding.is_none() { payload } else { unpacked(limits.body_bytes, &payload)? };
-            let (batch, message, partial) = received(signal, protocol, plain).map_err(Refusal::malformed)?;
-            let owed = receiver.destinations.keys().map(String::as_str).collect::<Vec<_>>();
-            let record = async { timeout(limits.remaining(started), receiver.store.record_encoded(&batch, message, Timestamp::now(), None, &owed)).await };
-            Handle::current().block_on(record).map_err(late)?.map_err(Refusal::unstored)?;
-            receiver.accepted.get_or_create(&label).inc_by(batch.record_count() as u64);
-            receiver.rejected.get_or_create(&label).inc_by(partial.as_ref().map_or(0, |held| held.rejected));
-            Ok(partial)
-        });
-        stored.await.map_err(Refusal::unstored)?
-    }
-}
-
-async fn payload(protocol: Protocol, coding: Option<CompressionEncoding>, limit: NonZero<u32>, body: &mut Body) -> Result<Bytes, Refusal> {
-    let bytes = limit.get() as usize;
-    match protocol {
-        Protocol::Grpc => {
-            let messages = Streaming::new_request(EncodedMessage, mem::take(body), coding, Some(bytes)).take(2).try_collect::<Vec<_>>().await;
-            let messages = messages.map_err(|status: Status| match status.code() {
-                Code::OutOfRange | Code::ResourceExhausted => Refusal::oversized(limit),
-                _ => Refusal::malformed(status.message()),
-            })?;
-            <[Bytes; 1]>::try_from(messages).map(|[message]| message).map_err(|_| Refusal::malformed("Expected one message"))
-        }
-        Protocol::HttpProtobuf | Protocol::HttpJson => {
-            let collected = Limited::new(body, bytes).collect().await.map(Collected::to_bytes);
-            collected.map_err(|error| match error.downcast_ref::<LengthLimitError>() {
-                Some(_) => Refusal::oversized(limit),
-                None => Refusal::new("interrupted", Code::Unavailable, "Request ended before its body"),
-            })
-        }
-    }
-}
-
-fn unpacked(limit: NonZero<u32>, packed: &[u8]) -> Result<Bytes, Refusal> {
-    let plain = read(MultiGzDecoder::new(packed).take(u64::from(limit.get()) + 1)).map_err(Refusal::malformed)?;
-    (plain.len() <= limit.get() as usize).then(|| plain.into()).ok_or_else(|| Refusal::oversized(limit))
-}
-
-fn answer(protocol: Protocol, outcome: Result<Option<Partial>, Refusal>) -> Response {
+fn answer(signal: Signal, protocol: Protocol, outcome: Result<Option<Receipt>, Refusal>) -> Response {
     let media = [(CONTENT_TYPE, protocol.content_type())];
     match (outcome, protocol) {
         (Ok(partial), Protocol::Grpc) => {
-            let message = stream::iter([Ok::<_, Status>(reply(protocol, partial))]);
+            let message = stream::iter([Ok::<_, Status>(reply(signal, protocol, partial))]);
             (media, Body::new(EncodeBody::new_server(EncodedMessage, message, None, SingleMessageCompressionOverride::Disable, None))).into_response()
         }
-        (Ok(partial), Protocol::HttpProtobuf | Protocol::HttpJson) => (media, reply(protocol, partial)).into_response(),
+        (Ok(partial), Protocol::HttpProtobuf | Protocol::HttpJson) => (media, reply(signal, protocol, partial)).into_response(),
         (Err(Refusal { status, .. }), _) => {
             let code = match status.code() {
                 Code::Unimplemented => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -301,10 +276,4 @@ fn answer(protocol: Protocol, outcome: Result<Option<Partial>, Refusal>) -> Resp
             ([("accept-encoding", "gzip"), ("grpc-accept-encoding", "gzip")], refused).into_response()
         }
     }
-}
-
-fn excerpt(text: impl fmt::Display) -> String {
-    let mut kept = text.to_string();
-    kept.truncate(kept.floor_char_boundary(4096));
-    kept
 }

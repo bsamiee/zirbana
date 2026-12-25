@@ -3,12 +3,14 @@ use core::net::{IpAddr, SocketAddr};
 use core::ops::RangeInclusive;
 use core::time::Duration;
 use core::{fmt, iter};
+use std::collections::BTreeMap;
 use std::error::Report;
 use std::io;
 use std::sync::Arc;
 
 use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
+use jiff::fmt::friendly::SpanPrinter;
 use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::redirect::Policy;
@@ -27,9 +29,6 @@ use url::{Host, Position};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 
-use crate::errors::InvalidSetting;
-use crate::objectives::{Interval, shown};
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -41,7 +40,8 @@ pub struct Probe<'name> {
     timeout: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[display("{namespace}/{environment} · {name} at {location}")]
 pub struct ProbeIdentity<'name> {
     pub namespace: &'name str,
     pub environment: &'name str,
@@ -66,11 +66,15 @@ pub struct HttpRequest {
     pub answer_limit: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{host}:{port}")]
 pub struct Address {
     pub host: Host<String>,
     pub port: u16,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Interval(pub(crate) Duration);
 
 #[derive(Debug, Clone)]
 enum Connection {
@@ -105,6 +109,23 @@ pub struct CheckResult {
     pub certificate_expires: Option<Timestamp>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{setting} {reason}")]
+pub struct InvalidSetting {
+    pub setting: &'static str,
+    pub reason: String,
+}
+
+impl InvalidSetting {
+    pub(crate) fn new(setting: &'static str, reason: impl Into<String>) -> Self { Self { setting, reason: reason.into() } }
+}
+
+impl From<ProbeIdentity<'_>> for BTreeMap<String, String> {
+    fn from(ProbeIdentity { namespace, environment, name, location }: ProbeIdentity<'_>) -> Self {
+        [("namespace", namespace), ("environment", environment), ("name", name), ("location", location)].map(|(key, value)| (key.to_owned(), value.to_owned())).into()
+    }
+}
+
 impl From<&Check<'_>> for CheckResult {
     fn from(check: &Check<'_>) -> Self {
         Self { started: check.started, elapsed: check.elapsed, failure: check.failure.as_ref().map(|failure| failure.kind.clone()), certificate_expires: check.certificate_expires }
@@ -133,6 +154,21 @@ impl TryFrom<Url> for Target {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [INTERVALS]
+
+impl Interval {
+    pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or(InvalidSetting::new("interval", "is zero")) }
+
+    pub(crate) fn start(self, time: Timestamp) -> Timestamp {
+        let length = self.0.as_nanos().cast_signed();
+        Timestamp::from_nanosecond(time.as_nanosecond().div_euclid(length) * length).unwrap_or(Timestamp::MIN)
+    }
+
+    pub(crate) fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
+}
+
+pub(crate) fn shown(length: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&length) }
 
 // --- [CHECKS]
 
@@ -166,25 +202,23 @@ impl<'name> Probe<'name> {
     }
 
     pub fn checks(self) -> impl Stream<Item = Check<'name>> {
-        stream::unfold((None, self), async |(last, probe)| {
-            while let Some(rest) = last.and_then(|started| probe.interval.rest(started, Timestamp::now())) {
-                sleep(rest).await;
+        stream::unfold((None::<Timestamp>, self), async |(checked, probe)| {
+            while let (now, Some(start)) = (Timestamp::now(), checked)
+                && probe.interval.start(now) == start
+            {
+                sleep(probe.interval.0.saturating_sub(now.duration_since(start).unsigned_abs())).await;
             }
             let check = probe.check().await;
-            let started = check.started;
-            Some((check, (Some(started), probe)))
+            let checked = probe.interval.start(check.started);
+            Some((check, (Some(checked), probe)))
         })
     }
 }
 
 pub(crate) fn client(setting: &'static str, endpoint: &Url, certificates: &[CertificateDer<'static>], configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
     let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
-    let client = match endpoint.host() {
-        Some(Host::Domain("localhost")) => client.no_proxy(),
-        Some(Host::Ipv4(address)) if address.is_loopback() => client.no_proxy(),
-        Some(Host::Ipv6(address)) if address.is_loopback() => client.no_proxy(),
-        _ => client,
-    };
+    let is_loopback = endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback()));
+    let client = if is_loopback { client.no_proxy() } else { client };
     let client = match (endpoint.scheme(), tls(certificates)) {
         ("http" | "https", Ok(config)) => Ok(client.tls_backend_preconfigured(config)),
         ("http", Err(_)) => Ok(client.tls_certs_only([])),
@@ -195,14 +229,13 @@ pub(crate) fn client(setting: &'static str, endpoint: &Url, certificates: &[Cert
 }
 
 fn tls(certificates: &[CertificateDer<'static>]) -> Result<ClientConfig, InvalidSetting> {
+    let refused = |source: rustls::Error| InvalidSetting::new("certificates", source.to_string());
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let config = Verifier::new_with_extra_roots(certificates.iter().cloned(), Arc::clone(&provider)).and_then(|verifier| {
-        let versions = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
-        let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
-        config.resumption = Resumption::disabled();
-        Ok::<_, rustls::Error>(config)
-    });
-    config.map_err(|source| InvalidSetting::new("certificates", source.to_string()))
+    let verifier = Verifier::new_with_extra_roots(certificates.iter().cloned(), Arc::clone(&provider)).map_err(refused)?;
+    let versions = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(refused)?;
+    let mut config = versions.dangerous().with_custom_certificate_verifier(Arc::new(verifier)).with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    Ok(config)
 }
 
 // --- [CONNECTIONS]
@@ -263,12 +296,34 @@ fn expiry(certificate: &[u8]) -> Option<Timestamp> {
 
 // --- [PRESENTATION]
 
-impl fmt::Display for ProbeIdentity<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}/{} · {} at {}", self.namespace, self.environment, self.name, self.location) }
-}
+#[cfg(feature = "opentelemetry")]
+impl Check<'_> {
+    #[must_use]
+    pub fn to_batch(&self) -> zirbana_telemetry::Batch {
+        use opentelemetry::KeyValue;
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
+        use opentelemetry_semantic_conventions::attribute::{ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PEER_ADDRESS, TLS_SERVER_NOT_AFTER, URL_FULL};
+        use zirbana_telemetry::signals::{log_record, resource_logs, unix_nanos};
+        use zirbana_telemetry::{Batch, ServiceIdentity};
 
-impl fmt::Display for Address {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}:{}", self.host, self.port) }
+        let Self { probe, endpoint, started, elapsed, method, status, peer, certificate_expires, failure } = self;
+        let severity = if failure.is_none() { SeverityNumber::Info } else { SeverityNumber::Error };
+        let attributes = [
+            Some(KeyValue::new(URL_FULL, endpoint.clone())),
+            Some(KeyValue::new("probe.location", probe.location.to_owned())),
+            Some(KeyValue::new("probe.duration", elapsed.as_secs_f64())),
+            method.clone().map(|method| KeyValue::new(HTTP_REQUEST_METHOD, method)),
+            status.map(|status| KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status))),
+            peer.map(|peer| KeyValue::new(NETWORK_PEER_ADDRESS, peer.to_string())),
+            certificate_expires.map(|expires| KeyValue::new(TLS_SERVER_NOT_AFTER, expires.to_string())),
+            failure.as_ref().map(|failure| KeyValue::new(ERROR_TYPE, failure.kind.clone())),
+        ];
+        let completed = started.saturating_add(*elapsed).unwrap_or(*started);
+        let record = LogRecord { observed_time_unix_nano: unix_nanos(completed), ..log_record(*started, severity, "probe", self.to_string(), attributes.into_iter().flatten()) };
+        let service = ServiceIdentity::new(probe.namespace, probe.environment, probe.name);
+        Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(service.attributes(), vec![record])] })
+    }
 }
 
 impl Failure {

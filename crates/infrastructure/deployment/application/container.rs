@@ -94,10 +94,7 @@ impl Workload<'_> {
         let addresses = iter::once((Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| (ip, None)));
         let port_bindings = port.map(|port| publish(addresses.map(|(ip, fixed)| PublishedPort::tcp(port, ip, fixed))));
         let identity = ServiceIdentity { instance: Some(name.clone()), host: release.map(|runtime| runtime.machine.to_string()), ..identity(document, environment, app) };
-        let described = |service: &ServiceIdentity| {
-            let exported = site.is_none().then(|| instrumentation(service, Some(&address), telemetry, &app.source));
-            exported.into_iter().flatten().map(|(variable, value)| (variable.to_owned(), value))
-        };
+        let described = |service: &ServiceIdentity| site.is_none().then(|| instrumentation(service, Some(&address), telemetry, &app.source)).into_iter().flatten();
         let provenance = release.map_or_default(|runtime| {
             let revision = runtime.release.id.to_string();
             let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });

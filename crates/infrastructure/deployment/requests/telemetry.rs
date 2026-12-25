@@ -22,7 +22,8 @@ use url::Url;
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::LOCAL;
-use zirbana_monitoring::alerts::{Alert, BurnRateRule, ThresholdRule, ThresholdState};
+use zirbana_monitoring::alerts::{Alert, ThresholdRule, ThresholdState};
+use zirbana_monitoring::objectives::BurnRateRule;
 use zirbana_monitoring::probes::{Check, HttpRequest, ProbeIdentity, Target};
 use zirbana_monitoring::storage::{Definition, Webhook, WebhookError};
 use zirbana_monitoring::{InvalidSetting, MonitoringStore, ServiceLevelObjective};
@@ -61,14 +62,12 @@ pub struct ProbeArguments {
     pub namespace: String,
     #[arg(long, help = "OpenTelemetry deployment environment of what is probed")]
     pub environment: String,
-    #[arg(long, default_value_t = ProbeArguments::cadence(), help = "Interval that holds one check")]
-    #[serde(default = "ProbeArguments::cadence")]
+    #[arg(long, default_value_t = seconds::<60>(), help = "Interval that holds one check")]
+    #[serde(default = "seconds::<60>")]
     pub every: Duration,
 }
 
 impl ProbeArguments {
-    const fn cadence() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
-
     #[must_use]
     pub fn identity(&self) -> ProbeIdentity<'_> { ProbeIdentity { namespace: &self.namespace, environment: &self.environment, name: &self.name, location: &self.location } }
 }
@@ -92,14 +91,12 @@ pub struct Receiver {
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[schemars(with = "Option<Url>")]
     pub webhook: Option<Url>,
-    #[arg(long, default_value_t = Receiver::limit(), help = "Maximum time for one request to the webhook")]
-    #[serde(default = "Receiver::limit")]
+    #[arg(long, default_value_t = seconds::<10>(), help = "Maximum time for one request to the webhook")]
+    #[serde(default = "seconds::<10>")]
     pub webhook_timeout: Duration,
 }
 
 impl Receiver {
-    const fn limit() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
-
     fn webhook(self) -> Result<Option<Webhook>, InvalidSetting> { self.webhook.map(|endpoint| Webhook::new(endpoint, self.webhook_timeout.into())).transpose() }
 }
 
@@ -262,8 +259,8 @@ pub struct Evaluation {
     #[arg(long, help = "Target availability as a fraction between zero and one")]
     #[schemars(with = "f64")]
     pub target: Decimal,
-    #[arg(long, default_value_t = Evaluation::week(), help = "Period the objective covers")]
-    #[serde(default = "Evaluation::week")]
+    #[arg(long, default_value_t = seconds::<604_800>(), help = "Period the objective covers")]
+    #[serde(default = "seconds::<604_800>")]
     pub window: Duration,
     #[arg(long, help = "End of the period in RFC 3339 or Unix seconds. Defaults to the current time")]
     pub until: Option<Moment>,
@@ -275,10 +272,6 @@ pub struct Evaluation {
     #[command(flatten)]
     #[serde(flatten)]
     pub receiver: Receiver,
-}
-
-impl Evaluation {
-    const fn week() -> Duration { Duration::from_secs(const { NonZero::new(7 * 24 * 60 * 60).unwrap() }) }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -344,6 +337,8 @@ impl fmt::Display for RetentionReport {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn seconds<const COUNT: u32>() -> Duration { Duration::from_secs(const { NonZero::new(COUNT).unwrap() }) }
 
 fn words<Word: VariantArray + Copy + Send + Sync + Into<&'static str> + FromStr<Err = strum::ParseError>>() -> ValueParser {
     ValueParser::new(PossibleValuesParser::new(Word::VARIANTS.iter().map(|&word| word.into())).try_map(|word| word.parse::<Word>()))
@@ -453,7 +448,7 @@ pub(super) async fn alert(Thresholds { environment, history, until, end, receive
         run.bounded(async || {
             let now = Timestamp::now();
             let through = until.map_or(now, |moment| moment.0);
-            OptionFuture::from((!subject.is_empty()).then(|| monitoring.end_subject(&stated, &subject, through))).await.transpose()?;
+            OptionFuture::from((!subject.is_empty()).then(|| monitoring.end_subject(&definition, &subject, through))).await.transpose()?;
             let judged = stream::iter(iter::zip(declared, &rules)).then(async |(asked, rule)| {
                 let query = storage::Query {
                     since: Some(through.saturating_sub(rule.period()).unwrap_or(Timestamp::MIN)),
@@ -467,7 +462,7 @@ pub(super) async fn alert(Thresholds { environment, history, until, end, receive
                     ..storage::Query::default()
                 };
                 let series = telemetry.series(&query, now).await?.records;
-                monitoring.evaluate_series(&stated, rule, &series, |sample| if asked.rate { sample.rate } else { sample.value }, through).await
+                monitoring.evaluate_series(&definition, rule, &series, |sample| if asked.rate { sample.rate } else { sample.value }, through).await
             });
             let report = ThresholdReport(judged.try_collect::<Vec<_>>().await?.concat());
             let sent = reply.send(&report);

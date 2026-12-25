@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use http_body_util::Collected;
+use http_body_util::{BodyExt, Collected, Limited};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -23,32 +23,12 @@ use prometheus_scraper::borrowed::{self, BucketCount, LabelPair, MetricFamily, M
 use prometheus_scraper::owned::{self, BucketSpan, MetricType, NativeCounts, Number, UnsignedNumber};
 use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload, text_parse_family};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Body, Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
 use tokio::time::Instant;
 
-use crate::http::read_body;
 use crate::metrics::number;
-use crate::signals::{Batch, instrumentation_scope, metric_points, text, unix_nanos};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FORMATS: [(&str, Format); 5] = [
-    ("application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", Format::Protobuf),
-    ("application/openmetrics-text;version=1.0.0", Format::Text(TextFormat::OpenMetrics)),
-    ("application/openmetrics-text;version=0.0.1", Format::Text(TextFormat::OpenMetrics)),
-    ("text/plain;version=1.0.0", Format::Text(TextFormat::Prometheus)),
-    ("text/plain;version=0.0.4", Format::Text(TextFormat::Prometheus)),
-];
-
-const SCHEMAS: RangeInclusive<i32> = -4..=8;
-
-const UNITS: [&[(&str, &str)]; 4] = [
-    &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
-    &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
-    &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
-    &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%")],
-];
+use crate::signals::{Batch, excerpt, instrumentation_scope, metric_points, text, unix_nanos};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,52 +83,46 @@ pub enum SeriesFault {
     Labels,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Origin<'scrape> {
-    target: BTreeMap<&'static str, &'scrape str>,
-    scope: BTreeMap<&'scrape str, &'scrape str>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, resource: Resource) -> Result<Scrape, ScrapeError> {
+const FORMATS: [(&str, Format); 5] = [
+    ("application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", Format::Protobuf),
+    ("application/openmetrics-text;version=1.0.0", Format::Text(TextFormat::OpenMetrics)),
+    ("application/openmetrics-text;version=0.0.1", Format::Text(TextFormat::OpenMetrics)),
+    ("text/plain;version=1.0.0", Format::Text(TextFormat::Prometheus)),
+    ("text/plain;version=0.0.4", Format::Text(TextFormat::Prometheus)),
+];
+
+pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut resource: Resource) -> Result<Scrape, ScrapeError> {
     let (started, [_, texts @ ..]) = (Instant::now(), &FORMATS);
-    let accepted = format!("{},*/*;q=0.1", offered(&FORMATS));
-    Ok(match exposed(client, endpoint, timeout, max_bytes, resource.clone(), accepted).await? {
-        (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            exposed(client, endpoint, remaining, max_bytes, resource, offered(texts)).await.map_or(read, |(_, stated)| stated)
-        }
+    let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
+    resource.attributes.extend(attributes(address.map(|address| (SERVICE_INSTANCE_ID, address))));
+    let exposed = async |formats: &[(&str, Format)]| {
+        let (received, remaining) = (unix_nanos(Timestamp::now()), timeout.saturating_sub(started.elapsed()));
+        let weighted = formats.iter().zip((2..formats.len() + 2).rev());
+        let offered = weighted.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
+        let request = client.get(endpoint.clone()).timeout(remaining).header(ACCEPT, format!("{offered},*/*;q=0.1"));
+        let request = request.header("x-prometheus-scrape-timeout-seconds", remaining.as_secs_f64().to_string());
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
+        let body = Limited::new(Body::from(response), usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).collect().await.map(Collected::to_bytes);
+        let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
+        let message = || body.as_deref().ok().filter(|_| is_plain).and_then(|read| excerpt(&String::from_utf8_lossy(read))).unwrap_or_default();
+        status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
+        let format = media.map(|header| {
+            let answered = header.to_str().unwrap_or_default().split(';').next().unwrap_or_default().trim();
+            let known = FORMATS.iter().find(|(offered, _)| offered.split(';').next().is_some_and(|kind| kind.eq_ignore_ascii_case(answered)));
+            known.map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
+        });
+        let format = format.transpose()?;
+        let exposition = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
+        let described = resource.clone();
+        Ok::<_, ScrapeError>((format, spawn_blocking(move || converted(&exposition, format, received, &described)).await?))
+    };
+    Ok(match exposed(&FORMATS).await? {
+        (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => exposed(texts).await.map_or(read, |(_, stated)| stated),
         (_, read) => read,
     })
-}
-
-fn offered(formats: &[(&str, Format)]) -> String {
-    let weighted = formats.iter().zip((2..formats.len() + 2).rev());
-    weighted.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}"))).to_string()
-}
-
-async fn exposed(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, resource: Resource, accepted: String) -> Result<(Option<Format>, Scrape), ScrapeError> {
-    let received = unix_nanos(Timestamp::now());
-    let request = client.get(endpoint.clone()).timeout(timeout).header(ACCEPT, accepted).header("x-prometheus-scrape-timeout-seconds", timeout.as_secs_f64().to_string());
-    let response = request.send().await.map_err(reqwest::Error::without_url)?;
-    let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
-    let body = read_body(response, usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).await.map(|read| read.map(Collected::to_bytes));
-    let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
-    let answered = || body.as_ref().ok().and_then(Option::as_deref).filter(|_| is_plain).map(String::from_utf8_lossy);
-    let message = || answered().map_or_default(|text| text.split_at(text.floor_char_boundary(4096)).0.trim().to_owned());
-    status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
-    let format = media.as_ref().map(exposition_format).transpose()?;
-    let exposition = body?.ok_or(ScrapeError::Size(max_bytes.get()))?;
-    let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
-    let attributes = iter::chain(resource.attributes, attributes(address.map(|address| (SERVICE_INSTANCE_ID, address)))).collect();
-    Ok((format, spawn_blocking(move || converted(&exposition, format, received, &Resource { attributes, ..resource })).await?))
-}
-
-fn exposition_format(header: &HeaderValue) -> Result<Format, ScrapeError> {
-    let media = |stated: &str| stated.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let answered = media(header.to_str().unwrap_or_default());
-    FORMATS.iter().find(|(offered, _)| media(offered) == answered).map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
 }
 
 fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
@@ -156,15 +130,21 @@ fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resour
     let typed = if let Format::Text(dialect) = format { declared(exposition, dialect) } else { exposition.into() };
     let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(&typed, format).partition_result();
     let (targets, families): (Vec<_>, Vec<_>) = families.into_iter().partition(|family| family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info));
-    let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| origin(sample, resource)).map(|(origin, labels)| (origin.target, labels)).into_group_map();
+    let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| origin(sample, resource)).map(|([target, _], labels)| (target, labels)).into_group_map();
     let (metrics, lost): (Vec<_>, Vec<_>) = families.iter().map(|family| family_metrics(family, format, received, resource)).unzip();
     let mut grouped = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-    metrics.into_iter().flatten().for_each(|(origin, metric)| grouped.entry(origin.target).or_default().entry(origin.scope).or_default().push(metric));
+    metrics.into_iter().flatten().for_each(|([target, scope], metric)| grouped.entry(target).or_default().entry(scope).or_default().push(metric));
     let resource_metrics = grouped.into_iter().map(|(target, scopes)| {
         let stated = iter::chain(&target, targets.get(&target).into_iter().flatten().flatten()).map(|(name, value)| (*name, *value)).collect::<BTreeMap<_, _>>();
         let kept = resource.attributes.iter().filter(|held| !stated.contains_key(held.key.as_str())).cloned().collect::<Vec<_>>();
         let resource = Resource { attributes: iter::chain(kept, attributes(stated)).collect(), ..resource.clone() };
-        ResourceMetrics { resource: Some(resource), scope_metrics: scopes.into_iter().map(|(scope, held)| scope_metrics(scope, held)).collect(), ..ResourceMetrics::default() }
+        let scope_metrics = scopes.into_iter().map(|(mut labels, held)| {
+            let is_stated = !labels.is_empty();
+            let [name, version, schema_url] = ["name", "version", "schema_url"].map(|label| labels.remove(label).unwrap_or_default().to_owned());
+            let scope = if is_stated { InstrumentationScope { name, version, attributes: attributes(labels), ..InstrumentationScope::default() } } else { instrumentation_scope() };
+            ScopeMetrics { scope: Some(scope), metrics: held, schema_url }
+        });
+        ResourceMetrics { resource: Some(resource), scope_metrics: scope_metrics.collect(), ..ResourceMetrics::default() }
     });
     let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: resource_metrics.collect() });
     Scrape { batch, refused: malformed.into_iter().map(FamilyError::Syntax).chain(lost.into_iter().flatten()).collect() }
@@ -176,7 +156,7 @@ fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
         let read = str::from_utf8(line).ok().and_then(|text| text_parse_family(text, dialect).ok()).filter(|read| !read.name.is_empty());
         let unstated = read.and_then(|MetricFamily { name, r#type, metric, .. }| {
             let is_sample = !metric.is_empty();
-            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| suffixes(family.1).contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
+            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| naming(family.1).2.contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
             let stated = (is_sample && !is_known).then(|| format!("# TYPE {} unknown\n", serde_json::Value::from(&*name)));
             if !is_known {
                 family = (name, r#type);
@@ -188,35 +168,28 @@ fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
     lines.collect::<Vec<_>>().concat().into()
 }
 
-const fn suffixes(kind: MetricType) -> &'static [&'static str] {
+const fn naming(kind: MetricType) -> (&'static str, &'static str, &'static [&'static str]) {
     match kind {
-        MetricType::Counter => &["", "_total", "_created"],
-        MetricType::Gauge | MetricType::StateSet | MetricType::Untyped => &[""],
-        MetricType::GaugeHistogram => &["_bucket", "_gcount", "_gsum"],
-        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => &["_bucket", "_count", "_sum", "_created"],
-        MetricType::Info => &["", "_info"],
-        MetricType::Summary => &["", "_count", "_sum", "_created"],
+        MetricType::Counter => ("counter", "_total", &["", "_total", "_created"]),
+        MetricType::Gauge => ("gauge", "", &[""]),
+        MetricType::GaugeHistogram => ("gaugehistogram", "", &["_bucket", "_gcount", "_gsum"]),
+        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => ("histogram", "", &["_bucket", "_count", "_sum", "_created"]),
+        MetricType::Info => ("info", "_info", &["", "_info"]),
+        MetricType::StateSet => ("stateset", "", &[""]),
+        MetricType::Summary => ("summary", "", &["", "_count", "_sum", "_created"]),
+        MetricType::Untyped => ("unknown", "", &[""]),
     }
 }
 
-fn scope_metrics(mut labels: BTreeMap<&str, &str>, metrics: Vec<Metric>) -> ScopeMetrics {
-    let is_stated = !labels.is_empty();
-    let [name, version, schema_url] = ["name", "version", "schema_url"].map(|label| labels.remove(label).unwrap_or_default().to_owned());
-    let scope = if is_stated { InstrumentationScope { name, version, attributes: attributes(labels), ..InstrumentationScope::default() } } else { instrumentation_scope() };
-    ScopeMetrics { scope: Some(scope), metrics, schema_url }
-}
+const UNITS: [&[(&str, &str)]; 4] = [
+    &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
+    &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
+    &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
+    &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%")],
+];
 
-fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, received: u64, resource: &Resource) -> (Vec<(Origin<'scrape>, Metric)>, Vec<FamilyError>) {
-    let (kind, suffix) = match family.r#type {
-        MetricType::Counter => ("counter", "_total"),
-        MetricType::Gauge => ("gauge", ""),
-        MetricType::GaugeHistogram => ("gaugehistogram", ""),
-        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => ("histogram", ""),
-        MetricType::Info => ("info", "_info"),
-        MetricType::StateSet => ("stateset", ""),
-        MetricType::Summary => ("summary", ""),
-        MetricType::Untyped => ("unknown", ""),
-    };
+fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, received: u64, resource: &Resource) -> (Vec<([BTreeMap<&'scrape str, &'scrape str>; 2], Metric)>, Vec<FamilyError>) {
+    let (kind, suffix, _) = naming(family.r#type);
     let suffix = if format == Format::Text(TextFormat::OpenMetrics) { suffix } else { "" };
     let unit = family.unit.as_deref().unwrap_or_default();
     let described = Metric {
@@ -234,22 +207,12 @@ fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, re
     });
     let (mut points, lost): (Vec<_>, Vec<_>) = converted.partition_result();
     points.sort_by(|(first, one), (second, other)| first.cmp(second).then(matches!(one, Data::ExponentialHistogram(_)).cmp(&matches!(other, Data::ExponentialHistogram(_)))));
-    points.dedup_by(|(next, more), (held, data)| next == held && joined(data, more));
+    points.dedup_by(|(origin, more), (kept, data)| {
+        origin == kept && metric_points!(held = data, next = more => { held.data_points.append(&mut next.data_points); true }, _ => false)
+    });
     let metrics = points.into_iter().map(|(origin, data)| (origin, Metric { data: Some(data), ..described.clone() })).collect();
     let lost = lost.into_iter().into_group_map().into_iter().sorted_by_key(|(fault, _)| *fault);
     (metrics, lost.map(|(source, series)| FamilyError::Series { metric: described.name.clone(), series, source }).collect())
-}
-
-fn joined(held: &mut Data, next: &mut Data) -> bool {
-    match (held, next) {
-        (Data::Gauge(held), Data::Gauge(next)) => held.data_points.append(&mut next.data_points),
-        (Data::Sum(held), Data::Sum(next)) => held.data_points.append(&mut next.data_points),
-        (Data::Histogram(held), Data::Histogram(next)) => held.data_points.append(&mut next.data_points),
-        (Data::ExponentialHistogram(held), Data::ExponentialHistogram(next)) => held.data_points.append(&mut next.data_points),
-        (Data::Summary(held), Data::Summary(next)) => held.data_points.append(&mut next.data_points),
-        _ => return false,
-    }
-    true
 }
 
 // --- [LABELS]
@@ -261,11 +224,11 @@ fn stated_labels<'scrape, 'text>(sample: &'scrape borrowed::Metric<'text>) -> &'
     }
 }
 
-fn origin<'scrape>(sample: &'scrape borrowed::Metric<'_>, resource: &Resource) -> (Origin<'scrape>, BTreeMap<&'scrape str, &'scrape str>) {
+fn origin<'scrape>(sample: &'scrape borrowed::Metric<'_>, resource: &Resource) -> ([BTreeMap<&'scrape str, &'scrape str>; 2], BTreeMap<&'scrape str, &'scrape str>) {
     let stated = stated_labels(sample).iter().map(|label| (&*label.name, &*label.value)).filter(|(name, value)| *name != "__name__" && !value.is_empty());
     let (scope, mut labels): (_, BTreeMap<_, _>) = stated.partition_map(|(name, value)| name.strip_prefix("otel_scope_").map_or(Either::Right((name, value)), |name| Either::Left((name, value))));
     let target = [("job", SERVICE_NAME), ("instance", SERVICE_INSTANCE_ID)].into_iter().filter_map(|(label, attribute)| Some((attribute, labels.remove(label)?)));
-    (Origin { target: target.filter(|(attribute, value)| text(&resource.attributes, attribute) != Some(*value)).collect(), scope }, labels)
+    ([target.filter(|(attribute, value)| text(&resource.attributes, attribute) != Some(*value)).collect(), scope], labels)
 }
 
 fn attributes<'label>(labels: impl IntoIterator<Item = (&'label str, &'label str)>) -> Vec<KeyValue> {
@@ -312,7 +275,7 @@ fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels:
         }
     };
     let is_stale = measured.is_some_and(is_marker);
-    metric_points!(&mut data, series => series.data_points.iter_mut().for_each(|held| {
+    metric_points!(series = &mut data => series.data_points.iter_mut().for_each(|held| {
         if is_stale {
             *held = <_>::default();
         }
@@ -358,6 +321,8 @@ fn classic_point(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<Histo
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "Only exact nonnegative integers strictly below 2^64 are converted")]
 fn whole(value: f64) -> Result<u64, SeriesFault> { (value >= 0.0 && value < 2.0_f64.powi(u64::BITS.cast_signed()) && value.fract() == 0.0).then_some(value as u64).ok_or(SeriesFault::Fraction) }
+
+const SCHEMAS: RangeInclusive<i32> = -4..=8;
 
 fn is_exponential(histogram: &NativeHistogram<'_>) -> bool {
     matches!(&histogram.counts, NativeCounts::Int { zero_count, positive_spans, negative_spans, .. }
