@@ -194,4 +194,4 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `write`, `submit` and `delete` are repeated only after a 429, or when no connection was opened
 - `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
 
-Every AWS and S3 client shares the connections of `aws_sdk::http_client`. A refusal that repeats the session token arrives without it, so no error or log line can hold it.
+Build an AWS or S3 client of your own on `aws_sdk::http_client`. These services can repeat your session token when they refuse a request, and this transport removes it before an error or the log shows it.
