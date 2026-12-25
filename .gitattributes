@@ -15,8 +15,10 @@
 
 crates/definition/resources/connections.rs linguist-generated=true
 sdks/dotnet/Zirbana/Connections.g.cs linguist-generated=true
+sdks/dotnet/Zirbana.Engine/Protocol.g.cs linguist-generated=true
 sdks/python/zirbana/python/zirbana/*.py linguist-generated=true
 sdks/python/zirbana/python/zirbana/_lists.py -linguist-generated
+sdks/python/zirbana/python/zirbana/_termination.py -linguist-generated
 sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
 sdks/python/zirbana/python/zirbana/engine.py -linguist-generated
 sdks/python/zirbana/python/zirbana/evaluation.py -linguist-generated
@@ -24,6 +26,7 @@ sdks/python/zirbana/python/zirbana/jobs.py -linguist-generated
 sdks/python/zirbana/python/zirbana/testing.py -linguist-generated
 sdks/typescript/zirbana/database.ts linguist-generated=true
 sdks/typescript/zirbana/definition.ts linguist-generated=true
+sdks/typescript/zirbana/protocol.ts linguist-generated=true
 sdks/typescript/zirbana/providers/*.ts linguist-generated=true
 
 # --- [LOCK] -----------------------------------------------------------------------------

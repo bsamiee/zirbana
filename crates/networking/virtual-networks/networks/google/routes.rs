@@ -16,7 +16,7 @@ use zirbana_accounts::compute_engine::{Mutation, Native, Path, current, last, re
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::{PROVIDER, by_network, is_contended, linked, mark, within};
+use super::{PROVIDER, by_network, is_contended, linked, mark, together, unless_made, within};
 use crate::networks::{NAME, held, named, part_name, uncontended};
 use crate::resources::{Forwarder, IpForwarding, Machine, NextHop, Route, RouteTable, Routing};
 
@@ -66,37 +66,29 @@ impl Supplier<RouteTable> for Project {
     }
 
     async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match found.observed.routes.iter().find(|route| route.owned) {
-            Some(route) => withdraw(self, &route.id).await,
-            None => Ok(None),
-        }
+        together(found.observed.routes.iter().filter(|route| route.owned).map(|route| withdraw(self, &route.id))).await
     }
 }
 
 async fn write(project: &Project, wanted: &Routing<'_>, owner: Uuid, held: &BTreeSet<Route>) -> Result<Option<Operation>, ProviderError> {
     let tag = named(owner);
     let (current, stale): (Vec<_>, Vec<_>) = held.iter().partition(|route| is_stated(wanted, route));
-    let mut stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((*destination, hop.as_ref()?)));
-    let missing = stated.find(|(destination, _)| !current.iter().any(|route| route.destination == *destination));
-    let replaced = stale.into_iter().find(|stale| current.iter().all(|route| route.ready || route.destination != stale.destination));
-    match (missing, replaced) {
-        (Some((destination, hop)), _) => {
-            let address = hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a static route needs the address of its next hop")))?;
-            let name = part_name(owner, format_args!("{destination} via {address}"));
-            let body = model::Route::new().set_description(owner).set_network(wanted.network).set_tags([&tag]).set_priority(PRIORITY);
-            let body = body.set_dest_range(destination.to_string()).set_next_hop_ip(address.to_string());
-            uncontended(is_contended, async || body.clone().insert(Path { place: "", name: &name }).submit(project).await).await.map(Some)
+    let stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((*destination, hop.as_ref()?)));
+    let missing = stated.filter(|(destination, _)| !current.iter().any(|route| route.destination == *destination)).collect_vec();
+    let replaced = stale.into_iter().filter(|stale| current.iter().all(|route| route.ready || route.destination != stale.destination)).collect_vec();
+    match (missing.is_empty(), replaced.is_empty()) {
+        (false, _) => {
+            let addressed = missing.into_iter().map(|(destination, hop)| {
+                let address = hop.try_as_address_ref().ok_or_else(|| PROVIDER.refuse(destination, Refusal::Unsupported("a static route needs the address of its next hop")))?;
+                let body = model::Route::new().set_description(owner).set_network(wanted.network).set_tags([&tag]).set_priority(PRIORITY);
+                Ok((part_name(owner, format_args!("{destination} via {address}")), body.set_dest_range(destination.to_string()).set_next_hop_ip(address.to_string())))
+            });
+            let addressed = addressed.collect::<Result<Vec<_>, ProviderError>>()?;
+            let led = addressed.iter().map(async |(name, body)| unless_made(uncontended(is_contended, async || body.clone().insert(Path { place: "", name }).submit(project).await).await));
+            together(led).await
         }
-        (None, Some(route)) => withdraw(project, &route.id).await,
-        (None, None) => {
-            let sent = join_all(wanted.members.iter().map(|machine| assign(project, machine, wanted.subnet, &tag))).await;
-            let (sent, refused): (Vec<_>, Vec<_>) = sent.into_iter().partition_result();
-            match (refused.into_iter().next(), sent.into_iter().flatten().next_back()) {
-                (None, operation) => Ok(operation),
-                (Some(error), None) => Err(error),
-                (Some(error), Some(_)) => Err(error.unconfirmed()),
-            }
-        }
+        (true, false) => together(replaced.into_iter().map(|route| withdraw(project, &route.id))).await,
+        (true, true) => together(wanted.members.iter().map(|machine| assign(project, machine, wanted.subnet, &tag))).await,
     }
 }
 

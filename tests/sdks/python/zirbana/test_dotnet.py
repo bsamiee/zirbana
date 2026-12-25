@@ -223,6 +223,7 @@ def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mappin
     assert seen[: len(seen) - row.get("fails", False)] == [*(f"{job} {CONTRACT['failure']}" for job in failures), *("cancelled" for _ in row.get("reasons", []))]
     assert seen[-1:] == [text for text in seen[-1:] if text.startswith("EngineException") == row.get("fails", False)]
     assert f"status {row.get('status') or 0}" in seen[-1] or "fails" not in row
+    assert f'"{answers[0][0].pop("protocol")}"' in (ROOT / "sdks/dotnet/Zirbana.Engine/Protocol.g.cs").read_text(encoding="utf-8")
     assert [told(turn) for turn in answers] == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
 
 

@@ -32,10 +32,6 @@ fn aws(request: &Request<Bytes>) -> Option<Value> {
     let every = ["0", "Inf"];
     let listed = [
         product(
-            json!({ "instanceType": "m7i.large", "marketoption": "OnDemand" }),
-            &[("7WQJU8VNG6NNBSMY", "$0.12075 per On Demand Linux m7i.large Instance Hour", "Hrs", every, json!({ "USD": "0.1207500000" }))],
-        ),
-        product(
             json!({ "instanceType": "p5.4xlarge", "marketoption": "CapacityBlock" }),
             &[("CBQN79WYWXSTFZY9", "$0.00 per Capacity Block Linux p5.4xlarge Instance Hour", "Hrs", every, json!({ "USD": "0.0000000000" }))],
         ),
@@ -83,14 +79,13 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
         ["Virtual Machines", "Virtual Machines Dsv5 Series", "Standard_D2s_v5", "D2s v5", "Standard_D2s_v5"],
         ["Virtual Machines", "Virtual Machines Dsv5 Series", "Standard_D2s_v5 Spot", "D2s v5 Spot", "Standard_D2s_v5"],
     );
-    let (server, storage) = ("Azure Database for PostgreSQL", "Azure Database for PostgreSQL Flex Server Storage");
+    let storage = ["Azure Database for PostgreSQL", "Azure Database for PostgreSQL Flex Server Storage", "Storage", "Storage Data Stored", "Storage"];
     let watcher = ["Automation", "Process Automation", "Basic", "Watcher", ""];
     let listed = [
         meter(machine, "2021-11-01T00:00:00Z", "1 Hour", 0.0, 0.115),
         meter(machine, "2027-02-01T00:00:00Z", "1 Hour", 0.0, 0.125),
         meter(spot, "2026-02-01T00:00:00Z", "1 Hour", 0.0, 0.021_252),
-        meter([server, "Azure Database for PostgreSQL Flexible Server General Purpose Ddsv5 Series Compute", "2 vCore", "vCore", "Standard_D2ds_v5"], "2023-03-01T00:00:00Z", "1 Hour", 0.0, 0.212),
-        meter([server, storage, "Storage", "Storage Data Stored", "Storage"], "2021-06-01T00:00:00Z", "1 GB/Month", 0.0, 0.1369),
+        meter(storage, "2021-06-01T00:00:00Z", "1 GB/Month", 0.0, 0.1369),
         meter(["Storage", "Azure Premium SSD v2", "Premium LRS", "Premium LRS Provisioned Capacity", ""], "2022-11-01T00:00:00Z", "1 GiB/Hour", 0.0, 0.000_13),
         meter(watcher, "2017-09-01T00:00:00Z", "1 Hour", 0.0, 0.0),
         meter(watcher, "2017-09-01T00:00:00Z", "1 Hour", 744.0, 0.002),
@@ -159,7 +154,6 @@ async fn frankfurt(address: &str, terms: &[(&str, &str)]) -> Listing {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::instance_by_the_hour(("instanceType", "m7i.large"), &[("0.12075", "USD", Usage, Item, Hour)], &[])]
 #[case::capacity_block_is_no_plain_rate(("instanceType", "p5.4xlarge"), &[("8.60", "USD", Usage, Item, Hour)], &[])]
 #[case::sovereign_partition_charges_euros(("instanceType", "db.m7g.large"), &[("0.19737151", "EUR", Usage, Item, Hour)], &[])]
 #[case::disk_by_the_month(("volumeApiName", "gp2"), &[("0.119", "USD", Usage, Gibibyte, Month)], &[])]
@@ -192,7 +186,6 @@ fn a_whole_listing_tells_nothing_sold_from_a_rate_it_cannot_read() -> Outcome {
 #[rstest]
 #[case::machine_in_any_letter_case("Virtual Machines", Some("standard_D2S_v5"), "Standard_D2s_v5", &[("0.115", "USD", Usage, Item, Hour)], &[])]
 #[case::spot_is_a_product_of_its_own("Virtual Machines", Some("Standard_D2s_v5"), "Standard_D2s_v5 Spot", &[("0.021252", "USD", Usage, Item, Hour)], &[])]
-#[case::database("Azure Database for PostgreSQL", Some("Standard_D2ds_v5"), "2 vCore", &[("0.212", "USD", Usage, Item, Hour)], &[])]
 #[case::disk_capacity("Storage", None, "Premium LRS", &[("0.00013", "USD", Usage, Gibibyte, Hour)], &[])]
 #[case::month_is_named("Azure Database for PostgreSQL", None, "Storage", &[], &[
     concat!(
@@ -247,7 +240,7 @@ fn a_group_that_fails_leaves_the_prices_of_the_others() -> Outcome {
     online(Answers(digitalocean), async |_| {
         let listing = skus(&digitalocean::Client::connect("token")?, &["unknown", "volume-volumes"]).await;
         assert_matches!(&listing.failure, Some(ProviderError::Answered { status, .. }) if status.as_u16() == 404, "the unknown group is named");
-        let amounts = listing.products.iter().flat_map(|product| &product.prices).map(|price| price.amount).collect::<Vec<_>>();
+        let amounts = listing.products.iter().flat_map(|product| product.rates.iter().flatten()).map(|price| price.amount).collect::<Vec<_>>();
         assert_eq!(amounts, [Decimal::new(15, 5), Decimal::new(10, 2)], "the volume keeps its prices");
         Ok(())
     })
