@@ -95,7 +95,7 @@ fn reviewed(inventory: Inventory) -> Result<Plan, Box<dyn Error>> {
     Ok(plan)
 }
 
-async fn planned(home: &Path, document: &Document, apps: &Apps) -> Result<Option<(Graph<Address, Value>, Selection)>, DeploymentError> {
+async fn placed(home: &Path, document: &Document, apps: &Apps) -> Result<Option<(Graph<Address, Value>, Selection)>, DeploymentError> {
     let host = Host {
         root: home.join("backend"),
         home: home.to_owned(),
@@ -352,7 +352,7 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
             }
         }
         if !standing.is_empty()
-            && let Some((before, _)) = planned(home.path(), &document, &standing).await?
+            && let Some((before, _)) = placed(home.path(), &document, &standing).await?
         {
             let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &document.backend, None);
             let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
@@ -368,7 +368,7 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
             recording.await?;
             claim.release().await?;
         }
-        planned(home.path(), &document, &[chosen.clone()].into()).await
+        placed(home.path(), &document, &[chosen.clone()].into()).await
     };
     let planned = Builder::new_current_thread().enable_all().build()?.block_on(planning)?;
     let (changes, selection) = planned.ok_or_else(|| TestCaseError::reject("apps that call each other stand on separate machines"))?;
