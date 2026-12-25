@@ -91,13 +91,13 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
     assert_eq!(marks(&machine, "shop", 1).await?.first(), kept.first(), "the renamed app finds what it wrote");
 
     let both = json!([keeping("shop", &json!({})), web]);
-    let place = |on: &str| json!({ "place": [copies("shop", on, 2), copies("web", "machine:web", 2)] });
+    let place = |on: &str| json!({ "place": [copies("shop", on, 2), copies("web", on, 2)] });
     machine.define(&both, &place("machine:web"))?;
     machine.converge().await?;
     assert_eq!(marks(&machine, "shop", 2).await?, kept, "a copy that comes back finds what it wrote under the former name");
     assert!(marks(&machine, "web", 2).await?.iter().all(|mark| !kept.contains(mark)), "another app under the former name has volumes of its own");
 
-    machine.define(&both, &with(place("machine:edge"), &json!({ "machines": [machine.named("machine:web"), machine.named("machine:edge")] })))?;
+    machine.define(&both, &with(place("machine:edge"), &json!({ "machines": [machine.named("machine:edge")] })))?;
     let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
     let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
     assert!(!status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
