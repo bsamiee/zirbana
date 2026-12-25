@@ -154,6 +154,26 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
 }
 
 #[rstest]
+#[case::revocation("[box.example]:2222 <key>\n@revoked box.example ssh-ed25519 AAAA", Some(2))]
+#[case::revocation_with_a_misspelled_marker("[box.example]:2222 <key>\n@Revoked box.example <key>", Some(2))]
+#[case::revocation_with_a_space_between_hosts("[box.example]:2222 <key>\n@revoked other.example, box.example <key>", Some(2))]
+#[case::revocation_of_nobody_knows_whom("[box.example]:2222 <key>\n@revoked |1|AAAA|AAAA <key>", Some(2))]
+#[case::revocation_for_another("[box.example]:2222 <key>\n@revoked other.example ssh-ed25519 AAAA", None)]
+#[case::only_key_of_the_host("other.example <key>\n[box.example]:2222 ssh-ed25519 AAAA", Some(2))]
+#[case::only_authority_of_the_host("@cert-authority *.example ssh-ed25519 AAAA", Some(1))]
+#[case::only_authority_of_the_port("@cert-authority box.example <key>\n@cert-authority [box.example]:2222 ssh-ed25519 AAAA", Some(2))]
+#[case::beside_a_key_of_the_host("[box.example]:2222 <key>\n[box.example]:2222 ssh-ed25519 AAAA", None)]
+#[tokio::test]
+async fn a_line_that_cannot_be_read_refuses_where_it_can_change_the_answer(#[case] written: &str, #[case] want: Option<usize>) -> Result<(), Box<dyn Error>> {
+    let file = tempfile::NamedTempFile::new()?;
+    fs_err::write(file.path(), written.replace("<key>", &key(PRESENTED).public_key().to_openssh()?))?;
+    let unknown = HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() };
+    let read = unknown.with_known_hosts([file.path().to_owned()], "box.example".into(), const { NonZero::new(2222).unwrap() }).await;
+    assert_eq!(read.err().and_then(|refused| if let SshError::KnownHostsLine { line, .. } = refused { Some(line) } else { None }), want, "{written}");
+    Ok(())
+}
+
+#[rstest]
 #[case::issued_by_the_authority(Issue { by: AUTHORITY, .. }, &[], true)]
 #[case::issued_by_another(Issue { by: PRESENTED, .. }, &[], false)]
 #[case::expired(Issue { by: AUTHORITY, lasts: 30, .. }, &[], false)]

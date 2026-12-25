@@ -48,7 +48,8 @@ Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the f
 
 - For a port other than 22, `[host]:port` counts before an entry without a port
 - With `accepts_new`, a key recorded without the port is ignored, and the first key that port presents is accepted
-- Missing files count as empty. An unreadable line is skipped with a warning through `tracing`, also when it is `@revoked`
+- Missing files count as empty. A line about the host that cannot be read is an error if it can revoke a key, or if no key or authority of the host is known without it. `SshError::KnownHostsLine` names it. Other such lines are skipped with a warning through `tracing`
+- An unknown marker counts as an unreadable `@revoked`, and a line whose hosts cannot be read is about every host
 
 ## [02]-[CONNECTION]
 
