@@ -9,7 +9,7 @@ use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Docker, Project};
-use zirbana_reverse_proxy::traefik::proxy::{Drain, Switch};
+use zirbana_reverse_proxy::traefik::proxy::{HandOverError, Switch};
 use zirbana_reverse_proxy::traefik::{Proxy, Routes};
 
 use super::gateway::{ProxyContainer, retained_proxy, serving};
@@ -53,13 +53,14 @@ pub(crate) struct Published {
 
 pub(super) async fn handed_over(serving: &Proxy<ProxyContainer<'_>>, change: &Switch, routes: &Routes, drain_for: Duration) -> Result<(), DeploymentError> {
     match serving.hand_over(change, routes, LOADS_WITHIN, drain_for).await {
-        Ok(drained) => {
-            if drained == Drain::Deadline {
-                tracing::warn!(backends = ?change.retired, "the drain deadline passed and retiring backends can close");
+        Ok(drain) => {
+            if !drain.connected.is_empty() {
+                tracing::warn!(backends = ?drain.connected, "the drain deadline passed and retiring backends can close");
             }
             Ok(())
         }
-        Err((failure, unrestored)) => DeploymentError::cleaned(Err(failure), unrestored.map_or(Ok(()), Err)),
+        Err(HandOverError::Unobserved(failure) | HandOverError::Returned { failure, .. }) => Err(failure),
+        Err(HandOverError::Unrestored { failure, restoring }) => DeploymentError::cleaned(Err(failure), Err(restoring)),
     }
 }
 
@@ -68,7 +69,7 @@ pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Ki
     let (serving, emptied) = (serving(docker, &proxy), Routes::default());
     let files = publications(state)?.into_iter().filter(|(_, held)| held.gateway == *machine && !held.is_empty()).map(|(_, held)| held.change.file).collect::<BTreeSet<_>>();
     for file in files {
-        handed_over(&serving, &serving.prepare(&file, &emptied).await?, &emptied, LEAVES_WITHIN).await?;
+        handed_over(&serving, &serving.prepare(&file, &emptied, None).await?, &emptied, LEAVES_WITHIN).await?;
     }
     Ok(())
 }
