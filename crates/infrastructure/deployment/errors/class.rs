@@ -202,6 +202,7 @@ pub(super) const fn ssh(error: &SshError) -> FailureClass {
 pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
+        RegistryError::Shared(shared) => registry(shared),
         _ if error.is_unauthorized() => FailureClass::Forbidden,
         _ if error.is_rate_limited() => FailureClass::Retry,
         _ if error.is_missing() => FailureClass::Refused,

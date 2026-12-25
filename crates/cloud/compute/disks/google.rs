@@ -5,9 +5,9 @@ use futures::future::join_all;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, disk, disks, instances, snapshot};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Kind, Mutation, Native, Path, last, marks, resource_path, zone_of};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Observation, Operation, ProviderError, Refusal};
+use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, check_source};
 use crate::machines::google::PROVIDER;
@@ -15,37 +15,42 @@ use crate::machines::google::PROVIDER;
 // --- [DISKS] ---------------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Disk {
+impl Kind<Project> for Disk {
     type Native = model::Disk;
 
-    async fn body(project: &Project, zone: &str, request: Request<'_>, owner: Uuid) -> Result<model::Disk, ProviderError> {
+    const ENDPOINT: &'static str = "resource";
+
+    async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         check_source(project, request.snapshot).await?;
-        let (kind, iops, throughput) = performance(zone, request.kind);
-        Ok(model::Disk::new()
+        let (kind, iops, throughput) = performance(zone_of(project, &project.location)?, request.kind);
+        let disk = model::Disk::new()
             .set_size_gb(PROVIDER.gibibytes::<i64>(request.bytes)?)
             .set_or_clear_source_snapshot(request.snapshot.map(|source| format!("projects/{}/global/snapshots/{}", project.id, source.id)))
             .set_or_clear_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput)
-            .set_labels(marks(owner)))
+            .set_labels(marks(owner));
+        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), disk).await
     }
 
-    async fn apply(project: &Project, Path { place, name }: Path<'_>, _: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Path { place, name } = model::Disk::at(project, found)?;
         match change {
             Change::Grow(bytes) => {
                 let body = DisksResizeRequest::new().set_size_gb(PROVIDER.gibibytes::<i64>(*bytes)?);
-                disks::ResizeRequest::new().set_zone(place).set_disk(name).set_body(body).submit(project, request).await
+                disks::ResizeRequest::new().set_zone(place).set_disk(name).set_body(body).submit(project).await
             }
             Change::Attach(holder) => {
                 let body = AttachedDisk::new().set_device_name(holder.interface.unwrap_or(name)).set_source(source(project, place, name)).set_auto_delete(false);
-                instances::AttachDiskRequest::new().set_zone(place).set_instance(&holder.machine.identity.id).set_body(body).submit(project, request).await
+                instances::AttachDiskRequest::new().set_zone(place).set_instance(&holder.machine.identity.id).set_body(body).submit(project).await
             }
             Change::Detach(holder) => {
                 let held = holder.machine.observed.disks.iter().find(|attached| attached.id.as_deref() == Some(name));
                 let device = held.and_then(|held| held.interface.as_deref()).ok_or_else(|| PROVIDER.refuse(name, Refusal::State("the machine no longer reports the disk")))?;
-                instances::DetachDiskRequest::new().set_zone(place).set_instance(&holder.machine.identity.id).set_device_name(device).submit(project, request).await
+                instances::DetachDiskRequest::new().set_zone(place).set_instance(&holder.machine.identity.id).set_device_name(device).submit(project).await
             }
         }
+        .map(Some)
     }
 
     async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> {
@@ -80,11 +85,14 @@ pub(crate) async fn attachments(project: &Project, users: &[String], interface: 
 // --- [SNAPSHOTS] -----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Snapshot {
+impl Kind<Project> for Snapshot {
     type Native = model::Snapshot;
 
-    async fn body(project: &Project, _: &str, disk: &Observation<Disk>, owner: Uuid) -> Result<model::Snapshot, ProviderError> {
-        Ok(model::Snapshot::new().set_source_disk(source(project, zone_of(project, &disk.location)?, &disk.identity.id)).set_labels(marks(owner)))
+    const ENDPOINT: &'static str = "resource";
+
+    async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let snapshot = model::Snapshot::new().set_source_disk(source(project, zone_of(project, &disk.location)?, &disk.identity.id)).set_labels(marks(owner));
+        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), snapshot).await
     }
 
     async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {

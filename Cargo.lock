@@ -1539,6 +1539,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-lock"
+version = "11.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50524592e6bfbb1bf6f94e8184a786f637faeaf1cf37bbe65502b9a2c5c48939"
+dependencies = [
+ "petgraph",
+ "semver",
+ "serde",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+]
+
+[[package]]
 name = "cargo-platform"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1546,23 +1559,6 @@ checksum = "f0aa8ee19b1d5c1b18522f23aa3a3d34781aea3ea82de3332bbb588df666b2b7"
 dependencies = [
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "cargo-util-schemas"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b7d20349009e8ce935a7d68656a6774819196221d93db0110a670518df5445"
-dependencies = [
- "jiff 0.2.46",
- "semver",
- "serde",
- "serde-untagged",
- "serde-value",
- "thiserror 2.0.24",
- "toml 1.2.3+spec-1.1.0",
- "unicode-ident",
- "url",
 ]
 
 [[package]]
@@ -1942,6 +1938,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a43a7a5e466026996d96573b8cdec6a2f634375d36c05353a78489409dd3d0f"
 dependencies = [
  "jiff 1.1.1",
+]
+
+[[package]]
+name = "crossbeam"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e71406cd8807725f7ac2f999a4cdd32e98f829fdf65f528343cebf945e41df1e"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-deque",
+ "crossbeam-epoch",
+ "crossbeam-queue",
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -2404,6 +2413,17 @@ name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
+
+[[package]]
+name = "dua-core"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77d4aa05c1fb32375c0d079f1b54a5b71bfe5a7eade2ffdd6f3715c49f4d4997"
+dependencies = [
+ "crossbeam",
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "dunce"
@@ -3024,6 +3044,7 @@ dependencies = [
  "gix-utils",
  "gix-validate",
  "gix-worktree",
+ "gix-worktree-state",
  "gix-worktree-stream",
  "gix-zlib",
  "nonempty",
@@ -3459,6 +3480,7 @@ dependencies = [
  "gix-zlib",
  "memmap2",
  "smallvec",
+ "uluru",
 ]
 
 [[package]]
@@ -3772,6 +3794,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e807850d480b352b7eff5b6671eb51e41bb1a879e46add941a18b52a8a9671a8"
 dependencies = [
  "bstr",
+ "dua-core",
  "gix-attributes",
  "gix-error",
  "gix-fs",
@@ -3781,7 +3804,29 @@ dependencies = [
  "gix-index",
  "gix-object",
  "gix-path",
+ "gix-trace",
+ "gix-utils",
  "gix-validate",
+]
+
+[[package]]
+name = "gix-worktree-state"
+version = "0.38.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a018d71e1b64ffc626ebc428a30123b4659727c5fa84e1e08df59c4a8a5e45c6"
+dependencies = [
+ "bstr",
+ "gix-error",
+ "gix-filter",
+ "gix-fs",
+ "gix-index",
+ "gix-object",
+ "gix-parallel",
+ "gix-path",
+ "gix-trace",
+ "gix-utils",
+ "gix-worktree",
+ "io-close",
 ]
 
 [[package]]
@@ -4447,6 +4492,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-range-header"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9da4ef94fe6551507165b22e3685e13c3bb5fbcabb64d38615c80b44c85d2be"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4723,6 +4774,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972"
 dependencies = [
  "unic-langid",
+]
+
+[[package]]
+name = "io-close"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cadcf447f06744f8ce713d2d6239bb5bde2c357a452397a9ed90c625da390bc"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]
@@ -5776,15 +5837,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ordered-float"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "ordered-stream"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6510,12 +6562,6 @@ name = "rawpointer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
-
-[[package]]
-name = "rawzip"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebe3170012078772481d436f07d89252ed3334a1173de1ea99247459a2931313"
 
 [[package]]
 name = "rcgen"
@@ -7275,16 +7321,6 @@ dependencies = [
  "serde",
  "serde_core",
  "typeid",
-]
-
-[[package]]
-name = "serde-value"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
-dependencies = [
- "ordered-float",
- "serde",
 ]
 
 [[package]]
@@ -8609,6 +8645,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "uluru"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da"
+dependencies = [
+ "arrayvec",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9558,6 +9603,7 @@ dependencies = [
  "aws-runtime",
  "aws-sdk-ec2",
  "aws-sdk-pricing",
+ "aws-sdk-route53",
  "aws-sdk-sts",
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -9572,6 +9618,7 @@ dependencies = [
  "futures",
  "google-cloud-auth",
  "google-cloud-compute-v1",
+ "google-cloud-dns-v1",
  "google-cloud-gax",
  "google-cloud-sql-v1",
  "http",
@@ -9689,32 +9736,26 @@ dependencies = [
  "bollard",
  "bollard-buildkit-proto",
  "bytes",
- "cargo-util-schemas",
+ "cargo-lock",
  "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",
  "gix",
- "hex",
- "hmac-sha256",
  "hyper",
  "hyper-util",
  "itertools 0.16.0",
- "jiff 1.1.1",
  "jsonc-parser",
  "nodejs-semver",
  "nonempty-collections",
  "oci-spec",
  "prost",
- "rawzip",
  "rstest",
  "secrecy",
  "semver",
  "serde",
  "serde-saphyr",
- "serde_jcs",
  "serde_json",
- "serde_path_to_error",
  "serde_with",
  "shlex",
  "tar",
@@ -9727,6 +9768,7 @@ dependencies = [
  "tonic-health",
  "tower-service",
  "tracing",
+ "url",
  "uuid",
  "zirbana-docker",
  "zirbana-filesystem",
@@ -9741,6 +9783,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "aws-types",
+ "axum",
  "bollard",
  "bollard-stubs",
  "clap",
@@ -9823,17 +9866,27 @@ dependencies = [
 name = "zirbana-code-hosts"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
+ "fs-err",
  "gix",
+ "http",
  "jiff 1.1.1",
+ "percent-encoding",
+ "rstest",
  "secrecy",
  "serde",
+ "serde_json",
  "serde_with",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "url",
+ "walkdir 3.1.1",
  "zirbana-accounts",
+ "zirbana-accounts-tests",
+ "zirbana-faults",
  "zirbana-terminal",
 ]
 
@@ -10574,7 +10627,9 @@ dependencies = [
  "futures",
  "hex",
  "hmac-sha256",
+ "http-range-header",
  "hyper",
+ "hyper-util",
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
@@ -10592,6 +10647,7 @@ dependencies = [
  "uuid",
  "zirbana-docker-tests",
  "zirbana-faults",
+ "zirbana-filesystem",
 ]
 
 [[package]]

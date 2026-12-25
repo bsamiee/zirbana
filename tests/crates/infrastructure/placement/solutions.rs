@@ -19,7 +19,7 @@ use zirbana_placement::services::{Hosting, Instance, NativeNames};
 
 #[must_use]
 pub fn observed(environment: &Environment) -> Evidence {
-    let limits = Limits { available: true, cpus: Some(8), memory_bytes: Some(8 << 30), gpus: Some(1), disk_bytes: Some(80 << 30), ..Limits::default() };
+    let limits = Limits { available: true, cpus: Some(8), memory_bytes: Some(64 << 30), gpus: Some(1), disk_bytes: Some(80 << 30), ..Limits::default() };
     let attached = environment.networks.iter().flat_map(|network| &network.subnets);
     let addresses = attached.flat_map(|subnet| subnet.machines.iter().zip(subnet.cidr.hosts().skip(6)).map(|(machine, address)| (machine.name().clone(), [address])));
     Evidence { machines: environment.machines.iter().map(|machine| (machine.id.name().clone(), limits.clone())).collect(), addresses: grouped::<Name, [IpAddr; 1], BTreeSet<_>>(addresses), ..Evidence::default() }

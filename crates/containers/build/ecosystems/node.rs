@@ -1,22 +1,25 @@
+mod bun;
+mod npm;
+mod pnpm;
+mod yarn;
+
 use core::iter;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use nodejs_semver::{Range, Version};
 use serde::Deserialize;
-use serde::de::Error;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_registry::sha256;
 
-use crate::definition::{Steps, cache_mount, packaged};
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
+use crate::definition::{Steps, cache_mount, copy, quoted};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, Workspace, decode, in_repository, join, reachable_from, releases};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) const LOCK: &str = "pnpm-lock.yaml";
 const MANIFEST: &str = "package.json";
-const WORKSPACE: &str = "pnpm-workspace.yaml";
-pub(super) const FILES: [&str; 8] = [MANIFEST, LOCK, WORKSPACE, ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "tsconfig.json", "tsconfig.base.json"];
+pub(super) const LOCKS: [&str; 5] = [pnpm::LOCK, bun::LOCK, yarn::LOCK, npm::SHRINKWRAP, npm::LOCK];
+const FILES: [&str; 8] = [MANIFEST, ".npmrc", ".npm-extension.cjs", ".npm-extension.mjs", ".pnpmfile.cjs", ".pnpmfile.mjs", ".yarnrc.yml", "bunfig.toml"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,19 +27,24 @@ pub(super) const FILES: [&str; 8] = [MANIFEST, LOCK, WORKSPACE, ".npmrc", ".pnpm
 #[serde(default, rename_all = "camelCase")]
 struct Manifest {
     engines: Engines,
-    dev_engines: DevEngines,
+    dev_engines: Engines,
     package_manager: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct Engines {
-    node: Option<Range>,
+impl Manifest {
+    fn node(&self) -> Option<Range> {
+        let mut runtimes = iter::chain(&self.engines.runtime, &self.dev_engines.runtime).filter(|runtime| runtime.name == "node");
+        self.engines.node.clone().or_else(|| runtimes.find_map(|runtime| Range::parse(runtime.version.as_deref()?).ok()))
+    }
 }
 
 #[serde_as]
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct DevEngines {
+struct Engines {
+    node: Option<Range>,
+    #[serde_as(as = "OneOrMany<_>")]
+    runtime: Vec<Engine>,
     #[serde_as(as = "OneOrMany<_>")]
     package_manager: Vec<Engine>,
 }
@@ -47,142 +55,125 @@ struct Engine {
     version: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Settings {
-    patched_dependencies: BTreeMap<String, String>,
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Folder(String),
+    Package(String),
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Lock {
-    #[serde(alias = "importers")]
-    projects: BTreeMap<String, Entry>,
-    packages: BTreeMap<String, Entry>,
-    snapshots: BTreeMap<String, Entry>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Entry {
-    name: Option<String>,
-    dependencies: BTreeMap<String, Dependency>,
-    dev_dependencies: BTreeMap<String, Dependency>,
-    optional_dependencies: BTreeMap<String, Dependency>,
-    package_manager_dependencies: BTreeMap<String, Dependency>,
-}
-
-impl Entry {
-    fn linked(&self) -> impl Iterator<Item = (&str, &str)> {
-        [&self.dependencies, &self.dev_dependencies, &self.optional_dependencies].into_iter().flatten().filter_map(|(name, stated)| Some((name.as_str(), stated.target()?)))
+impl Node {
+    fn folder(self) -> Option<String> {
+        match self {
+            Self::Folder(at) => Some(at),
+            Self::Package(_) => None,
+        }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Dependency {
-    Text(String),
-    Fields {
-        version: Option<String>,
-        specifier: Option<String>,
-        #[serde(default)]
-        injected: bool,
-    },
+struct Graph {
+    links: BTreeMap<Node, Vec<Node>>,
+    local: BTreeSet<String>,
+    files: BTreeSet<String>,
 }
 
-impl Dependency {
-    fn target(&self) -> Option<&str> {
-        match self {
-            Self::Text(text) => Some(text),
-            Self::Fields { version, specifier, injected } => version.as_deref().or(specifier.as_deref().filter(|_| !injected)),
+impl Graph {
+    fn reached(&self, start: impl IntoIterator<Item = Node>) -> BTreeSet<String> {
+        let Ok(reached) = reachable_from(start, |node| Ok::<_, !>(self.links.get(node).cloned().unwrap_or_default()));
+        reached.into_iter().filter_map(Node::folder).collect()
+    }
+
+    fn sources(&self, workspace: &Workspace<'_>) -> Result<BTreeSet<String>, EcosystemError> {
+        let [folder, root] = [&workspace.folder, &workspace.root].map(|at| Node::Folder(at.clone()));
+        let shared = self.links.get(&root).cloned().unwrap_or_default();
+        self.links.contains_key(&folder).ok_or_else(|| workspace.unlisted())?;
+        Ok(self.reached(iter::chain([folder], shared)))
+    }
+}
+
+struct Project<'read> {
+    application: &'read Application,
+    workspace: &'read Workspace<'read>,
+    lockfile: String,
+    locked: &'read [u8],
+    images: BaseImages,
+    manifest: Manifest,
+}
+
+impl<'read> Project<'read> {
+    fn new(application: &'read Application, workspace: &'read Workspace<'read>, (lockfile, locked): (&str, &'read [u8])) -> Result<Self, EcosystemError> {
+        let stated = |folder: &str| {
+            let path = join(folder, MANIFEST);
+            let manifest = workspace.held.get(&path).map(|bytes| decode::<Manifest>(&path, bytes)).transpose()?.unwrap_or_default();
+            Ok::<_, EcosystemError>((manifest.node().map(|range| (PathBuf::from(path), range)), manifest))
+        };
+        let ((above, manifest), (own, _)) = (stated(&workspace.root)?, stated(&workspace.folder)?);
+        let engine = own.or(above);
+        let images = application.images(|| {
+            let image = releases::<Version>(&IMAGES.node).rev().find(|(held, _)| engine.as_ref().is_none_or(|(_, range)| range.satisfies(held)));
+            image.map(|(_, image)| [image, image]).ok_or_else(|| {
+                let (path, range) = engine.unwrap_or_else(|| (PathBuf::from(MANIFEST), Range::any()));
+                EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) }
+            })
+        })?;
+        Ok(Self { application, workspace, lockfile: join(&workspace.root, lockfile), locked, images, manifest })
+    }
+
+    fn release(&self, manager: &'static str, recorded: Option<&str>) -> Result<Version, EcosystemError> {
+        let path = || PathBuf::from(join(&self.workspace.root, MANIFEST));
+        let exact = |version: &str| version.split('+').next()?.parse::<Version>().ok();
+        let unmanaged = |field| EcosystemError::Unmanaged { path: path(), field };
+        match self.manifest.dev_engines.package_manager.as_slice() {
+            [] => {
+                let stated = self.manifest.package_manager.as_deref().and_then(|stated| stated.split_once('@'));
+                stated.filter(|(name, _)| *name == manager).and_then(|(_, version)| exact(version)).ok_or_else(|| unmanaged("packageManager"))
+            }
+            engines => {
+                let version = engines.iter().find(|engine| engine.name == manager).and_then(|engine| engine.version.as_deref());
+                let (version, range) = version.and_then(|version| Some((version, Range::parse(version).ok()?))).ok_or_else(|| unmanaged("devEngines.packageManager"))?;
+                let held = recorded.and_then(exact).filter(|locked| range.satisfies(locked)).or_else(|| exact(version));
+                held.ok_or_else(|| EcosystemError::Unsatisfied { path: path(), tool: manager, range: Box::new(range) })
+            }
         }
+    }
+
+    fn installed(&self, package: &str, release: &Version) -> String {
+        format!("RUN {} npm install --global --force {package}@{release}", cache_mount("/root/.npm", &self.images.builder.digest, false))
+    }
+
+    fn within<'at>(&self, at: &'at str) -> Option<&'at str> { Path::new(at).strip_prefix(&self.workspace.root).ok()?.to_str() }
+
+    fn in_place(&self) -> String { format!("WORKDIR {}\n{}", quoted(&join("/app", &self.workspace.folder)), copy("build", &in_repository(""), "/app")) }
+
+    fn inputs(self, Graph { links, local, files }: Graph, sources: BTreeSet<String>, package_manager: Option<Version>, steps: Steps) -> BuildInputs {
+        let Workspace { root, held, .. } = self.workspace;
+        let (copied, archives): (BTreeSet<_>, BTreeSet<_>) = local.into_iter().partition(|path| held.contains_key(&join(path, MANIFEST)));
+        let members = links.into_keys().filter_map(Node::folder).filter(|at| at != root && !copied.contains(at)).map(|at| join(&at, MANIFEST)).filter(|path| held.contains_key(path));
+        let configuration = held.keys().filter(|path| is_configuration(Path::new(path)) && Path::new(path).parent() == Some(Path::new(root))).cloned();
+        let manifests = members.chain(configuration).chain(copied.iter().cloned()).collect();
+        let files = self.workspace.present(&FILES).into_iter().chain([self.lockfile]).chain(copied.iter().map(|at| join(at, MANIFEST))).chain(archives).chain(files).collect();
+        BuildInputs { root: root.clone(), files, manifests, sources, images: self.images, package_manager, steps, .. }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(super) fn is_source(path: &Path) -> bool { matches!(path.extension().and_then(OsStr::to_str), Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")) }
+
+fn is_yaml(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "yaml" || extension == "yml") }
+
+fn is_configuration(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "json") && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with("tsconfig")) }
+
+pub(super) fn is_input(path: &Path) -> bool {
+    is_yaml(path) || is_configuration(path) || path.file_name().and_then(OsStr::to_str).is_some_and(|name| iter::chain(&FILES, &LOCKS).any(|input| *input == name))
+}
+
 pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Result<BuildInputs, EcosystemError> {
-    let Workspace { root, folder, held, .. } = workspace;
-    let locked = join(root, LOCK);
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(workspace.lock(LOCK)?).map_err(EcosystemError::malformed(&*locked))?;
-    let recorded = documents.first().and_then(|first| first.projects.get(".")?.package_manager_dependencies.get("pnpm")?.target());
-    let Lock { projects, packages, snapshots } = documents.last().ok_or_else(|| workspace.unlisted())?;
-    let named = projects.iter().filter_map(|(path, project)| Some((project.name.as_deref()?, path.as_str()))).collect::<BTreeMap<_, _>>();
-    let projects = projects.iter().map(|(path, project)| Ok((join_within(root, path)?, project))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
-    projects.contains_key(folder).ok_or_else(|| workspace.unlisted())?;
-    let links = |entry: &Entry, base: &str| {
-        let resolve = |(name, target): (&str, &str)| match target.split_once(':') {
-            Some(("link", path)) => join_within(base, path).map(Some),
-            Some(("workspace", path)) if path.starts_with('.') => join_within(base, path).map(Some),
-            Some(("workspace", range)) => {
-                let name = range.rsplit_once('@').map_or(name, |(alias, _)| alias);
-                let path = named.get(name).ok_or_else(|| EcosystemError::malformed(&*locked)(serde_saphyr::Error::custom(format_args!("no project is named {name}"))))?;
-                join_within(root, path).map(Some)
-            }
-            _ => Ok(None),
-        };
-        entry.linked().map(resolve).filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()
-    };
-    let shared = iter::chain(packages.values(), snapshots.values()).map(|entry| links(entry, root)).collect::<Result<Vec<_>, _>>()?.concat();
-    let sources = reachable_from(iter::chain([folder.clone()], shared), |at| projects.get(at).map_or_else(|| Ok(Vec::new()), |project| links(project, at)))?;
-    let local = packages.keys().filter_map(|key| key.split_once("@file:")?.1.split('(').next()).map(|path| join_within(root, path)).collect::<Result<Vec<_>, _>>()?;
-    let (copied, archives): (Vec<_>, Vec<_>) = local.into_iter().partition(|path| held.contains_key(&join(path, MANIFEST)));
-    let settings = held.get(&join(root, WORKSPACE)).map(|bytes| serde_saphyr::from_slice::<Option<Settings>>(bytes).map_err(EcosystemError::malformed(WORKSPACE))).transpose()?.flatten();
-    let patches = settings.unwrap_or_default().patched_dependencies.into_values().map(|path| join_within(root, &path)).collect::<Result<Vec<_>, _>>()?;
-    let members = projects.keys().filter(|at| *at != root && !copied.contains(at)).map(|at| join(at, MANIFEST)).collect::<Vec<_>>();
-    let files = workspace.present(&FILES).into_iter().chain(copied.iter().map(|at| join(at, MANIFEST))).chain(archives).chain(patches).collect();
-    let (images, manager) = toolchain(application, workspace, recorded)?;
-    let steps = steps(application, workspace, (&images, &manager))?;
-    Ok(BuildInputs { root: root.clone(), files, manifests: iter::chain(members, copied).collect(), sources, images, package_manager: Some(manager), steps, .. })
-}
-
-fn toolchain(application: &Application, workspace: &Workspace<'_>, recorded: Option<&str>) -> Result<(BaseImages, Version), EcosystemError> {
-    let exact = |version: &str| version.split('+').next()?.parse::<Version>().ok();
-    let manifest = |folder: &str| {
-        let path = join(folder, MANIFEST);
-        let stated = workspace.held.get(&path).map(|bytes| decode::<Manifest>(&path, bytes)).transpose()?.unwrap_or_default();
-        Ok::<_, EcosystemError>((PathBuf::from(path), stated))
-    };
-    let ((root, stated), (member, own)) = (manifest(&workspace.root)?, manifest(&workspace.folder)?);
-    let engine = own.engines.node.map(|range| (member, range)).or_else(|| Some((root.clone(), stated.engines.node?)));
-    let images = application.images(|| {
-        let satisfying = releases::<Version>("node_").rev().find(|(held, _)| engine.as_ref().is_none_or(|(_, range)| range.satisfies(held)));
-        satisfying.map(|(_, image)| [image, image]).ok_or_else(|| {
-            let (path, range) = engine.unwrap_or_else(|| (root.clone(), Range::any()));
-            EcosystemError::Unsatisfied { path, tool: "Node", range: Box::new(range) }
-        })
-    })?;
-    let unmanaged = |field| EcosystemError::Unmanaged { path: root.clone(), field };
-    let manager = match stated.dev_engines.package_manager.as_slice() {
-        [] => stated.package_manager.and_then(|named| exact(named.strip_prefix("pnpm@")?)).ok_or_else(|| unmanaged("packageManager"))?,
-        engines => {
-            let version = engines.iter().find(|named| named.name == "pnpm").and_then(|named| named.version.as_deref());
-            let (version, range) = version.and_then(|version| Some((version, Range::parse(version).ok()?))).ok_or_else(|| unmanaged("devEngines.packageManager"))?;
-            let held = recorded.and_then(exact).filter(|locked| range.satisfies(locked)).or_else(|| exact(version));
-            held.ok_or_else(|| EcosystemError::Unsatisfied { path: root.clone(), tool: "pnpm", range: Box::new(range) })?
-        }
-    };
-    Ok((images, manager))
-}
-
-fn steps(application: &Application, workspace: &Workspace<'_>, (images, manager): (&BaseImages, &Version)) -> Result<Steps, shlex::QuoteError> {
-    const OUT: &str = "/out";
-    const STORE: &str = "/store";
-    let Workspace { root, folder, member, held } = workspace;
-    let filter = shlex::try_quote(&format!("./{member}"))?.into_owned();
-    let standalone = member.is_empty() && !held.contains_key(&join(root, WORKSPACE));
-    let package = if standalone { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
-    let mount = cache_mount("/root/.npm", &sha256(images.builder.reference.as_bytes()), false);
-    Ok(Steps {
-        lockfile_only: true,
-        prelude: Some(format!("ENV PNPM_CONFIG_VIRTUAL_STORE_TYPE=project\nRUN {mount} npm install --global pnpm@{manager}")),
-        install: Some(format!("pnpm fetch --prefer-offline --store-dir {STORE}")),
-        prepare: Some(format!("pnpm install --prefer-offline --frozen-lockfile --store-dir {STORE}")),
-        stores: &[STORE],
-        build: application.custom().or_else(|| Some(format!("pnpm --filter {filter} run --if-present build"))),
-        package: Some(format!("{package} --prefer-offline --store-dir {STORE}")),
-        output: in_repository(folder),
-        runtime: packaged(if standalone { in_repository(root) } else { OUT.to_owned() }.as_str()),
-        ..
-    })
+    let (lockfile, locked) = workspace.lock(&LOCKS)?;
+    let project = Project::new(application, workspace, (lockfile, locked))?;
+    match lockfile {
+        pnpm::LOCK => pnpm::read(project),
+        bun::LOCK => bun::read(project),
+        yarn::LOCK => yarn::read(project),
+        _ => npm::read(project),
+    }
 }

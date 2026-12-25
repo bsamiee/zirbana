@@ -10,8 +10,8 @@ status-level   = "slow"
 failure-output = "final"
 
 [[profile.default.overrides]]
-filter       = "test(/^commands::(emit|session)::/)"
-slow-timeout = { period = "15s", terminate-after = 2 }
+filter       = "test(/^commands::/)"
+slow-timeout = { period = "10s", terminate-after = 2 }
 
 # --- [HOST]
 

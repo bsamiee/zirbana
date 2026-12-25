@@ -22,30 +22,24 @@ path = "../../../tests/crates/containers/build/main.rs"
 bollard-buildkit-proto = { workspace = true, features = ["grpc"] }
 bollard.workspace = true
 bytes.workspace = true
-cargo-util-schemas.workspace = true
+cargo-lock.workspace = true
 derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
-gix = { workspace = true, features = ["parallel"] }
-hex.workspace = true
-hmac-sha256.workspace = true
+gix = { workspace = true, features = ["max-performance", "worktree-mutation"] }
 hyper = { workspace = true, features = ["http2", "server"] }
 hyper-util = { workspace = true, features = ["service"] }
 itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
 jsonc-parser.workspace = true
 nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
 prost.workspace = true
-rawzip.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde-saphyr.workspace = true
 serde.workspace = true
-serde_jcs.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 serde_with.workspace = true
 shlex.workspace = true
 tar.workspace = true
@@ -58,6 +52,7 @@ tonic = { workspace = true, features = ["router"] }
 tonic-health.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
