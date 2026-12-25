@@ -110,13 +110,13 @@ fn outstanding(machine: &Machine, held: Option<&Recorded>, Observation { identit
     match (&machine.origin, is_sized, observed.power) {
         (Origin::Existing(_), true, _) => Ok(None),
         (Origin::Existing(_), false, _) => Err(unsupported(machine, format!("declared {}, found {observed}", machine.capacity))),
-        (_, _, PowerState::Suspended | PowerState::Deleting | PowerState::Deleted | PowerState::Unknown) => Err(unsupported(machine, format!("server {} is {}", identity.id, observed.state))),
+        (_, _, PowerState::Deleting | PowerState::Deleted | PowerState::Unknown) => Err(unsupported(machine, format!("server {} is {}", identity.id, observed.state))),
         (_, false, _) if is_ordered(&machine.capacity) =>
             Err(unsupported(machine, format!("declared {}, found {observed}. Its provider sells another size as an order of its own. Place it there, or declare the present size", machine.capacity))),
         (_, false, _) => Ok(Some(Provision::Resize)),
         (_, true, _) if held.is_none() => Ok(Some(Provision::Adopt)),
         (_, true, PowerState::Running) => Ok(awaits_first_login(machine, state).then_some(Provision::Initialize)),
-        (_, true, PowerState::Starting | PowerState::Stopping | PowerState::Halted | PowerState::Stopped) => Ok(Some(Provision::Start)),
+        (_, true, PowerState::Starting | PowerState::Stopping | PowerState::Halted | PowerState::Stopped | PowerState::Suspended) => Ok(Some(Provision::Start)),
     }
 }
 

@@ -34,7 +34,6 @@ feature-unification = "workspace"
 # --- [DEV]
 
 [profile.dev.package]
-aws-sdk-cloudwatch   = { hint-mostly-unused = true }
 aws-sdk-costexplorer = { hint-mostly-unused = true }
 aws-sdk-ec2          = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
 aws-sdk-iam          = { hint-mostly-unused = true }
@@ -48,7 +47,6 @@ aws-sdk-sso          = { hint-mostly-unused = true }
 rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes"]
 
 [profile.dist.package]
-aws-sdk-cloudwatch         = { hint-mostly-unused = true }
 aws-sdk-costexplorer       = { hint-mostly-unused = true }
 aws-sdk-iam                = { hint-mostly-unused = true }
 aws-sdk-pricing            = { hint-mostly-unused = true }

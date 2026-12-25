@@ -13,7 +13,7 @@ use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Kind, LOCAL, Segment};
 use zirbana_placement::services::hosted_service;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Holder, Readers, Scope, StateFailure};
@@ -21,6 +21,7 @@ use zirbana_state::{Holder, Readers, Scope, StateFailure};
 use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::host::{Host, Run};
+use crate::ownership::checkout;
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -171,7 +172,10 @@ pub async fn history(run: &Run, document: &Document, host: &Host, environment: &
 pub async fn unlock(run: &Run, document: &Document, host: &Host, environment: Name, addresses: &[Address]) -> Result<ClaimRemoval, DeploymentError> {
     let scope = if addresses.is_empty() { Scope::everything() } else { Scope::write(addresses) };
     run.bounded(async || {
-        let storage = ClaimStore::unread(document, host, &held(document, host, &environment).await?).await?;
+        let storage = match environment.as_ref() {
+            LOCAL => stored(document, host, &environment).await?,
+            _ => ClaimStore::unread(document, host, &held(document, host, &environment).await?).await?,
+        };
         let removed = storage.environment(&environment).take_over(&scope).await?;
         Ok(ClaimRemoval { environment, addresses: addresses.to_vec(), removed })
     })
@@ -249,7 +253,12 @@ async fn each<Beside>(
 
 // --- [ACCESS]
 
-async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> { ClaimStore::declared(document, host, &held(document, host, environment).await?).await }
+async fn stored(document: &Document, host: &Host, environment: &Name) -> Result<ClaimStore, DeploymentError> {
+    match environment.as_ref() {
+        LOCAL => Ok(ClaimStore::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document)),
+        _ => ClaimStore::declared(document, host, &held(document, host, environment).await?).await,
+    }
+}
 
 async fn held(document: &Document, host: &Host, environment: &Name) -> Result<Secrets, DeploymentError> {
     let config = document.state.as_ref().and_then(|_| secret_configuration(document, document.environment(environment)));

@@ -25,7 +25,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", _) => objects.held.get(&place).map_or_else(missing, |held| answered(StatusCode::OK, held)),
         ("DELETE", [.., "subscriptions", subscription, "auto-renewal", "disable"]) => {
             objects.held.retain(|_, held| held["subscription_id"] != *subscription);
-            answered(StatusCode::OK, &json!({ "message": "Request accepted" }))
+            answered(StatusCode::OK, &merged(objects.published("subscriptions"), &json!({ "id": subscription, "is_auto_renewed": false })))
         }
         _ => missing(),
     }

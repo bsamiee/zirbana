@@ -1,8 +1,7 @@
-use core::fmt;
 use core::future::poll_fn;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
-use core::time::Duration;
+use core::{fmt, iter, mem};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::os::unix::process::ExitStatusExt;
@@ -13,18 +12,18 @@ use std::task::Wake;
 
 use rustix::process::setsid;
 use shlex::bytes::Quoter;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, copy};
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{self, SignalKind};
-use tokio::time::sleep;
-use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
+use tokio_util::sync::ReusableBoxFuture;
 
 use crate::capture::Capture;
+use crate::console::write;
 use crate::errors::{Operation, TerminalError};
 
 mod group;
 
-pub use group::{Group, Output};
+pub use group::Group;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,17 +63,21 @@ impl CommandOutput {
     pub fn success(self, command: impl FnOnce() -> String) -> Result<Vec<u8>, CommandError> {
         match self.status {
             ExitStatus::Exited(0) => Ok(self.stdout),
-            status => Err(CommandError { command: command(), status, stderr: String::from_utf8_lossy(self.stderr.trim_ascii_end()).into_owned() }),
+            status => {
+                let mut printed = Capture::default();
+                [self.stderr, self.stdout].iter().map(|stream| stream.trim_ascii_end()).find(|text| !text.is_empty()).into_iter().for_each(|text| printed.push(text));
+                Err(CommandError { command: command(), status, diagnostic: String::from_utf8_lossy_owned(printed.finish().into()) })
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{command}` {status}{}{stderr}", if stderr.is_empty() { "" } else { ": " })]
+#[error("`{command}` {status}{}{diagnostic}", if diagnostic.is_empty() { "" } else { ": " })]
 pub struct CommandError {
     pub command: String,
     pub status: ExitStatus,
-    pub stderr: String,
+    pub diagnostic: String,
 }
 
 // --- [PROCESSES]
@@ -83,59 +86,34 @@ pub struct CommandError {
 #[derive(derive_more::Debug)]
 #[debug("Process({command})")]
 pub struct Process<Error> {
-    command: Arc<str>,
+    command: String,
+    ending: Ending<Error>,
     input: Option<Pin<Box<dyn AsyncWrite + Send + Sync>>>,
     output: Pin<Box<dyn AsyncRead + Send + Sync>>,
-    ending: Option<ReusableBoxFuture<'static, Result<(ExitStatus, Capture), Error>>>,
-    ended: Option<Result<(ExitStatus, Capture), Error>>,
+    refused: Box<dyn Fn(CommandError) -> Error + Send + Sync>,
     halves: Arc<Halves>,
-    refused: Arc<dyn Fn(CommandError) -> Error + Send + Sync>,
     checked: bool,
 }
 
 impl<Error> Unpin for Process<Error> {}
 
-impl<Error> Process<Error> {
-    fn poll_ending(&mut self, half: fn(&Halves) -> &Mutex<Waker>, cx: &Context<'_>) -> Poll<()> {
-        if let Some(ending) = &mut self.ending {
-            half(&self.halves).lock().clone_from(cx.waker());
-            self.ended = Some(ready!(ending.poll(&mut Context::from_waker(&self.halves.clone().into()))));
-            self.ending = None;
-        }
-        Poll::Ready(())
+impl Process<io::Error> {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let (mut group, output, mut errors) = Group::piped(command.stdin(Stdio::piped()))?;
+        let input = group.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
+        let ending = async move {
+            let mut stderr = Capture::default();
+            let (status, read) = tokio::join!(biased; group.wait(), copy(&mut errors, &mut stderr));
+            let status = status?;
+            read?;
+            Ok((status.into(), stderr))
+        };
+        let words = iter::once(command.as_std().get_program()).chain(command.as_std().get_args());
+        Ok(Self::new(line(words), input, output, ending, io::Error::other))
     }
 }
 
 impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
-    pub fn spawn(
-        command: &mut Command,
-        name: String,
-        failed: impl Fn(io::Error) -> Error + Send + Sync + 'static,
-        refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
-    ) -> Result<Self, Error> {
-        let mut group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(&failed)?;
-        let closed = || failed(ErrorKind::BrokenPipe.into());
-        let (input, output, mut errors) = (group.child.stdin.take().ok_or_else(closed)?, group.child.stdout.take().ok_or_else(closed)?, group.child.stderr.take().ok_or_else(closed)?);
-        let exited = CancellationToken::new();
-        let output = Lingering { reader: output, leaving: Box::pin(lingered(exited.clone())) };
-        let ending = async move {
-            let mut stderr = Capture::default();
-            let waiting = async {
-                let _exited = exited.drop_guard_ref();
-                group.wait().await
-            };
-            let reading = async {
-                tokio::select! {
-                    read = copy(&mut errors, &mut stderr) => read.map(drop),
-                    () = lingered(exited.clone()) => Ok(()),
-                }
-            };
-            let (status, read) = tokio::join!(waiting, reading);
-            read.and(status).map(|status| (status.into(), stderr)).map_err(failed)
-        };
-        Ok(Self::new(name, input, output, ending, refused))
-    }
-
     pub fn new(
         command: String,
         input: impl AsyncWrite + Send + Sync + 'static,
@@ -143,134 +121,162 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         ending: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
-        Self { command: command.into(), input: Some(Box::pin(input)), output: Box::pin(output), ending: Some(ReusableBoxFuture::new(ending)), ended: None, halves: Arc::default(), refused: Arc::new(refused), checked: false }
+        Self {
+            command,
+            ending: Ending::Running(ReusableBoxFuture::new(ending)),
+            input: Some(Box::pin(input)),
+            output: Box::pin(output),
+            refused: Box::new(refused),
+            halves: Arc::default(),
+            checked: false,
+        }
     }
 
     pub fn map_err<Mapped: core::error::Error + Send + Sync + 'static>(self, map: impl Fn(Error) -> Mapped + Clone + Send + Sync + 'static) -> Process<Mapped> {
-        let Self { command, input, output, ending, ended, halves, refused, checked } = self;
-        let failed = map.clone();
-        Process {
-            command,
-            input,
-            output,
-            ending: ending.map(|mut ending| ReusableBoxFuture::new(async move { poll_fn(|cx| ending.poll(cx)).await.map_err(failed) })),
-            ended: ended.map(|ended| ended.map_err(&map)),
-            halves,
-            refused: Arc::new(move |failure| map(refused(failure))),
-            checked,
-        }
+        let Self { command, ending, input, output, refused, halves, checked } = self;
+        let ending = match ending {
+            Ending::Running(mut ending) => {
+                let map = map.clone();
+                Ending::Running(ReusableBoxFuture::new(async move { poll_fn(|cx| ending.poll(cx)).await.map_err(map) }))
+            }
+            Ending::Ended(ended) => Ending::Ended(ended.map_err(&map)),
+            Ending::Reported => Ending::Reported,
+        };
+        Process { command, ending, input, output, refused: Box::new(move |failure| map(refused(failure))), halves, checked }
     }
 
     pub fn fail_on_exit_status(self) -> Self { Self { checked: true, ..self } }
 
-    pub async fn success(self, input: impl AsyncRead) -> Result<Vec<u8>, Error>
+    pub async fn success(mut self, input: impl AsyncRead) -> Result<Vec<u8>, Error>
     where Error: From<io::Error> {
-        let (command, refused) = (self.command.clone(), self.refused.clone());
-        self.output(input).await?.success(|| command.as_ref().to_owned()).map_err(|failure| refused(failure))
+        let output = self.collect(input).await?;
+        output.success(|| self.command).map_err(self.refused)
     }
 
     pub async fn output(mut self, input: impl AsyncRead) -> Result<CommandOutput, Error>
     where Error: From<io::Error> {
-        self.checked = false;
-        let writer = self.input.take();
-        let sending = async move {
-            let Some(mut writer) = writer else { return Ok(()) };
-            copy(&mut pin!(input), &mut writer).await?;
-            writer.shutdown().await
-        };
-        let mut receiving = pin!(async move {
+        self.collect(input).await
+    }
+
+    async fn collect(&mut self, input: impl AsyncRead) -> Result<CommandOutput, Error>
+    where Error: From<io::Error> {
+        let Self { ending, input: writer, output, .. } = self;
+        let receiving = async {
             let mut stdout = Vec::new();
-            self.read_to_end(&mut stdout).await?;
-            poll_fn(|cx| self.poll_ending(|halves| &halves.reader, cx)).await;
-            let (status, stderr) = self.ended.take().ok_or_else(|| io::Error::from(ErrorKind::NotConnected))??;
+            let ((), read) = tokio::join!(biased; poll_fn(|cx| ending.poll(cx)), output.read_to_end(&mut stdout));
+            let (status, stderr) = ending.take().ok_or_else(|| io::Error::from(ErrorKind::NotConnected))??;
+            read?;
             Ok(CommandOutput { status, stdout, stderr: stderr.finish().into() })
-        });
-        tokio::select! {
-            biased;
-            ended = &mut receiving => ended,
-            sent = sending => match sent {
-                Err(source) if !is_closed(&source) => Err(source.into()),
-                Ok(()) | Err(_) => receiving.await,
-            },
-        }
+        };
+        converse(input, writer, receiving).await
+    }
+}
+
+impl<Error> Process<Error> {
+    fn poll_ending(&mut self, half: Half, cx: &Context<'_>) -> Poll<()> {
+        self.halves.register(half, cx.waker());
+        ready!(self.ending.poll(&mut Context::from_waker(&self.halves.clone().into())));
+        self.input = None;
+        Poll::Ready(())
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(input) = &mut self.input else { return Poll::Ready(Ok(())) };
+        let closed = ready!(input.as_mut().poll_shutdown(cx));
+        self.input = None;
+        self.halves.wake_by_ref();
+        Poll::Ready(closed)
     }
 }
 
 impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Error> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(|halves| &halves.reader, cx);
+        let ending = self.poll_ending(Half::Reader, cx);
         let held = target.filled().len();
         ready!(self.output.as_mut().poll_read(cx, target))?;
         if !self.checked || target.filled().len() > held || target.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        drop(ready!(self.as_mut().poll_shutdown(cx)));
+        drop(ready!(self.poll_close(cx)));
         ready!(ending);
-        let failure = match self.ended.take() {
-            None => None,
-            Some(Ok((status, stderr))) => {
+        let refusal = self.ending.take().and_then(|ended| match ended {
+            Ok((status, stderr)) => {
                 let output = CommandOutput { status, stdout: Vec::new(), stderr: stderr.finish().into() };
-                output.success(|| self.command.as_ref().to_owned()).map_err(|failure| (self.refused)(failure)).err()
+                output.success(|| self.command.clone()).map_err(&self.refused).err()
             }
-            Some(Err(failure)) => Some(failure),
-        };
-        Poll::Ready(failure.map_or(Ok(()), |failure| Err(io::Error::other(failure))))
+            Err(failure) => Some(failure),
+        });
+        Poll::Ready(refusal.map_or(Ok(()), |failure| Err(io::Error::other(failure))))
     }
 }
 
 impl<Error> AsyncWrite for Process<Error> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let ending = self.poll_ending(|halves| &halves.writer, cx);
-        match &mut self.input {
-            _ if bytes.is_empty() => Poll::Ready(Ok(0)),
-            Some(input) if ending.is_pending() => input.as_mut().poll_write(cx, bytes),
-            Some(_) | None => Poll::Ready(Err(ErrorKind::BrokenPipe.into())),
-        }
+        _ = self.poll_ending(Half::Writer, cx);
+        self.input.as_mut().map_or_else(|| Poll::Ready(Err(ErrorKind::BrokenPipe.into())), |input| input.as_mut().poll_write(cx, bytes))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(|halves| &halves.writer, cx);
-        self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx))
+        _ = self.poll_ending(Half::Writer, cx);
+        self.input.as_mut().map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(|halves| &halves.writer, cx);
-        let closed = ready!(self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_shutdown(cx)));
-        self.input = None;
-        Poll::Ready(closed)
+        _ = self.poll_ending(Half::Writer, cx);
+        self.poll_close(cx)
     }
 }
 
-#[derive(Debug)]
-struct Halves {
-    reader: Mutex<Waker>,
-    writer: Mutex<Waker>,
+enum Ending<Error> {
+    Running(ReusableBoxFuture<'static, Result<(ExitStatus, Capture), Error>>),
+    Ended(Result<(ExitStatus, Capture), Error>),
+    Reported,
 }
 
+impl<Error> Ending<Error> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if let Self::Running(ending) = self {
+            *self = Self::Ended(ready!(ending.poll(cx)));
+        }
+        Poll::Ready(())
+    }
+
+    fn take(&mut self) -> Option<Result<(ExitStatus, Capture), Error>> {
+        match mem::replace(self, Self::Reported) {
+            Self::Ended(ended) => Some(ended),
+            Self::Running(_) | Self::Reported => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Half {
+    Reader,
+    Writer,
+}
+
+struct Halves(Mutex<[Waker; 2]>);
+
 impl Default for Halves {
-    fn default() -> Self { Self { reader: Mutex::new(Waker::noop().clone()), writer: Mutex::new(Waker::noop().clone()) } }
+    fn default() -> Self { Self(Mutex::new([Waker::noop(); 2].map(Waker::clone))) }
+}
+
+impl Halves {
+    fn register(&self, half: Half, waker: &Waker) {
+        let [reader, writer] = &mut *self.0.lock();
+        match half {
+            Half::Reader => reader.clone_from(waker),
+            Half::Writer => writer.clone_from(waker),
+        }
+    }
 }
 
 impl Wake for Halves {
-    fn wake(self: Arc<Self>) {
-        [&self.reader, &self.writer].into_iter().for_each(|half| {
-            let waker = half.lock().clone();
-            waker.wake();
-        });
-    }
-}
+    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
 
-struct Lingering<Reader> {
-    reader: Reader,
-    leaving: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
-}
-
-impl<Reader: AsyncRead + Unpin> AsyncRead for Lingering<Reader> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.reader).poll_read(cx, target) {
-            Poll::Pending => self.leaving.as_mut().poll(cx).map(Ok),
-            read @ Poll::Ready(_) => read,
-        }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let halves = self.0.lock().clone();
+        halves.iter().for_each(Waker::wake_by_ref);
     }
 }
 
@@ -296,9 +302,36 @@ pub(crate) fn start(command: &mut Command) -> io::Result<Child> {
 #[must_use]
 pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
 
-async fn lingered(exited: CancellationToken) {
-    exited.cancelled().await;
-    sleep(Duration::from_secs(1)).await;
+async fn converse<Received, Error: From<io::Error>>(
+    input: impl AsyncRead,
+    writer: &mut Option<impl AsyncWrite + Unpin>,
+    receiving: impl Future<Output = Result<Received, Error>>,
+) -> Result<Received, Error> {
+    let sending = async {
+        let Some(open) = writer else { return Ok(()) };
+        let mut input = pin!(BufReader::new(input));
+        let sent = loop {
+            let length = match input.fill_buf().await? {
+                [] => break open.shutdown().await,
+                bytes => match write(open, bytes).await {
+                    Ok(()) => bytes.len(),
+                    refused @ Err(_) => break refused,
+                },
+            };
+            input.consume(length);
+        };
+        *writer = None;
+        sent.or_else(|source| is_closed(&source).ok_or(source))
+    };
+    let mut receiving = pin!(receiving);
+    tokio::select! {
+        biased;
+        received = &mut receiving => received,
+        sent = sending => match sent {
+            Ok(()) => receiving.await,
+            Err(source) => Err(source.into()),
+        },
+    }
 }
 
 // --- [SIGNALS]
