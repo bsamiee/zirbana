@@ -123,7 +123,7 @@ fn rate(price: Price) -> (Decimal, String, Measure, Period) { (price.amount.roun
 fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&str]) -> bool) -> Outcome {
     let want = machines().into_iter().map(|(machine, meters, published)| {
         let price = published.filter(|_| is_priced(meters)).map(str::parse::<Decimal>).transpose()?.map(|amount| (amount, "USD".to_owned(), Measure::Item, Period::Hour));
-        Ok((machine["name"].as_str().unwrap_or_default().to_owned(), (price.is_none(), price.into_iter().collect::<Vec<_>>())))
+        Ok((machine.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(), (price.is_none(), price.into_iter().collect::<Vec<_>>())))
     });
     let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
     online(google, async |_| {

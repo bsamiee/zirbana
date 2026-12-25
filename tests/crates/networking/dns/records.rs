@@ -16,6 +16,7 @@ use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::{select, subsequence};
 use proptest::{option, prop_assert, prop_assert_eq, prop_oneof, property_test};
 use rstest::rstest;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::runtime::Builder;
@@ -87,7 +88,7 @@ impl ZoneProvider for Authority {
             let wanted = rows(self.capabilities, change.desired(), Some(owner))?;
             let found = claimed.iter().filter_map(|row| row.observed.value.clone()).filter(|row| row.key() == change.key()).collect::<BTreeSet<_>>();
             let whole = self.capabilities.conditional.then(|| written.next()).flatten();
-            writes.extend(found.symmetric_difference(&wanted.keys().cloned().collect()).filter_map(|row| whole.or_else(|| written.next())?.then(|| (row.clone(), wanted.get(row).copied()))));
+            writes.extend(found.symmetric_difference(&wanted.keys().cloned().collect()).filter(|_| whole.or_else(|| written.next()) == Some(true)).map(|row| (row.clone(), wanted.get(row).copied())));
         }
         for (row, mark) in writes.into_iter().sorted_by_key(|(_, mark)| mark.is_some()) {
             match mark {
@@ -105,7 +106,7 @@ impl ZoneProvider for Authority {
 
 fn broken(source: impl Into<Box<dyn Error + Send + Sync>>) -> DnsError { DnsError::Protocol { operation: "prepare the case".into(), source: source.into() } }
 
-fn decoded<T: DeserializeOwned>(document: Value) -> Result<T, DnsError> { serde_json::from_value(document).map_err(broken) }
+fn decoded<T: DeserializeOwned>(document: Value) -> Result<T, DnsError> { T::deserialize(document).map_err(broken) }
 
 fn typed(values: Value) -> Result<RecordSet, DnsError> { RecordSet::new(Name::from_ascii(OWNER).map_err(broken)?, TTL, decoded::<Vec<RData>>(values)?) }
 
@@ -147,7 +148,7 @@ fn contents(empty: u32) -> impl Strategy<Value = Vec<RecordSet>> {
         let others = (option::of(set(name, "A", &["192.0.2.1", "192.0.2.2", "192.0.2.3"], 3)), option::of(set(name, "TXT", &["one", "two"], 2)));
         prop_oneof![empty => Just(Vec::new()), 1 => alias, 2 => others.prop_map(|(addresses, text)| addresses.into_iter().chain(text).collect::<Vec<_>>())]
     };
-    (at(OWNER), at("*.example.com")).prop_map(|(one, other)| [one, other].concat())
+    (at(OWNER), at("*.example.com")).prop_map(|sets| <[_; 2]>::from(sets).concat())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -246,7 +247,7 @@ fn a_plan_replaces_our_sets_alone_or_refuses_a_key_another_holds(
     #[strategy = vec(any::<bool>(), 12)] written: Vec<bool>,
 ) {
     let strangers = if is_twin { &previous } else { &others };
-    let mark = Some(STRANGER).filter(|_| is_marked && capabilities.marks_records);
+    let mark = (is_marked && capabilities.marks_records).then_some(STRANGER);
     let foreign = strangers.iter().filter(|set| mark.is_some() || !previous.contains(set)).collect::<Vec<_>>();
     let ours = previous.iter().filter(|set| strangers.iter().all(|held| held.key() != set.key()));
     let before = rows(capabilities, strangers, mark)?.into_iter().chain(rows(capabilities, ours, Some(SHOP))?).collect::<Rows>();
