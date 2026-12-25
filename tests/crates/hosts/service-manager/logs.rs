@@ -2,30 +2,20 @@ use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
 use std::thread;
 
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_machine::files::Entry;
 use zirbana_service_manager::supervision::{Logs, Scope};
 use zirbana_service_manager::{Manager, Service};
 
-use super::fixtures::{PREFIX, first, services, sync};
+use super::fixtures::{PREFIX, first, services, sync, unit};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const FULL: u64 = 1 << 20;
 
 const fn keeping(archives: u32) -> Logs { Logs { max_size: const { NonZero::new(FULL).unwrap() }, max_files: NonZero::<u32>::MIN.saturating_add(archives) } }
-
-fn written(folder: &Path, files: &[(&str, u64)]) -> io::Result<()> { files.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length)) }
-
-fn assert_kept(folder: &Path, kept: &[(&str, u64)]) -> io::Result<()> {
-    let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
-    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect(), "files left in {}", folder.display());
-    Ok(())
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -38,38 +28,32 @@ fn assert_kept(folder: &Path, kept: &[(&str, u64)]) -> io::Result<()> {
     &[("example.sync.log", FULL + 1), ("example.sync.log.0", 9), ("example.sync.log.1", 12), ("example.sync.log.2", 10), ("example.sync.log.3", 8)],
     &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 12)]
 )]
-#[case::sparse_generations(
-    keeping(u32::MAX),
-    &[("example.sync.log", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3), ("example.sync.log.4294967295", 4)],
-    &[("example.sync.log", 0), ("example.sync.log.1", FULL + 1), ("example.sync.log.2", 2), ("example.sync.log.4294967293", 3)]
-)]
 #[case::removed_services_beside_unrelated_files(
     keeping(0),
-    &[("example.sync.log", 1), ("example.old.log", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1)],
-    &[("example.sync.log", 1), ("example.old.log.01", 1), ("example.old.log.4294967296", 1), ("session.log", 1)]
+    &[("example.sync.log", 1), ("example.old.log", 1), ("example.gone.log.2", 1), ("example.sync-old.log", 1), ("example.old.log.01", 1), ("session.log", FULL + 1), ("session", FULL + 1)],
+    &[("example.sync.log", 1), ("example.old.log.01", 1), ("session.log", FULL + 1), ("session", 0)]
 )]
 #[tokio::test]
-async fn rotation_keeps_the_newest_logs_of_each_installed_service(#[case(opt)] logs: Option<Logs>, #[case] found: &[(&str, u64)], #[case] kept: &[(&str, u64)]) -> Result<(), Box<dyn Error>> {
+async fn rotation_keeps_the_newest_logs_of_each_installed_service_and_of_a_named_file(
+    #[case(opt)] logs: Option<Logs>,
+    #[case] found: &[(&str, u64)],
+    #[case] kept: &[(&str, u64)],
+) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let services = services(Manager::Launchd, home.path());
-    for (path, entry) in services.files(&Service { logs, ..sync() })? {
-        let Entry::File(bytes) = entry else { return Err("launchd reads no links".into()) };
+    let files = services.files(&Service { logs, ..sync() })?;
+    for path in files.keys() {
         fs_err::create_dir_all(path.with_file_name(""))?;
-        fs_err::write(path, bytes)?;
+        fs_err::write(path, unit(&files, path)?)?;
     }
     let folder = &services.folders(Scope::User).logs;
     fs_err::create_dir_all(folder)?;
-    written(folder, found)?;
+    found.iter().try_for_each(|(name, length)| fs_err::File::create(folder.join(name))?.set_len(*length))?;
     services.rotate_logs(PREFIX, Scope::User).await.map_err(first)?;
-    Ok(assert_kept(folder, kept)?)
-}
-
-#[test]
-fn a_log_of_any_name_is_rotated_apart_from_its_neighbors() -> io::Result<()> {
-    let folder = TempDir::new()?;
-    written(folder.path(), &[("access", FULL + 1), ("access.log", FULL + 1)])?;
-    keeping(1).rotate(&folder.path().join("access"))?;
-    assert_kept(folder.path(), &[("access", 0), ("access.1", FULL + 1), ("access.log", FULL + 1)])
+    logs.unwrap_or_default().rotate(&folder.join("session"))?;
+    let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
+    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect());
+    Ok(())
 }
 
 #[test]

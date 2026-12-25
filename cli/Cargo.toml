@@ -26,15 +26,18 @@ test = false
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "suggestions", "usage"] }
+clap_complete.workspace = true
 clap-verbosity-flag.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 idna_adapter.workspace = true
 jiff = { workspace = true, features = ["std"] }
+rustix = { workspace = true, features = ["fs"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
