@@ -200,7 +200,9 @@ Resources and settings reach an app as environment variables. `db` under `resour
 |  [05]   | C#                    | `zirbana/Zirbana.g.cs`      | Folder of the project file                          |
 |  [06]   | Rust                  | `resources/mod.rs`          | Beside the source file of the target                |
 
-If more than one TypeScript project could compile the file, `tsconfig.json` decides, then the order of its `references`. Generation refuses a folder that holds code of your own. Beside the file stands a `.gitignore` that keeps it out of the repository. To check the file in, delete that `.gitignore`, and it stays deleted.
+If more than one TypeScript project could compile the file, `tsconfig.json` decides, then the order of its `references`. In a Python project with more than one package, the one named after the project takes the file, else the first by name, unless `module-name` of `tool.uv.build-backend` states another. Generation refuses a folder that holds code of your own.
+
+Beside the file stands a `.gitignore` that keeps it out of the repository. To check the file in, delete that `.gitignore`, and it stays deleted. Delete it too if you build a wheel of the app with Poetry, which leaves ignored files out. Images built by the engine always hold the file.
 
 Reading one resource, such as `getDb()`, names every missing or malformed variable of that resource. `resources()` does so for the whole app. [SHAPE](../SHAPE.md#03-app_access) shows the readers of each language.
 

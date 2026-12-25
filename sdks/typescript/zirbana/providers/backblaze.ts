@@ -13,7 +13,7 @@ function b2(bucket: string, options?: Pick<import("#definition").AccountBucket, 
     readonly "backblaze.b2": import("#definition").AccountBucket;
 };
 function b2(...stated: unknown[]): unknown {
-    return build({"builder":"backblaze.b2","kind":"Store","tag":"backblaze.b2","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"backblaze.b2","kind":"Store","tag":"backblaze.b2"}, stated);
 }
 
 export const backblaze = { b2 };

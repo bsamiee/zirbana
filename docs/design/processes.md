@@ -45,10 +45,10 @@ Routes send requests to a new copy once it is ready.
 
 | [INDEX] | [READY]                    | [PASSES]                                      | [AFTERWARDS]                 |
 | :-----: | :------------------------- | :-------------------------------------------- | :--------------------------- |
-|  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400     | Never asked again            |
-|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                     | Never asked again            |
+|  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400     | Not asked after the release  |
+|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                     | Not asked after the release  |
 |  [03]   | `{ exec: ['./ready.sh'] }` | Command in the container exits with 0         | Docker repeats it            |
-|  [04]   | Nothing, for `files`       | Port accepts a connection                     | Never asked again            |
+|  [04]   | Nothing, for `files`       | Port accepts a connection                     | Not asked after the release  |
 |  [05]   | Nothing                    | Check of the image passes, or program started | Docker repeats image's check |
 
 State `ready` for each process that serves. With a `port` alone, a copy gets requests as soon as its program has started. To ask on another port, write it before the path, as in `:9100/health`. HTTP and TCP checks reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
@@ -143,7 +143,7 @@ When nothing declares a daemon any more, it is stopped, and its unit, variables 
 |  [04]   | Daemon, `systemd` | After a failure, 1 second doubling up to 32          | Starts at boot, or at login in user scope   |
 |  [05]   | Daemon, `launchd` | After a failure, every 10 seconds at most            | Starts at login, or at boot in system scope |
 
-Processes start again after every exit, also a successful one, and without limit. Docker goes back to 100 ms once the program ran for ten seconds. Daemons that end with success stay ended until the next boot or login, unless `keep.restart` is `always`. `keep.attempts` counts every start since the last boot or `daemon restart`, however far apart the crashes are. Before systemd 254, the delay stays at 1 second.
+Processes start again after every exit, also a successful one, and without limit. Docker goes back to 100 ms once the program ran for ten seconds. Daemons that end with success stay ended until the next boot or login, unless `keep.restart` is `always`. `keep.attempts` counts every start since the last boot or `daemon restart`, however far apart the crashes are.
 
 When a machine restarts, Docker starts everything at once. No task runs, no check is asked and no process waits for its database. Each one has to retry its connections or exit.
 

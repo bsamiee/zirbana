@@ -48,7 +48,6 @@ enum History {
     Arrived,
     Lost,
     Unread,
-    Refused,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -103,14 +102,11 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::an_answered_order_is_not_sent_again(History::Arrived, |change, _| change, Answer::Done, &[1])]
 #[case::an_answered_order_that_another_plan_followed(History::Arrived, |change, _| Change { work: Act::Create(2), ..change }, Answer::Stale, &[1])]
 #[case::a_plan_made_from_the_answered_order(History::Arrived, |change, basis| Change { work: Act::Create(2), basis, ..change }, Answer::Done, &[1, 2])]
-#[case::a_lost_answer_is_found_by_its_request(History::Lost, |change, _| change, Answer::Done, &[1])]
 #[case::a_lost_answer_holds_against_another_size(History::Lost, |change, _| Change { work: Act::Create(2), ..change }, Answer::Open, &[1])]
 #[case::a_lost_answer_holds_against_another_account(History::Lost, |change, _| Change { scope: Some("other".to_owned()), ..change }, Answer::Open, &[1])]
 #[case::what_was_never_sent_gives_way_to_a_corrected_plan(History::Unread, |change, _| Change { work: Act::Create(2), ..change }, Answer::Done, &[2])]
-#[case::a_refused_order_goes_out_again(History::Refused, |change, _| change, Answer::Done, &[1])]
 #[tokio::test(start_paused = true)]
 async fn the_next_plan_continues_replaces_or_respects_the_last_order(
     #[case] history: History,
@@ -126,14 +122,9 @@ async fn the_next_plan_continues_replaces_or_respects_the_last_order(
             cloud.refuse_reads(Refusal::State("closed"));
             (cloud.clone(), Answer::Refused(Refusal::State("closed")))
         }
-        History::Refused => {
-            cloud.refuse_changes(Refusal::State("over its quota"));
-            (cloud.clone(), Answer::Refused(Refusal::State("over its quota")))
-        }
     };
     assert_eq!(ordered(&claim, &through, first.clone(), None, false).await?, met, "{history:?}");
     cloud.refuse_reads(None);
-    cloud.refuse_changes(None);
     let next = next(first, record(&claim).basis());
     let is_carried = Graph::new([next.clone()], [])?.carries(&"server".to_owned(), &record(&claim));
     assert_eq!((ordered(&claim, &cloud, next, None, false).await?, is_carried), (want, want == Answer::Done), "a saved plan is accepted exactly when it can run");

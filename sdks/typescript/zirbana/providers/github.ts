@@ -48,7 +48,7 @@ function delivery(production: import("#definition").Environment, options?: Pick<
     readonly "github.delivery": Delivery;
 };
 function delivery(...stated: unknown[]): unknown {
-    return build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, stated);
+    return build({"arguments":["production"],"builder":"github.delivery","kind":"Delivery","tag":"github.delivery"}, stated);
 }
 
 export const github = { delivery };

@@ -1,59 +1,38 @@
-use hickory_resolver::proto::rr::rdata::HTTPS;
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use core::iter;
+
+use hickory_resolver::proto::rr::{RData, RecordType};
 use itertools::Itertools;
-use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
+use serde_json::{Map, Value};
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::RecordKey;
-use super::presentation::{TextForm, caa, parameters, parse_value, presentation};
+use super::presentation::TextForm;
 use crate::errors::DnsError;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Fields {
-    pub priority: Option<u16>,
-    pub weight: Option<u16>,
-    pub port: Option<u16>,
-    pub flags: Option<u8>,
-    pub tag: Option<String>,
-    #[serde(alias = "target")]
-    pub data: Option<String>,
-    pub value: Option<String>,
+pub(crate) fn decode(provider: Provider, key: &RecordKey, names: &[&str], fields: &Map<String, Value>) -> Result<RData, DnsError> {
+    let stated = |name: &&str| match fields.get(*name) {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        _ if [RecordType::HTTPS, RecordType::SVCB].contains(&key.kind) => Ok(String::new()),
+        _ => Err(ProviderError::incomplete(provider, key)),
+    };
+    let mut texts = names.iter().map(stated).collect::<Result<Vec<_>, _>>()?;
+    let raw = texts.pop_if(|last| key.kind == RecordType::CAA || key.kind == RecordType::TXT && !last.starts_with('"'));
+    let quoted = raw.iter().flat_map(|text| text.as_bytes().chunks(u8::MAX.into()).pad_using(1, |_| &[])).map(|part| TextForm::ZONE.quoted(part)).collect::<Vec<_>>();
+    TextForm::ZONE.parse(key, &texts.into_iter().chain(quoted).join(" "))
 }
 
-impl Fields {
-    pub(crate) fn decode(&self, provider: Provider, key: &RecordKey) -> Result<RData, DnsError> {
-        let missing = || ProviderError::incomplete(provider, key);
-        let number = |field: Option<u16>| field.ok_or_else(missing);
-        let data = || self.data.as_deref().ok_or_else(missing);
-        let parsed = |text: &str| parse_value(key, text, TextForm::BARE);
-        match key.kind {
-            RecordType::CAA => caa(self.flags.ok_or_else(missing)?, self.tag.as_deref().ok_or_else(missing)?, self.value.as_deref().map_or_else(data, Ok)?.as_bytes()),
-            RecordType::HTTPS | RecordType::SVCB => parsed(&format!("{} {} {}", number(self.priority)?, data()?, self.value.as_deref().unwrap_or_default())),
-            RecordType::MX => parsed(&format!("{} {}", number(self.priority)?, data()?)),
-            RecordType::SRV => parsed(&format!("{} {} {} {}", number(self.priority)?, number(self.weight)?, number(self.port)?, data()?)),
-            _ => parsed(data()?),
-        }
-    }
-
-    pub(crate) fn encode(value: &RData) -> Result<Self, DnsError> {
-        let named = |data: String| Self { data: Some(data), ..Self::default() };
-        let target = |name: &Name| named(TextForm::BARE.name(name));
-        match value {
-            RData::MX(mail) => Ok(Self { priority: Some(mail.preference), ..target(&mail.exchange) }),
-            RData::SRV(service) => Ok(Self { priority: Some(service.priority), weight: Some(service.weight), port: Some(service.port), ..target(&service.target) }),
-            RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) => {
-                let parameters = parameters(binding, TextForm::BARE).join(" ");
-                Ok(Self { priority: Some(binding.svc_priority), value: Some(parameters), ..target(&binding.target_name) })
-            }
-            RData::CAA(record) => {
-                let text = str::from_utf8(&record.value).map_err(DnsError::protocol("encode the CAA record value"))?;
-                Ok(Self { flags: Some(record.flags()), tag: Some(record.tag.clone()), ..named(text.to_owned()) })
-            }
-            value => Ok(named(presentation(value, TextForm::ZONE))),
-        }
-    }
+pub(crate) fn encode(value: &RData, names: &[&str]) -> Result<Map<String, Value>, DnsError> {
+    let written = match value {
+        RData::CAA(issuer) => format!("{} {} {}", issuer.flags(), issuer.tag, str::from_utf8(&issuer.value).map_err(DnsError::protocol("write the value of a CAA record as text"))?),
+        other => TextForm::ZONE.write(other),
+    };
+    let texts = written.splitn(names.len(), ' ').chain(iter::repeat(""));
+    let stated = iter::zip(names, texts).map(|(name, text)| match text.parse::<u16>() {
+        Ok(number) if Some(name) != names.last() => ((*name).to_owned(), number.into()),
+        _ => ((*name).to_owned(), text.into()),
+    });
+    Ok(stated.collect())
 }

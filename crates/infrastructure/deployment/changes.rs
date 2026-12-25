@@ -16,7 +16,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_costs::prices::{Measure, Period, Price};
+use zirbana_costs::prices::{self, Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -27,7 +27,7 @@ use zirbana_provisioning::record::Record;
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
 use crate::record::Record as Services;
-use crate::state::Snapshot;
+use crate::state::{Snapshot, is_released};
 use crate::worker::exchanges;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -172,7 +172,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
 }
 
 fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
-    let price = prices.iter().filter(|price| price.measure == Measure::Item).exactly_one().ok()?;
+    let price = prices.iter().filter(|price| price.measure == Measure::Item && price.charge != prices::Charge::Cap).exactly_one().ok()?;
     let per = match (price.period, price.count) {
         (Period::Once, _) => None,
         (period, 1) => Some(period.to_string()),
@@ -311,7 +311,8 @@ impl Decisions<'_> {
 pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {
     let record = state.record(&address);
     let open = record.and_then(Record::open);
-    let action = open.filter(|request| request.receipt.is_some()).map_or(action, |request| request.action);
+    let is_replaced = action == Action::Remove && is_released(&address);
+    let action = open.filter(|request| request.receipt.is_some() && !is_replaced).map_or(action, |request| request.action);
     let within = nature(&address, &work).within.and_then(|within| SignedDuration::try_from(within).ok());
     let reason = match (open, action) {
         (Some(_), _) => Reason::Unfinished,
