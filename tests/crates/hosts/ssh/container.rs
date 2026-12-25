@@ -56,5 +56,7 @@ impl Container {
         self.exec(&["sh", "-c", CONFIGURE, "sh", setting, authority]).map(drop)
     }
 
+    pub fn pause(&self) -> io::Result<()> { docker(&["pause", &self.name], "").map(drop) }
+
     pub fn exec(&self, command: &[&str]) -> io::Result<String> { docker(&[&["exec", self.name.as_str()], command].concat(), "") }
 }

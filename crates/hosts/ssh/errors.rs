@@ -65,11 +65,11 @@ pub enum SshError {
     Argument { found: String },
     #[error("could not read known hosts from `{}`", path.display())]
     KnownHosts { path: PathBuf, source: io::Error },
-    #[error("terminal I/O with SSH on `{host}` failed: {source}")]
+    #[error("terminal I/O with SSH on `{host}` failed")]
     ShellIo { host: String, source: TerminalError },
-    #[error("SSH on `{host}` could not {operation}: {source}")]
+    #[error("SSH on `{host}` could not {operation}")]
     Transport { host: String, operation: &'static str, source: Box<russh::Error> },
-    #[error("SSH on `{host}` ended while trying to {operation}: {source}")]
+    #[error("SSH on `{host}` ended while trying to {operation}")]
     Disconnected { host: String, operation: &'static str, source: Arc<Self> },
     #[error("the SSH peer disconnected ({:?}): {}", .0.reason_code, .0.message)]
     PeerDisconnect(RemoteDisconnectInfo),

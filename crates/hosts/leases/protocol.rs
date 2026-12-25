@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::error::Report;
@@ -6,8 +7,8 @@ use bytes::BytesMut;
 use futures::{Stream, StreamExt};
 use jsonrpsee_types::error::{OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, InvalidRequest, Request, Response, ResponsePayload, TwoPointZero};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio_util::codec::{Decoder, Encoder, LinesCodec, LinesCodecError};
 
@@ -37,7 +38,7 @@ pub(crate) enum Method {
 pub(crate) struct Incoming<'line> {
     #[serde(rename = "jsonrpc")]
     _version: TwoPointZero,
-    #[serde(borrow, default, deserialize_with = "present")]
+    #[serde(borrow, default, with = "serde_with::rust::unwrap_or_skip")]
     pub(crate) id: Option<Id<'line>>,
     #[serde(borrow)]
     pub(crate) method: Cow<'line, str>,
@@ -74,12 +75,6 @@ impl Encoder<String> for Frame {
     fn encode(&mut self, frame: String, buffer: &mut BytesMut) -> Result<(), Self::Error> { self.0.encode(frame, buffer).map_err(|error| self.refused(&error)) }
 }
 
-impl From<serde_path_to_error::Error<serde_json::Error>> for LeaseError {
-    fn from(error: serde_path_to_error::Error<serde_json::Error>) -> Self {
-        Self::Protocol { found: format!("a message that does not decode at `{}`", error.path()), source: Some(error.into_inner()) }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REQUESTS]
@@ -90,14 +85,18 @@ pub(crate) fn request(id: u64, method: Method, params: Option<&impl Serialize>, 
 }
 
 pub(crate) fn incoming(line: &Result<String, LeaseError>) -> Result<Incoming<'_>, (Id<'static>, ErrorObjectOwned)> {
-    let refused = |code: ErrorCode| (Id::Null, code.into());
-    let line = line.as_ref().map_err(|error| refused(if matches!(error, LeaseError::Oversized { .. }) { ErrorCode::OversizedRequest } else { ErrorCode::ParseError }))?;
-    let message = decode::<&RawValue>(line).map_err(|_| refused(ErrorCode::ParseError))?.get();
-    message.starts_with('{').ok_or_else(|| refused(ErrorCode::InvalidRequest))?;
-    decode(message).map_err(|_| (decode::<InvalidRequest<'_>>(message).map_or(Id::Null, |request| request.id.into_owned()), ErrorCode::InvalidRequest.into()))
+    let refused = |code: ErrorCode| (Id::Null, ErrorObject::from(code));
+    let line = line.as_ref().map_err(|error| match error {
+        LeaseError::Oversized { .. } => refused(ErrorCode::OversizedRequest),
+        _ => refused(ErrorCode::ParseError),
+    })?;
+    object(line).ok_or_else(|| match decode::<IgnoredAny>(line) {
+        Ok(_) => (object::<InvalidRequest<'_>>(line).map_or(Id::Null, |request| request.id.into_owned()), ErrorCode::InvalidRequest.into()),
+        Err(_) => refused(ErrorCode::ParseError),
+    })
 }
 
-fn present<'line, D: Deserializer<'line>>(input: D) -> Result<Option<Id<'line>>, D::Error> { Id::deserialize(input).map(Some) }
+fn object<'input, R: Deserialize<'input>>(text: &'input str) -> Option<R> { Some(text).filter(|text| text.trim_ascii_start().starts_with('{')).and_then(|text| decode(text).ok()) }
 
 pub(crate) fn params<'input, R>(raw: Option<&'input RawValue>, read: impl FnOnce(&'input [u8]) -> Result<R, String>) -> Result<R, ErrorObjectOwned> {
     let object = raw.map(RawValue::get).filter(|text| text.starts_with('{')).ok_or_else(|| invalid("."))?;
@@ -112,7 +111,7 @@ pub(crate) fn fields<'input, R: Deserialize<'input>>(raw: Option<&'input RawValu
 
 pub(crate) fn success(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>) -> Result<String, ErrorObjectOwned> {
     encode(&Response::new(ResponsePayload::success(value), id.clone()), limit).map_err(|error| match error {
-        LeaseError::Oversized { .. } => ErrorObject::owned(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, None::<()>),
+        LeaseError::Oversized { .. } => ErrorObject::borrowed(OVERSIZED_RESPONSE_CODE, OVERSIZED_RESPONSE_MSG, None),
         other => internal(Report::new(other)),
     })
 }
@@ -120,12 +119,17 @@ pub(crate) fn success(id: &Id<'_>, value: &impl Serialize, limit: NonZero<usize>
 pub(crate) fn response(id: &Id<'_>, answer: Result<String, ErrorObjectOwned>, limit: NonZero<usize>) -> Result<String, LeaseError> {
     let refused = |request: &Id<'_>, cause: &ErrorObject<'_>| encode(&Response::new(ResponsePayload::<()>::error_borrowed(cause.borrow()), request.clone()), limit);
     answer.or_else(|error| {
-        let brief = ErrorCode::from(error.code()).into();
-        refused(id, &error).or_else(|_| refused(id, &brief)).or_else(|_| refused(&Id::Null, &brief))
+        refused(id, &error).or_else(|unsent| {
+            tracing::warn!(%id, %unsent, error = error.message(), "answered with an error code alone");
+            let brief = ErrorCode::from(error.code()).into();
+            refused(id, &brief).or_else(|_| refused(&Id::Null, &brief))
+        })
     })
 }
 
 pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), error.to_string(), None::<()>) }
+
+pub(crate) fn cancelled() -> ErrorObjectOwned { ErrorObject::borrowed(-32800, "Request cancelled", None) }
 
 pub(crate) fn invalid(path: &str) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(path)) }
 
@@ -133,17 +137,22 @@ pub(crate) async fn answer<R: DeserializeOwned>(
     lines: &mut (impl Stream<Item = Result<Result<String, LeaseError>, LeaseError>> + Unpin),
     first: u64,
 ) -> Result<(Id<'static>, Result<R, LeaseError>), LeaseError> {
-    loop {
-        let line = lines.next().await.ok_or(LeaseError::Closed)???;
-        let Response { jsonrpc, id, payload, .. } = decode::<Response<'_, &RawValue>>(&line)?;
-        jsonrpc.ok_or_else(|| LeaseError::protocol("a response with no protocol version"))?;
-        let reply = match payload {
-            _ if matches!(id, Id::Number(abandoned) if abandoned < first) => continue,
-            ResponsePayload::Success(raw) => decode(raw.get()).map_err(LeaseError::from),
-            ResponsePayload::Error(error) => Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data: error.data().map(|raw| raw.get().to_owned()) })),
-        };
-        return Ok((id.into_owned(), reply));
-    }
+    lines
+        .map(|line| line.flatten().and_then(|line| answered(&line)))
+        .filter(|answer| ready(!matches!(answer, Ok((Id::Number(abandoned), _)) if *abandoned < first)))
+        .next()
+        .await
+        .unwrap_or(Err(LeaseError::Closed))
+}
+
+fn answered<R: DeserializeOwned>(line: &str) -> Result<(Id<'static>, Result<R, LeaseError>), LeaseError> {
+    let Response { jsonrpc, id, payload, .. } = decode::<Response<'_, &RawValue>>(line)?;
+    jsonrpc.ok_or_else(|| LeaseError::protocol("a response with no protocol version"))?;
+    let reply = match payload {
+        ResponsePayload::Success(raw) => decode(raw.get()),
+        ResponsePayload::Error(error) => Err(LeaseError::Refused(Refusal { code: error.code(), message: error.message().to_owned(), data: error.data().map(|raw| raw.get().to_owned()) })),
+    };
+    Ok((id.into_owned(), reply))
 }
 
 pub(crate) async fn answer_to<R: DeserializeOwned>(expected: &Id<'_>, lines: &mut (impl Stream<Item = Result<Result<String, LeaseError>, LeaseError>> + Unpin)) -> Result<R, LeaseError> {
@@ -161,6 +170,9 @@ fn encode(value: &impl Serialize, limit: NonZero<usize>) -> Result<String, Lease
     (frame.len() <= limit.get()).then_some(frame).ok_or(LeaseError::Oversized { limit: limit.get() })
 }
 
-fn decode<'input, R: Deserialize<'input>>(message: &'input str) -> Result<R, serde_path_to_error::Error<serde_json::Error>> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(message))
+fn decode<'input, R: Deserialize<'input>>(message: &'input str) -> Result<R, LeaseError> {
+    let mut input = serde_json::Deserializer::from_str(message);
+    let decoded = serde_path_to_error::deserialize(&mut input)
+        .map_err(|error| LeaseError::Protocol { found: format!("a message that does not decode at `{}`", error.path()), source: Some(error.into_inner()) })?;
+    input.end().map(|()| decoded).map_err(|source| LeaseError::Protocol { found: "more than one message on a line".to_owned(), source: Some(source) })
 }
