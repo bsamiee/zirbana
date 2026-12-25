@@ -1,5 +1,4 @@
 use core::net::Ipv4Addr;
-use core::num::NonZero;
 use std::collections::{BTreeMap, HashMap};
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortBinding};

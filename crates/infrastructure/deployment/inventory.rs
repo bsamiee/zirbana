@@ -32,6 +32,7 @@ use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
 use crate::plan::Planner;
 use crate::report::ErrorReport;
+use crate::retirement::resources::holds_data;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted, storage};
 
@@ -95,11 +96,11 @@ pub enum Stays {
 
 impl Stays {
     pub(crate) fn of(state: &Snapshot, address: &Address) -> Self {
-        match (state.protection(address), state.services.home(address)) {
+        match state.protection(address) {
             _ if state.is_borrowed(address) => Self::Read,
-            (Some(protected), _) => Self::Protected(protected.clone()),
-            (None, Some(_)) => Self::Data,
-            (None, None) => Self::Undeclared,
+            Some(protected) => Self::Protected(protected.clone()),
+            None if holds_data(state, address) => Self::Data,
+            None => Self::Undeclared,
         }
     }
 }

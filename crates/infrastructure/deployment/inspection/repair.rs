@@ -226,9 +226,6 @@ async fn settle(run: &Run, operator: &Operator<'_>, named: &Environment, claim: 
         _ => Box::pin(suppliers.perform(step, None)).await,
     });
     let (Execution { completed, mut failed, .. }, _) = settling.await;
-    for address in open.iter().filter(|(address, request)| request.action == Action::Remove && completed.contains_key(**address)).map(|(address, _)| *address) {
-        suppliers.forget(address).await?;
-    }
     let mut outcome = |address: &Address| match failed.remove(address) {
         None if completed.contains_key(address) => Ok(()),
         None if is_released(address) => Err("its containers and routes are between two releases. Run `apply` to continue it".to_owned()),

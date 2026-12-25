@@ -1,14 +1,11 @@
 use core::error::Error;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::process::Output;
 
-use bollard::models::ExecConfig;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use zirbana::decoding::read;
-use zirbana_placement::catalog::ServiceEngine;
 
 use super::{ENTRY, Partial, Trial, WITHIN, prepared, source, succeeded};
 
@@ -43,11 +40,6 @@ impl Trial {
     }
 
     async fn holds(&self, address: &str) -> Result<bool, Box<dyn Error>> { Ok(self.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some())) }
-
-    async fn inside(&self, unit: &str, script: &str) -> Result<String, Box<dyn Error>> {
-        let command = ExecConfig { cmd: Some(["sh", "-ec", script].map(str::to_owned).into()), ..ExecConfig::default() };
-        Ok(String::from_utf8(self.docker.output(unit, command).await?)?)
-    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::network::internet_access::rules;
-use crate::state::{Claim, Snapshot};
+use crate::state::Claim;
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
@@ -110,27 +110,9 @@ impl Suppliers<'_> {
     }
 
     pub(crate) async fn settle(&self, change: Change<Address, Value>) -> Result<(), DeploymentError> {
-        let (address, is_removed) = (change.address.clone(), change.action == Action::Remove);
+        let address = change.address.clone();
         let graph = Graph::new([change], []).map_err(|invalid| refused(&address, invalid.to_string()))?;
-        failed(self.execute(graph, CancellationToken::new(), NonZero::<usize>::MIN).await)?;
-        if is_removed { self.forget(&address).await } else { Ok(()) }
-    }
-
-    pub(crate) async fn forget(&self, address: &Address) -> Result<(), DeploymentError> {
-        self.claim
-            .update(|state| {
-                state.records.retain(|held, _| held == address || !address.contains(held));
-                match address.segments() {
-                    [Segment::Machine(machine)] => drop(state.hosts.remove(machine)),
-                    [Segment::Instance(_), Segment::Runtime] => {
-                        let Snapshot { volumes, services, .. } = state;
-                        services.instances.retain(|name, held| volumes.contains_key(name) || address.parent() != Some(held.address(name)));
-                    }
-                    _ => (),
-                }
-                Ok(())
-            })
-            .await
+        failed(self.execute(graph, CancellationToken::new(), NonZero::<usize>::MIN).await)
     }
 }
 

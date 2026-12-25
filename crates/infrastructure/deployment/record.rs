@@ -2,7 +2,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use bollard::models::{ContainerInspectResponse, Volume};
+use bollard::models::Volume;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
@@ -111,7 +111,7 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    category: ServiceKind,
+    pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
@@ -132,22 +132,7 @@ pub struct Instance {
     pub postgres: Option<Box<Installation>>,
     pub system_identifier: Option<u64>,
     pub volume_created_at: Option<Timestamp>,
-    pub unrecorded: Option<Unrecorded>,
     pub ownership: Option<Box<Ownership>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Unrecorded {
-    pub volume: Timestamp,
-    pub started: Option<Timestamp>,
-    pub names: BTreeSet<String>,
-}
-
-impl Unrecorded {
-    pub(crate) fn answers(&self, volume: &Volume, server: Option<&ContainerInspectResponse>) -> bool {
-        created(volume) == Some(self.volume) && server.is_none_or(|server| started(server) == self.started)
-    }
 }
 
 impl Instance {
@@ -227,8 +212,6 @@ pub struct CredentialRequest<'part> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_durable(category: ServiceKind, engine: ServiceEngine) -> bool { requirements(category, engine).is_some_and(|service| service.volume.is_some()) }
-
-pub(crate) fn started(server: &ContainerInspectResponse) -> Option<Timestamp> { server.state.as_ref()?.started_at.as_deref()?.parse().ok() }
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 
