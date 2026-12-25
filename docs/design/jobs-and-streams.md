@@ -111,9 +111,9 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust and TypeScript workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
-Rust queue workers enqueue jobs by schedule and due time. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
+Rust and TypeScript queue workers enqueue jobs by schedule and due time. In TypeScript, `work` takes `schedules: [{ name: 'digest', cron: '0 4 * * * [Europe/Vienna]' }]`. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 

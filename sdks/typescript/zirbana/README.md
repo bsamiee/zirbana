@@ -46,7 +46,7 @@ Import `send` and `work` from `zirbana/jobs`. Call `await send(transaction, getR
 | [INDEX] | [CLIENT]                 | [TRANSACTION]                                                                                            |
 | :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
 |  [01]   | Postgres.js, PGlite      | Argument of the `begin` or `transaction` callback                                                        |
-|  [02]   | node-postgres            | Client that ran `BEGIN`                                                                                  |
+|  [02]   | `pg` (node-postgres)     | Client that ran `BEGIN`                                                                                  |
 |  [03]   | Drizzle on node-postgres | Client given to `drizzle({ client })`, taken from the pool for the transaction                           |
 |  [04]   | Kysely                   | `{ query: (text, parameters) => transaction.executeQuery<object>(CompiledQuery.raw(text, parameters)) }` |
 
