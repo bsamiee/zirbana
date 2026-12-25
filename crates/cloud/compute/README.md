@@ -110,6 +110,8 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 - `Grow` enlarges a disk. Extend partition and filesystem in the guest afterwards
 - `Attach` and `Detach` move a disk. Unmount it in the guest before you detach it
 - `Assign` and `Move` give a reserved address to a machine. Except on DigitalOcean, it replaces the address the machine was launched with
+- `Placement::interface` names the place on the machine. For a disk it is the whole name of the device, as `data/logs` is another one than `data`
+- For an address it is a network interface, or on Azure one IP configuration of it. Leave it out for the primary interface
 - `Snapshot` copies a disk, `Image` the boot disk of a stopped machine. New disks are raw devices without a filesystem
 
 On Azure, a stopped machine can still be billed as `PowerState::Halted`. A second `Power::Off` releases it. DigitalOcean bills a stopped Droplet until you remove it.
