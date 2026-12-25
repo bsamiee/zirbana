@@ -75,8 +75,6 @@ tokio = { workspace = true, features = ["sync"], optional = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
-aws-smithy-runtime-api.workspace = true
-aws-smithy-types.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
