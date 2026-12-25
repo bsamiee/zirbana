@@ -15,7 +15,7 @@ use zirbana_terminal::process::ExitStatus;
 async fn a_first_boot_is_waited_out_to_its_end_and_across_a_reboot() -> Result<(), Box<dyn Error>> {
     const PROGRAM: &[u8] = br#"#!/bin/sh
         case " $* " in *' --wait '*) . "$HOME/waiting";; *) . "$HOME/stated";; esac"#;
-    const REBOOT: &str = "touch booted; sudo systemctl stop ssh.service; sudo systemd-run --quiet sh -c 'sleep 1; systemctl start ssh.service'
+    const REBOOT: &str = "test ! -e booted || return 0; touch booted; sudo systemctl stop ssh.service; sudo systemd-run --quiet sh -c 'sleep 1; systemctl start ssh.service'
         sudo kill -KILL $(grep -ls '[t]rial@notty' /proc/[0-9]*/cmdline | cut -d / -f 3)";
     const DONE: &str = "test -e booted && echo 'status: done' || echo 'status: running'";
     let (_container, client) = Container::start().await?;

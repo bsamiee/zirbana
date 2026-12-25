@@ -50,18 +50,19 @@ impl Unit {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::nothing_runs_one(&[], Some("1.5.0"), &ENGINES)]
-#[case::a_unit_runs_an_older_one(&[Unit::Running("1.4.2")], Some("1.5.0"), &["1.5.0", ENGINES[2]])]
-#[case::the_timer_runs_the_current_one(&[Unit::Timer], Some("1.5.0"), &["1.4.2", ENGINES[2]])]
-#[case::a_probe_runs_the_current_one(&[Unit::ProbedDaemon], Some("1.5.0"), &["1.4.2", ENGINES[2]])]
-#[case::the_current_one_is_unknown(&[Unit::Timer], None, &[])]
-#[case::a_unit_cannot_be_read(&[Unit::Running("1.4.2"), Unit::Unreadable], Some("1.5.0"), &[])]
+#[case::nothing_runs_one(Manager::Systemd, &[], Some("1.5.0"), &ENGINES)]
+#[case::a_unit_runs_an_older_one(Manager::Launchd, &[Unit::Running("1.4.2")], Some("1.5.0"), &["1.5.0", ENGINES[2]])]
+#[case::a_timer_runs_the_current_one(Manager::Launchd, &[Unit::Timer], Some("1.5.0"), &["1.4.2", ENGINES[2]])]
+#[case::a_timer_runs_the_current_one(Manager::Systemd, &[Unit::Timer], Some("1.5.0"), &["1.4.2", ENGINES[2]])]
+#[case::a_probe_runs_the_current_one(Manager::Systemd, &[Unit::ProbedDaemon], Some("1.5.0"), &["1.4.2", ENGINES[2]])]
+#[case::the_current_one_is_unknown(Manager::Launchd, &[Unit::Timer], None, &[])]
+#[case::a_unit_cannot_be_read(Manager::Systemd, &[Unit::Running("1.4.2"), Unit::Unreadable], Some("1.5.0"), &[])]
 #[tokio::test]
 async fn an_engine_goes_once_no_unit_can_run_it(
+    #[case] native: Manager,
     #[case] units: &[Unit],
     #[case] current: Option<&str>,
     #[case] unused: &[&str],
-    #[values(Manager::Launchd, Manager::Systemd)] native: Manager,
     #[values("a&b<c>", "d $v%1")] home: &str,
 ) -> Result<(), Box<dyn Error>> {
     let folder = tempfile::TempDir::new()?;

@@ -51,7 +51,7 @@ async fn a_lock_returns_when_its_connection_or_its_caller_goes_and_no_work_runs_
 
         let (entered, held) = oneshot::channel();
         let endless = async {
-            drop(entered.send(()));
+            entered.send(()).unwrap_or_default();
             pending::<Result<(), MachineError>>().await
         };
         tokio::select! {
