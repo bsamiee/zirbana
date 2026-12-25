@@ -36,9 +36,11 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
+fs-err.workspace = true
 futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

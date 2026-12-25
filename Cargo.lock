@@ -10744,6 +10744,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "fs-err",
  "futures",
  "proptest",
  "rlimit",
@@ -10751,6 +10752,7 @@ dependencies = [
  "rustix",
  "serde",
  "sysexits",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
