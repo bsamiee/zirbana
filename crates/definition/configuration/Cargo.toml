@@ -31,12 +31,11 @@ heck.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 serde_with.workspace = true
 strum.workspace = true
 syn.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+tokio = { workspace = true, features = ["process", "rt", "sync"] }
 toml.workspace = true
 zirbana.workspace = true
 zirbana-filesystem.workspace = true
@@ -46,6 +45,7 @@ zirbana-terminal.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
+serde_path_to_error.workspace = true
 tempfile.workspace = true
 
 [lints]

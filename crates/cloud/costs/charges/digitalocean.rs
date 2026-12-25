@@ -1,4 +1,3 @@
-use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
@@ -18,6 +17,8 @@ use super::{Balance, Billing, Charge, Statement};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
+
+const CURRENCY: &str = "USD";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,15 +49,17 @@ struct Insight {
 
 impl From<Insight> for Charge {
     fn from(insight: Insight) -> Self {
+        let [region_id, sku_id, description, resource_group, sub_account_id] =
+            [insight.region, insight.sku, insight.description, insight.group_description, insight.usage_team_urn].map(|text| text.filter(|text| !text.is_empty()));
         Self {
             period_start: insight.start_date,
             billed_cost: insight.total_amount,
-            billing_currency: "USD".to_owned(),
-            region_id: insight.region,
-            sku_id: insight.sku,
-            resource_group: insight.group_description.filter(|group| !group.is_empty()),
-            sub_account_id: insight.usage_team_urn,
-            description: insight.description,
+            billing_currency: CURRENCY.to_owned(),
+            region_id,
+            sku_id,
+            resource_group,
+            sub_account_id,
+            description,
             estimated: true,
             ..
         }
@@ -76,7 +79,7 @@ impl Billing for Client {
             |error| (Vec::new(), Some(error)),
             |held| {
                 let amounts = [("account", held.account_balance), ("month to date", held.month_to_date_balance), ("usage", held.month_to_date_usage)];
-                (amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, reported: held.generated_at })).collect(), None)
+                (amounts.into_iter().filter_map(|(name, amount)| Some(Balance { name, amount: amount?, billing_currency: CURRENCY.to_owned(), reported: held.generated_at })).collect(), None)
             },
         );
         Ok(Statement { balances, ..Statement::new(PROVIDER, team, period, charges.into_iter().chain(unidentified.into_iter().chain(unread).map(Err))) })
@@ -84,11 +87,9 @@ impl Billing for Client {
 }
 
 fn charges(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + '_ {
-    let months = iter::successors(Some(period.start), |start| Some(start.saturating_add(31.days()))).take_while(move |start| *start < period.end);
-    let listed = stream::iter(months).flat_map(move |start| {
-        let last = start.saturating_add(31.days()).min(period.end).yesterday().unwrap_or(start);
-        pages(PROVIDER, 1, move |page| insights(client, start, last, page))
-    });
+    let last = period.end.saturating_sub(1.day());
+    let months = period.start.series(31.days()).take_while(move |start| *start <= last);
+    let listed = stream::select_all(months.map(|start| pages(PROVIDER, 1, move |page| insights(client, start, start.saturating_add(30.days()).min(last), page)).boxed()));
     let decoded = |row: Box<RawValue>| parse::<Insight>(row.get().as_bytes()).map(Charge::from).map_err(ProviderError::sdk(PROVIDER, "read a billing insight"));
     listed.map_ok(move |rows| stream::iter(rows).map(decoded)).try_flatten()
 }

@@ -14,6 +14,11 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "doppler"
+path = "../../../tests/crates/security/secret-stores/doppler.rs"
+required-features = ["doppler"]
+
 [features]
 doppler = ["dep:reqwest", "dep:secrecy", "dep:zirbana-accounts"]
 
@@ -22,6 +27,13 @@ reqwest = { workspace = true, features = ["query"], optional = true }
 secrecy = { workspace = true, features = ["serde"], optional = true }
 
 zirbana-accounts = { workspace = true, optional = true }
+
+[dev-dependencies]
+rstest.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+zirbana-accounts.workspace = true
+zirbana-accounts-tests.workspace = true
 
 [lints]
 workspace = true
