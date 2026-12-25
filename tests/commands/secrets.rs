@@ -6,11 +6,12 @@ use std::env;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
+use std::thread;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use http::header::AUTHORIZATION;
 use itertools::Itertools;
@@ -191,8 +192,8 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     let mut statuses = Vec::new();
     connected(Echoing, |internet, runtime| {
         let trusted = env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?;
-        let answers = commands.into_iter().map(async |mut command| command.env("HTTPS_PROXY", &internet.address).env("SSL_CERT_FILE", &trusted).kill_on_drop(true).status().await);
-        statuses = runtime.block_on(join_all(answers)).into_iter().collect::<io::Result<_>>()?;
+        let answers = stream::iter(commands).map(async |mut command| command.env("HTTPS_PROXY", &internet.address).env("SSL_CERT_FILE", &trusted).kill_on_drop(true).status().await);
+        statuses = runtime.block_on(answers.buffered(thread::available_parallelism()?.get()).try_collect())?;
         Ok(())
     })?;
     let stated = marked(document.to_string().as_bytes());
